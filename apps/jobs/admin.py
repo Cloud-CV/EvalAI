@@ -58,6 +58,8 @@ class SubmissionAdmin(ImportExportTimeStampedAdmin):
         "challenge_phase__challenge__title",
         "created_by__username",
         "status",
+        # Exact match, so searching "1" does not also return 10, 11, 21, ...
+        "=submission_number",
     )
 
     def get_challenge_name_and_id(self, obj):
