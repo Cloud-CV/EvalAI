@@ -1945,7 +1945,7 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
 
         get_pods_from_job returns pods_list, and on a second read
         pods_list_on_second_read if given. Returns the EvalAI mock and the
-        cleanup_submission mock.
+        cleanup_submission mock; the patched logger is left on self.logger.
         """
         evalai = self._evalai_instance(mock_evalai)
         evalai.get_challenge_phase_by_pk.return_value = {
@@ -1961,7 +1961,7 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
             side_effect=[pods_list, pods_list_on_second_read],
         ), patch(module + ".read_job", return_value=job), patch(
             module + ".cleanup_submission"
-        ) as mock_cleanup_submission:
+        ) as mock_cleanup_submission, patch(module + ".logger") as mock_logger:
             process_next_message(
                 evalai,
                 evalai.get_challenge_by_queue_name.return_value,
@@ -1971,6 +1971,7 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
                 0,
             )
         self.api_instance = mock_get_api_object.return_value
+        self.logger = mock_logger
         return evalai, mock_cleanup_submission
 
     @staticmethod
@@ -2103,6 +2104,10 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
         FailureTarget means the Job controller has decided to fail the Job but
         its Pods are not gone yet; only Failed is final. A Job that cannot be
         read is not failed either: the next poll reads it again.
+
+        No exception may be logged: the branch's handler would otherwise
+        swallow an error here and leave both methods uncalled, which looks
+        the same as waiting.
         """
         pending_pod = client.V1PodList(
             items=[client.V1Pod(status=client.V1PodStatus(phase="Pending"))]
@@ -2127,6 +2132,7 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
 
                 mock_cleanup_submission.assert_not_called()
                 evalai.update_submission_status.assert_not_called()
+                self.logger.exception.assert_not_called()
 
     @patch("scripts.workers.code_upload_submission_worker.cleanup_submission")
     @patch("scripts.workers.code_upload_submission_worker.get_pods_from_job")
