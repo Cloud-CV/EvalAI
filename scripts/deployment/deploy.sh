@@ -191,6 +191,19 @@ export ECR_REGISTRY_REGION="${ecr_registry_region}"
 export TARGET_ENVIRONMENT="${target_environment}"
 export DRY_RUN_DEPLOYMENT="${dry_run_deployment}"
 
+# Each deploy pulls images tagged with a new commit ID, and nothing removed the
+# old ones, so they piled up until the root disk was full and docker login could
+# not even save its credentials file. Prune before anything below writes to disk.
+# Only images no container uses are removed: the release running now keeps its
+# images, so it stays available for a rollback until the next deploy replaces it.
+# A failed prune is not fatal, because the disk may still have room.
+if [[ "\${DRY_RUN_DEPLOYMENT}" != "true" ]]; then
+    echo "Removing Docker images that no container uses..."
+    docker image prune --all --force || echo "WARNING: Docker image prune failed; continuing with the deploy." >&2
+fi
+echo "Root disk usage on the deployment host:"
+df -h /
+
 # Authenticate against the registry region the compose files actually pin, not
 # AWS_DEFAULT_REGION -- see ecr_registry_region in scripts/deployment/deploy.sh.
 aws ecr get-login-password --region "\${ECR_REGISTRY_REGION}" | docker login --username AWS --password-stdin "\${AWS_ACCOUNT_ID}.dkr.ecr.\${ECR_REGISTRY_REGION}.amazonaws.com"
