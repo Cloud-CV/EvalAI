@@ -11,6 +11,7 @@ from scripts.workers.code_upload_submission_worker import (
     DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
     DEFAULT_MAX_QUEUE_WAIT_SECONDS,
     EVALAI_API_SERVER,
+    QUEUE_NAME,
     GracefulKiller,
     cleanup_submission,
     create_config_map_object,
@@ -30,6 +31,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_init_container,
     get_job_constraints,
     get_job_deadline_seconds,
+    get_job_failure_reason,
     get_job_object,
     get_max_queue_wait_seconds,
     get_pods_from_job,
@@ -1930,6 +1932,142 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
             MockLogger.exception.call_args[0][0],
         )
 
+    def _process_queued(self, mock_evalai, job, pods_list, disable_logs=False):
+        """Run process_next_message on the queued submission.
+
+        Returns the EvalAI mock and the cleanup_submission mock.
+        """
+        evalai = self._evalai_instance(mock_evalai)
+        evalai.get_challenge_phase_by_pk.return_value = {
+            "disable_logs": disable_logs
+        }
+        module = "scripts.workers.code_upload_submission_worker"
+        with patch(module + ".get_api_object") as mock_get_api_object, patch(
+            module + ".get_core_v1_api_object"
+        ), patch(module + ".get_pods_from_job", return_value=pods_list), patch(
+            module + ".read_job", return_value=job
+        ), patch(module + ".cleanup_submission") as mock_cleanup_submission:
+            process_next_message(
+                evalai,
+                evalai.get_challenge_by_queue_name.return_value,
+                "test-cluster",
+                "https://cluster-endpoint",
+                {"submission_time_limit": 100},
+                0,
+            )
+        self.api_instance = mock_get_api_object.return_value
+        return evalai, mock_cleanup_submission
+
+    @staticmethod
+    def _job(*conditions, active=None):
+        return client.V1Job(
+            status=client.V1JobStatus(
+                active=active, conditions=list(conditions) or None
+            )
+        )
+
+    @staticmethod
+    def _condition(condition_type, reason=None, message=None):
+        return client.V1JobCondition(
+            type=condition_type, status="True", reason=reason, message=message
+        )
+
+    @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
+    def test_queued_submission_whose_job_failed_is_marked_failed(
+        self, mock_evalai
+    ):
+        """A Job that failed before its Pod started will never run.
+
+        Before, the queued branch only looked for a started Pod, so a Job that
+        waited past its activeDeadlineSeconds (its Pod deleted, the Job marked
+        Failed) left the submission queued and its message in the queue for
+        good.
+        """
+        job = self._job(
+            self._condition(
+                "FailureTarget",
+                "DeadlineExceeded",
+                "Job was active longer than specified deadline",
+            ),
+            self._condition(
+                "Failed",
+                "DeadlineExceeded",
+                "Job was active longer than specified deadline",
+            ),
+        )
+
+        evalai, mock_cleanup_submission = self._process_queued(
+            mock_evalai, job, client.V1PodList(items=[])
+        )
+
+        error = (
+            "Submission Job failed before it started. DeadlineExceeded: "
+            "Job was active longer than specified deadline"
+        )
+        mock_cleanup_submission.assert_called_once_with(
+            self.api_instance,
+            evalai,
+            "job-123",
+            1,
+            1,
+            1,
+            error,
+            error,
+            evalai.get_message_from_sqs_queue.return_value,
+            QUEUE_NAME,
+            0,
+        )
+        evalai.update_submission_status.assert_not_called()
+
+    @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
+    def test_failed_queued_job_hides_the_reason_when_logs_are_disabled(
+        self, mock_evalai
+    ):
+        job = self._job(self._condition("Failed", "DeadlineExceeded", "late"))
+
+        _, mock_cleanup_submission = self._process_queued(
+            mock_evalai, job, client.V1PodList(items=[]), disable_logs=True
+        )
+
+        mock_cleanup_submission.assert_called_once()
+        args = mock_cleanup_submission.call_args[0]
+        self.assertIsNone(args[6])
+        self.assertIsNone(args[7])
+
+    @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
+    def test_queued_submission_keeps_waiting_while_its_job_has_not_failed(
+        self, mock_evalai
+    ):
+        """A Job still waiting for a node, or still stopping, is left alone.
+
+        FailureTarget means the Job controller has decided to fail the Job but
+        its Pods are not gone yet; only Failed is final. A Job that cannot be
+        read is not failed either: the next poll reads it again.
+        """
+        pending_pod = client.V1PodList(
+            items=[client.V1Pod(status=client.V1PodStatus(phase="Pending"))]
+        )
+        cases = {
+            "pending pod, active job": (self._job(active=1), pending_pod),
+            "no pod yet, active job": (
+                self._job(active=1),
+                client.V1PodList(items=[]),
+            ),
+            "job still stopping": (
+                self._job(self._condition("FailureTarget")),
+                client.V1PodList(items=[]),
+            ),
+            "job could not be read": (None, []),
+        }
+        for name, (job, pods_list) in cases.items():
+            with self.subTest(name):
+                evalai, mock_cleanup_submission = self._process_queued(
+                    mock_evalai, job, pods_list
+                )
+
+                mock_cleanup_submission.assert_not_called()
+                evalai.update_submission_status.assert_not_called()
+
     @patch("scripts.workers.code_upload_submission_worker.cleanup_submission")
     @patch("scripts.workers.code_upload_submission_worker.get_pods_from_job")
     @patch("scripts.workers.code_upload_submission_worker.logger")
@@ -1964,6 +2102,41 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
             "its pods were deleted or never created. Marking submission failed."
         )
         mock_cleanup_submission.assert_called_once()
+
+
+class TestGetJobFailureReason(unittest.TestCase):
+    def test_returns_the_reason_only_for_a_failed_job(self):
+        def job(*conditions):
+            return client.V1Job(
+                status=client.V1JobStatus(conditions=list(conditions) or None)
+            )
+
+        def condition(condition_type, status="True"):
+            return client.V1JobCondition(
+                type=condition_type,
+                status=status,
+                reason="DeadlineExceeded",
+                message="Job was active longer than specified deadline",
+            )
+
+        not_failed = {
+            "no job": None,
+            "no status": client.V1Job(status=None),
+            "no conditions": job(),
+            "complete": job(condition("Complete")),
+            "still stopping": job(condition("FailureTarget")),
+            "failed is false": job(condition("Failed", status="False")),
+        }
+        for name, value in not_failed.items():
+            with self.subTest(name):
+                self.assertIsNone(get_job_failure_reason(value))
+
+        self.assertEqual(
+            get_job_failure_reason(
+                job(condition("FailureTarget"), condition("Failed"))
+            ),
+            "DeadlineExceeded: Job was active longer than specified deadline",
+        )
 
 
 class TestMainJobDeleteBlock(unittest.TestCase):

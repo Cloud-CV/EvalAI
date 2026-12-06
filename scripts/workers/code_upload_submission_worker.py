@@ -648,6 +648,22 @@ def read_job(api_instance, job_name):
     return api_response
 
 
+def get_job_failure_reason(job):
+    """Return why a Job failed, or None if it has not failed.
+
+    The Job controller marks a Job Failed when it runs past its
+    activeDeadlineSeconds or uses up its backoffLimit. Recent Kubernetes
+    versions first add FailureTarget and add Failed once the Job's Pods have
+    stopped, so only Failed counts: a Job that is still stopping does not.
+    """
+    if job is None or job.status is None:
+        return None
+    for condition in job.status.conditions or []:
+        if condition.type == "Failed" and condition.status == "True":
+            return "{}: {}".format(condition.reason, condition.message)
+    return None
+
+
 def cleanup_submission(
     api_instance,
     evalai,
@@ -956,6 +972,44 @@ def process_next_message(
                         evalai.update_submission_status(
                             submission_data, challenge_pk
                         )
+                    else:
+                        # No Pod has started. While the Job is active, keep
+                        # waiting. A Job that failed first, for example
+                        # because it waited for a node past its
+                        # activeDeadlineSeconds (a Job whose memory request
+                        # no node can fit is never scheduled), will never
+                        # run: fail the submission and remove its message
+                        # rather than leave it queued for good.
+                        job_failure_reason = get_job_failure_reason(
+                            read_job(api_instance, job_name)
+                        )
+                        if job_failure_reason:
+                            logger.info(
+                                "Job {} for queued submission {} failed "
+                                "before it started ({}). Marking submission "
+                                "failed.".format(
+                                    job_name, submission_pk, job_failure_reason
+                                )
+                            )
+                            submission_error = None
+                            if not disable_logs:
+                                submission_error = (
+                                    "Submission Job failed before it "
+                                    "started. {}".format(job_failure_reason)
+                                )
+                            cleanup_submission(
+                                api_instance,
+                                evalai,
+                                job_name,
+                                submission_pk,
+                                challenge_pk,
+                                phase_pk,
+                                submission_error,
+                                submission_error,
+                                message,
+                                QUEUE_NAME,
+                                is_remote,
+                            )
                 except Exception as e:
                     # Keep the worker alive: an unhandled error here used
                     # to kill the process, and the undeleted SQS message
@@ -1005,8 +1059,9 @@ def main():
     on the submission's current status: finished, failed and cancelled
     submissions have their job deleted and their message dropped; queued
     submissions are promoted to running once their pod reports container
-    statuses; running submissions are inspected for completion; anything else
-    is a new submission and gets a job created for it.
+    statuses, or failed if their Job fails before that; running submissions
+    are inspected for completion; anything else is a new submission and gets a
+    job created for it.
     """
     killer = GracefulKiller()
     evalai = EvalAI_Interface(
