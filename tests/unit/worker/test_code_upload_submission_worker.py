@@ -1731,7 +1731,7 @@ class TestUpdateFailedJobsAndSendLogsSubmissionError(unittest.TestCase):
 
 
 class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
-    """The running path looks at every Pod, and disable_logs hides only logs."""
+    """The running path looks at every Pod when logs are enabled."""
 
     @staticmethod
     def _pod(name, *container_states):
@@ -1825,23 +1825,27 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
         args = mock_cleanup_submission.call_args[0]
         self.assertEqual(args[6], "Traceback: out of memory")
 
-    def test_terminated_container_ends_the_submission_with_logs_disabled(self):
-        """disable_logs hides the logs but still fails the submission.
+    def test_terminated_container_does_not_end_it_with_logs_disabled(self):
+        """With logs disabled a terminated container is left alone, as before.
 
-        Before, the disable_logs branch skipped termination detection, so a
-        failed Pod left the submission running until its Job was deleted.
+        A static code-upload submission container can exit before its sidecar
+        uploads the result; failing the submission then would mark a
+        successful submission FAILED and delete the Job under the sidecar.
         """
-        pods = [self._pod("pod-failed", ("submission", self._terminated()))]
+        pods = [
+            self._pod(
+                "pod-done",
+                ("sidecar-container", self._running()),
+                ("submission", self._terminated()),
+            )
+        ]
 
         core_v1_api_instance, mock_cleanup_submission = self._inspect(
             pods, disable_logs=True
         )
 
         core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
-        mock_cleanup_submission.assert_called_once()
-        args = mock_cleanup_submission.call_args[0]
-        self.assertIsNone(args[6])
-        self.assertIsNone(args[7])
+        mock_cleanup_submission.assert_not_called()
 
     def test_running_or_pending_pods_are_left_alone(self):
         for disable_logs in (False, True):

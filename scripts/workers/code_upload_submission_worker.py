@@ -754,11 +754,12 @@ def update_failed_jobs_and_send_logs(
     """Function to inspect a running submission's Job and fail it if it is done.
 
     Reads every one of the Job's pods, collects the logs of any terminated
-    agent, submission or environment container (unless the phase disables
-    logs), and hands off to cleanup_submission when the submission can no
-    longer make progress: the Job is missing, the Job owns no pod, or a
-    container has terminated. Pods that exist but are still pending a node are
-    left alone so the next poll can pick them up.
+    agent, submission or environment container, and hands off to
+    cleanup_submission when the submission can no longer make progress: the
+    Job is missing, the Job owns no pod, or a container has terminated. When
+    the phase disables logs, a terminated container does not end the
+    submission; only a missing Job or pod does. Pods that exist but are still
+    pending a node are left alone so the next poll can pick them up.
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for reading the job
@@ -792,10 +793,15 @@ def update_failed_jobs_and_send_logs(
                 "failed.".format(job_name, submission_pk)
             )
             clean_submission = True
+        elif pods_list and disable_logs:
+            # Unchanged from before: with logs disabled the worker does not
+            # end a running submission on a terminated container. A static
+            # code-upload submission container can exit before its sidecar
+            # uploads the result, and failing it then would mark a successful
+            # submission FAILED.
+            code_upload_environment_error = None
+            submission_error = None
         elif pods_list:
-            if disable_logs:
-                code_upload_environment_error = None
-                submission_error = None
             # Inspect every Pod, the same set has_started_pod accepts: the
             # first listed Pod may not have started while another one has.
             started_pods = [
@@ -818,11 +824,6 @@ def update_failed_jobs_and_send_logs(
                         not in ("agent", "submission", "environment")
                         or container.state.terminated is None
                     ):
-                        continue
-                    if disable_logs:
-                        # disable_logs hides the logs, not the failure: a
-                        # terminated container still ends the submission.
-                        clean_submission = True
                         continue
                     try:
                         pod_log_response = (
