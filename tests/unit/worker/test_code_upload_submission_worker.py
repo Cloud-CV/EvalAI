@@ -465,7 +465,7 @@ class TestConfigFunctions(unittest.TestCase):
 
     def test_get_job_constraints(self):
         # Arrange
-        challenge_cpu_only = {"cpu_only_jobs": False}
+        challenge_gpu = {"cpu_only_jobs": False}
         challenge_cpu = {
             "cpu_only_jobs": True,
             "job_cpu_cores": "4",
@@ -473,12 +473,34 @@ class TestConfigFunctions(unittest.TestCase):
         }
 
         # Act
-        result_cpu_only = get_job_constraints(challenge_cpu_only)
+        result_gpu = get_job_constraints(challenge_gpu)
         result_cpu = get_job_constraints(challenge_cpu)
 
         # Assert
-        self.assertEqual(result_cpu_only, {"nvidia.com/gpu": "1"})
+        self.assertEqual(result_gpu, {"nvidia.com/gpu": "1"})
         self.assertEqual(result_cpu, {"cpu": "4", "memory": "16Gi"})
+
+    def test_gpu_job_gets_the_challenge_memory_limit(self):
+        # Without a memory limit a GPU submission can exhaust the node's
+        # memory and leave the node NotReady; job_memory caps it.
+        challenge = {
+            "cpu_only_jobs": False,
+            "job_cpu_cores": "2000m",
+            "job_memory": "8Gi",
+        }
+
+        self.assertEqual(
+            get_job_constraints(challenge),
+            {"nvidia.com/gpu": "1", "memory": "8Gi"},
+        )
+
+    def test_gpu_job_without_job_memory_keeps_only_the_gpu_limit(self):
+        for job_memory in (None, ""):
+            with self.subTest(job_memory=job_memory):
+                challenge = {"cpu_only_jobs": False, "job_memory": job_memory}
+                self.assertEqual(
+                    get_job_constraints(challenge), {"nvidia.com/gpu": "1"}
+                )
 
     @patch("scripts.workers.code_upload_submission_worker.get_job_object")
     @patch("scripts.workers.code_upload_submission_worker.get_volume_list")

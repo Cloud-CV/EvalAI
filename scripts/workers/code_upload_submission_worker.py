@@ -280,9 +280,22 @@ def get_pods_from_job(api_instance, core_v1_api_instance, job_name):
 
 
 def get_job_constraints(challenge):
+    """Return the resource limits for the container that runs a submission.
+
+    GPU jobs get one GPU and, when the challenge sets job_memory, a memory
+    limit. Without a memory limit a submission can use all of the node's
+    memory: the node then thrashes instead of killing the process, the kubelet
+    stops responding, and the node sits NotReady, running nothing, until it is
+    replaced. With the limit, a submission that needs too much memory is
+    OOM-killed on its own and the node keeps working.
+
+    CPU-only jobs get the challenge's job_cpu_cores and job_memory.
+    """
     constraints = {}
     if not challenge.get("cpu_only_jobs"):
         constraints["nvidia.com/gpu"] = "1"
+        if challenge.get("job_memory"):
+            constraints["memory"] = challenge["job_memory"]
     else:
         constraints["cpu"] = challenge.get("job_cpu_cores")
         constraints["memory"] = challenge.get("job_memory")
