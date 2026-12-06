@@ -2203,6 +2203,67 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
         self.logger.exception.assert_not_called()
 
     @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
+    def test_job_read_failing_inside_the_pod_reread_keeps_it_queued(
+        self, mock_evalai
+    ):
+        """The real get_pods_from_job and read_job, with the third read failing.
+
+        The branch reads the Job three times: inside the first Pod read, to
+        check for failure, and inside the second Pod read. When the last one
+        raises, read_job returns None and get_pods_from_job returns [].
+        """
+        evalai = self._evalai_instance(mock_evalai)
+        failed_job = self._job(
+            self._condition("Failed", "BackoffLimitExceeded")
+        )
+        failed_job.metadata = client.V1ObjectMeta(
+            labels={"controller-uid": "uid-1"}
+        )
+        module = "scripts.workers.code_upload_submission_worker"
+        with patch(module + ".get_api_object") as mock_get_api_object, patch(
+            module + ".get_core_v1_api_object"
+        ) as mock_get_core_v1_api_object, patch(
+            module + ".cleanup_submission"
+        ) as mock_cleanup_submission, patch(module + ".logger") as mock_logger:
+            read_namespaced_job = (
+                mock_get_api_object.return_value.read_namespaced_job
+            )
+            read_namespaced_job.side_effect = [
+                failed_job,
+                failed_job,
+                ApiException(status=500, reason="Internal Server Error"),
+            ]
+            list_namespaced_pod = (
+                mock_get_core_v1_api_object.return_value.list_namespaced_pod
+            )
+            list_namespaced_pod.return_value = client.V1PodList(items=[])
+
+            process_next_message(
+                evalai,
+                evalai.get_challenge_by_queue_name.return_value,
+                "test-cluster",
+                "https://cluster-endpoint",
+                {"submission_time_limit": 100},
+                0,
+            )
+
+        self.assertEqual(read_namespaced_job.call_count, 3)
+        list_namespaced_pod.assert_called_once()
+        mock_cleanup_submission.assert_not_called()
+        evalai.update_submission_status.assert_not_called()
+        mock_logger.info.assert_any_call(
+            "Could not re-read the Pods of failed Job job-123 for queued "
+            "submission 1. Retrying on the next poll."
+        )
+        # The only exception logged is read_job's own report of the failure,
+        # not the queued branch's handler.
+        mock_logger.exception.assert_called_once()
+        self.assertIn(
+            "Exception while reading Job",
+            mock_logger.exception.call_args[0][0],
+        )
+
+    @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
     def test_pod_that_failed_between_the_reads_goes_to_the_running_path(
         self, mock_evalai
     ):
