@@ -9,6 +9,7 @@ from kubernetes.client.rest import ApiException
 
 from scripts.workers.code_upload_submission_worker import (
     DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
+    DEFAULT_MAX_QUEUE_WAIT_SECONDS,
     EVALAI_API_SERVER,
     GracefulKiller,
     cleanup_submission,
@@ -28,7 +29,9 @@ from scripts.workers.code_upload_submission_worker import (
     get_empty_volume_object,
     get_init_container,
     get_job_constraints,
+    get_job_deadline_seconds,
     get_job_object,
+    get_max_queue_wait_seconds,
     get_pods_from_job,
     get_running_jobs,
     get_submission_meta_update_curl,
@@ -98,6 +101,41 @@ class TestActiveDeadlineConfig(unittest.TestCase):
         # non-positive activeDeadlineSeconds, which Kubernetes rejects.
         with patch(self.BUFFER_ATTR, 0):
             self.assertEqual(get_active_deadline_seconds(0), 1)
+
+    QUEUE_ENV_KEY = "MAX_QUEUE_WAIT_SECONDS"
+    QUEUE_ATTR = (
+        "scripts.workers.code_upload_submission_worker.MAX_QUEUE_WAIT_SECONDS"
+    )
+
+    def test_queue_wait_defaults_to_48_hours(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(self.QUEUE_ENV_KEY, None)
+            self.assertEqual(get_max_queue_wait_seconds(), 48 * 60 * 60)
+            self.assertEqual(DEFAULT_MAX_QUEUE_WAIT_SECONDS, 48 * 60 * 60)
+
+    def test_queue_wait_reads_valid_value(self):
+        with patch.dict(os.environ, {self.QUEUE_ENV_KEY: "3600"}):
+            self.assertEqual(get_max_queue_wait_seconds(), 3600)
+
+    def test_queue_wait_rejects_invalid_values(self):
+        for raw in ("-1", "two-days"):
+            with patch.dict(os.environ, {self.QUEUE_ENV_KEY: raw}):
+                with patch(
+                    "scripts.workers.code_upload_submission_worker.logger"
+                ) as mock_logger:
+                    self.assertEqual(
+                        get_max_queue_wait_seconds(),
+                        DEFAULT_MAX_QUEUE_WAIT_SECONDS,
+                    )
+                    mock_logger.warning.assert_called_once()
+
+    def test_job_deadline_is_queue_wait_plus_pod_deadline(self):
+        # The Job deadline counts from creation, so it must cover the longest
+        # allowed wait plus the full Pod deadline; otherwise a Job that waited
+        # would be cut short while its Pod is still within the time limit.
+        with patch(self.BUFFER_ATTR, 300), patch(self.QUEUE_ATTR, 7200):
+            self.assertEqual(get_active_deadline_seconds(3600), 3900)
+            self.assertEqual(get_job_deadline_seconds(3600), 3900 + 7200)
 
 
 class TestGracefulKiller(unittest.TestCase):
@@ -498,6 +536,10 @@ class TestConfigFunctions(unittest.TestCase):
             "scripts.workers.code_upload_submission_worker."
             "ACTIVE_DEADLINE_BUFFER_SECONDS",
             300,
+        ), patch(
+            "scripts.workers.code_upload_submission_worker."
+            "MAX_QUEUE_WAIT_SECONDS",
+            172800,
         ):
             result = create_job_object(message, environment_image, challenge)
 
@@ -545,11 +587,14 @@ class TestConfigFunctions(unittest.TestCase):
             volume_mounts="mock-volume-mount-list",
         )
 
+        # The time limit is enforced on the Pod, counted from when it is
+        # placed on a node, so waiting for a GPU does not use it up.
         MockV1PodSpec.assert_called_once_with(
             init_containers=["mock-init-container"],
             containers=["mock-container", "mock-container"],
             restart_policy="Never",
             volumes="mock-volume-list",
+            active_deadline_seconds=3900,
         )
 
         MockV1PodTemplateSpec.assert_called_once_with(
@@ -558,9 +603,9 @@ class TestConfigFunctions(unittest.TestCase):
         )
 
         MockV1JobSpec.assert_called_once_with(
-            backoff_limit=1,
+            backoff_limit=0,
             template="mock-podtemplatespec",
-            active_deadline_seconds=3900,
+            active_deadline_seconds=3900 + 172800,
         )
 
     @patch("scripts.workers.code_upload_submission_worker.get_job_object")
@@ -637,6 +682,10 @@ class TestConfigFunctions(unittest.TestCase):
             "scripts.workers.code_upload_submission_worker."
             "ACTIVE_DEADLINE_BUFFER_SECONDS",
             300,
+        ), patch(
+            "scripts.workers.code_upload_submission_worker."
+            "MAX_QUEUE_WAIT_SECONDS",
+            172800,
         ):
             result = create_static_code_upload_submission_job_object(
                 message, challenge
@@ -722,11 +771,21 @@ class TestConfigFunctions(unittest.TestCase):
             volume_mounts=MockGetVolumeMountList.return_value,
         )
 
+        # The time limit is enforced on the Pod, counted from when it is
+        # placed on a node, so waiting for a GPU does not use it up.
+        self.assertEqual(
+            MockV1PodSpec.call_args.kwargs["active_deadline_seconds"], 3900
+        )
+        self.assertEqual(
+            MockV1PodSpec.call_args.kwargs["termination_grace_period_seconds"],
+            600,
+        )
+
         # Verify job creation
         MockV1JobSpec.assert_called_once_with(
-            backoff_limit=1,
+            backoff_limit=0,
             template="mock-podtemplatespec",
-            active_deadline_seconds=3900,
+            active_deadline_seconds=3900 + 172800,
         )
         MockGetJobObject.assert_called_once_with(123, "mock-jobspec")
 
