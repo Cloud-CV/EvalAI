@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import uuid
+from urllib.parse import urlparse
 
 import botocore
 from accounts.permissions import HasVerifiedEmail
@@ -338,6 +339,31 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 return Response(
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
+
+            allowed_file_types = challenge_phase.allowed_submission_file_types or ""
+            allowed_extensions = {
+                file_type.strip().lower()
+                if file_type.strip().startswith(".")
+                else f".{file_type.strip().lower()}"
+                for file_type in allowed_file_types.split(",")
+                if file_type.strip()
+            }
+            file_extension = os.path.splitext(
+                urlparse(request.data["file_url"]).path
+            )[1].lower()
+            if allowed_extensions and ".*" not in allowed_extensions:
+                if file_extension not in allowed_extensions:
+                    supported_types = ", ".join(sorted(allowed_extensions))
+                    response_data = {
+                        "error": (
+                            f"The file type {file_extension or 'without an extension'} "
+                            f"is not supported. Supported file types: {supported_types}."
+                        )
+                    }
+                    return Response(
+                        response_data, status=status.HTTP_400_BAD_REQUEST
+                    )
+
             download_file_and_publish_submission_message.delay(
                 request.data,
                 request.user.id,
