@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import unittest
 from datetime import timedelta
 from unittest import TestCase
@@ -244,14 +245,26 @@ class TestAwsReturnFunc(BaseAPITestClass):
     def test_mock_if_non_prod_aws_returns_original_func_when_not_debug_or_test(
         self,
     ):
+        # Production images do not install moto. A None entry in sys.modules
+        # makes any `import moto` raise ImportError, so this also proves the
+        # production path never imports it.
         with patch("django.conf.settings.DEBUG", False):
             with patch("django.conf.settings.TEST", False):
-                aws_mocker = MagicMock()
-                func = MagicMock(return_value="mocked_value")
-                decorated_func = mock_if_non_prod_aws(aws_mocker)(func)
-                result = decorated_func()
-                self.assertEqual(result, "mocked_value")
-                aws_mocker.assert_not_called()
+                with patch.dict(sys.modules, {"moto": None}):
+                    func = MagicMock(return_value="mocked_value")
+                    decorated_func = mock_if_non_prod_aws("mock_ecr")(func)
+                    self.assertIs(decorated_func, func)
+                    self.assertEqual(decorated_func(), "mocked_value")
+
+    def test_mock_if_non_prod_aws_wraps_func_in_named_moto_mock_when_debug(
+        self,
+    ):
+        with patch("django.conf.settings.DEBUG", True):
+            with patch("moto.mock_ecr") as mock_ecr:
+                func = MagicMock()
+                decorated_func = mock_if_non_prod_aws("mock_ecr")(func)
+                mock_ecr.assert_called_once_with(func)
+                self.assertIs(decorated_func, mock_ecr.return_value)
 
 
 class TestGetOrCreateSqsQueue(BaseAPITestClass):

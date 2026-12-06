@@ -16,7 +16,6 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.validators import EmailValidator
-from moto import mock_ecr, mock_sts
 from participants.models import ParticipantTeam
 
 from .models import (
@@ -513,8 +512,8 @@ def create_federated_user(name, repository, aws_keys):
     return response
 
 
-@mock_if_non_prod_aws(mock_ecr)
-@mock_if_non_prod_aws(mock_sts)
+@mock_if_non_prod_aws("mock_ecr")
+@mock_if_non_prod_aws("mock_sts")
 def get_aws_credentials_for_submission(challenge, participant_team):
     """
     Method to generate AWS Credentails for CLI's Push

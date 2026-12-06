@@ -77,7 +77,9 @@ WORKDIR /code
 COPY requirements/ /code/requirements/
 
 # PyJWT>=2.10 requires Python 3.9+; pin a 3.8-compatible release for worker builds.
-RUN sed -i 's/^PyJWT==.*/PyJWT==2.9.0/' /code/requirements/common.txt
+# Pillow>=11 requires Python 3.9+; 10.4.0 is the last release for 3.8.
+RUN sed -i 's/^PyJWT==.*/PyJWT==2.9.0/' /code/requirements/common.txt && \
+    sed -i 's/^Pillow==.*/Pillow==10.4.0/' /code/requirements/common.txt
 
 # Install Python dependencies with BuildKit cache mount
 RUN --mount=type=cache,target=/root/.cache/pip \

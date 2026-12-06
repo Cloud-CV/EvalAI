@@ -1,10 +1,16 @@
-from accounts.admin import JwtTokenAdmin, _get_outstanding_token_for_jwt
+from accounts.admin import (
+    JwtTokenAdmin,
+    TokenAdmin,
+    _get_outstanding_token_for_jwt,
+)
 from accounts.models import JwtToken
 from allauth.account.models import EmailAddress
+from django.contrib import admin
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
 from django.test import TestCase
-from django.urls import reverse_lazy
+from django.urls import reverse, reverse_lazy
+from rest_framework.authtoken.models import Token, TokenProxy
 from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
@@ -94,3 +100,32 @@ class JwtTokenAdminRegistrationTest(TestCase):
         self.assertIn("jwt_issued_at", list_display)
         self.assertIn("jwt_expires_at", list_display)
         self.assertIn("is_blacklisted", list_display)
+
+
+class TokenAdminRegistrationTest(TestCase):
+    def test_token_admin_replaces_drf_admin_on_token_proxy(self):
+        # DRF registers its TokenAdmin on TokenProxy, not Token.
+        registry = admin.site._registry  # pylint: disable=protected-access
+        self.assertIsInstance(registry[TokenProxy], TokenAdmin)
+        self.assertNotIn(Token, registry)
+
+    def test_token_admin_links_use_user_id_not_token_key(self):
+        superuser = User.objects.create_superuser(
+            "admin", "admin@test.com", "password"
+        )
+        token = Token.objects.create(user=superuser)
+        self.client.force_login(superuser)
+
+        response = self.client.get(
+            reverse("admin:authtoken_tokenproxy_changelist")
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(
+            response,
+            reverse("admin:authtoken_tokenproxy_change", args=(superuser.pk,)),
+        )
+        self.assertNotContains(
+            response,
+            reverse("admin:authtoken_tokenproxy_change", args=(token.key,)),
+        )
