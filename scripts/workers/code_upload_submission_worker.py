@@ -813,6 +813,144 @@ def install_gpu_drivers(api_instance):
             raise
 
 
+def process_next_message(
+    evalai,
+    challenge,
+    cluster_name,
+    cluster_endpoint,
+    submission_meta,
+    is_remote,
+):
+    """Receive one SQS message and act on its submission.
+
+    Kept separate from ``main`` so that ``main`` can isolate any failure to a
+    single message: an error here (an EvalAI API call failing, a deleted
+    submission, a transient network error) is logged and the worker keeps
+    polling, instead of the whole process exiting and the container restarting
+    the full bootstrap.
+    """
+    message = evalai.get_message_from_sqs_queue()
+    message_body = message.get("body")
+    if message_body:
+        if challenge.get(
+            "is_static_dataset_code_upload"
+        ) and not message_body.get("is_static_dataset_code_upload_submission"):
+            time.sleep(35)
+            return
+        api_instance = get_api_object(
+            cluster_name, cluster_endpoint, challenge, evalai
+        )
+        core_v1_api_instance = get_core_v1_api_object(
+            cluster_name, cluster_endpoint, challenge, evalai
+        )
+        message_body["submission_meta"] = submission_meta
+        submission_pk = message_body.get("submission_pk")
+        challenge_pk = message_body.get("challenge_pk")
+        phase_pk = message_body.get("phase_pk")
+        challenge_phase = evalai.get_challenge_phase_by_pk(
+            challenge_pk, phase_pk
+        )
+        disable_logs = challenge_phase.get("disable_logs")
+        submission = evalai.get_submission_by_pk(submission_pk)
+        if submission:
+            if (
+                submission.get("status") == "finished"
+                or submission.get("status") == "failed"
+                or submission.get("status") == "cancelled"
+            ):
+                try:
+                    # Fetch the last job name from the list as it is the
+                    # latest running job
+                    job_name = submission.get("job_name")
+                    message_receipt_handle = message.get("receipt_handle")
+                    if job_name:
+                        latest_job_name = job_name[-1]
+                        delete_job(api_instance, latest_job_name)
+                    else:
+                        logger.info(
+                            "No job name found corresponding to submission: {} with status: {}."
+                            "Deleting it from queue.".format(
+                                submission_pk, submission.get("status")
+                            )
+                        )
+                    evalai.delete_message_from_sqs_queue(
+                        message_receipt_handle
+                    )
+                except Exception as e:
+                    logger.exception(
+                        "Failed to delete submission job: {}".format(e)
+                    )
+                    # Delete message from sqs queue to avoid re-triggering
+                    # job delete
+                    evalai.delete_message_from_sqs_queue(
+                        message_receipt_handle
+                    )
+            elif submission.get("status") == "queued":
+                try:
+                    job_name = submission.get("job_name")[-1]
+                    pods_list = get_pods_from_job(
+                        api_instance, core_v1_api_instance, job_name
+                    )
+                    # A V1PodList defines neither __bool__ nor __len__, so
+                    # it is truthy even with no items. Check items before
+                    # indexing: the Job controller may not have created the
+                    # Pod yet, and Pods are deleted when the Job exceeds
+                    # activeDeadlineSeconds or loses its node.
+                    if (
+                        pods_list
+                        and pods_list.items
+                        and pods_list.items[0].status.container_statuses
+                    ):
+                        # Update submission to running
+                        submission_data = {
+                            "submission_status": "running",
+                            "submission": submission_pk,
+                            "job_name": job_name,
+                        }
+                        evalai.update_submission_status(
+                            submission_data, challenge_pk
+                        )
+                except Exception as e:
+                    # Keep the worker alive: an unhandled error here used
+                    # to kill the process, and the undeleted SQS message
+                    # then redelivered the same submission into the same
+                    # crash, stalling every submission on the challenge.
+                    logger.exception(
+                        "Failed to update queued submission {}: {}".format(
+                            submission_pk, e
+                        )
+                    )
+            elif submission.get("status") == "running":
+                job_name = submission.get("job_name")[-1]
+                update_failed_jobs_and_send_logs(
+                    api_instance,
+                    core_v1_api_instance,
+                    evalai,
+                    job_name,
+                    submission_pk,
+                    challenge_pk,
+                    phase_pk,
+                    message,
+                    QUEUE_NAME,
+                    is_remote,
+                    disable_logs,
+                )
+            else:
+                logger.info(
+                    "Processing message body: {0}".format(message_body)
+                )
+                challenge_phase = evalai.get_challenge_phase_by_pk(
+                    challenge_pk, phase_pk
+                )
+                process_submission_callback(
+                    api_instance,
+                    message_body,
+                    challenge_phase,
+                    challenge,
+                    evalai,
+                )
+
+
 def main():
     """Entry point for the code upload submission worker.
 
@@ -846,9 +984,6 @@ def main():
     # Install GPU drivers for GPU only challenges
     if not challenge.get("cpu_only_jobs"):
         install_gpu_drivers(api_instance_client)
-    api_instance = get_api_object(
-        cluster_name, cluster_endpoint, challenge, evalai
-    )
     core_v1_api_instance = get_core_v1_api_object(
         cluster_name, cluster_endpoint, challenge, evalai
     )
@@ -862,128 +997,23 @@ def main():
     )
     while True:
         time.sleep(2)
-        message = evalai.get_message_from_sqs_queue()
-        message_body = message.get("body")
-        if message_body:
-            if challenge.get(
-                "is_static_dataset_code_upload"
-            ) and not message_body.get(
-                "is_static_dataset_code_upload_submission"
-            ):
-                time.sleep(35)
-                continue
-            api_instance = get_api_object(
-                cluster_name, cluster_endpoint, challenge, evalai
+        try:
+            process_next_message(
+                evalai,
+                challenge,
+                cluster_name,
+                cluster_endpoint,
+                submission_meta,
+                is_remote,
             )
-            core_v1_api_instance = get_core_v1_api_object(
-                cluster_name, cluster_endpoint, challenge, evalai
+        except Exception as e:
+            # Keep the worker alive. The message was not deleted, so SQS
+            # redelivers it once its visibility timeout expires.
+            logger.exception(
+                "Unhandled error while processing a submission message: "
+                "{}".format(e)
             )
-            message_body["submission_meta"] = submission_meta
-            submission_pk = message_body.get("submission_pk")
-            challenge_pk = message_body.get("challenge_pk")
-            phase_pk = message_body.get("phase_pk")
-            challenge_phase = evalai.get_challenge_phase_by_pk(
-                challenge_pk, phase_pk
-            )
-            disable_logs = challenge_phase.get("disable_logs")
-            submission = evalai.get_submission_by_pk(submission_pk)
-            if submission:
-                if (
-                    submission.get("status") == "finished"
-                    or submission.get("status") == "failed"
-                    or submission.get("status") == "cancelled"
-                ):
-                    try:
-                        # Fetch the last job name from the list as it is the
-                        # latest running job
-                        job_name = submission.get("job_name")
-                        message_receipt_handle = message.get("receipt_handle")
-                        if job_name:
-                            latest_job_name = job_name[-1]
-                            delete_job(api_instance, latest_job_name)
-                        else:
-                            logger.info(
-                                "No job name found corresponding to submission: {} with status: {}."
-                                "Deleting it from queue.".format(
-                                    submission_pk, submission.get("status")
-                                )
-                            )
-                        evalai.delete_message_from_sqs_queue(
-                            message_receipt_handle
-                        )
-                    except Exception as e:
-                        logger.exception(
-                            "Failed to delete submission job: {}".format(e)
-                        )
-                        # Delete message from sqs queue to avoid re-triggering
-                        # job delete
-                        evalai.delete_message_from_sqs_queue(
-                            message_receipt_handle
-                        )
-                elif submission.get("status") == "queued":
-                    try:
-                        job_name = submission.get("job_name")[-1]
-                        pods_list = get_pods_from_job(
-                            api_instance, core_v1_api_instance, job_name
-                        )
-                        # A V1PodList defines neither __bool__ nor __len__, so
-                        # it is truthy even with no items. Check items before
-                        # indexing: the Job controller may not have created the
-                        # Pod yet, and Pods are deleted when the Job exceeds
-                        # activeDeadlineSeconds or loses its node.
-                        if (
-                            pods_list
-                            and pods_list.items
-                            and pods_list.items[0].status.container_statuses
-                        ):
-                            # Update submission to running
-                            submission_data = {
-                                "submission_status": "running",
-                                "submission": submission_pk,
-                                "job_name": job_name,
-                            }
-                            evalai.update_submission_status(
-                                submission_data, challenge_pk
-                            )
-                    except Exception as e:
-                        # Keep the worker alive: an unhandled error here used
-                        # to kill the process, and the undeleted SQS message
-                        # then redelivered the same submission into the same
-                        # crash, stalling every submission on the challenge.
-                        logger.exception(
-                            "Failed to update queued submission {}: {}".format(
-                                submission_pk, e
-                            )
-                        )
-                elif submission.get("status") == "running":
-                    job_name = submission.get("job_name")[-1]
-                    update_failed_jobs_and_send_logs(
-                        api_instance,
-                        core_v1_api_instance,
-                        evalai,
-                        job_name,
-                        submission_pk,
-                        challenge_pk,
-                        phase_pk,
-                        message,
-                        QUEUE_NAME,
-                        is_remote,
-                        disable_logs,
-                    )
-                else:
-                    logger.info(
-                        "Processing message body: {0}".format(message_body)
-                    )
-                    challenge_phase = evalai.get_challenge_phase_by_pk(
-                        challenge_pk, phase_pk
-                    )
-                    process_submission_callback(
-                        api_instance,
-                        message_body,
-                        challenge_phase,
-                        challenge,
-                        evalai,
-                    )
+            time.sleep(10)
 
         if killer.kill_now:
             break
