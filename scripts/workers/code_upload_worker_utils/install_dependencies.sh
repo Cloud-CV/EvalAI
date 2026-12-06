@@ -171,8 +171,16 @@ fi
 
 # Waiting for the rollout is skipped when the nodegroup is scaled to zero,
 # where it could never succeed. See wait_for_cilium_rollout.sh for why.
+#
+# A Cilium rollout that fails on a live node (for example a node that has gone
+# NotReady) is reported but must not stop the worker from starting. Exiting
+# here restarts the container, which re-runs the whole bootstrap every few
+# minutes and leaves the submission queue unread for as long as the node stays
+# unhealthy, so every submission sits in "submitted" with no Job created.
+# The worker itself reports per-submission failures, which is the signal that
+# participants and hosts can act on.
 if ! bash /code/scripts/workers/code_upload_worker_utils/wait_for_cilium_rollout.sh; then
-  exit 1
+  echo "### WARNING: Cilium is not ready on the cluster; starting the worker anyway." >&2
 fi
 
 echo "### Cilium Installed"
