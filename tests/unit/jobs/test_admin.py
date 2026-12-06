@@ -187,6 +187,48 @@ class SubmissionAdminTest(BaseAPITestClass):
             "finished",
         )
 
+    def _create_submissions_numbered(self, *numbers):
+        submissions = []
+        for number in numbers:
+            submission = Submission.objects.create(
+                participant_team=self.participant_team,
+                challenge_phase=self.challenge_phase,
+                created_by=self.challenge_host_team.created_by,
+                status="submitted",
+                input_file=self.challenge_phase.test_annotation,
+            )
+            Submission.objects.filter(pk=submission.pk).update(
+                submission_number=number
+            )
+            submissions.append(submission)
+        return submissions
+
+    def test_search_by_submission_number_is_exact(self):
+        Submission.objects.all().delete()
+        first, _, _ = self._create_submissions_numbered(1, 11, 21)
+        queryset, _ = self.app_admin.get_search_results(
+            request, Submission.objects.all(), "1"
+        )
+        self.assertEqual(list(queryset), [first])
+
+    def test_search_by_submission_number_combines_with_other_fields(self):
+        Submission.objects.all().delete()
+        (third,) = self._create_submissions_numbered(3)
+        queryset, _ = self.app_admin.get_search_results(
+            request, Submission.objects.all(), "Participant 3"
+        )
+        self.assertEqual(list(queryset), [third])
+        queryset, _ = self.app_admin.get_search_results(
+            request, Submission.objects.all(), "Participant 4"
+        )
+        self.assertEqual(list(queryset), [])
+
+    def test_search_with_non_numeric_term_does_not_error(self):
+        queryset, _ = self.app_admin.get_search_results(
+            request, Submission.objects.all(), "no-such-team"
+        )
+        self.assertEqual(list(queryset), [])
+
     def test_get_challenge_name_and_id(self):
         result = self.app_admin.get_challenge_name_and_id(self.submission)
         expected = f"{self.challenge.title} - {self.challenge.id}"
