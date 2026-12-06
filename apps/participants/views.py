@@ -440,7 +440,8 @@ def get_teams_and_corresponding_challenges_for_a_participant(
     participant_teams = [p.team for p in participant_objs]
     if not participant_teams:
         serializer = ChallengeParticipantTeamListSerializer(
-            ChallengeParticipantTeamList(challenge_participated_teams)
+            ChallengeParticipantTeamList(challenge_participated_teams),
+            context={"request": request},
         )
         response_data = serializer.data
         response_data["is_challenge_host"] = is_challenge_host
@@ -484,7 +485,8 @@ def get_teams_and_corresponding_challenges_for_a_participant(
             )
 
     serializer = ChallengeParticipantTeamListSerializer(
-        ChallengeParticipantTeamList(challenge_participated_teams)
+        ChallengeParticipantTeamList(challenge_participated_teams),
+        context={"request": request},
     )
     response_data = serializer.data
     response_data["is_challenge_host"] = is_challenge_host
