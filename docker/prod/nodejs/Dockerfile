@@ -107,8 +107,10 @@ RUN rm -rf /root/.npm && \
     rm -rf /root/.cache/bower && \
     rm -rf /tmp/*
 
-# Stage 2: Nginx stage (already minimal with alpine)
-FROM nginx:1.13-alpine
+# Stage 2: Nginx stage (already minimal with alpine). nginx 1.25.1 removed the
+# "ssl on;" directive; TLS is enabled per listener ("listen 443 ssl;") instead,
+# so the nginx_*.conf copies kept in S3 for deploys must not use it either.
+FROM nginx:1.30.8-alpine
 
 ARG NODE_ENV=production
 
