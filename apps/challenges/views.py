@@ -227,7 +227,9 @@ def challenge_list(request, challenge_host_team_pk):
         if serializer.is_valid():
             serializer.save()
             challenge = get_challenge_model(serializer.instance.pk)
-            serializer = ChallengeSerializer(challenge)
+            serializer = ChallengeSerializer(
+                challenge, context={"request": request}
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -379,7 +381,9 @@ def challenge_detail(request, challenge_host_team_pk, challenge_pk):
         if serializer.is_valid():
             serializer.save()
             challenge = get_challenge_model(serializer.instance.pk)
-            serializer = ChallengeSerializer(challenge)
+            serializer = ChallengeSerializer(
+                challenge, context={"request": request}
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
         else:
@@ -952,6 +956,21 @@ def get_all_challenges(
 
     if challenge_published.lower() != "all":
         q_params["published"] = challenge_published.lower() == "public"
+
+    # Only staff may list unapproved or unpublished challenges: for anyone
+    # else "all" means all the approved, published ones.
+    if not request.user.is_staff:
+        if (
+            q_params.get("approved_by_admin") is False
+            or q_params.get("published") is False
+        ):
+            response_data = {
+                "error": "Only EvalAI staff can list unapproved or private "
+                "challenges."
+            }
+            return Response(response_data, status=status.HTTP_403_FORBIDDEN)
+        q_params["approved_by_admin"] = True
+        q_params["published"] = True
 
     if challenge_time.lower() == "past":
         q_params["end_date__lt"] = timezone.now()

@@ -8,6 +8,7 @@ from challenges.constants import (
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from hosts.serializers import ChallengeHostTeamSerializer
+from hosts.utils import get_challenge_host_teams_for_user
 from rest_framework import serializers
 
 from .models import (
@@ -27,6 +28,35 @@ from .models import (
     UserInvitation,
 )
 
+# Challenge fields only the challenge's hosts and EvalAI staff may read. The
+# challenge endpoints are public, so everyone else gets the challenge without
+# them: banned participants' emails, the evaluation module's traceback, and
+# the worker, job and queue setup.
+HOST_ONLY_CHALLENGE_FIELDS = (
+    "allowed_email_domains",
+    "blocked_email_domains",
+    "banned_email_ids",
+    "is_approval_requested",
+    "workers",
+    "queue",
+    "worker_cpu_cores",
+    "worker_memory",
+    "cpu_only_jobs",
+    "job_cpu_cores",
+    "job_memory",
+    "uses_ec2_worker",
+    "ec2_storage",
+    "ephemeral_storage",
+    "evaluation_module_error",
+    "worker_image_url",
+    "worker_python_version",
+    "worker_instance_type",
+    "sqs_retention_period",
+    "use_fifo_sqs",
+    "github_repository",
+    "github_branch",
+)
+
 
 class ChallengeSerializer(serializers.ModelSerializer):
     is_active = serializers.ReadOnlyField()
@@ -34,6 +64,28 @@ class ChallengeSerializer(serializers.ModelSerializer):
 
     def get_domain_name(self, obj):
         return obj.get_domain_display()
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not self._can_read_host_only_fields(instance):
+            for field in HOST_ONLY_CHALLENGE_FIELDS:
+                data.pop(field, None)
+        return data
+
+    def _can_read_host_only_fields(self, challenge):
+        # Without a request there is no reader to check, so show the fields
+        # to no one: a caller that needs them passes the request.
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user is None or user.is_anonymous:
+            return False
+        if user.is_staff:
+            return True
+        # Look the user's host teams up once per response, not per challenge.
+        root = self.root
+        if not hasattr(root, "_host_team_ids"):
+            root._host_team_ids = set(get_challenge_host_teams_for_user(user))
+        return challenge.creator_id in root._host_team_ids
 
     def validate_worker_python_version(self, value):
         if value in (None, ""):
@@ -79,7 +131,11 @@ class ChallengeSerializer(serializers.ModelSerializer):
     def __init__(self, *args, **kwargs):
         super(ChallengeSerializer, self).__init__(*args, **kwargs)
         context = kwargs.get("context")
-        if context and context.get("request").method != "GET":
+        if (
+            context
+            and context.get("request").method != "GET"
+            and "data" in kwargs
+        ):
             challenge_host_team = context.get("challenge_host_team")
             kwargs["data"]["creator"] = challenge_host_team.pk
         else:

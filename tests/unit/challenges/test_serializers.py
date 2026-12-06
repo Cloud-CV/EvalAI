@@ -13,6 +13,7 @@ from challenges.models import (
     UserInvitation,
 )
 from challenges.serializers import (
+    HOST_ONLY_CHALLENGE_FIELDS,
     ChallengeConfigSerializer,
     ChallengeInvitationAcceptSerializer,
     ChallengeInvitationRegisterSerializer,
@@ -24,7 +25,7 @@ from challenges.serializers import (
     UserInvitationSerializer,
 )
 from challenges.utils import add_sponsors_to_challenge
-from django.contrib.auth.models import User
+from django.contrib.auth.models import AnonymousUser, User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import RequestFactory
 from django.utils import timezone
@@ -175,6 +176,84 @@ class ChallengeSerializerTest(BaseTestCase):
         serializer.create(validated_data)
         self.assertEqual(validated_data["worker_python_version"], "3.9")
         mock_super_create.assert_called_once_with(validated_data)
+
+
+class ChallengeSerializerHostOnlyFieldsTest(BaseTestCase):
+    """Only a challenge's hosts and staff see its host-only fields."""
+
+    def setUp(self):
+        super().setUp()
+        self.challenge.banned_email_ids = ["banned@example.com"]
+        self.challenge.evaluation_module_error = "Traceback: /code/eval.py"
+        self.challenge.save()
+        self.other_user = User.objects.create(
+            username="otheruser", email="other@test.com"
+        )
+        self.staff_user = User.objects.create(
+            username="staffuser", email="staff@test.com", is_staff=True
+        )
+
+    def serialize(self, instance, user, **kwargs):
+        request = RequestFactory().get("/")
+        request.user = user
+        return ChallengeSerializer(
+            instance, context={"request": request}, **kwargs
+        ).data
+
+    def assert_host_only_fields_hidden(self, data):
+        for field in HOST_ONLY_CHALLENGE_FIELDS:
+            self.assertNotIn(field, data)
+        self.assertEqual(data["title"], self.challenge.title)
+
+    def test_host_sees_host_only_fields(self):
+        data = self.serialize(self.challenge, self.user)
+        for field in HOST_ONLY_CHALLENGE_FIELDS:
+            self.assertIn(field, data)
+        self.assertEqual(data["banned_email_ids"], ["banned@example.com"])
+
+    def test_staff_sees_host_only_fields(self):
+        data = self.serialize(self.challenge, self.staff_user)
+        for field in HOST_ONLY_CHALLENGE_FIELDS:
+            self.assertIn(field, data)
+
+    def test_other_user_does_not_see_host_only_fields(self):
+        self.assert_host_only_fields_hidden(
+            self.serialize(self.challenge, self.other_user)
+        )
+
+    def test_anonymous_user_does_not_see_host_only_fields(self):
+        self.assert_host_only_fields_hidden(
+            self.serialize(self.challenge, AnonymousUser())
+        )
+
+    def test_no_request_hides_host_only_fields(self):
+        self.assert_host_only_fields_hidden(
+            ChallengeSerializer(self.challenge).data
+        )
+
+    def test_list_checks_each_challenge_and_reads_host_teams_once(self):
+        other_team = ChallengeHostTeam.objects.create(
+            team_name="Other Host Team", created_by=self.other_user
+        )
+        other_challenge = Challenge.objects.create(
+            title="Other Challenge",
+            creator=other_team,
+            start_date=timezone.now() - timedelta(days=2),
+            end_date=timezone.now() + timedelta(days=1),
+        )
+        challenges = list(
+            Challenge.objects.select_related(
+                "creator", "creator__created_by"
+            ).filter(pk__in=[self.challenge.pk, other_challenge.pk])
+        )
+        with self.assertNumQueries(1):
+            data = self.serialize(challenges, self.user, many=True)
+        by_pk = {row["id"]: row for row in data}
+        self.assertEqual(
+            by_pk[self.challenge.pk]["banned_email_ids"],
+            ["banned@example.com"],
+        )
+        self.assertNotIn("banned_email_ids", by_pk[other_challenge.pk])
 
 
 class ChallengePhaseCreateSerializerTest(BaseTestCase):

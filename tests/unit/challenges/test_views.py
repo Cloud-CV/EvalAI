@@ -29,6 +29,7 @@ from challenges.models import (
     LeaderboardData,
     StarChallenge,
 )
+from challenges.serializers import HOST_ONLY_CHALLENGE_FIELDS
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -2715,6 +2716,96 @@ class GetAllChallengesTest(BaseAPITestClass):
             # created_by should be the username string (from SlugRelatedField)
             self.assertIsInstance(creator["created_by"], str)
 
+    def create_hidden_challenges(self):
+        common = {
+            "creator": self.challenge_host_team,
+            "start_date": timezone.now() - timedelta(days=2),
+            "end_date": timezone.now() + timedelta(days=1),
+        }
+        unpublished = Challenge.objects.create(
+            title="Unpublished",
+            published=False,
+            approved_by_admin=True,
+            **common,
+        )
+        unapproved = Challenge.objects.create(
+            title="Unapproved",
+            published=True,
+            approved_by_admin=False,
+            **common,
+        )
+        return unpublished, unapproved
+
+    def all_challenges_url(self, approved="ALL", published="ALL"):
+        return reverse_lazy(
+            "challenges:get_all_challenges",
+            kwargs={
+                "challenge_time": "ALL",
+                "challenge_approved": approved,
+                "challenge_published": published,
+            },
+        )
+
+    def test_non_staff_cannot_list_unapproved_or_private_challenges(self):
+        self.create_hidden_challenges()
+        self.client.force_authenticate(user=None)
+        for approved, published in [
+            ("UNAPPROVED", "ALL"),
+            ("ALL", "PRIVATE"),
+            ("UNAPPROVED", "PRIVATE"),
+        ]:
+            response = self.client.get(
+                self.all_challenges_url(approved, published)
+            )
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(
+                response.data,
+                {
+                    "error": "Only EvalAI staff can list unapproved or "
+                    "private challenges."
+                },
+            )
+
+    def test_non_staff_all_lists_only_approved_published_challenges(self):
+        unpublished, unapproved = self.create_hidden_challenges()
+        self.challenge2.banned_email_ids = ["banned@example.com"]
+        self.challenge2.save()
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(self.all_challenges_url())
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        returned = {row["id"]: row for row in response.data["results"]}
+        self.assertEqual(
+            set(returned),
+            {self.challenge2.pk, self.challenge3.pk, self.challenge4.pk},
+        )
+        self.assertNotIn(unpublished.pk, returned)
+        self.assertNotIn(unapproved.pk, returned)
+        self.assertNotIn("banned_email_ids", returned[self.challenge2.pk])
+
+    def test_staff_can_list_unapproved_and_private_challenges(self):
+        unpublished, unapproved = self.create_hidden_challenges()
+        self.user.is_staff = True
+        self.user.save()
+
+        response = self.client.get(self.all_challenges_url())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = {row["id"] for row in response.data["results"]}
+        self.assertIn(unpublished.pk, ids)
+        self.assertIn(unapproved.pk, ids)
+        self.assertIn("banned_email_ids", response.data["results"][0])
+
+        response = self.client.get(
+            self.all_challenges_url("UNAPPROVED", "ALL")
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        # self.challenge from the base class is unapproved too
+        self.assertEqual(
+            {row["id"] for row in response.data["results"]},
+            {self.challenge.pk, unapproved.pk},
+        )
+
 
 class GetFeaturedChallengesTest(BaseAPITestClass):
     url = reverse_lazy("challenges:get_featured_challenges")
@@ -2908,8 +2999,10 @@ class GetFeaturedChallengesTest(BaseAPITestClass):
         # a constant number of queries regardless of the number of challenges:
         # 1. Main query with JOINs for challenges + creator + created_by
         # 2. Count query for pagination
-        # Without select_related, we would have 2 + (N * 2) queries
-        with self.assertNumQueries(2):
+        # 3. The user's host teams, read once to decide who sees the
+        #    host-only fields
+        # Without select_related, we would have 3 + (N * 2) queries
+        with self.assertNumQueries(3):
             response = self.client.get(self.url, {}, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -3168,11 +3261,7 @@ class GetChallengeByPk(BaseAPITestClass):
             "require_complete_profile": self.challenge4.require_complete_profile,
             "max_team_members": self.challenge4.max_team_members,
             "is_active": True,
-            "allowed_email_domains": [],
-            "blocked_email_domains": [],
-            "banned_email_ids": [],
             "approved_by_admin": self.challenge4.approved_by_admin,
-            "is_approval_requested": self.challenge4.is_approval_requested,
             "forum_url": self.challenge4.forum_url,
             "is_docker_based": self.challenge4.is_docker_based,
             "is_static_dataset_code_upload": self.challenge4.is_static_dataset_code_upload,  # noqa: C0301
@@ -3184,27 +3273,9 @@ class GetChallengeByPk(BaseAPITestClass):
             "allow_host_cancel_submissions": self.challenge4.allow_host_cancel_submissions,  # noqa: C0301
             "allow_cancel_running_submissions": self.challenge4.allow_cancel_running_submissions,  # noqa: C0301
             "allow_participants_resubmissions": self.challenge4.allow_participants_resubmissions,  # noqa: C0301
-            "workers": self.challenge4.workers,
             "created_at": f"{self.challenge4.created_at.isoformat()}Z".replace(
                 "+00:00", ""
             ),
-            "queue": self.challenge4.queue,
-            "worker_cpu_cores": 512,
-            "worker_memory": 1024,
-            "cpu_only_jobs": self.challenge4.cpu_only_jobs,
-            "job_cpu_cores": self.challenge4.job_cpu_cores,
-            "job_memory": self.challenge4.job_memory,
-            "uses_ec2_worker": self.challenge4.uses_ec2_worker,
-            "evaluation_module_error": self.challenge4.evaluation_module_error,
-            "ec2_storage": self.challenge4.ec2_storage,
-            "ephemeral_storage": self.challenge4.ephemeral_storage,
-            "worker_image_url": self.challenge4.worker_image_url,
-            "worker_python_version": self.challenge4.worker_python_version,
-            "worker_instance_type": self.challenge4.worker_instance_type,
-            "sqs_retention_period": self.challenge4.sqs_retention_period,
-            "use_fifo_sqs": False,
-            "github_repository": self.challenge4.github_repository,
-            "github_branch": self.challenge4.github_branch,
             "is_frozen": False,
             "is_submission_paused": False,
         }
@@ -3216,6 +3287,24 @@ class GetChallengeByPk(BaseAPITestClass):
             json.loads(json.dumps(expected)),
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_get_challenge_by_pk_hides_host_only_fields_from_anonymous(self):
+        self.challenge4.banned_email_ids = ["banned@example.com"]
+        self.challenge4.evaluation_module_error = "Traceback: /code/eval.py"
+        self.challenge4.save()
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(
+            reverse_lazy(
+                "challenges:get_challenge_by_pk",
+                kwargs={"pk": self.challenge4.pk},
+            )
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["id"], self.challenge4.pk)
+        for field in HOST_ONLY_CHALLENGE_FIELDS:
+            self.assertNotIn(field, response.data)
 
     def test_get_challenge_by_pk_when_challenge_is_disabled(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init
