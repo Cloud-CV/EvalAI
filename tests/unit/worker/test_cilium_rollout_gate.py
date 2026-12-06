@@ -140,3 +140,28 @@ def test_bootstrap_delegates_the_cilium_wait_to_the_gate():
             f"install_dependencies.sh still waits on '{ungated}' directly, "
             "which cannot succeed when the nodegroup is scaled to zero"
         )
+
+
+def test_bootstrap_starts_the_worker_when_the_gate_fails():
+    """A failed Cilium gate must not abort the bootstrap.
+
+    Exiting on a gate failure restarts the container, so a NotReady node leaves
+    the worker crash-looping and the submission queue unread. The gate result
+    is reported, and the worker still starts.
+    """
+    lines = INSTALL_SCRIPT.read_text().splitlines()
+    start = next(
+        i
+        for i, line in enumerate(lines)
+        if "wait_for_cilium_rollout.sh" in line and line.startswith("if ")
+    )
+    end = next(i for i in range(start, len(lines)) if lines[i].strip() == "fi")
+    failure_branch = "\n".join(lines[start:end])
+
+    assert "exit" not in failure_branch, (
+        "install_dependencies.sh must not exit when the Cilium gate fails"
+    )
+    assert (
+        "python -m scripts.workers.code_upload_submission_worker"
+        in "\n".join(lines[end:])
+    )
