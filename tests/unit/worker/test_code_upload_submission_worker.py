@@ -1730,6 +1730,135 @@ class TestUpdateFailedJobsAndSendLogsSubmissionError(unittest.TestCase):
         )
 
 
+class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
+    """The running path looks at every Pod, and disable_logs hides only logs."""
+
+    @staticmethod
+    def _pod(name, *container_states):
+        """A Pod whose containers have the given (name, state) pairs.
+
+        With no containers, the Pod is still pending a node.
+        """
+        statuses = [
+            client.V1ContainerStatus(
+                name=container_name,
+                image="image",
+                image_id="image-id",
+                ready=False,
+                restart_count=0,
+                state=state,
+            )
+            for container_name, state in container_states
+        ]
+        return client.V1Pod(
+            metadata=client.V1ObjectMeta(name=name),
+            status=client.V1PodStatus(container_statuses=statuses or None),
+        )
+
+    @staticmethod
+    def _terminated():
+        return client.V1ContainerState(
+            terminated=client.V1ContainerStateTerminated(exit_code=1)
+        )
+
+    @staticmethod
+    def _running():
+        return client.V1ContainerState(
+            running=client.V1ContainerStateRunning()
+        )
+
+    def _inspect(self, pods, disable_logs):
+        """Run update_failed_jobs_and_send_logs on the given Pods.
+
+        Returns the CoreV1 API mock and the cleanup_submission mock.
+        """
+        core_v1_api_instance = MagicMock()
+        core_v1_api_instance.read_namespaced_pod_log.return_value.data = (
+            b"Traceback: out of memory"
+        )
+        module = "scripts.workers.code_upload_submission_worker"
+        with patch(
+            module + ".get_pods_from_job",
+            return_value=client.V1PodList(items=pods),
+        ), patch(
+            module + ".cleanup_submission"
+        ) as mock_cleanup_submission, patch(module + ".logger") as mock_logger:
+            update_failed_jobs_and_send_logs(
+                MagicMock(),
+                core_v1_api_instance,
+                MagicMock(),
+                "job-1",
+                1,
+                2,
+                3,
+                {},
+                "queue",
+                False,
+                disable_logs,
+            )
+        mock_logger.exception.assert_not_called()
+        return core_v1_api_instance, mock_cleanup_submission
+
+    def test_terminated_container_on_a_later_pod_is_found(self):
+        """The first listed Pod has not started; the second one has failed."""
+        pods = [
+            self._pod("pod-pending"),
+            self._pod(
+                "pod-failed",
+                ("sidecar-container", self._running()),
+                ("submission", self._terminated()),
+            ),
+        ]
+
+        core_v1_api_instance, mock_cleanup_submission = self._inspect(
+            pods, disable_logs=False
+        )
+
+        core_v1_api_instance.read_namespaced_pod_log.assert_called_once_with(
+            name="pod-failed",
+            namespace="default",
+            _return_http_data_only=True,
+            _preload_content=False,
+            container="submission",
+        )
+        mock_cleanup_submission.assert_called_once()
+        args = mock_cleanup_submission.call_args[0]
+        self.assertEqual(args[6], "Traceback: out of memory")
+
+    def test_terminated_container_ends_the_submission_with_logs_disabled(self):
+        """disable_logs hides the logs but still fails the submission.
+
+        Before, the disable_logs branch skipped termination detection, so a
+        failed Pod left the submission running until its Job was deleted.
+        """
+        pods = [self._pod("pod-failed", ("submission", self._terminated()))]
+
+        core_v1_api_instance, mock_cleanup_submission = self._inspect(
+            pods, disable_logs=True
+        )
+
+        core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
+        mock_cleanup_submission.assert_called_once()
+        args = mock_cleanup_submission.call_args[0]
+        self.assertIsNone(args[6])
+        self.assertIsNone(args[7])
+
+    def test_running_or_pending_pods_are_left_alone(self):
+        for disable_logs in (False, True):
+            with self.subTest(disable_logs=disable_logs):
+                pods = [
+                    self._pod("pod-pending"),
+                    self._pod("pod-running", ("submission", self._running())),
+                ]
+
+                core_v1_api_instance, mock_cleanup_submission = self._inspect(
+                    pods, disable_logs
+                )
+
+                core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
+                mock_cleanup_submission.assert_not_called()
+
+
 class TestMainQueuedSubmission(unittest.TestCase):
     @patch("scripts.workers.code_upload_submission_worker.get_pods_from_job")
     @patch("scripts.workers.code_upload_submission_worker.GracefulKiller")
@@ -2049,6 +2178,29 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
         args = mock_cleanup_submission.call_args[0]
         self.assertIsNone(args[6])
         self.assertIsNone(args[7])
+
+    @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
+    def test_failed_job_is_not_cleaned_up_when_the_pod_reread_fails(
+        self, mock_evalai
+    ):
+        """An unreadable confirmation read must not fail the submission.
+
+        get_pods_from_job returns [] when it cannot read the Job. A Pod may
+        have run in the meantime, so cleaning up would delete the Job before
+        its logs are collected. The submission stays queued for the next poll.
+        """
+        job = self._job(self._condition("Failed", "BackoffLimitExceeded"))
+
+        evalai, mock_cleanup_submission = self._process_queued(
+            mock_evalai,
+            job,
+            client.V1PodList(items=[]),
+            pods_list_on_second_read=[],
+        )
+
+        mock_cleanup_submission.assert_not_called()
+        evalai.update_submission_status.assert_not_called()
+        self.logger.exception.assert_not_called()
 
     @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
     def test_pod_that_failed_between_the_reads_goes_to_the_running_path(

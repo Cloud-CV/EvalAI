@@ -753,11 +753,12 @@ def update_failed_jobs_and_send_logs(
 ):
     """Function to inspect a running submission's Job and fail it if it is done.
 
-    Reads the Job's pods, collects the logs of any terminated agent, submission
-    or environment container, and hands off to cleanup_submission when the
-    submission can no longer make progress: the Job is missing, the Job owns no
-    pod, or a container has terminated. Pods that exist but are still pending a
-    node are left alone so the next poll can pick them up.
+    Reads every one of the Job's pods, collects the logs of any terminated
+    agent, submission or environment container (unless the phase disables
+    logs), and hands off to cleanup_submission when the submission can no
+    longer make progress: the Job is missing, the Job owns no pod, or a
+    container has terminated. Pods that exist but are still pending a node are
+    left alone so the next poll can pick them up.
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for reading the job
@@ -795,55 +796,55 @@ def update_failed_jobs_and_send_logs(
             if disable_logs:
                 code_upload_environment_error = None
                 submission_error = None
-            else:
+            # Inspect every Pod, the same set has_started_pod accepts: the
+            # first listed Pod may not have started while another one has.
+            started_pods = [
+                pod
+                for pod in pods_list.items
+                if pod.status and pod.status.container_statuses
+            ]
+            if not started_pods:
                 # Prevents monitoring when Job created with pending pods state
                 # (not assigned to node)
-                if pods_list.items[0].status.container_statuses:
-                    container_state_map = {}
-                    for container in pods_list.items[
-                        0
-                    ].status.container_statuses:
-                        container_state_map[container.name] = container.state
-                    for (
-                        container_name,
-                        container_state,
-                    ) in container_state_map.items():
-                        if container_name in [
-                            "agent",
-                            "submission",
-                            "environment",
-                        ]:
-                            if container_state.terminated is not None:
-                                pod_name = pods_list.items[0].metadata.name
-                                try:
-                                    pod_log_response = core_v1_api_instance.read_namespaced_pod_log(
-                                        name=pod_name,
-                                        namespace="default",
-                                        _return_http_data_only=True,
-                                        _preload_content=False,
-                                        container=container_name,
-                                    )
-                                    pod_log = pod_log_response.data.decode(
-                                        "utf-8"
-                                    )
-                                    pod_log = pod_log[-10000:]
-                                    clean_submission = True
-                                    if container_name == "environment":
-                                        code_upload_environment_error = pod_log
-                                    else:
-                                        submission_error = pod_log
-                                except client.rest.ApiException as e:
-                                    logger.exception(
-                                        "Exception while reading Job logs {}".format(
-                                            e
-                                        )
-                                    )
-                else:
-                    logger.info(
-                        "Job pods in pending state, waiting for node assignment for submission {}".format(
-                            submission_pk
-                        )
+                logger.info(
+                    "Job pods in pending state, waiting for node assignment for submission {}".format(
+                        submission_pk
                     )
+                )
+            for pod in started_pods:
+                for container in pod.status.container_statuses:
+                    if (
+                        container.name
+                        not in ("agent", "submission", "environment")
+                        or container.state.terminated is None
+                    ):
+                        continue
+                    if disable_logs:
+                        # disable_logs hides the logs, not the failure: a
+                        # terminated container still ends the submission.
+                        clean_submission = True
+                        continue
+                    try:
+                        pod_log_response = (
+                            core_v1_api_instance.read_namespaced_pod_log(
+                                name=pod.metadata.name,
+                                namespace="default",
+                                _return_http_data_only=True,
+                                _preload_content=False,
+                                container=container.name,
+                            )
+                        )
+                        pod_log = pod_log_response.data.decode("utf-8")
+                        pod_log = pod_log[-10000:]
+                        clean_submission = True
+                        if container.name == "environment":
+                            code_upload_environment_error = pod_log
+                        else:
+                            submission_error = pod_log
+                    except client.rest.ApiException as e:
+                        logger.exception(
+                            "Exception while reading Job logs {}".format(e)
+                        )
         else:
             logger.exception(
                 "Exception while reading Job {}, does not exist.".format(
@@ -992,6 +993,21 @@ def process_next_message(
                             pods_list = get_pods_from_job(
                                 api_instance, core_v1_api_instance, job_name
                             )
+                            if not pods_list:
+                                # get_pods_from_job returns [] when it cannot
+                                # read the Job; a successful read returns a
+                                # V1PodList, truthy even with no items.
+                                # Without a read it is not known that no Pod
+                                # ran, so keep the submission queued and try
+                                # again on the next poll.
+                                logger.info(
+                                    "Could not re-read the Pods of failed "
+                                    "Job {} for queued submission {}. "
+                                    "Retrying on the next poll.".format(
+                                        job_name, submission_pk
+                                    )
+                                )
+                                job_failure_reason = None
                     if has_started_pod(pods_list):
                         # Update submission to running
                         submission_data = {
