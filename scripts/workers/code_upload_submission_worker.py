@@ -648,6 +648,25 @@ def read_job(api_instance, job_name):
     return api_response
 
 
+def has_started_pod(pods_list):
+    """Return True if any of a Job's Pods reports container statuses.
+
+    A Pod reports container statuses once it is on a node. Before that there
+    are none, and there may be no Pod at all: the Job controller may not have
+    created it yet, and Pods are deleted when the Job exceeds
+    activeDeadlineSeconds or loses its node. A V1PodList defines neither
+    __bool__ nor __len__, so it is truthy even with no items.
+    """
+    return bool(
+        pods_list
+        and pods_list.items
+        and any(
+            pod.status and pod.status.container_statuses
+            for pod in pods_list.items
+        )
+    )
+
+
 def get_job_failure_reason(job):
     """Return why a Job failed, or None if it has not failed.
 
@@ -660,7 +679,8 @@ def get_job_failure_reason(job):
         return None
     for condition in job.status.conditions or []:
         if condition.type == "Failed" and condition.status == "True":
-            return "{}: {}".format(condition.reason, condition.message)
+            parts = [p for p in (condition.reason, condition.message) if p]
+            return ": ".join(parts) or "Job failed"
     return None
 
 
@@ -953,26 +973,8 @@ def process_next_message(
                     pods_list = get_pods_from_job(
                         api_instance, core_v1_api_instance, job_name
                     )
-                    # A V1PodList defines neither __bool__ nor __len__, so
-                    # it is truthy even with no items. Check items before
-                    # indexing: the Job controller may not have created the
-                    # Pod yet, and Pods are deleted when the Job exceeds
-                    # activeDeadlineSeconds or loses its node.
-                    if (
-                        pods_list
-                        and pods_list.items
-                        and pods_list.items[0].status.container_statuses
-                    ):
-                        # Update submission to running
-                        submission_data = {
-                            "submission_status": "running",
-                            "submission": submission_pk,
-                            "job_name": job_name,
-                        }
-                        evalai.update_submission_status(
-                            submission_data, challenge_pk
-                        )
-                    else:
+                    job_failure_reason = None
+                    if not has_started_pod(pods_list):
                         # No Pod has started. While the Job is active, keep
                         # waiting. A Job that failed first, for example
                         # because it waited for a node past its
@@ -984,32 +986,49 @@ def process_next_message(
                             read_job(api_instance, job_name)
                         )
                         if job_failure_reason:
-                            logger.info(
-                                "Job {} for queued submission {} failed "
-                                "before it started ({}). Marking submission "
-                                "failed.".format(
-                                    job_name, submission_pk, job_failure_reason
-                                )
+                            # A Pod may have started and failed after the
+                            # first read. Read the Pods again: if one ran,
+                            # the running path collects its logs.
+                            pods_list = get_pods_from_job(
+                                api_instance, core_v1_api_instance, job_name
                             )
-                            submission_error = None
-                            if not disable_logs:
-                                submission_error = (
-                                    "Submission Job failed before it "
-                                    "started. {}".format(job_failure_reason)
-                                )
-                            cleanup_submission(
-                                api_instance,
-                                evalai,
-                                job_name,
-                                submission_pk,
-                                challenge_pk,
-                                phase_pk,
-                                submission_error,
-                                submission_error,
-                                message,
-                                QUEUE_NAME,
-                                is_remote,
+                    if has_started_pod(pods_list):
+                        # Update submission to running
+                        submission_data = {
+                            "submission_status": "running",
+                            "submission": submission_pk,
+                            "job_name": job_name,
+                        }
+                        evalai.update_submission_status(
+                            submission_data, challenge_pk
+                        )
+                    elif job_failure_reason:
+                        logger.info(
+                            "Job {} for queued submission {} failed before "
+                            "it started ({}). Marking submission "
+                            "failed.".format(
+                                job_name, submission_pk, job_failure_reason
                             )
+                        )
+                        submission_error = None
+                        if not disable_logs:
+                            submission_error = (
+                                "Submission Job failed before it "
+                                "started. {}".format(job_failure_reason)
+                            )
+                        cleanup_submission(
+                            api_instance,
+                            evalai,
+                            job_name,
+                            submission_pk,
+                            challenge_pk,
+                            phase_pk,
+                            submission_error,
+                            submission_error,
+                            message,
+                            QUEUE_NAME,
+                            is_remote,
+                        )
                 except Exception as e:
                     # Keep the worker alive: an unhandled error here used
                     # to kill the process, and the undeleted SQS message

@@ -40,6 +40,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_volume_list,
     get_volume_mount_list,
     get_volume_mount_object,
+    has_started_pod,
     install_gpu_drivers,
     main,
     process_next_message,
@@ -1932,21 +1933,35 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
             MockLogger.exception.call_args[0][0],
         )
 
-    def _process_queued(self, mock_evalai, job, pods_list, disable_logs=False):
+    def _process_queued(
+        self,
+        mock_evalai,
+        job,
+        pods_list,
+        disable_logs=False,
+        pods_list_on_second_read=None,
+    ):
         """Run process_next_message on the queued submission.
 
-        Returns the EvalAI mock and the cleanup_submission mock.
+        get_pods_from_job returns pods_list, and on a second read
+        pods_list_on_second_read if given. Returns the EvalAI mock and the
+        cleanup_submission mock.
         """
         evalai = self._evalai_instance(mock_evalai)
         evalai.get_challenge_phase_by_pk.return_value = {
             "disable_logs": disable_logs
         }
+        if pods_list_on_second_read is None:
+            pods_list_on_second_read = pods_list
         module = "scripts.workers.code_upload_submission_worker"
         with patch(module + ".get_api_object") as mock_get_api_object, patch(
             module + ".get_core_v1_api_object"
-        ), patch(module + ".get_pods_from_job", return_value=pods_list), patch(
-            module + ".read_job", return_value=job
-        ), patch(module + ".cleanup_submission") as mock_cleanup_submission:
+        ), patch(
+            module + ".get_pods_from_job",
+            side_effect=[pods_list, pods_list_on_second_read],
+        ), patch(module + ".read_job", return_value=job), patch(
+            module + ".cleanup_submission"
+        ) as mock_cleanup_submission:
             process_next_message(
                 evalai,
                 evalai.get_challenge_by_queue_name.return_value,
@@ -2035,6 +2050,51 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
         self.assertIsNone(args[7])
 
     @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
+    def test_pod_that_failed_between_the_reads_goes_to_the_running_path(
+        self, mock_evalai
+    ):
+        """A Pod can start and fail between the Pod read and the Job read.
+
+        The Job is then Failed, but the Pod ran and its logs can still be read.
+        The Pods are read again, and the submission is promoted to running so
+        the running path collects the logs, instead of being failed as a Job
+        that never started.
+        """
+        pending_pod = client.V1Pod(status=client.V1PodStatus(phase="Pending"))
+        failed_pod = client.V1Pod(
+            status=client.V1PodStatus(
+                phase="Failed",
+                container_statuses=[
+                    client.V1ContainerStatus(
+                        name="submission",
+                        image="image",
+                        image_id="image-id",
+                        ready=False,
+                        restart_count=0,
+                    )
+                ],
+            )
+        )
+        job = self._job(self._condition("Failed", "BackoffLimitExceeded"))
+
+        evalai, mock_cleanup_submission = self._process_queued(
+            mock_evalai,
+            job,
+            client.V1PodList(items=[pending_pod]),
+            pods_list_on_second_read=client.V1PodList(items=[failed_pod]),
+        )
+
+        mock_cleanup_submission.assert_not_called()
+        evalai.update_submission_status.assert_called_once_with(
+            {
+                "submission_status": "running",
+                "submission": 1,
+                "job_name": "job-123",
+            },
+            1,
+        )
+
+    @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
     def test_queued_submission_keeps_waiting_while_its_job_has_not_failed(
         self, mock_evalai
     ):
@@ -2104,6 +2164,31 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
         mock_cleanup_submission.assert_called_once()
 
 
+class TestHasStartedPod(unittest.TestCase):
+    def test_true_only_when_a_pod_reports_container_statuses(self):
+        started = client.V1Pod(
+            status=client.V1PodStatus(container_statuses=[MagicMock()])
+        )
+        pending = client.V1Pod(status=client.V1PodStatus(phase="Pending"))
+        cases = {
+            "job could not be read": ([], False),
+            "no pods": (client.V1PodList(items=[]), False),
+            "pod without status": (
+                client.V1PodList(items=[client.V1Pod(status=None)]),
+                False,
+            ),
+            "pending pod": (client.V1PodList(items=[pending]), False),
+            "started pod": (client.V1PodList(items=[started]), True),
+            "started pod after a pending one": (
+                client.V1PodList(items=[pending, started]),
+                True,
+            ),
+        }
+        for name, (pods_list, expected) in cases.items():
+            with self.subTest(name):
+                self.assertIs(has_started_pod(pods_list), expected)
+
+
 class TestGetJobFailureReason(unittest.TestCase):
     def test_returns_the_reason_only_for_a_failed_job(self):
         def job(*conditions):
@@ -2137,6 +2222,28 @@ class TestGetJobFailureReason(unittest.TestCase):
             ),
             "DeadlineExceeded: Job was active longer than specified deadline",
         )
+
+        def failed(reason, message):
+            return job(
+                client.V1JobCondition(
+                    type="Failed",
+                    status="True",
+                    reason=reason,
+                    message=message,
+                )
+            )
+
+        partial = {
+            "reason only": (
+                failed("BackoffLimitExceeded", None),
+                "BackoffLimitExceeded",
+            ),
+            "message only": (failed(None, "Pod failed"), "Pod failed"),
+            "neither": (failed(None, None), "Job failed"),
+        }
+        for name, (value, expected) in partial.items():
+            with self.subTest(name):
+                self.assertEqual(get_job_failure_reason(value), expected)
 
 
 class TestMainJobDeleteBlock(unittest.TestCase):
