@@ -44,60 +44,84 @@ EVALAI_API_SERVER = os.environ.get(
 QUEUE_NAME = os.environ.get("QUEUE_NAME", "evalai_submission_queue")
 script_config_map_name = "evalai-scripts-cm"
 
-# Extra seconds added on top of a challenge's submission_time_limit when
-# setting the Kubernetes Job activeDeadlineSeconds. The in-pod cooperative
-# timeout (monitor_submission.sh for static challenges, or the environment
-# image for code-upload challenges) is expected to mark the submission
-# "failed" at submission_time_limit. This buffer lets that status update land
-# before Kubernetes hard-kills the Job, and also absorbs init-container setup
-# time, since activeDeadlineSeconds is measured from Job start (including init
-# containers). Kubernetes only terminates the Job if the in-pod timeout hangs.
+# How a submission's run time is bounded:
+#
+# - The in-pod cooperative timeout (monitor_submission.sh for static
+#   challenges, or the environment image for code-upload challenges) marks the
+#   submission "failed" at submission_time_limit, counted from when it starts.
+# - The Pod's activeDeadlineSeconds is the hard backstop for that limit. A
+#   Pod's deadline counts from when the kubelet accepts it on a node, so time
+#   spent waiting for a node or GPU does not use it up. The buffer below lets
+#   the in-pod status update land before Kubernetes kills the Pod, and absorbs
+#   image pulls and init-container setup, which also count against it.
+# - The Job's activeDeadlineSeconds counts from Job creation, waiting
+#   included. It is set to the Pod deadline plus a maximum queue wait, so a
+#   Job that can never be scheduled still ends.
+#
+# Before, the time limit sat on the Job, so with one GPU the Jobs behind the
+# running one used up their limit while waiting and expired without running.
 DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS = 300
+DEFAULT_MAX_QUEUE_WAIT_SECONDS = 48 * 60 * 60
 
 
-def get_active_deadline_buffer_seconds():
-    """Read and validate the activeDeadlineSeconds buffer from the environment.
+def _get_non_negative_int_env(name, default):
+    """Read a non-negative integer setting, falling back to its default.
 
-    A malformed or negative ACTIVE_DEADLINE_BUFFER_SECONDS would otherwise
-    crash the worker at import or push a non-positive activeDeadlineSeconds to
-    the Kubernetes Job API (which rejects it, leaving the submission stuck).
-    Invalid values fall back to the default with a warning so the worker keeps
-    processing submissions.
+    A malformed or negative value would otherwise crash the worker at import or
+    push a non-positive activeDeadlineSeconds to the Kubernetes API (which
+    rejects it, leaving the submission stuck). Invalid values fall back to the
+    default with a warning so the worker keeps processing submissions.
     """
-    raw_value = os.environ.get(
-        "ACTIVE_DEADLINE_BUFFER_SECONDS",
-        str(DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS),
-    )
+    raw_value = os.environ.get(name, str(default))
     try:
         value = int(raw_value)
     except (TypeError, ValueError):
         logger.warning(
-            "Invalid ACTIVE_DEADLINE_BUFFER_SECONDS=%r; falling back to %s",
-            raw_value,
-            DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
+            "Invalid %s=%r; falling back to %s", name, raw_value, default
         )
-        return DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS
+        return default
     if value < 0:
         logger.warning(
-            "Negative ACTIVE_DEADLINE_BUFFER_SECONDS=%s; falling back to %s",
-            value,
-            DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
+            "Negative %s=%s; falling back to %s", name, value, default
         )
-        return DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS
+        return default
     return value
 
 
+def get_active_deadline_buffer_seconds():
+    """Read the Pod activeDeadlineSeconds buffer from the environment."""
+    return _get_non_negative_int_env(
+        "ACTIVE_DEADLINE_BUFFER_SECONDS",
+        DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
+    )
+
+
+def get_max_queue_wait_seconds():
+    """Read how long a Job may wait to be scheduled from the environment."""
+    return _get_non_negative_int_env(
+        "MAX_QUEUE_WAIT_SECONDS", DEFAULT_MAX_QUEUE_WAIT_SECONDS
+    )
+
+
 ACTIVE_DEADLINE_BUFFER_SECONDS = get_active_deadline_buffer_seconds()
+MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 
 
 def get_active_deadline_seconds(submission_time_limit):
-    """Return a strictly positive Kubernetes Job activeDeadlineSeconds value.
+    """Return the Pod's activeDeadlineSeconds: the time limit plus a buffer.
 
-    Combines the per-submission wall-clock limit with the configured buffer.
-    The Kubernetes Job API rejects a non-positive activeDeadlineSeconds, so the
+    The Kubernetes API rejects a non-positive activeDeadlineSeconds, so the
     result is clamped to at least 1 to guard against a zero submission limit.
     """
     return max(1, int(submission_time_limit) + ACTIVE_DEADLINE_BUFFER_SECONDS)
+
+
+def get_job_deadline_seconds(submission_time_limit):
+    """Return the Job's activeDeadlineSeconds: queue wait plus Pod deadline."""
+    return (
+        get_active_deadline_seconds(submission_time_limit)
+        + MAX_QUEUE_WAIT_SECONDS
+    )
 
 
 def get_volume_mount_object(mount_path, name, read_only=False):
@@ -319,15 +343,20 @@ def create_job_object(message, environment_image, challenge):
             containers=[environment_container, agent_container],
             restart_policy="Never",
             volumes=volume_list,
+            # Hard backstop for the time limit, counted from when the Pod is
+            # placed on a node rather than from Job creation.
+            active_deadline_seconds=get_active_deadline_seconds(
+                submission_meta["submission_time_limit"]
+            ),
         ),
     )
-    # Create the specification of deployment. activeDeadlineSeconds is a hard
-    # backstop: Kubernetes terminates the Job if it outlives the per-submission
-    # time limit (plus a buffer) even when the in-pod timeout fails to.
+    # backoff_limit=0: a failed or timed-out Pod fails the submission instead
+    # of running the whole evaluation a second time. activeDeadlineSeconds on
+    # the Job bounds how long it may wait to be scheduled.
     spec = client.V1JobSpec(
-        backoff_limit=1,
+        backoff_limit=0,
         template=template,
-        active_deadline_seconds=get_active_deadline_seconds(
+        active_deadline_seconds=get_job_deadline_seconds(
             submission_meta["submission_time_limit"]
         ),
     )
@@ -443,20 +472,24 @@ def create_static_code_upload_submission_job_object(message, challenge):
             restart_policy="Never",
             termination_grace_period_seconds=600,
             volumes=volume_list,
+            # Hard backstop for the time limit, counted from when the Pod is
+            # placed on a node rather than from Job creation. Worst-case GPU
+            # time is this deadline plus termination_grace_period_seconds
+            # (600 above): once the deadline is hit, Kubernetes SIGTERMs the
+            # Pod and waits up to the grace period before SIGKILL, so the
+            # sidecar can PUT the "failed" status before it is torn down.
+            active_deadline_seconds=get_active_deadline_seconds(
+                submission_meta["submission_time_limit"]
+            ),
         ),
     )
-    # Create the specification of deployment. activeDeadlineSeconds is a hard
-    # backstop: Kubernetes terminates the Job if it outlives the per-submission
-    # time limit (plus a buffer) even when the in-pod timeout fails to.
-    # Worst-case resource usage is active_deadline_seconds + the Pod's
-    # termination_grace_period_seconds (600 above): once the deadline is hit,
-    # Kubernetes SIGTERMs the Pod and waits up to the grace period before
-    # SIGKILL. The grace window is retained deliberately so the sidecar can PUT
-    # the "failed" status before it is torn down.
+    # backoff_limit=0: a failed or timed-out Pod fails the submission instead
+    # of running the whole evaluation a second time. activeDeadlineSeconds on
+    # the Job bounds how long it may wait to be scheduled.
     spec = client.V1JobSpec(
-        backoff_limit=1,
+        backoff_limit=0,
         template=template,
-        active_deadline_seconds=get_active_deadline_seconds(
+        active_deadline_seconds=get_job_deadline_seconds(
             submission_meta["submission_time_limit"]
         ),
     )
@@ -813,6 +846,144 @@ def install_gpu_drivers(api_instance):
             raise
 
 
+def process_next_message(
+    evalai,
+    challenge,
+    cluster_name,
+    cluster_endpoint,
+    submission_meta,
+    is_remote,
+):
+    """Receive one SQS message and act on its submission.
+
+    Kept separate from ``main`` so that ``main`` can isolate any failure to a
+    single message: an error here (an EvalAI API call failing, a deleted
+    submission, a transient network error) is logged and the worker keeps
+    polling, instead of the whole process exiting and the container restarting
+    the full bootstrap.
+    """
+    message = evalai.get_message_from_sqs_queue()
+    message_body = message.get("body")
+    if message_body:
+        if challenge.get(
+            "is_static_dataset_code_upload"
+        ) and not message_body.get("is_static_dataset_code_upload_submission"):
+            time.sleep(35)
+            return
+        api_instance = get_api_object(
+            cluster_name, cluster_endpoint, challenge, evalai
+        )
+        core_v1_api_instance = get_core_v1_api_object(
+            cluster_name, cluster_endpoint, challenge, evalai
+        )
+        message_body["submission_meta"] = submission_meta
+        submission_pk = message_body.get("submission_pk")
+        challenge_pk = message_body.get("challenge_pk")
+        phase_pk = message_body.get("phase_pk")
+        challenge_phase = evalai.get_challenge_phase_by_pk(
+            challenge_pk, phase_pk
+        )
+        disable_logs = challenge_phase.get("disable_logs")
+        submission = evalai.get_submission_by_pk(submission_pk)
+        if submission:
+            if (
+                submission.get("status") == "finished"
+                or submission.get("status") == "failed"
+                or submission.get("status") == "cancelled"
+            ):
+                try:
+                    # Fetch the last job name from the list as it is the
+                    # latest running job
+                    job_name = submission.get("job_name")
+                    message_receipt_handle = message.get("receipt_handle")
+                    if job_name:
+                        latest_job_name = job_name[-1]
+                        delete_job(api_instance, latest_job_name)
+                    else:
+                        logger.info(
+                            "No job name found corresponding to submission: {} with status: {}."
+                            "Deleting it from queue.".format(
+                                submission_pk, submission.get("status")
+                            )
+                        )
+                    evalai.delete_message_from_sqs_queue(
+                        message_receipt_handle
+                    )
+                except Exception as e:
+                    logger.exception(
+                        "Failed to delete submission job: {}".format(e)
+                    )
+                    # Delete message from sqs queue to avoid re-triggering
+                    # job delete
+                    evalai.delete_message_from_sqs_queue(
+                        message_receipt_handle
+                    )
+            elif submission.get("status") == "queued":
+                try:
+                    job_name = submission.get("job_name")[-1]
+                    pods_list = get_pods_from_job(
+                        api_instance, core_v1_api_instance, job_name
+                    )
+                    # A V1PodList defines neither __bool__ nor __len__, so
+                    # it is truthy even with no items. Check items before
+                    # indexing: the Job controller may not have created the
+                    # Pod yet, and Pods are deleted when the Job exceeds
+                    # activeDeadlineSeconds or loses its node.
+                    if (
+                        pods_list
+                        and pods_list.items
+                        and pods_list.items[0].status.container_statuses
+                    ):
+                        # Update submission to running
+                        submission_data = {
+                            "submission_status": "running",
+                            "submission": submission_pk,
+                            "job_name": job_name,
+                        }
+                        evalai.update_submission_status(
+                            submission_data, challenge_pk
+                        )
+                except Exception as e:
+                    # Keep the worker alive: an unhandled error here used
+                    # to kill the process, and the undeleted SQS message
+                    # then redelivered the same submission into the same
+                    # crash, stalling every submission on the challenge.
+                    logger.exception(
+                        "Failed to update queued submission {}: {}".format(
+                            submission_pk, e
+                        )
+                    )
+            elif submission.get("status") == "running":
+                job_name = submission.get("job_name")[-1]
+                update_failed_jobs_and_send_logs(
+                    api_instance,
+                    core_v1_api_instance,
+                    evalai,
+                    job_name,
+                    submission_pk,
+                    challenge_pk,
+                    phase_pk,
+                    message,
+                    QUEUE_NAME,
+                    is_remote,
+                    disable_logs,
+                )
+            else:
+                logger.info(
+                    "Processing message body: {0}".format(message_body)
+                )
+                challenge_phase = evalai.get_challenge_phase_by_pk(
+                    challenge_pk, phase_pk
+                )
+                process_submission_callback(
+                    api_instance,
+                    message_body,
+                    challenge_phase,
+                    challenge,
+                    evalai,
+                )
+
+
 def main():
     """Entry point for the code upload submission worker.
 
@@ -846,9 +1017,6 @@ def main():
     # Install GPU drivers for GPU only challenges
     if not challenge.get("cpu_only_jobs"):
         install_gpu_drivers(api_instance_client)
-    api_instance = get_api_object(
-        cluster_name, cluster_endpoint, challenge, evalai
-    )
     core_v1_api_instance = get_core_v1_api_object(
         cluster_name, cluster_endpoint, challenge, evalai
     )
@@ -862,128 +1030,23 @@ def main():
     )
     while True:
         time.sleep(2)
-        message = evalai.get_message_from_sqs_queue()
-        message_body = message.get("body")
-        if message_body:
-            if challenge.get(
-                "is_static_dataset_code_upload"
-            ) and not message_body.get(
-                "is_static_dataset_code_upload_submission"
-            ):
-                time.sleep(35)
-                continue
-            api_instance = get_api_object(
-                cluster_name, cluster_endpoint, challenge, evalai
+        try:
+            process_next_message(
+                evalai,
+                challenge,
+                cluster_name,
+                cluster_endpoint,
+                submission_meta,
+                is_remote,
             )
-            core_v1_api_instance = get_core_v1_api_object(
-                cluster_name, cluster_endpoint, challenge, evalai
+        except Exception as e:
+            # Keep the worker alive. The message was not deleted, so SQS
+            # redelivers it once its visibility timeout expires.
+            logger.exception(
+                "Unhandled error while processing a submission message: "
+                "{}".format(e)
             )
-            message_body["submission_meta"] = submission_meta
-            submission_pk = message_body.get("submission_pk")
-            challenge_pk = message_body.get("challenge_pk")
-            phase_pk = message_body.get("phase_pk")
-            challenge_phase = evalai.get_challenge_phase_by_pk(
-                challenge_pk, phase_pk
-            )
-            disable_logs = challenge_phase.get("disable_logs")
-            submission = evalai.get_submission_by_pk(submission_pk)
-            if submission:
-                if (
-                    submission.get("status") == "finished"
-                    or submission.get("status") == "failed"
-                    or submission.get("status") == "cancelled"
-                ):
-                    try:
-                        # Fetch the last job name from the list as it is the
-                        # latest running job
-                        job_name = submission.get("job_name")
-                        message_receipt_handle = message.get("receipt_handle")
-                        if job_name:
-                            latest_job_name = job_name[-1]
-                            delete_job(api_instance, latest_job_name)
-                        else:
-                            logger.info(
-                                "No job name found corresponding to submission: {} with status: {}."
-                                "Deleting it from queue.".format(
-                                    submission_pk, submission.get("status")
-                                )
-                            )
-                        evalai.delete_message_from_sqs_queue(
-                            message_receipt_handle
-                        )
-                    except Exception as e:
-                        logger.exception(
-                            "Failed to delete submission job: {}".format(e)
-                        )
-                        # Delete message from sqs queue to avoid re-triggering
-                        # job delete
-                        evalai.delete_message_from_sqs_queue(
-                            message_receipt_handle
-                        )
-                elif submission.get("status") == "queued":
-                    try:
-                        job_name = submission.get("job_name")[-1]
-                        pods_list = get_pods_from_job(
-                            api_instance, core_v1_api_instance, job_name
-                        )
-                        # A V1PodList defines neither __bool__ nor __len__, so
-                        # it is truthy even with no items. Check items before
-                        # indexing: the Job controller may not have created the
-                        # Pod yet, and Pods are deleted when the Job exceeds
-                        # activeDeadlineSeconds or loses its node.
-                        if (
-                            pods_list
-                            and pods_list.items
-                            and pods_list.items[0].status.container_statuses
-                        ):
-                            # Update submission to running
-                            submission_data = {
-                                "submission_status": "running",
-                                "submission": submission_pk,
-                                "job_name": job_name,
-                            }
-                            evalai.update_submission_status(
-                                submission_data, challenge_pk
-                            )
-                    except Exception as e:
-                        # Keep the worker alive: an unhandled error here used
-                        # to kill the process, and the undeleted SQS message
-                        # then redelivered the same submission into the same
-                        # crash, stalling every submission on the challenge.
-                        logger.exception(
-                            "Failed to update queued submission {}: {}".format(
-                                submission_pk, e
-                            )
-                        )
-                elif submission.get("status") == "running":
-                    job_name = submission.get("job_name")[-1]
-                    update_failed_jobs_and_send_logs(
-                        api_instance,
-                        core_v1_api_instance,
-                        evalai,
-                        job_name,
-                        submission_pk,
-                        challenge_pk,
-                        phase_pk,
-                        message,
-                        QUEUE_NAME,
-                        is_remote,
-                        disable_logs,
-                    )
-                else:
-                    logger.info(
-                        "Processing message body: {0}".format(message_body)
-                    )
-                    challenge_phase = evalai.get_challenge_phase_by_pk(
-                        challenge_pk, phase_pk
-                    )
-                    process_submission_callback(
-                        api_instance,
-                        message_body,
-                        challenge_phase,
-                        challenge,
-                        evalai,
-                    )
+            time.sleep(10)
 
         if killer.kill_now:
             break

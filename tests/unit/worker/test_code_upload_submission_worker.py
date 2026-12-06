@@ -9,6 +9,7 @@ from kubernetes.client.rest import ApiException
 
 from scripts.workers.code_upload_submission_worker import (
     DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
+    DEFAULT_MAX_QUEUE_WAIT_SECONDS,
     EVALAI_API_SERVER,
     GracefulKiller,
     cleanup_submission,
@@ -28,7 +29,9 @@ from scripts.workers.code_upload_submission_worker import (
     get_empty_volume_object,
     get_init_container,
     get_job_constraints,
+    get_job_deadline_seconds,
     get_job_object,
+    get_max_queue_wait_seconds,
     get_pods_from_job,
     get_running_jobs,
     get_submission_meta_update_curl,
@@ -37,6 +40,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_volume_mount_object,
     install_gpu_drivers,
     main,
+    process_next_message,
     process_submission_callback,
     read_job,
     update_failed_jobs_and_send_logs,
@@ -97,6 +101,41 @@ class TestActiveDeadlineConfig(unittest.TestCase):
         # non-positive activeDeadlineSeconds, which Kubernetes rejects.
         with patch(self.BUFFER_ATTR, 0):
             self.assertEqual(get_active_deadline_seconds(0), 1)
+
+    QUEUE_ENV_KEY = "MAX_QUEUE_WAIT_SECONDS"
+    QUEUE_ATTR = (
+        "scripts.workers.code_upload_submission_worker.MAX_QUEUE_WAIT_SECONDS"
+    )
+
+    def test_queue_wait_defaults_to_48_hours(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(self.QUEUE_ENV_KEY, None)
+            self.assertEqual(get_max_queue_wait_seconds(), 48 * 60 * 60)
+            self.assertEqual(DEFAULT_MAX_QUEUE_WAIT_SECONDS, 48 * 60 * 60)
+
+    def test_queue_wait_reads_valid_value(self):
+        with patch.dict(os.environ, {self.QUEUE_ENV_KEY: "3600"}):
+            self.assertEqual(get_max_queue_wait_seconds(), 3600)
+
+    def test_queue_wait_rejects_invalid_values(self):
+        for raw in ("-1", "two-days"):
+            with patch.dict(os.environ, {self.QUEUE_ENV_KEY: raw}):
+                with patch(
+                    "scripts.workers.code_upload_submission_worker.logger"
+                ) as mock_logger:
+                    self.assertEqual(
+                        get_max_queue_wait_seconds(),
+                        DEFAULT_MAX_QUEUE_WAIT_SECONDS,
+                    )
+                    mock_logger.warning.assert_called_once()
+
+    def test_job_deadline_is_queue_wait_plus_pod_deadline(self):
+        # The Job deadline counts from creation, so it must cover the longest
+        # allowed wait plus the full Pod deadline; otherwise a Job that waited
+        # would be cut short while its Pod is still within the time limit.
+        with patch(self.BUFFER_ATTR, 300), patch(self.QUEUE_ATTR, 7200):
+            self.assertEqual(get_active_deadline_seconds(3600), 3900)
+            self.assertEqual(get_job_deadline_seconds(3600), 3900 + 7200)
 
 
 class TestGracefulKiller(unittest.TestCase):
@@ -497,6 +536,10 @@ class TestConfigFunctions(unittest.TestCase):
             "scripts.workers.code_upload_submission_worker."
             "ACTIVE_DEADLINE_BUFFER_SECONDS",
             300,
+        ), patch(
+            "scripts.workers.code_upload_submission_worker."
+            "MAX_QUEUE_WAIT_SECONDS",
+            172800,
         ):
             result = create_job_object(message, environment_image, challenge)
 
@@ -544,11 +587,14 @@ class TestConfigFunctions(unittest.TestCase):
             volume_mounts="mock-volume-mount-list",
         )
 
+        # The time limit is enforced on the Pod, counted from when it is
+        # placed on a node, so waiting for a GPU does not use it up.
         MockV1PodSpec.assert_called_once_with(
             init_containers=["mock-init-container"],
             containers=["mock-container", "mock-container"],
             restart_policy="Never",
             volumes="mock-volume-list",
+            active_deadline_seconds=3900,
         )
 
         MockV1PodTemplateSpec.assert_called_once_with(
@@ -557,9 +603,9 @@ class TestConfigFunctions(unittest.TestCase):
         )
 
         MockV1JobSpec.assert_called_once_with(
-            backoff_limit=1,
+            backoff_limit=0,
             template="mock-podtemplatespec",
-            active_deadline_seconds=3900,
+            active_deadline_seconds=3900 + 172800,
         )
 
     @patch("scripts.workers.code_upload_submission_worker.get_job_object")
@@ -636,6 +682,10 @@ class TestConfigFunctions(unittest.TestCase):
             "scripts.workers.code_upload_submission_worker."
             "ACTIVE_DEADLINE_BUFFER_SECONDS",
             300,
+        ), patch(
+            "scripts.workers.code_upload_submission_worker."
+            "MAX_QUEUE_WAIT_SECONDS",
+            172800,
         ):
             result = create_static_code_upload_submission_job_object(
                 message, challenge
@@ -721,11 +771,21 @@ class TestConfigFunctions(unittest.TestCase):
             volume_mounts=MockGetVolumeMountList.return_value,
         )
 
+        # The time limit is enforced on the Pod, counted from when it is
+        # placed on a node, so waiting for a GPU does not use it up.
+        self.assertEqual(
+            MockV1PodSpec.call_args.kwargs["active_deadline_seconds"], 3900
+        )
+        self.assertEqual(
+            MockV1PodSpec.call_args.kwargs["termination_grace_period_seconds"],
+            600,
+        )
+
         # Verify job creation
         MockV1JobSpec.assert_called_once_with(
-            backoff_limit=1,
+            backoff_limit=0,
             template="mock-podtemplatespec",
-            active_deadline_seconds=3900,
+            active_deadline_seconds=3900 + 172800,
         )
         MockGetJobObject.assert_called_once_with(123, "mock-jobspec")
 
@@ -1807,36 +1867,46 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
         # that assertion alone cannot tell a handled state from a crash.
         MockLogger.exception.assert_not_called()
 
-    @patch("scripts.workers.code_upload_submission_worker.install_gpu_drivers")
+    @patch("scripts.workers.code_upload_submission_worker.logger")
     @patch("scripts.workers.code_upload_submission_worker.get_pods_from_job")
-    @patch("scripts.workers.code_upload_submission_worker.GracefulKiller")
     @patch("scripts.workers.code_upload_submission_worker.EvalAI_Interface")
-    @patch("scripts.workers.code_upload_submission_worker.get_api_client")
     @patch("scripts.workers.code_upload_submission_worker.get_api_object")
     @patch(
         "scripts.workers.code_upload_submission_worker.get_core_v1_api_object"
     )
-    def test_main_queued_submission_survives_unexpected_error(
+    def test_queued_submission_error_is_handled_in_its_branch(
         self,
         mock_get_core_v1_api_object,
         mock_get_api_object,
-        mock_get_api_client,
         mock_evalai,
-        mock_killer,
         mock_get_pods_from_job,
-        mock_install_gpu_drivers,
+        MockLogger,
     ):
-        """One bad submission must not take the worker down.
+        """An error on a queued submission is handled where it happens.
 
-        The finished/failed/cancelled branch already contains its errors; the
-        queued branch did not, so an exception there escaped main() and killed
-        the process for every submission on the challenge.
+        main() also catches anything process_next_message raises, so calling
+        main() here would pass even without the queued branch's own handler.
+        Calling process_next_message directly pins that handler in place: the
+        error must be logged with the submission it belongs to and must not
+        propagate.
         """
-        self._evalai_instance(mock_evalai)
-        mock_killer.return_value.kill_now = True
+        evalai = self._evalai_instance(mock_evalai)
         mock_get_pods_from_job.side_effect = Exception("Kubernetes API down")
 
-        main()
+        process_next_message(
+            evalai,
+            evalai.get_challenge_by_queue_name.return_value,
+            "test-cluster",
+            "https://cluster-endpoint",
+            {"submission_time_limit": 100},
+            0,
+        )
+
+        MockLogger.exception.assert_called_once()
+        self.assertIn(
+            "Failed to update queued submission 1",
+            MockLogger.exception.call_args[0][0],
+        )
 
     @patch("scripts.workers.code_upload_submission_worker.cleanup_submission")
     @patch("scripts.workers.code_upload_submission_worker.get_pods_from_job")
@@ -1998,3 +2068,46 @@ class TestMainJobDeleteBlock(unittest.TestCase):
         mock_evalai_instance.delete_message_from_sqs_queue.assert_called_with(
             "abc"
         )
+
+
+class TestMainSurvivesMessageErrors(unittest.TestCase):
+    """One failing message must not stop the worker."""
+
+    MODULE = "scripts.workers.code_upload_submission_worker"
+
+    def test_main_keeps_running_when_processing_a_message_fails(self):
+        with patch(f"{self.MODULE}.EvalAI_Interface") as evalai_cls, patch(
+            f"{self.MODULE}.GracefulKiller"
+        ) as killer, patch(f"{self.MODULE}.get_api_client"), patch(
+            f"{self.MODULE}.get_api_object"
+        ), patch(f"{self.MODULE}.get_core_v1_api_object"), patch(
+            f"{self.MODULE}.time.sleep"
+        ):
+            evalai = evalai_cls.return_value
+            evalai.get_challenge_by_queue_name.return_value = {
+                "title": "Test",
+                "remote_evaluation": 0,
+                "cpu_only_jobs": True,
+                "is_static_dataset_code_upload": False,
+                "id": 1,
+                "submission_time_limit": 100,
+            }
+            evalai.get_aws_eks_cluster_details.return_value = {
+                "name": "c",
+                "cluster_endpoint": "https://e",
+            }
+            killer.return_value.kill_now = False
+            calls = {"count": 0}
+
+            def receive():
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    # For example the EvalAI API being unavailable.
+                    raise Exception("EvalAI API unavailable")
+                # Second poll succeeds; ask the loop to stop afterwards.
+                killer.return_value.kill_now = True
+                return {"body": None, "receipt_handle": None}
+
+            evalai.get_message_from_sqs_queue.side_effect = receive
+            main()
+        self.assertEqual(calls["count"], 2)
