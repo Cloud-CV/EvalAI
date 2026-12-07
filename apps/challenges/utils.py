@@ -408,101 +408,6 @@ def complete_s3_multipart_file_upload(
     return response_data
 
 
-def get_untagged_image_lifecycle_policy(expiry_days):
-    """
-    Return an ECR lifecycle policy that expires old untagged images.
-
-    An image is left untagged when the participant pushes the same tag
-    again. Its age counts from when it was pushed, not from when it lost its
-    tag, so an old image can expire as soon as it is untagged. Tagged images
-    are never expired. See settings.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS for
-    submissions that name an image by digest.
-
-    Arguments:
-        expiry_days {int} -- expire untagged images pushed more than this
-            many days ago
-    Returns:
-        {str} -- the lifecycle policy JSON
-    """
-    return json.dumps(
-        {
-            "rules": [
-                {
-                    "rulePriority": 1,
-                    "description": (
-                        "Expire untagged images pushed more than {} days "
-                        "ago".format(expiry_days)
-                    ),
-                    "selection": {
-                        "tagStatus": "untagged",
-                        "countType": "sinceImagePushed",
-                        "countUnit": "days",
-                        "countNumber": expiry_days,
-                    },
-                    "action": {"type": "expire"},
-                }
-            ]
-        }
-    )
-
-
-def ensure_ecr_lifecycle_policy(client, name, registry_id=None):
-    """
-    Give a participant ECR repository a policy expiring untagged images.
-
-    Does nothing while settings.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS is 0, the
-    default. A repository that already has a lifecycle policy keeps it.
-    Every failure is logged and never raised, because a missing policy only
-    costs storage and must not stop a participant from pushing. That includes the
-    NotImplementedError moto's ECR mock raises in development.
-
-    Arguments:
-        client -- boto3 ECR client for the challenge's account
-        name {str} -- repository name
-        registry_id {str} -- AWS account id of the registry, if known
-    Returns:
-        {bool} -- True when this call added the policy
-    """
-    expiry_days = settings.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS
-    if expiry_days <= 0:
-        return False
-    registry = {"registryId": registry_id} if registry_id else {}
-    try:
-        client.get_lifecycle_policy(repositoryName=name, **registry)
-        return False
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "LifecyclePolicyNotFoundException":
-            logger.warning(
-                "Could not read the lifecycle policy of ECR repository %s: %s",
-                name,
-                e,
-            )
-            return False
-    except Exception as e:
-        logger.warning(
-            "Could not read the lifecycle policy of ECR repository %s: %s",
-            name,
-            e,
-        )
-        return False
-    try:
-        client.put_lifecycle_policy(
-            repositoryName=name,
-            lifecyclePolicyText=get_untagged_image_lifecycle_policy(
-                expiry_days
-            ),
-            **registry,
-        )
-    except Exception as e:
-        logger.warning(
-            "Could not add a lifecycle policy to ECR repository %s: %s",
-            name,
-            e,
-        )
-        return False
-    return True
-
-
 def get_or_create_ecr_repository(name, aws_keys):
     """Get or create AWS ECR Repository
 
@@ -542,12 +447,6 @@ def get_or_create_ecr_repository(name, aws_keys):
             created = True
         else:
             logger.exception(e)
-    if repository is not None:
-        # Existing repositories get the policy too, the first time a
-        # participant pushes to them after this was added.
-        ensure_ecr_lifecycle_policy(
-            client, name, registry_id=repository.get("registryId")
-        )
     return (repository, created)
 
 

@@ -601,19 +601,6 @@ EKS_NODEGROUP_CILIUM_NOT_READY_TAINT = (
     == "true"
 )
 
-# When above 0, participant ECR repositories get a lifecycle policy that
-# expires untagged images pushed more than this many days ago. An image is
-# untagged when the participant pushes the same tag again. The EvalAI CLI
-# submits images by tag, so nothing pulls an untagged one, but the API also
-# accepts an image named by digest: re-running such a submission fails once
-# its image has expired. Off by default for that reason.
-#
-# 0 only stops adding the policy. A repository that already has it keeps it;
-# remove it with `aws ecr delete-lifecycle-policy`.
-ECR_UNTAGGED_IMAGE_EXPIRY_DAYS = int(
-    os.environ.get("ECR_UNTAGGED_IMAGE_EXPIRY_DAYS", "0")
-)
-
 # amiType values accepted by the EKS CreateNodegroup API. CUSTOM is
 # deliberately excluded: it requires a launch template, which
 # create_nodegroup_for_challenge does not use, so it would fail at create time

@@ -1,6 +1,3 @@
-import importlib
-import json
-import os
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -13,11 +10,6 @@ from challenges.aws_utils import (
     get_initial_nodegroup_scaling_config,
     get_worker_instance_types,
     validate_eks_nodegroup_config,
-)
-from challenges.utils import (
-    ensure_ecr_lifecycle_policy,
-    get_or_create_ecr_repository,
-    get_untagged_image_lifecycle_policy,
 )
 from django.conf import settings
 from django.test import override_settings
@@ -421,124 +413,3 @@ class TestCapacityChangesRecreateTheNodegroup(unittest.TestCase):
                 self.assertEqual(action, "recreate")
                 mock_recreate.delay.assert_called_once_with(1)
                 mock_scale.delay.assert_not_called()
-
-
-class TestEcrLifecyclePolicy(unittest.TestCase):
-    def setUp(self):
-        self.client = MagicMock()
-        self.client.get_lifecycle_policy.side_effect = client_error(
-            "LifecyclePolicyNotFoundException", "GetLifecyclePolicy"
-        )
-
-    def test_policy_expires_only_untagged_images(self):
-        policy = json.loads(get_untagged_image_lifecycle_policy(7))
-
-        (rule,) = policy["rules"]
-        self.assertEqual(rule["selection"]["tagStatus"], "untagged")
-        self.assertEqual(rule["selection"]["countNumber"], 7)
-        self.assertEqual(rule["action"], {"type": "expire"})
-
-    @override_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS=7)
-    def test_adds_the_policy_to_a_repository_without_one(self):
-        self.assertTrue(
-            ensure_ecr_lifecycle_policy(
-                self.client, "repo", registry_id="123456789012"
-            )
-        )
-
-        self.client.put_lifecycle_policy.assert_called_once_with(
-            repositoryName="repo",
-            lifecyclePolicyText=get_untagged_image_lifecycle_policy(7),
-            registryId="123456789012",
-        )
-
-    @override_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS=7)
-    def test_keeps_an_existing_policy(self):
-        self.client.get_lifecycle_policy.side_effect = None
-
-        self.assertFalse(ensure_ecr_lifecycle_policy(self.client, "repo"))
-        self.client.put_lifecycle_policy.assert_not_called()
-
-    def load_common_settings(self, **environment):
-        """Rebuild settings.common under ``environment``, isolated from the
-        variable's value in the environment the tests run in."""
-        common = importlib.import_module("settings.common")
-        self.addCleanup(importlib.reload, common)
-        with patch.dict(os.environ, environment):
-            if "ECR_UNTAGGED_IMAGE_EXPIRY_DAYS" not in environment:
-                os.environ.pop("ECR_UNTAGGED_IMAGE_EXPIRY_DAYS", None)
-            return importlib.reload(common)
-
-    def test_off_by_default(self):
-        self.assertEqual(
-            self.load_common_settings().ECR_UNTAGGED_IMAGE_EXPIRY_DAYS, 0
-        )
-
-    def test_a_configured_value_is_used(self):
-        common = self.load_common_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS="7")
-
-        self.assertEqual(common.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS, 7)
-
-    @override_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS=0)
-    def test_zero_days_turns_it_off(self):
-        self.assertFalse(ensure_ecr_lifecycle_policy(self.client, "repo"))
-        self.client.get_lifecycle_policy.assert_not_called()
-
-    @override_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS=7)
-    def test_errors_never_stop_a_push(self):
-        for setup in (
-            lambda: setattr(
-                self.client.get_lifecycle_policy,
-                "side_effect",
-                client_error("AccessDeniedException", "GetLifecyclePolicy"),
-            ),
-            lambda: setattr(
-                self.client.get_lifecycle_policy,
-                "side_effect",
-                NotImplementedError("moto"),
-            ),
-            lambda: setattr(
-                self.client.put_lifecycle_policy,
-                "side_effect",
-                client_error("AccessDeniedException", "PutLifecyclePolicy"),
-            ),
-        ):
-            with self.subTest():
-                self.setUp()
-                setup()
-                self.assertFalse(
-                    ensure_ecr_lifecycle_policy(self.client, "repo")
-                )
-
-    @override_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS=7)
-    @patch("challenges.utils.get_boto3_client")
-    def test_new_and_existing_repositories_get_the_policy(
-        self, mock_get_boto3_client
-    ):
-        mock_get_boto3_client.return_value = self.client
-        repository = {"registryId": "123456789012", "repositoryUri": "uri"}
-        aws_keys = {"AWS_ACCOUNT_ID": "123456789012"}
-
-        self.client.describe_repositories.return_value = {
-            "repositories": [repository]
-        }
-        self.assertEqual(
-            get_or_create_ecr_repository("existing", aws_keys),
-            (repository, False),
-        )
-
-        self.client.describe_repositories.side_effect = client_error(
-            "RepositoryNotFoundException", "DescribeRepositories"
-        )
-        self.client.create_repository.return_value = {"repository": repository}
-        self.assertEqual(
-            get_or_create_ecr_repository("new", aws_keys), (repository, True)
-        )
-
-        self.assertEqual(
-            [
-                call.kwargs["repositoryName"]
-                for call in self.client.put_lifecycle_policy.call_args_list
-            ],
-            ["existing", "new"],
-        )
