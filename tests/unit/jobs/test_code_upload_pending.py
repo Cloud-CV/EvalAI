@@ -1,7 +1,6 @@
 import importlib
 import os
 import shutil
-import unittest
 from datetime import timedelta
 from unittest import mock
 
@@ -10,13 +9,13 @@ from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
 from jobs.code_upload_pending import (
     STALE_GRACE,
-    get_code_upload_job_deadline,
-    get_code_upload_job_time_limit,
+    UNKNOWN_TIME_LIMIT_MARGIN,
+    get_code_upload_job_timing,
     get_code_upload_pending_breakdown,
     get_stale_pending_submissions,
     has_live_worker,
@@ -116,64 +115,86 @@ class CodeUploadPendingTestCase(TestCase):
         return get_code_upload_pending_breakdown(self.challenge, now=self.now)
 
 
-class JobDeadlineTest(unittest.TestCase):
+@override_settings(CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS=100)
+class JobTimingTest(SimpleTestCase):
     NOW = timezone.now()
+    WAIT = timedelta(seconds=100)
+    PAD = UNKNOWN_TIME_LIMIT_MARGIN
 
-    @override_settings(CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS=100)
-    def test_queued_jobs_may_also_wait_for_a_gpu(self):
-        self.assertEqual(
-            get_code_upload_job_deadline(Submission.QUEUED, self.NOW, 60),
-            self.NOW + timedelta(seconds=160),
+    def timing(
+        self,
+        status,
+        reported=None,
+        recorded_limit=None,
+        recorded_deadline=None,
+        challenge=60,
+    ):
+        return get_code_upload_job_timing(
+            status,
+            self.NOW,
+            reported,
+            recorded_limit,
+            recorded_deadline,
+            challenge,
         )
 
-    def test_running_jobs_have_their_time_limit_left(self):
-        self.assertEqual(
-            get_code_upload_job_deadline(Submission.RUNNING, self.NOW, 60),
-            self.NOW + timedelta(seconds=60),
-        )
-
-    def test_other_statuses_have_no_deadline(self):
-        self.assertIsNone(
-            get_code_upload_job_deadline(Submission.SUBMITTED, self.NOW, 60)
-        )
-
-
-class JobTimeLimitTest(unittest.TestCase):
-    def limit(self, status, reported, recorded=None, challenge=60):
-        return get_code_upload_job_time_limit(
-            status, reported, recorded, challenge
-        )
-
-    def test_the_limit_the_worker_reports_wins(self):
-        """It is the Job's own, even after a worker restart."""
-        for status in (Submission.QUEUED, Submission.RUNNING):
-            for reported in (7200, "7200"):
-                with self.subTest(status=status, reported=reported):
-                    self.assertEqual(
-                        self.limit(status, reported, recorded=86400), 7200
-                    )
-
-    def test_an_unreported_queued_limit_is_the_challenges(self):
-        for reported in ("", "soon", -5, None):
+    def test_a_reported_limit_is_the_jobs_own(self):
+        """Queued Jobs may also wait for a GPU; running ones have only their
+        limit left. It wins even over a limit recorded before a restart."""
+        for reported in (7200, "7200"):
             with self.subTest(reported=reported):
                 self.assertEqual(
-                    self.limit(Submission.QUEUED, reported, recorded=86400), 60
+                    self.timing(Submission.QUEUED, reported),
+                    (7200, self.NOW + timedelta(seconds=7200) + self.WAIT),
+                )
+                self.assertEqual(
+                    self.timing(
+                        Submission.RUNNING, reported, recorded_limit=86400
+                    ),
+                    (7200, self.NOW + timedelta(seconds=7200)),
                 )
 
-    def test_an_unreported_running_limit_is_never_shortened(self):
-        """An older worker sends no limit: a challenge limit lowered since
-        the Job was queued must not bring its deadline forward."""
+    def test_running_reuses_the_limit_reported_when_queued(self):
         self.assertEqual(
-            self.limit(Submission.RUNNING, None, recorded=86400, challenge=60),
-            86400,
-        )
-        self.assertEqual(
-            self.limit(Submission.RUNNING, None, recorded=60, challenge=86400),
-            86400,
+            self.timing(Submission.RUNNING, None, recorded_limit=86400),
+            (86400, self.NOW + timedelta(seconds=86400)),
         )
 
-    def test_an_unreported_running_limit_without_a_record(self):
-        self.assertEqual(self.limit(Submission.RUNNING, None), 60)
+    def test_an_unknown_limit_pads_the_challenges(self):
+        """The worker may have started before the host lowered the limit."""
+        for reported in (None, "", "soon", -5):
+            with self.subTest(reported=reported):
+                self.assertEqual(
+                    self.timing(Submission.QUEUED, reported),
+                    (
+                        None,
+                        self.NOW
+                        + timedelta(seconds=60)
+                        + self.PAD
+                        + self.WAIT,
+                    ),
+                )
+                self.assertEqual(
+                    self.timing(Submission.RUNNING, reported),
+                    (None, self.NOW + timedelta(seconds=60) + self.PAD),
+                )
+
+    def test_an_unknown_running_deadline_never_moves_earlier(self):
+        """A limit lowered between the queued and running reports of an
+        older worker must not bring the deadline forward."""
+        queued_deadline = self.NOW + timedelta(days=5)
+        self.assertEqual(
+            self.timing(Submission.RUNNING, recorded_deadline=queued_deadline),
+            (None, queued_deadline),
+        )
+        later = self.NOW + timedelta(seconds=60) + self.PAD
+        self.assertEqual(
+            self.timing(
+                Submission.RUNNING,
+                recorded_deadline=self.NOW - timedelta(days=1),
+            ),
+            (None, later),
+        )
 
 
 class RecordDeadlinesOfRunningJobsTest(CodeUploadPendingTestCase):
@@ -185,7 +206,8 @@ class RecordDeadlinesOfRunningJobsTest(CodeUploadPendingTestCase):
         )
         migration.record_deadlines_of_running_jobs(django_apps, None)
 
-    def test_records_the_challenges_limit_for_jobs_in_flight(self):
+    def test_records_padded_deadlines_for_jobs_in_flight(self):
+        """Their worker's limit is unknown, so the challenge's is padded."""
         running = self.make_submission(
             Submission.RUNNING, started_at=self.ago(hours=1)
         )
@@ -200,16 +222,18 @@ class RecordDeadlinesOfRunningJobsTest(CodeUploadPendingTestCase):
 
         self.migrate()
 
-        limit = timedelta(seconds=TIME_LIMIT_SECONDS)
+        padded = (
+            timedelta(seconds=TIME_LIMIT_SECONDS) + UNKNOWN_TIME_LIMIT_MARGIN
+        )
         wait = timedelta(seconds=MAX_QUEUE_WAIT_SECONDS)
         for submission, deadline in (
-            (running, self.ago(hours=1) + limit),
-            (queued, self.ago(hours=1) + limit + wait),
-            (rerun, self.ago(hours=2) + limit),
+            (running, self.ago(hours=1) + padded),
+            (queued, self.ago(hours=1) + padded + wait),
+            (rerun, self.ago(hours=2) + padded),
         ):
             with self.subTest(status=submission.status):
                 submission.refresh_from_db()
-                self.assertEqual(submission.job_time_limit, TIME_LIMIT_SECONDS)
+                self.assertIsNone(submission.job_time_limit)
                 self.assertEqual(submission.job_deadline_at, deadline)
 
     def test_a_later_lower_limit_no_longer_makes_them_stale(self):
@@ -228,6 +252,39 @@ class RecordDeadlinesOfRunningJobsTest(CodeUploadPendingTestCase):
             .exists()
         )
         self.assertEqual(self.breakdown()["pending_submissions"], 1)
+
+    def test_a_limit_lowered_before_the_migration_is_padded(self):
+        """A 24 hour Job started 3 hours ago, after which the host lowered the
+        limit to 1 hour: it is not stuck, and is judged so only once the
+        lowered limit, the margin and the grace have all passed."""
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            submission_time_limit=60 * 60
+        )
+        self.challenge.refresh_from_db()
+        in_flight = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(hours=3)
+        )
+        abandoned = self.make_submission(
+            Submission.RUNNING,
+            started_at=self.now
+            - timedelta(hours=1)
+            - UNKNOWN_TIME_LIMIT_MARGIN
+            - STALE_GRACE
+            - timedelta(minutes=1),
+        )
+
+        self.migrate()
+
+        self.assertEqual(
+            list(
+                get_stale_pending_submissions(
+                    self.challenge, now=self.now
+                ).values_list("pk", flat=True)
+            ),
+            [abandoned.pk],
+        )
+        in_flight.refresh_from_db()
+        self.assertEqual(in_flight.status, Submission.RUNNING)
 
     def test_leaves_other_submissions_alone(self):
         recorded = self.now + timedelta(days=1)
@@ -251,7 +308,6 @@ class RecordDeadlinesOfRunningJobsTest(CodeUploadPendingTestCase):
         self.assertEqual(has_deadline.job_deadline_at, recorded)
         for submission in (waiting, other_challenge):
             submission.refresh_from_db()
-            self.assertIsNone(submission.job_time_limit)
             self.assertIsNone(submission.job_deadline_at)
 
     def other_phase(self):

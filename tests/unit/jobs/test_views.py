@@ -21,6 +21,10 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
+from jobs.code_upload_pending import (
+    UNKNOWN_TIME_LIMIT_MARGIN,
+    get_stale_pending_submissions,
+)
 from jobs.models import Submission
 from moto import mock_s3
 from participants.models import Participant, ParticipantTeam
@@ -2622,14 +2626,15 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(self.submission.status, submission_status)
         return before, after
 
-    def assert_job_deadline(self, window, time_limit, wait=timedelta()):
+    def assert_job_deadline(self, window, time_limit, until):
+        """The Job's recorded limit, and a deadline ``until`` after the
+        report."""
         before, after = window
-        expected = timedelta(seconds=time_limit) + wait
         self.assertEqual(self.submission.job_time_limit, time_limit)
         self.assertGreaterEqual(
-            self.submission.job_deadline_at, before + expected
+            self.submission.job_deadline_at, before + until
         )
-        self.assertLessEqual(self.submission.job_deadline_at, after + expected)
+        self.assertLessEqual(self.submission.job_deadline_at, after + until)
 
     def set_challenge_time_limit(self, seconds):
         Challenge.objects.filter(pk=self.challenge.pk).update(
@@ -2641,28 +2646,44 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self, _mock_autoscale
     ):
         self.set_challenge_time_limit(3600)
+        wait = timedelta(hours=48)
 
         # The worker's own limit wins over the challenge's.
-        window = self.report_job_status("running", submission_time_limit=7200)
-        self.assert_job_deadline(window, 7200)
+        window = self.report_job_status("queued", submission_time_limit=7200)
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200) + wait)
 
-        # Without one, the challenge's limit, plus the queue wait.
-        window = self.report_job_status("queued")
-        self.assert_job_deadline(window, 3600, timedelta(hours=48))
+        # Running without a limit reuses the one reported for the same Job.
+        window = self.report_job_status("running")
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200))
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
-    def test_an_older_workers_running_report_keeps_the_queued_limit(
-        self, _mock_autoscale
-    ):
-        """A host lowering the limit after the Job was queued must not bring
-        the deadline forward when the worker sends no limit."""
-        self.set_challenge_time_limit(86400)
-        self.report_job_status("queued")
+    def test_an_older_workers_unknown_limit_is_padded(self, _mock_autoscale):
+        """The host lowered the limit to 1 hour after an older worker started
+        with 24: its reports send no limit, and its Job must not be judged
+        stuck at 1 hour."""
         self.set_challenge_time_limit(3600)
+        pad = UNKNOWN_TIME_LIMIT_MARGIN
+        wait = timedelta(hours=48)
 
-        window = self.report_job_status("running")
+        window = self.report_job_status("queued")
+        self.assert_job_deadline(
+            window, None, timedelta(seconds=3600) + pad + wait
+        )
+        queued_deadline = self.submission.job_deadline_at
+        self.assertFalse(
+            get_stale_pending_submissions(
+                self.challenge, now=timezone.now() + timedelta(hours=3)
+            )
+            .filter(pk=self.submission.pk)
+            .exists()
+        )
 
-        self.assert_job_deadline(window, 86400)
+        # Lowered again before the Job runs: the deadline does not move
+        # earlier than the one recorded at queued.
+        self.set_challenge_time_limit(60)
+        self.report_job_status("running")
+        self.assertIsNone(self.submission.job_time_limit)
+        self.assertEqual(self.submission.job_deadline_at, queued_deadline)
 
     def test_update_submission_for_invalid_submission_status(self):
         self.url = reverse_lazy(

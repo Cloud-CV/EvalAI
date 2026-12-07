@@ -67,10 +67,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 
 from .aws_utils import generate_aws_eks_bearer_token
-from .code_upload_pending import (
-    get_code_upload_job_deadline,
-    get_code_upload_job_time_limit,
-)
+from .code_upload_pending import get_code_upload_job_timing
 from .constants import submission_status_to_exclude
 from .filters import SubmissionFilter
 from .models import Submission
@@ -1248,9 +1245,8 @@ def get_submission_by_pk(request, submission_id):
                     "description": (
                         "Optional: the time limit in seconds of the Job "
                         "being reported, as the worker created it. Without "
-                        "it, EvalAI estimates the limit from the challenge's "
-                        "time limit and what it recorded when the Job was "
-                        "queued."
+                        "it, EvalAI uses the limit recorded when the Job was "
+                        "queued, or else pads the challenge's time limit."
                     ),
                 },
             },
@@ -1583,17 +1579,16 @@ def update_submission(request, challenge_pk):
             submission, data=data, partial=True, context={"request": request}
         )
         if serializer.is_valid():
-            job_time_limit = get_code_upload_job_time_limit(
+            job_time_limit, job_deadline_at = get_code_upload_job_timing(
                 submission_status,
+                now,
                 request.data.get("submission_time_limit"),
                 submission.job_time_limit,
+                submission.job_deadline_at,
                 submission.challenge_phase.challenge.submission_time_limit,
             )
             serializer.save(
-                job_time_limit=job_time_limit,
-                job_deadline_at=get_code_upload_job_deadline(
-                    submission_status, now, job_time_limit
-                ),
+                job_time_limit=job_time_limit, job_deadline_at=job_deadline_at
             )
             trigger_eks_node_autoscale(
                 challenge_pk,

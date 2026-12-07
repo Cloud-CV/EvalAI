@@ -41,6 +41,14 @@ WAITING_FOR_WORKER_STATUSES = (Submission.SUBMITTED, Submission.RESUMING)
 # stuck, so slow status updates are never mistaken for a dead submission.
 STALE_GRACE = timedelta(hours=1)
 
+# Added to the challenge's time limit when a Job's own limit is unknown: for
+# Jobs already in flight when deadlines were first recorded, and for Jobs of
+# older workers, which do not report it. Their worker used the limit it read
+# at startup, which may be higher than the challenge's limit now. Such a Job is
+# only judged stuck early if its limit was lowered by more than this while it
+# was in flight.
+UNKNOWN_TIME_LIMIT_MARGIN = timedelta(hours=48)
+
 # Matches no submission. Unlike pk__in=[], it can be negated and used in an
 # aggregate's filter.
 _NO_SUBMISSIONS = Q(pk__isnull=True)
@@ -60,57 +68,62 @@ def _parse_time_limit(value):
     return limit if limit >= 0 else None
 
 
-def get_code_upload_job_time_limit(
-    status, reported_limit, recorded_limit, challenge_limit
+def _job_deadline(status, now, time_limit):
+    """A queued Job may also wait for a GPU; a running one has its limit."""
+    if status == Submission.QUEUED:
+        return now + time_limit + get_max_queue_wait()
+    return now + time_limit
+
+
+def get_code_upload_job_timing(
+    status,
+    now,
+    reported_limit,
+    recorded_limit,
+    recorded_deadline,
+    challenge_limit,
 ):
     """
-    Return the time limit, in seconds, of the Job a status report is about.
+    Return the time limit and deadline to record for a Job's status report.
 
     A host can change the challenge's time limit at any time, but a Job keeps
-    the deadlines it was created with.
+    the deadlines it was created with, from the limit its worker read at
+    startup.
 
-    - A limit the worker reports is the Job's own. With "queued" it is the
+    - The limit is known when the worker reports it. With "queued" it is the
       limit the worker just created the Job with. With "running" the worker
       reads it from the Job's pod, so it is right even for a Job that another
-      worker created before a restart.
-    - Without one (an older worker), the limit is unknown. "queued" uses the
-      challenge's current limit. "running" uses the larger of that and the
-      limit recorded when the same Job was queued: an estimate may make a
-      deadline later, but a lower challenge limit never makes it earlier.
-
-    Arguments:
-        status {str} -- Submission.QUEUED or Submission.RUNNING
-        reported_limit -- the limit the worker sent, or None
-        recorded_limit {int or None} -- the submission's job_time_limit
-        challenge_limit {int} -- the challenge's current time limit
-    """
-    reported = _parse_time_limit(reported_limit)
-    if reported is not None:
-        return reported
-    if status == Submission.RUNNING and recorded_limit is not None:
-        return max(recorded_limit, challenge_limit)
-    return challenge_limit
-
-
-def get_code_upload_job_deadline(status, now, time_limit):
-    """
-    Return when the Job of a submission entering ``status`` must have ended.
-
-    A queued Job may also wait up to the maximum queue wait for a GPU; a
-    running one has only its time limit left.
+      worker created before a restart. A "running" report without one reuses
+      the limit recorded when the same Job was queued, if one was.
+    - Otherwise (an older worker) it is unknown: the host may have lowered the
+      challenge's limit since the worker started. The challenge's limit is
+      padded by ``UNKNOWN_TIME_LIMIT_MARGIN``, the limit is recorded as None,
+      and a "running" deadline never comes before the one recorded at queued.
 
     Arguments:
         status {str} -- Submission.QUEUED or Submission.RUNNING
         now {datetime} -- when the worker reported the status
-        time_limit {int} -- the Job's time limit, in seconds
+        reported_limit -- the limit, in seconds, the worker sent, or None
+        recorded_limit {int or None} -- the submission's job_time_limit
+        recorded_deadline {datetime or None} -- its job_deadline_at
+        challenge_limit {int} -- the challenge's current time limit
     Returns:
-        {datetime or None} -- None for any other status
+        (int or None, datetime) -- the Job's time limit, None if unknown, and
+        when the Job must have ended
     """
-    if status == Submission.QUEUED:
-        return now + timedelta(seconds=time_limit) + get_max_queue_wait()
-    if status == Submission.RUNNING:
-        return now + timedelta(seconds=time_limit)
-    return None
+    limit = _parse_time_limit(reported_limit)
+    if limit is None and status == Submission.RUNNING:
+        limit = recorded_limit
+    if limit is not None:
+        return limit, _job_deadline(status, now, timedelta(seconds=limit))
+    deadline = _job_deadline(
+        status,
+        now,
+        timedelta(seconds=challenge_limit) + UNKNOWN_TIME_LIMIT_MARGIN,
+    )
+    if status == Submission.RUNNING and recorded_deadline is not None:
+        deadline = max(deadline, recorded_deadline)
+    return None, deadline
 
 
 def has_live_worker(challenge):
@@ -162,8 +175,10 @@ def _stale_filter(challenge, now):
     - Queued or running: more than ``STALE_GRACE`` past the deadline recorded
       when the worker reported the status (see
       ``get_code_upload_job_deadline``). A later change to the challenge's
-      time limit does not move it. Migration 0029 recorded one for the
-      submissions already queued or running when it was added.
+      time limit does not move it. When the Job's own limit is unknown, the
+      deadline is padded by ``UNKNOWN_TIME_LIMIT_MARGIN``. Migration 0029
+      recorded padded deadlines for the submissions already queued or running
+      when it was added.
     - Queued or running without a recorded deadline, which only a status set
       outside the worker's reports leaves: the same deadlines, from the
       challenge's current limit, counted from when the status was set.

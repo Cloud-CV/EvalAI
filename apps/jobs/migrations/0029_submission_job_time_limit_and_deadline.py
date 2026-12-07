@@ -6,15 +6,20 @@ from django.db.models import DateTimeField, ExpressionWrapper
 from django.db.models.functions import Coalesce
 
 
+# Mirrors jobs.code_upload_pending.UNKNOWN_TIME_LIMIT_MARGIN when this
+# migration was written. Migrations must not depend on code that may change.
+UNKNOWN_TIME_LIMIT_MARGIN = timedelta(hours=48)
+
+
 def record_deadlines_of_running_jobs(apps, schema_editor):
     """
-    Record a time limit and deadline for code-upload Jobs already running.
+    Record a deadline for code-upload Jobs already queued or running.
 
-    These Jobs were created before EvalAI recorded either, and the limit their
-    worker used is not known. The challenge's limit now is the best estimate.
-    Recording it means a host lowering the limit later cannot make these Jobs
-    look stuck early, as judging them by the challenge's limit at every check
-    would.
+    These Jobs were created before EvalAI recorded deadlines, and the limit
+    their worker used is unknown: the host may have lowered the challenge's
+    limit since. So the deadline pads the challenge's limit now by
+    UNKNOWN_TIME_LIMIT_MARGIN, and job_time_limit stays None. Recording it
+    means a host lowering the limit later cannot bring it forward either.
     """
     Challenge = apps.get_model("challenges", "Challenge")
     Submission = apps.get_model("jobs", "Submission")
@@ -34,11 +39,13 @@ def record_deadlines_of_running_jobs(apps, schema_editor):
             challenge_phase__challenge=challenge_pk,
             job_deadline_at__isnull=True,
         )
+        padded_limit = (
+            timedelta(seconds=time_limit) + UNKNOWN_TIME_LIMIT_MARGIN
+        )
         for status, wait in (("running", timedelta()), ("queued", queue_wait)):
             submissions.filter(status=status).update(
-                job_time_limit=time_limit,
                 job_deadline_at=ExpressionWrapper(
-                    since + timedelta(seconds=time_limit) + wait,
+                    since + padded_limit + wait,
                     output_field=DateTimeField(),
                 ),
             )
