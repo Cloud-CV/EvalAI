@@ -1,3 +1,4 @@
+import importlib
 import os
 import shutil
 import unittest
@@ -5,6 +6,7 @@ from datetime import timedelta
 from unittest import mock
 
 from challenges.models import Challenge, ChallengePhase
+from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -14,6 +16,7 @@ from hosts.models import ChallengeHostTeam
 from jobs.code_upload_pending import (
     STALE_GRACE,
     get_code_upload_job_deadline,
+    get_code_upload_job_time_limit,
     get_code_upload_pending_breakdown,
     get_stale_pending_submissions,
     has_live_worker,
@@ -119,45 +122,163 @@ class JobDeadlineTest(unittest.TestCase):
     @override_settings(CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS=100)
     def test_queued_jobs_may_also_wait_for_a_gpu(self):
         self.assertEqual(
-            get_code_upload_job_deadline(
-                Submission.QUEUED, self.NOW, None, 60
-            ),
+            get_code_upload_job_deadline(Submission.QUEUED, self.NOW, 60),
             self.NOW + timedelta(seconds=160),
         )
 
     def test_running_jobs_have_their_time_limit_left(self):
         self.assertEqual(
-            get_code_upload_job_deadline(
-                Submission.RUNNING, self.NOW, None, 60
-            ),
+            get_code_upload_job_deadline(Submission.RUNNING, self.NOW, 60),
             self.NOW + timedelta(seconds=60),
         )
 
-    def test_the_limit_the_worker_reports_wins(self):
-        for reported in (7200, "7200"):
-            with self.subTest(reported=reported):
-                self.assertEqual(
-                    get_code_upload_job_deadline(
-                        Submission.RUNNING, self.NOW, reported, 60
-                    ),
-                    self.NOW + timedelta(seconds=7200),
-                )
+    def test_other_statuses_have_no_deadline(self):
+        self.assertIsNone(
+            get_code_upload_job_deadline(Submission.SUBMITTED, self.NOW, 60)
+        )
 
-    def test_an_unusable_report_falls_back_to_the_challenge(self):
+
+class JobTimeLimitTest(unittest.TestCase):
+    def limit(self, status, reported, recorded=None, challenge=60):
+        return get_code_upload_job_time_limit(
+            status, reported, recorded, challenge
+        )
+
+    def test_the_limit_the_worker_reports_wins(self):
+        """It is the Job's own, even after a worker restart."""
+        for status in (Submission.QUEUED, Submission.RUNNING):
+            for reported in (7200, "7200"):
+                with self.subTest(status=status, reported=reported):
+                    self.assertEqual(
+                        self.limit(status, reported, recorded=86400), 7200
+                    )
+
+    def test_an_unreported_queued_limit_is_the_challenges(self):
         for reported in ("", "soon", -5, None):
             with self.subTest(reported=reported):
                 self.assertEqual(
-                    get_code_upload_job_deadline(
-                        Submission.RUNNING, self.NOW, reported, 60
-                    ),
-                    self.NOW + timedelta(seconds=60),
+                    self.limit(Submission.QUEUED, reported, recorded=86400), 60
                 )
 
-    def test_other_statuses_have_no_deadline(self):
-        self.assertIsNone(
-            get_code_upload_job_deadline(
-                Submission.SUBMITTED, self.NOW, None, 60
-            )
+    def test_an_unreported_running_limit_is_never_shortened(self):
+        """An older worker sends no limit: a challenge limit lowered since
+        the Job was queued must not bring its deadline forward."""
+        self.assertEqual(
+            self.limit(Submission.RUNNING, None, recorded=86400, challenge=60),
+            86400,
+        )
+        self.assertEqual(
+            self.limit(Submission.RUNNING, None, recorded=60, challenge=86400),
+            86400,
+        )
+
+    def test_an_unreported_running_limit_without_a_record(self):
+        self.assertEqual(self.limit(Submission.RUNNING, None), 60)
+
+
+class RecordDeadlinesOfRunningJobsTest(CodeUploadPendingTestCase):
+    """Migration 0029 records deadlines for Jobs already in flight."""
+
+    def migrate(self):
+        migration = importlib.import_module(
+            "jobs.migrations.0029_submission_job_time_limit_and_deadline"
+        )
+        migration.record_deadlines_of_running_jobs(django_apps, None)
+
+    def test_records_the_challenges_limit_for_jobs_in_flight(self):
+        running = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(hours=1)
+        )
+        queued = self.make_submission(
+            Submission.QUEUED, started_at=self.ago(hours=1)
+        )
+        rerun = self.make_submission(
+            Submission.RUNNING,
+            started_at=None,
+            rerun_resumed_at=self.ago(hours=2),
+        )
+
+        self.migrate()
+
+        limit = timedelta(seconds=TIME_LIMIT_SECONDS)
+        wait = timedelta(seconds=MAX_QUEUE_WAIT_SECONDS)
+        for submission, deadline in (
+            (running, self.ago(hours=1) + limit),
+            (queued, self.ago(hours=1) + limit + wait),
+            (rerun, self.ago(hours=2) + limit),
+        ):
+            with self.subTest(status=submission.status):
+                submission.refresh_from_db()
+                self.assertEqual(submission.job_time_limit, TIME_LIMIT_SECONDS)
+                self.assertEqual(submission.job_deadline_at, deadline)
+
+    def test_a_later_lower_limit_no_longer_makes_them_stale(self):
+        running = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(hours=1, minutes=30)
+        )
+        self.migrate()
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            submission_time_limit=60
+        )
+        self.challenge.refresh_from_db()
+
+        self.assertFalse(
+            get_stale_pending_submissions(self.challenge, now=self.now)
+            .filter(pk=running.pk)
+            .exists()
+        )
+        self.assertEqual(self.breakdown()["pending_submissions"], 1)
+
+    def test_leaves_other_submissions_alone(self):
+        recorded = self.now + timedelta(days=1)
+        has_deadline = self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(hours=1),
+            job_time_limit=5,
+            job_deadline_at=recorded,
+        )
+        waiting = self.make_submission(Submission.SUBMITTED)
+        other_challenge = self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(hours=1),
+            challenge_phase=self.other_phase(),
+        )
+
+        self.migrate()
+
+        has_deadline.refresh_from_db()
+        self.assertEqual(has_deadline.job_time_limit, 5)
+        self.assertEqual(has_deadline.job_deadline_at, recorded)
+        for submission in (waiting, other_challenge):
+            submission.refresh_from_db()
+            self.assertIsNone(submission.job_time_limit)
+            self.assertIsNone(submission.job_deadline_at)
+
+    def other_phase(self):
+        """A phase of a challenge that is not Docker-based."""
+        challenge = Challenge.objects.create(
+            title="Prediction Upload Challenge",
+            description="Description",
+            terms_and_conditions="Terms",
+            submission_guidelines="Guidelines",
+            creator=self.challenge.creator,
+            start_date=self.ago(days=10),
+            end_date=self.now + timedelta(days=10),
+            is_docker_based=False,
+            submission_time_limit=TIME_LIMIT_SECONDS,
+        )
+        return ChallengePhase.objects.create(
+            name="Phase",
+            description="Description",
+            leaderboard_public=False,
+            is_public=True,
+            start_date=self.ago(days=10),
+            end_date=self.now + timedelta(days=10),
+            challenge=challenge,
+            codename="other",
+            test_annotation=SimpleUploadedFile(
+                "annotation.txt", b"annotation", content_type="text/plain"
+            ),
         )
 
 

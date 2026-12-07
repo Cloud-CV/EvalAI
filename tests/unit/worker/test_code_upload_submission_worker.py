@@ -33,6 +33,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_job_object,
     get_job_status_update,
     get_max_queue_wait_seconds,
+    get_pod_time_limit,
     get_pods_from_job,
     get_running_jobs,
     get_submission_meta_update_curl,
@@ -1761,31 +1762,57 @@ class TestMainQueuedSubmission(unittest.TestCase):
         mock_pod_status.container_statuses = [mock_container_status]
         mock_pod_item = MagicMock()
         mock_pod_item.status = mock_pod_status
+        # A worker that ran before a restart made this Job with a 7200
+        # second limit. This worker read 100 from the challenge at startup.
+        mock_pod_item.spec = client.V1PodSpec(
+            containers=[
+                client.V1Container(
+                    name="environment",
+                    env=[
+                        client.V1EnvVar(
+                            name="SUBMISSION_TIME_LIMIT", value="7200"
+                        )
+                    ],
+                )
+            ]
+        )
         mock_pods_list = MagicMock()
         mock_pods_list.items = [mock_pod_item]
         mock_get_pods_from_job.return_value = mock_pods_list
 
         main()
 
-        # The running report carries the time limit the worker read at
-        # startup, which its Job deadlines came from.
+        # The running report carries the limit the Job was made with.
         mock_evalai_instance.update_submission_status.assert_called_once_with(
             {
                 "submission_status": "running",
                 "submission": 1,
                 "job_name": "job-123",
-                "submission_time_limit": 100,
+                "submission_time_limit": 7200,
             },
             1,
         )
 
 
 class TestJobStatusUpdate(unittest.TestCase):
-    def test_reports_the_time_limit_the_job_was_made_with(self):
+    @staticmethod
+    def pod(*containers, init_containers=None):
+        return client.V1Pod(
+            spec=client.V1PodSpec(
+                containers=list(containers), init_containers=init_containers
+            )
+        )
+
+    @staticmethod
+    def container(name, **env):
+        return client.V1Container(
+            name=name,
+            env=[client.V1EnvVar(name=k, value=v) for k, v in env.items()],
+        )
+
+    def test_reports_the_jobs_time_limit(self):
         self.assertEqual(
-            get_job_status_update(
-                7, "queued", "job-7", {"submission_time_limit": 3600}
-            ),
+            get_job_status_update(7, "queued", "job-7", 3600),
             {
                 "submission_status": "queued",
                 "submission": 7,
@@ -1795,18 +1822,44 @@ class TestJobStatusUpdate(unittest.TestCase):
         )
 
     def test_leaves_out_an_unknown_time_limit(self):
-        for submission_meta in (None, {}, {"submission_time_limit": None}):
-            with self.subTest(submission_meta=submission_meta):
-                self.assertEqual(
-                    get_job_status_update(
-                        7, "running", "job-7", submission_meta
-                    ),
-                    {
-                        "submission_status": "running",
-                        "submission": 7,
-                        "job_name": "job-7",
-                    },
-                )
+        self.assertEqual(
+            get_job_status_update(7, "running", "job-7", None),
+            {
+                "submission_status": "running",
+                "submission": 7,
+                "job_name": "job-7",
+            },
+        )
+
+    def test_reads_the_time_limit_the_pod_was_created_with(self):
+        pod = self.pod(
+            self.container("agent", PYTHONUNBUFFERED="1"),
+            self.container(
+                "environment", SUBMISSION_TIME_LIMIT="7200", BODY="{}"
+            ),
+        )
+
+        self.assertEqual(get_pod_time_limit(pod), 7200)
+
+    def test_reads_it_from_a_sidecar_or_init_container_too(self):
+        pod = self.pod(
+            self.container("submission"),
+            init_containers=[
+                self.container("init", SUBMISSION_TIME_LIMIT="60")
+            ],
+        )
+
+        self.assertEqual(get_pod_time_limit(pod), 60)
+
+    def test_an_unreadable_pod_has_no_time_limit(self):
+        for pod in (
+            self.pod(self.container("environment")),
+            self.pod(self.container("environment", SUBMISSION_TIME_LIMIT="x")),
+            client.V1Pod(spec=None),
+            None,
+        ):
+            with self.subTest(pod=pod):
+                self.assertIsNone(get_pod_time_limit(pod))
 
     @patch("scripts.workers.code_upload_submission_worker.create_job")
     @patch("scripts.workers.code_upload_submission_worker.create_job_object")

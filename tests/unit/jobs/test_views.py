@@ -2600,53 +2600,69 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def report_job_status(self, submission_status, **extra):
+        """PATCH a status as the worker does; return the time window."""
+        self.client.force_authenticate(user=self.challenge_host.user)
+        before = timezone.now()
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_status": submission_status,
+                "job_name": "submission-{}".format(self.submission.id),
+                **extra,
+            },
+        )
+        after = timezone.now()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, submission_status)
+        return before, after
+
+    def assert_job_deadline(self, window, time_limit, wait=timedelta()):
+        before, after = window
+        expected = timedelta(seconds=time_limit) + wait
+        self.assertEqual(self.submission.job_time_limit, time_limit)
+        self.assertGreaterEqual(
+            self.submission.job_deadline_at, before + expected
+        )
+        self.assertLessEqual(self.submission.job_deadline_at, after + expected)
+
+    def set_challenge_time_limit(self, seconds):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            submission_time_limit=seconds
+        )
+
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
     def test_reporting_queued_or_running_records_the_job_deadline(
         self, _mock_autoscale
     ):
-        self.url = reverse_lazy(
-            "jobs:update_submission",
-            kwargs={"challenge_pk": self.challenge.pk},
-        )
-        self.client.force_authenticate(user=self.challenge_host.user)
-        limit = self.challenge.submission_time_limit
-        cases = (
-            # The worker's own limit wins over the challenge's.
-            (
-                "running",
-                {"submission_time_limit": 7200},
-                timedelta(seconds=7200),
-            ),
-            # Without one, the challenge's limit, plus the queue wait.
-            (
-                "queued",
-                {},
-                timedelta(seconds=limit + 48 * 60 * 60),
-            ),
-        )
-        for submission_status, extra, expected in cases:
-            with self.subTest(submission_status=submission_status):
-                before = timezone.now()
-                response = self.client.patch(
-                    self.url,
-                    {
-                        "submission": self.submission.id,
-                        "submission_status": submission_status,
-                        "job_name": "submission-{}".format(self.submission.id),
-                        **extra,
-                    },
-                )
-                after = timezone.now()
+        self.set_challenge_time_limit(3600)
 
-                self.assertEqual(response.status_code, status.HTTP_200_OK)
-                self.submission.refresh_from_db()
-                self.assertEqual(self.submission.status, submission_status)
-                self.assertGreaterEqual(
-                    self.submission.job_deadline_at, before + expected
-                )
-                self.assertLessEqual(
-                    self.submission.job_deadline_at, after + expected
-                )
+        # The worker's own limit wins over the challenge's.
+        window = self.report_job_status("running", submission_time_limit=7200)
+        self.assert_job_deadline(window, 7200)
+
+        # Without one, the challenge's limit, plus the queue wait.
+        window = self.report_job_status("queued")
+        self.assert_job_deadline(window, 3600, timedelta(hours=48))
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_an_older_workers_running_report_keeps_the_queued_limit(
+        self, _mock_autoscale
+    ):
+        """A host lowering the limit after the Job was queued must not bring
+        the deadline forward when the worker sends no limit."""
+        self.set_challenge_time_limit(86400)
+        self.report_job_status("queued")
+        self.set_challenge_time_limit(3600)
+
+        window = self.report_job_status("running")
+
+        self.assert_job_deadline(window, 86400)
 
     def test_update_submission_for_invalid_submission_status(self):
         self.url = reverse_lazy(

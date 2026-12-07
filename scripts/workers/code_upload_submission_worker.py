@@ -125,23 +125,45 @@ def get_job_deadline_seconds(submission_time_limit):
 
 
 def get_job_status_update(
-    submission_pk, submission_status, job_name, submission_meta
+    submission_pk, submission_status, job_name, time_limit
 ):
     """Return the PATCH body reporting a submission's Job queued or running.
 
-    It carries the time limit this worker read at startup and set the Job's
-    deadlines from. EvalAI records when the Job must have ended from it, so a
-    host changing the challenge's limit later cannot make the Job look stuck.
+    Arguments:
+        time_limit -- the Job's time limit in seconds, or None if unknown.
+            EvalAI records when the Job must have ended from it, so a host
+            changing the challenge's limit later cannot make the Job look
+            stuck.
     """
     data = {
         "submission_status": submission_status,
         "submission": submission_pk,
         "job_name": job_name,
     }
-    time_limit = (submission_meta or {}).get("submission_time_limit")
     if time_limit is not None:
         data["submission_time_limit"] = time_limit
     return data
+
+
+def get_pod_time_limit(pod):
+    """Return the time limit a Job's pod was created with, or None.
+
+    Every code-upload Job passes the limit its worker set its deadlines from
+    as SUBMISSION_TIME_LIMIT. Reading it from the pod, not from this worker's
+    own settings, is right even for a Job that a worker created before a
+    restart, with a different limit.
+    """
+    try:
+        containers = list(pod.spec.containers or []) + list(
+            pod.spec.init_containers or []
+        )
+        for container in containers:
+            for env in container.env or []:
+                if env.name == "SUBMISSION_TIME_LIMIT":
+                    return int(env.value)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return None
 
 
 def get_volume_mount_object(mount_path, name, read_only=False):
@@ -572,11 +594,12 @@ def process_submission_callback(
             environment_image = challenge_phase.get("environment_image")
             job = create_job_object(body, environment_image, challenge)
         response = create_job(api_instance, job)
+        # This worker just created the Job, from its own time limit.
         submission_data = get_job_status_update(
             body["submission_pk"],
             "queued",
             response.metadata.name,
-            body.get("submission_meta"),
+            (body.get("submission_meta") or {}).get("submission_time_limit"),
         )
         evalai.update_submission_status(submission_data, body["challenge_pk"])
     except Exception as e:
@@ -960,7 +983,7 @@ def process_next_message(
                             submission_pk,
                             "running",
                             job_name,
-                            submission_meta,
+                            get_pod_time_limit(pods_list.items[0]),
                         )
                         evalai.update_submission_status(
                             submission_data, challenge_pk

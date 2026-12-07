@@ -51,34 +51,65 @@ def get_max_queue_wait():
     return timedelta(seconds=settings.CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS)
 
 
-def get_code_upload_job_deadline(status, now, reported_limit, challenge_limit):
+def _parse_time_limit(value):
+    """Return ``value`` as a non-negative number of seconds, or None."""
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return None
+    return limit if limit >= 0 else None
+
+
+def get_code_upload_job_time_limit(
+    status, reported_limit, recorded_limit, challenge_limit
+):
+    """
+    Return the time limit, in seconds, of the Job a status report is about.
+
+    A host can change the challenge's time limit at any time, but a Job keeps
+    the deadlines it was created with.
+
+    - A limit the worker reports is the Job's own. With "queued" it is the
+      limit the worker just created the Job with. With "running" the worker
+      reads it from the Job's pod, so it is right even for a Job that another
+      worker created before a restart.
+    - Without one (an older worker), the limit is unknown. "queued" uses the
+      challenge's current limit. "running" uses the larger of that and the
+      limit recorded when the same Job was queued: an estimate may make a
+      deadline later, but a lower challenge limit never makes it earlier.
+
+    Arguments:
+        status {str} -- Submission.QUEUED or Submission.RUNNING
+        reported_limit -- the limit the worker sent, or None
+        recorded_limit {int or None} -- the submission's job_time_limit
+        challenge_limit {int} -- the challenge's current time limit
+    """
+    reported = _parse_time_limit(reported_limit)
+    if reported is not None:
+        return reported
+    if status == Submission.RUNNING and recorded_limit is not None:
+        return max(recorded_limit, challenge_limit)
+    return challenge_limit
+
+
+def get_code_upload_job_deadline(status, now, time_limit):
     """
     Return when the Job of a submission entering ``status`` must have ended.
 
-    The worker sets a Job's deadlines from the time limit it read at startup,
-    and a host can change the challenge's limit afterwards, so the limit the
-    worker reports wins. A queued Job may also wait up to the maximum queue
-    wait for a GPU; a running one has only its time limit left.
+    A queued Job may also wait up to the maximum queue wait for a GPU; a
+    running one has only its time limit left.
 
     Arguments:
         status {str} -- Submission.QUEUED or Submission.RUNNING
         now {datetime} -- when the worker reported the status
-        reported_limit -- the time limit, in seconds, the worker reported,
-            or None if it did not send one
-        challenge_limit {int} -- the challenge's current time limit, in seconds
+        time_limit {int} -- the Job's time limit, in seconds
     Returns:
         {datetime or None} -- None for any other status
     """
-    try:
-        limit = int(reported_limit)
-    except (TypeError, ValueError):
-        limit = None
-    if limit is None or limit < 0:
-        limit = challenge_limit
     if status == Submission.QUEUED:
-        return now + timedelta(seconds=limit) + get_max_queue_wait()
+        return now + timedelta(seconds=time_limit) + get_max_queue_wait()
     if status == Submission.RUNNING:
-        return now + timedelta(seconds=limit)
+        return now + timedelta(seconds=time_limit)
     return None
 
 
@@ -131,10 +162,11 @@ def _stale_filter(challenge, now):
     - Queued or running: more than ``STALE_GRACE`` past the deadline recorded
       when the worker reported the status (see
       ``get_code_upload_job_deadline``). A later change to the challenge's
-      time limit does not move it.
-    - Queued or running without a recorded deadline (reported before it was
-      recorded): the same deadlines, from the challenge's current limit,
-      counted from when the status was reported.
+      time limit does not move it. Migration 0029 recorded one for the
+      submissions already queued or running when it was added.
+    - Queued or running without a recorded deadline, which only a status set
+      outside the worker's reports leaves: the same deadlines, from the
+      challenge's current limit, counted from when the status was set.
     """
     time_limit = timedelta(seconds=challenge.submission_time_limit)
     waiting_cutoff = now - (time_limit + get_max_queue_wait() + STALE_GRACE)

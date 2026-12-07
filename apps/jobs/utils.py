@@ -238,6 +238,7 @@ def handle_submission_rerun(submission, updated_status):
     submission.environment_log_file = None
     submission.submission_result_file = None
     submission.submission_metadata_file = None
+    submission.job_time_limit = None
     submission.job_deadline_at = None
     with suppress_autotime(submission, ["submitted_at"]):
         submission.submitted_at = submission.submitted_at
@@ -282,7 +283,8 @@ def handle_submission_resume(submission, updated_status):
     serializer = SubmissionSerializer(submission, data=data, partial=True)
     if serializer.is_valid():
         submission.rerun_resumed_at = timezone.now()
-        serializer.save()
+        # The resumed submission gets a new Job, reported queued afresh.
+        serializer.save(job_time_limit=None, job_deadline_at=None)
 
     message = {
         "challenge_pk": submission.challenge_phase.challenge.pk,
