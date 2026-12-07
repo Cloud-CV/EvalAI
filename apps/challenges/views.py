@@ -80,6 +80,7 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
+from jobs.code_upload_pending import get_code_upload_pending_breakdown
 from jobs.filters import SubmissionFilter
 from jobs.models import Submission
 from jobs.serializers import (
@@ -5793,6 +5794,11 @@ def get_challenge_autoscale_meta(request, challenge_pk):
 def get_challenge_pending_submission_count(request, challenge_pk):
     """
     Internal API endpoint to return pending submission counts for autoscaling.
+
+    ``pending_submissions`` counts only the submissions that still need a GPU
+    node. ``status_counts`` has every submission in a pending status, and
+    ``excluded`` says why the rest are not counted: see
+    ``jobs.code_upload_pending``.
     """
     auth_error = _authenticate_lambda_request(request)
     if auth_error:
@@ -5806,30 +5812,9 @@ def get_challenge_pending_submission_count(request, challenge_pk):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    pending_statuses = [
-        Submission.RUNNING,
-        Submission.SUBMITTED,
-        Submission.QUEUED,
-        Submission.RESUMING,
-    ]
-    grouped_counts = (
-        Submission.objects.filter(
-            challenge_phase__challenge=challenge, status__in=pending_statuses
-        )
-        .values("status")
-        .annotate(count=Count("id"))
-    )
-    status_counts = {row["status"]: row["count"] for row in grouped_counts}
-    for status_key in pending_statuses:
-        status_counts.setdefault(status_key, 0)
-
-    pending_submissions = sum(status_counts.values())
+    breakdown = get_code_upload_pending_breakdown(challenge)
     return Response(
-        {
-            "challenge_pk": challenge.pk,
-            "pending_submissions": pending_submissions,
-            "status_counts": status_counts,
-        },
+        {"challenge_pk": challenge.pk, **breakdown},
         status=status.HTTP_200_OK,
     )
 

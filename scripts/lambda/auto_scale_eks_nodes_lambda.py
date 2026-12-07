@@ -224,6 +224,20 @@ def _scale_challenge(challenge_pk):
         return {"statusCode": 200, "body": "No cluster configured"}
 
     pending_submissions = int(pending_data.get("pending_submissions", 0))
+    # EvalAI leaves out submissions that no longer need a node (stuck ones,
+    # static ones waiting only for scoring, and ones waiting for a worker
+    # that does not exist). Log them, so a scale-down with submissions still
+    # pending in EvalAI can be explained from this log alone.
+    excluded = pending_data.get("excluded") or {}
+    if any(excluded.values()):
+        logger.info(
+            "Challenge %s: %s pending submissions need a node; not counted: "
+            "%s (worker present: %s)",
+            challenge_pk,
+            pending_submissions,
+            excluded,
+            pending_data.get("has_worker"),
+        )
     scale_up_cap = int(challenge_meta.get("scale_up_cap", 1))
     aws_region = challenge_meta.get("aws_region") or AWS_REGION
     force_scale_down = _should_force_scale_down(challenge_meta)

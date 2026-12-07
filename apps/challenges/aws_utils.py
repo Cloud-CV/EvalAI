@@ -1051,10 +1051,11 @@ def trigger_eks_node_autoscale(
         else None
     )
 
-    # This event only republishes a message for static code-upload second-stage
-    # evaluation and does not change queue pressure by itself.
-    if trigger_source == "submission_message_republished":
-        return
+    # "submission_message_republished" fires when a static code-upload
+    # submission's sidecar uploads its predictions. The status stays running,
+    # but the GPU run is over and the submission no longer counts towards the
+    # nodegroup's size, so it is not debounced: reconciling now lets the
+    # nodegroup scale down without waiting for the next sweep.
 
     # Debounce status updates: invoke autoscale only when a submission crosses
     # pending/non-pending boundary or reaches terminal states.

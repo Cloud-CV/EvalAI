@@ -6557,19 +6557,30 @@ class TestTriggerEksNodeAutoscale:
         "arn:aws:lambda:us-east-1:123:function:autoscale",
     )
     @patch("challenges.aws_utils.get_boto3_client")
-    def test_skip_for_message_republished_event(
+    def test_invokes_for_message_republished_event(
         self, mock_get_boto3_client, mock_settings
     ):
+        # The sidecar's upload ends the GPU run of a static submission whose
+        # status stays running, so the nodegroup must be reconciled even
+        # though the status did not cross the pending boundary.
         mock_settings.DEBUG = False
         mock_settings.TEST = False
+        mock_lambda_client = mock_get_boto3_client.return_value
 
         trigger_eks_node_autoscale(
             42,
             "submission_message_republished",
             submission_pk=3,
-            submission_status="submitted",
+            submission_status="running",
         )
-        mock_get_boto3_client.assert_not_called()
+
+        mock_get_boto3_client.assert_called_once()
+        payload = json.loads(
+            mock_lambda_client.invoke.call_args.kwargs["Payload"].decode(
+                "utf-8"
+            )
+        )
+        assert payload["trigger_source"] == "submission_message_republished"
 
     @patch("challenges.aws_utils.settings")
     @patch(
