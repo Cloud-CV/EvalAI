@@ -2600,6 +2600,54 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_reporting_queued_or_running_records_the_job_deadline(
+        self, _mock_autoscale
+    ):
+        self.url = reverse_lazy(
+            "jobs:update_submission",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        limit = self.challenge.submission_time_limit
+        cases = (
+            # The worker's own limit wins over the challenge's.
+            (
+                "running",
+                {"submission_time_limit": 7200},
+                timedelta(seconds=7200),
+            ),
+            # Without one, the challenge's limit, plus the queue wait.
+            (
+                "queued",
+                {},
+                timedelta(seconds=limit + 48 * 60 * 60),
+            ),
+        )
+        for submission_status, extra, expected in cases:
+            with self.subTest(submission_status=submission_status):
+                before = timezone.now()
+                response = self.client.patch(
+                    self.url,
+                    {
+                        "submission": self.submission.id,
+                        "submission_status": submission_status,
+                        "job_name": "submission-{}".format(self.submission.id),
+                        **extra,
+                    },
+                )
+                after = timezone.now()
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, submission_status)
+                self.assertGreaterEqual(
+                    self.submission.job_deadline_at, before + expected
+                )
+                self.assertLessEqual(
+                    self.submission.job_deadline_at, after + expected
+                )
+
     def test_update_submission_for_invalid_submission_status(self):
         self.url = reverse_lazy(
             "jobs:update_submission",

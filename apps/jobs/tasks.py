@@ -19,6 +19,7 @@ from evalai.celery import app
 from .code_upload_pending import (
     PENDING_STATUSES,
     WAITING_FOR_WORKER_STATUSES,
+    awaiting_scoring_filter,
     get_stale_pending_submissions,
     has_live_worker,
 )
@@ -149,25 +150,17 @@ STALE_SUBMISSION_STDERR = (
 NO_WORKER_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
 
 
-def _fail_stale_submissions(challenge, now):
+def _stage_stale_stderr(submission, previous_status):
     """
-    Mark the challenge's stuck submissions failed.
+    Write the stderr file explaining why a stuck submission failed.
 
-    The update only applies if the status is still the one that was found
-    stuck, so a submission that the worker or sidecar updated meanwhile is
-    left alone.
+    It is written before the submission is failed, so a storage error cannot
+    leave a failed submission without its node released and its alert sent.
 
     Returns:
-        list of (submission pk, previous status) tuples
+        the stored file's name, or None if it could not be written
     """
-    failed = []
-    for submission in get_stale_pending_submissions(challenge, now):
-        previous_status = submission.status
-        updated = Submission.objects.filter(
-            pk=submission.pk, status=previous_status
-        ).update(status=Submission.FAILED, completed_at=now, modified_at=now)
-        if not updated:
-            continue
+    try:
         submission.stderr_file.save(
             "stderr.txt",
             ContentFile(
@@ -175,9 +168,62 @@ def _fail_stale_submissions(challenge, now):
             ),
             save=False,
         )
-        Submission.objects.filter(pk=submission.pk).update(
-            stderr_file=submission.stderr_file.name
+    except Exception:
+        logger.exception(
+            "Could not write the stderr of stuck submission %s.", submission.pk
         )
+        return None
+    return submission.stderr_file.name
+
+
+def _discard_staged_stderr(submission, name):
+    try:
+        submission.stderr_file.storage.delete(name)
+    except Exception:
+        logger.exception(
+            "Could not delete unused stderr %s of submission %s.",
+            name,
+            submission.pk,
+        )
+
+
+def _fail_stale_submissions(challenge, now):
+    """
+    Mark the challenge's stuck submissions failed.
+
+    The update only applies to a submission that has not changed since it
+    was found stuck: same status, same modified_at, and for a static
+    challenge still no predictions uploaded. A submission that the worker or
+    sidecar updated meanwhile is left alone, including an upload that leaves
+    its status "running".
+
+    Returns:
+        list of (submission pk, previous status) tuples
+    """
+    failed = []
+    for submission in get_stale_pending_submissions(challenge, now):
+        previous_status = submission.status
+        stderr_name = _stage_stale_stderr(submission, previous_status)
+        changes = {
+            "status": Submission.FAILED,
+            "completed_at": now,
+            "modified_at": now,
+        }
+        if stderr_name:
+            changes["stderr_file"] = stderr_name
+        updated = (
+            Submission.objects.filter(
+                pk=submission.pk,
+                status=previous_status,
+                modified_at=submission.modified_at,
+            )
+            .exclude(awaiting_scoring_filter(challenge))
+            .update(**changes)
+        )
+        if not updated:
+            if stderr_name:
+                _discard_staged_stderr(submission, stderr_name)
+            continue
         logger.warning(
             "Failed stuck submission %s of challenge %s (was %s).",
             submission.pk,

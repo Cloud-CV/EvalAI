@@ -1,5 +1,6 @@
 import os
 import shutil
+import unittest
 from datetime import timedelta
 from unittest import mock
 
@@ -12,6 +13,7 @@ from django.utils import timezone
 from hosts.models import ChallengeHostTeam
 from jobs.code_upload_pending import (
     STALE_GRACE,
+    get_code_upload_job_deadline,
     get_code_upload_pending_breakdown,
     get_stale_pending_submissions,
     has_live_worker,
@@ -109,6 +111,54 @@ class CodeUploadPendingTestCase(TestCase):
 
     def breakdown(self):
         return get_code_upload_pending_breakdown(self.challenge, now=self.now)
+
+
+class JobDeadlineTest(unittest.TestCase):
+    NOW = timezone.now()
+
+    @override_settings(CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS=100)
+    def test_queued_jobs_may_also_wait_for_a_gpu(self):
+        self.assertEqual(
+            get_code_upload_job_deadline(
+                Submission.QUEUED, self.NOW, None, 60
+            ),
+            self.NOW + timedelta(seconds=160),
+        )
+
+    def test_running_jobs_have_their_time_limit_left(self):
+        self.assertEqual(
+            get_code_upload_job_deadline(
+                Submission.RUNNING, self.NOW, None, 60
+            ),
+            self.NOW + timedelta(seconds=60),
+        )
+
+    def test_the_limit_the_worker_reports_wins(self):
+        for reported in (7200, "7200"):
+            with self.subTest(reported=reported):
+                self.assertEqual(
+                    get_code_upload_job_deadline(
+                        Submission.RUNNING, self.NOW, reported, 60
+                    ),
+                    self.NOW + timedelta(seconds=7200),
+                )
+
+    def test_an_unusable_report_falls_back_to_the_challenge(self):
+        for reported in ("", "soon", -5, None):
+            with self.subTest(reported=reported):
+                self.assertEqual(
+                    get_code_upload_job_deadline(
+                        Submission.RUNNING, self.NOW, reported, 60
+                    ),
+                    self.NOW + timedelta(seconds=60),
+                )
+
+    def test_other_statuses_have_no_deadline(self):
+        self.assertIsNone(
+            get_code_upload_job_deadline(
+                Submission.SUBMITTED, self.NOW, None, 60
+            )
+        )
 
 
 class PendingBreakdownTest(CodeUploadPendingTestCase):
@@ -231,6 +281,70 @@ class PendingBreakdownTest(CodeUploadPendingTestCase):
 
         self.assertEqual(result["pending_submissions"], 1)
         self.assertEqual(result["excluded"]["stale"], 0)
+
+    def test_a_recorded_deadline_outlasts_a_lowered_time_limit(self):
+        """A host lowering the limit does not shorten a Job already made."""
+        started = self.ago(hours=3)
+        running = self.make_submission(
+            Submission.RUNNING,
+            started_at=started,
+            job_deadline_at=started + timedelta(hours=24),
+        )
+        queued = self.make_submission(
+            Submission.QUEUED,
+            started_at=started,
+            job_deadline_at=started + timedelta(hours=72),
+        )
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            submission_time_limit=60 * 60
+        )
+        self.challenge.refresh_from_db()
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 2)
+        self.assertFalse(
+            get_stale_pending_submissions(self.challenge, now=self.now)
+            .filter(pk__in=[running.pk, queued.pk])
+            .exists()
+        )
+
+    def test_stale_once_past_the_recorded_deadline_and_grace(self):
+        past = self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(minutes=10),
+            job_deadline_at=self.now - STALE_GRACE - timedelta(minutes=1),
+        )
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(days=3),
+            job_deadline_at=self.now - STALE_GRACE + timedelta(minutes=1),
+        )
+
+        self.assertEqual(
+            list(
+                get_stale_pending_submissions(
+                    self.challenge, now=self.now
+                ).values_list("pk", flat=True)
+            ),
+            [past.pk],
+        )
+
+    def test_every_count_comes_from_one_query(self):
+        """Separate queries could see different submissions and add up to a
+        false zero, which would scale the nodegroup down."""
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=None)
+        self.challenge.refresh_from_db()
+        self.make_submission(Submission.SUBMITTED)
+        self.make_submission(Submission.RUNNING, started_at=self.ago(days=3))
+
+        with self.assertNumQueries(1):
+            result = self.breakdown()
+
+        self.assertEqual(result["status_counts"]["submitted"], 1)
+        self.assertEqual(result["status_counts"]["running"], 1)
+        self.assertEqual(result["excluded"]["stale"], 1)
+        self.assertEqual(result["excluded"]["waiting_for_worker"], 1)
 
     def test_static_submission_waiting_for_scoring_is_not_counted(self):
         self.make_submission(
@@ -360,6 +474,66 @@ class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):
         self.assertEqual(stuck.status, Submission.FINISHED)
         mock_autoscale.assert_not_called()
         mock_slack.assert_not_called()
+
+    def test_leaves_a_submission_that_uploaded_its_predictions_meanwhile(
+        self, mock_autoscale, mock_slack
+    ):
+        """The status stays "running" after an upload, so it alone cannot
+        show that the submission changed."""
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                stuck = self.make_submission(
+                    Submission.RUNNING, started_at=self.ago(days=3)
+                )
+                found_stuck = list(
+                    get_stale_pending_submissions(self.challenge, now=self.now)
+                )
+                if saved:
+                    # The upload endpoint saves the submission, which
+                    # updates modified_at.
+                    stuck.submission_input_file = "submission_files/p.json"
+                    stuck.save()
+                else:
+                    Submission.objects.filter(pk=stuck.pk).update(
+                        submission_input_file="submission_files/p.json"
+                    )
+
+                with mock.patch(
+                    "jobs.tasks.get_stale_pending_submissions",
+                    return_value=found_stuck,
+                ), mock.patch(
+                    "jobs.tasks._discard_staged_stderr"
+                ) as mock_discard:
+                    failed = fail_stale_code_upload_submissions()
+
+                self.assertEqual(failed, 0)
+                stuck.refresh_from_db()
+                self.assertEqual(stuck.status, Submission.RUNNING)
+                self.assertFalse(stuck.stderr_file)
+                mock_discard.assert_called_once()
+                mock_autoscale.assert_not_called()
+
+    def test_a_stderr_write_failure_still_fails_and_releases_the_node(
+        self, mock_autoscale, mock_slack
+    ):
+        stuck = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(days=3)
+        )
+
+        with mock.patch(
+            "django.db.models.fields.files.FieldFile.save",
+            side_effect=OSError("storage unavailable"),
+        ):
+            failed = fail_stale_code_upload_submissions()
+
+        self.assertEqual(failed, 1)
+        stuck.refresh_from_db()
+        self.assertEqual(stuck.status, Submission.FAILED)
+        self.assertFalse(stuck.stderr_file)
+        mock_autoscale.assert_called_once_with(
+            self.challenge.pk, trigger_source="stale_submissions_failed"
+        )
+        mock_slack.assert_called_once()
 
     def test_skips_remote_and_non_docker_challenges(
         self, mock_autoscale, mock_slack

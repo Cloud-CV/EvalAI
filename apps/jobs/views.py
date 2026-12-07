@@ -67,6 +67,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 
 from .aws_utils import generate_aws_eks_bearer_token
+from .code_upload_pending import get_code_upload_job_deadline
 from .constants import submission_status_to_exclude
 from .filters import SubmissionFilter
 from .models import Submission
@@ -1559,16 +1560,24 @@ def update_submission(request, challenge_pk):
             response_data = {"error": "Sorry, submission status is invalid"}
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
+        now = timezone.now()
         data = {
             "status": submission_status,
-            "started_at": str(timezone.now()),
+            "started_at": str(now),
             "job_name": jobs,
         }
         serializer = SubmissionSerializer(
             submission, data=data, partial=True, context={"request": request}
         )
         if serializer.is_valid():
-            serializer.save()
+            serializer.save(
+                job_deadline_at=get_code_upload_job_deadline(
+                    submission_status,
+                    now,
+                    request.data.get("submission_time_limit"),
+                    submission.challenge_phase.challenge.submission_time_limit,
+                )
+            )
             trigger_eks_node_autoscale(
                 challenge_pk,
                 trigger_source="submission_status_changed",

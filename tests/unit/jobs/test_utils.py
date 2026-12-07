@@ -500,6 +500,8 @@ class TestHandleSubmissionResume(unittest.TestCase):
         }
 
         message = handle_submission_rerun(mock_submission, "resumed")
+        # The re-run has no Job yet, so no deadline.
+        self.assertIsNone(mock_submission.job_deadline_at)
         self.assertEqual(message["challenge_pk"], 3)
         self.assertEqual(message["phase_pk"], 2)
         self.assertIsNone(

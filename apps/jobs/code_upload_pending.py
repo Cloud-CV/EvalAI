@@ -21,7 +21,6 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db.models import Count, Q
-from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from .models import Submission
@@ -42,10 +41,45 @@ WAITING_FOR_WORKER_STATUSES = (Submission.SUBMITTED, Submission.RESUMING)
 # stuck, so slow status updates are never mistaken for a dead submission.
 STALE_GRACE = timedelta(hours=1)
 
+# Matches no submission. Unlike pk__in=[], it can be negated and used in an
+# aggregate's filter.
+_NO_SUBMISSIONS = Q(pk__isnull=True)
+
 
 def get_max_queue_wait():
     """How long a Job may wait for a GPU, mirroring the worker's setting."""
     return timedelta(seconds=settings.CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS)
+
+
+def get_code_upload_job_deadline(status, now, reported_limit, challenge_limit):
+    """
+    Return when the Job of a submission entering ``status`` must have ended.
+
+    The worker sets a Job's deadlines from the time limit it read at startup,
+    and a host can change the challenge's limit afterwards, so the limit the
+    worker reports wins. A queued Job may also wait up to the maximum queue
+    wait for a GPU; a running one has only its time limit left.
+
+    Arguments:
+        status {str} -- Submission.QUEUED or Submission.RUNNING
+        now {datetime} -- when the worker reported the status
+        reported_limit -- the time limit, in seconds, the worker reported,
+            or None if it did not send one
+        challenge_limit {int} -- the challenge's current time limit, in seconds
+    Returns:
+        {datetime or None} -- None for any other status
+    """
+    try:
+        limit = int(reported_limit)
+    except (TypeError, ValueError):
+        limit = None
+    if limit is None or limit < 0:
+        limit = challenge_limit
+    if status == Submission.QUEUED:
+        return now + timedelta(seconds=limit) + get_max_queue_wait()
+    if status == Submission.RUNNING:
+        return now + timedelta(seconds=limit)
+    return None
 
 
 def has_live_worker(challenge):
@@ -61,31 +95,72 @@ def has_live_worker(challenge):
     return bool(challenge.workers)
 
 
+# When a submission entered its current state: the first of these fields that
+# is set.
+# - Waiting statuses: a re-run keeps the original submitted_at and sets
+#   rerun_resumed_at, as does a resume. started_at is not used, because a
+#   re-run copies it from the original submission.
+# - Queued or running: the PATCH that reports either status sets started_at,
+#   so for those statuses it is current.
+WAITING_SINCE_FIELDS = ("rerun_resumed_at", "submitted_at")
+JOB_SINCE_FIELDS = ("started_at", "rerun_resumed_at", "submitted_at")
+
+
+def _first_set_before(fields, cutoff):
+    """
+    Match rows whose first non-null field of ``fields`` is before ``cutoff``.
+
+    The same test as ``Coalesce(*fields) < cutoff``, written on the columns
+    themselves so it also works inside an aggregate's filter and an update.
+    """
+    match = _NO_SUBMISSIONS
+    earlier_unset = Q()
+    for field in fields:
+        match |= earlier_unset & Q(**{"{}__lt".format(field): cutoff})
+        earlier_unset &= Q(**{"{}__isnull".format(field): True})
+    return match
+
+
 def _stale_filter(challenge, now):
     """
     Match pending submissions whose Job has certainly ended or never started.
 
-    - Submitted or resuming: waiting longer than the Job's own deadline, the
+    - Submitted or resuming: waiting longer than a Job would be allowed, the
       time limit plus the maximum queue wait, plus ``STALE_GRACE``. Counted
       from submission, or from the re-run or resume.
-    - Queued: the same deadline, counted from when the Job was created.
-    - Running: started longer ago than the time limit plus ``STALE_GRACE``.
-      The pod's own deadline, the time limit plus a few minutes, has passed.
+    - Queued or running: more than ``STALE_GRACE`` past the deadline recorded
+      when the worker reported the status (see
+      ``get_code_upload_job_deadline``). A later change to the challenge's
+      time limit does not move it.
+    - Queued or running without a recorded deadline (reported before it was
+      recorded): the same deadlines, from the challenge's current limit,
+      counted from when the status was reported.
     """
     time_limit = timedelta(seconds=challenge.submission_time_limit)
     waiting_cutoff = now - (time_limit + get_max_queue_wait() + STALE_GRACE)
     running_cutoff = now - (time_limit + STALE_GRACE)
+    with_job = (Submission.QUEUED, Submission.RUNNING)
+    no_deadline = Q(job_deadline_at__isnull=True)
     return (
-        Q(
-            status__in=WAITING_FOR_WORKER_STATUSES,
-            waiting_since__lt=waiting_cutoff,
+        (
+            Q(status__in=WAITING_FOR_WORKER_STATUSES)
+            & _first_set_before(WAITING_SINCE_FIELDS, waiting_cutoff)
         )
-        | Q(status=Submission.QUEUED, job_since__lt=waiting_cutoff)
-        | Q(status=Submission.RUNNING, job_since__lt=running_cutoff)
+        | Q(status__in=with_job, job_deadline_at__lt=now - STALE_GRACE)
+        | (
+            no_deadline
+            & Q(status=Submission.QUEUED)
+            & _first_set_before(JOB_SINCE_FIELDS, waiting_cutoff)
+        )
+        | (
+            no_deadline
+            & Q(status=Submission.RUNNING)
+            & _first_set_before(JOB_SINCE_FIELDS, running_cutoff)
+        )
     )
 
 
-def _awaiting_scoring_filter(challenge):
+def awaiting_scoring_filter(challenge):
     """
     Match static code-upload submissions whose GPU run has finished.
 
@@ -95,7 +170,7 @@ def _awaiting_scoring_filter(challenge):
     belongs to the current run.
     """
     if not challenge.is_static_dataset_code_upload:
-        return Q(pk__in=[])
+        return _NO_SUBMISSIONS
     return (
         Q(status=Submission.RUNNING)
         & Q(submission_input_file__isnull=False)
@@ -109,22 +184,6 @@ def _pending_submissions(challenge):
     )
 
 
-def _with_pending_times(submissions):
-    """
-    Annotate when each submission entered its current state.
-
-    - ``waiting_since``: a re-run keeps the original ``submitted_at`` and sets
-      ``rerun_resumed_at``, as does a resume. ``started_at`` is not used here,
-      because a re-run copies it from the original submission.
-    - ``job_since``: the PATCH that moves a submission to queued or running
-      sets ``started_at``, so for those statuses it is current.
-    """
-    return submissions.annotate(
-        waiting_since=Coalesce("rerun_resumed_at", "submitted_at"),
-        job_since=Coalesce("started_at", "rerun_resumed_at", "submitted_at"),
-    )
-
-
 def get_stale_pending_submissions(challenge, now=None):
     """
     Return the challenge's pending submissions that are stuck.
@@ -134,9 +193,9 @@ def get_stale_pending_submissions(challenge, now=None):
     """
     now = now or timezone.now()
     return (
-        _with_pending_times(_pending_submissions(challenge))
+        _pending_submissions(challenge)
         .filter(_stale_filter(challenge, now))
-        .exclude(_awaiting_scoring_filter(challenge))
+        .exclude(awaiting_scoring_filter(challenge))
     )
 
 
@@ -151,34 +210,43 @@ def get_code_upload_pending_breakdown(challenge, now=None):
       under the first reason that applies, in this order:
       ``awaiting_scoring``, ``stale``, ``waiting_for_worker``.
     - ``has_worker``: whether the challenge has a live worker.
+
+    Every count comes from one query, so all of them see the same
+    submissions. Separate queries could disagree about a submission that
+    changed between them, and a count that wrongly came out as zero would
+    scale the nodegroup down under a running Job.
     """
     now = now or timezone.now()
-    pending = _pending_submissions(challenge)
-
-    status_counts = {status: 0 for status in PENDING_STATUSES}
-    for row in pending.values("status").annotate(count=Count("id")):
-        status_counts[row["status"]] = row["count"]
-
-    timed = _with_pending_times(pending)
-    awaiting_scoring_q = _awaiting_scoring_filter(challenge)
-    stale_q = _stale_filter(challenge, now) & ~awaiting_scoring_q
-    excluded = {
-        "awaiting_scoring": timed.filter(awaiting_scoring_q).count(),
-        "stale": timed.filter(stale_q).count(),
-        "waiting_for_worker": 0,
-    }
     worker = has_live_worker(challenge)
-    if not worker:
-        excluded["waiting_for_worker"] = (
-            timed.filter(status__in=WAITING_FOR_WORKER_STATUSES)
-            .exclude(awaiting_scoring_q | stale_q)
-            .count()
-        )
-
+    awaiting_scoring_q = awaiting_scoring_filter(challenge)
+    stale_q = _stale_filter(challenge, now) & ~awaiting_scoring_q
+    waiting_for_worker_q = (
+        _NO_SUBMISSIONS
+        if worker
+        else Q(status__in=WAITING_FOR_WORKER_STATUSES)
+        & ~awaiting_scoring_q
+        & ~stale_q
+    )
+    counts = _pending_submissions(challenge).aggregate(
+        total=Count("id"),
+        awaiting_scoring=Count("id", filter=awaiting_scoring_q),
+        stale=Count("id", filter=stale_q),
+        waiting_for_worker=Count("id", filter=waiting_for_worker_q),
+        **{
+            "status_{}".format(status): Count("id", filter=Q(status=status))
+            for status in PENDING_STATUSES
+        },
+    )
+    excluded = {
+        reason: counts[reason]
+        for reason in ("awaiting_scoring", "stale", "waiting_for_worker")
+    }
     return {
-        "status_counts": status_counts,
-        "pending_submissions": sum(status_counts.values())
-        - sum(excluded.values()),
+        "status_counts": {
+            status: counts["status_{}".format(status)]
+            for status in PENDING_STATUSES
+        },
+        "pending_submissions": counts["total"] - sum(excluded.values()),
         "excluded": excluded,
         "has_worker": worker,
     }

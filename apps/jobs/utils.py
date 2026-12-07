@@ -238,6 +238,7 @@ def handle_submission_rerun(submission, updated_status):
     submission.environment_log_file = None
     submission.submission_result_file = None
     submission.submission_metadata_file = None
+    submission.job_deadline_at = None
     with suppress_autotime(submission, ["submitted_at"]):
         submission.submitted_at = submission.submitted_at
         submission.rerun_resumed_at = timezone.now()
