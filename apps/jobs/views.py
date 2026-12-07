@@ -67,6 +67,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 
 from .aws_utils import generate_aws_eks_bearer_token
+from .code_upload_pending import get_code_upload_job_timing
 from .constants import submission_status_to_exclude
 from .filters import SubmissionFilter
 from .models import Submission
@@ -1239,6 +1240,15 @@ def get_submission_by_pk(request, submission_id):
                     "type": "string",
                     "description": "Updated status of submission from submitted i.e. RUNNING",
                 },
+                "submission_time_limit": {
+                    "type": "integer",
+                    "description": (
+                        "Optional: the time limit in seconds of the Job "
+                        "being reported, as the worker created it. Without "
+                        "it, EvalAI uses the limit recorded when the Job was "
+                        "queued, or else pads the challenge's time limit."
+                    ),
+                },
             },
         },
     },
@@ -1559,16 +1569,27 @@ def update_submission(request, challenge_pk):
             response_data = {"error": "Sorry, submission status is invalid"}
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
+        now = timezone.now()
         data = {
             "status": submission_status,
-            "started_at": str(timezone.now()),
+            "started_at": str(now),
             "job_name": jobs,
         }
         serializer = SubmissionSerializer(
             submission, data=data, partial=True, context={"request": request}
         )
         if serializer.is_valid():
-            serializer.save()
+            job_time_limit, job_deadline_at = get_code_upload_job_timing(
+                submission_status,
+                now,
+                request.data.get("submission_time_limit"),
+                submission.job_time_limit,
+                submission.job_deadline_at,
+                submission.challenge_phase.challenge.submission_time_limit,
+            )
+            serializer.save(
+                job_time_limit=job_time_limit, job_deadline_at=job_deadline_at
+            )
             trigger_eks_node_autoscale(
                 challenge_pk,
                 trigger_source="submission_status_changed",
