@@ -3850,6 +3850,8 @@ class TestCreateEKSNodegroup(unittest.TestCase):
         mock_challenge.worker_disk_size = 50
         mock_challenge.worker_instance_type = "t2.medium"
         mock_challenge.worker_ami_type = "AL2_x86_64"
+        mock_challenge.worker_capacity_type = "ON_DEMAND"
+        mock_challenge.worker_extra_instance_types = ""
 
         mock_cluster_meta = {
             "SUBNET_1": "subnet-123",
@@ -3893,6 +3895,14 @@ class TestCreateEKSNodegroup(unittest.TestCase):
             instanceTypes=["t2.medium"],
             amiType="AL2_x86_64",
             nodeRole="arn:aws:iam::123456789012:role/eks-nodegroup-role",
+            capacityType="ON_DEMAND",
+            taints=[
+                {
+                    "key": "node.cilium.io/agent-not-ready",
+                    "value": "true",
+                    "effect": "NO_EXECUTE",
+                }
+            ],
         )
 
         # The nodegroup name is recorded so autoscaling can target it directly
@@ -3988,6 +3998,8 @@ class TestCreateEKSNodegroup(unittest.TestCase):
         mock_challenge.worker_disk_size = 50
         mock_challenge.worker_instance_type = "t2.medium"
         mock_challenge.worker_ami_type = "AL2_x86_64"
+        mock_challenge.worker_capacity_type = "ON_DEMAND"
+        mock_challenge.worker_extra_instance_types = ""
 
         mock_cluster_meta = {
             "SUBNET_1": "subnet-123",
@@ -4031,6 +4043,14 @@ class TestCreateEKSNodegroup(unittest.TestCase):
             instanceTypes=["t2.medium"],
             amiType="AL2_x86_64",
             nodeRole="arn:aws:iam::123456789012:role/eks-nodegroup-role",
+            capacityType="ON_DEMAND",
+            taints=[
+                {
+                    "key": "node.cilium.io/agent-not-ready",
+                    "value": "true",
+                    "effect": "NO_EXECUTE",
+                }
+            ],
         )
 
         # Retrieve the actual arguments passed to logger.exception
@@ -8126,6 +8146,8 @@ class TestValidateEKSNodegroupConfig(unittest.TestCase):
         self.challenge.min_worker_instance = 0
         self.challenge.max_worker_instance = 4
         self.challenge.desired_worker_instance = 1
+        self.challenge.worker_capacity_type = "ON_DEMAND"
+        self.challenge.worker_extra_instance_types = ""
 
         self.eks_client = MagicMock()
         self.eks_client.describe_cluster.return_value = {
@@ -8292,6 +8314,8 @@ class TestValidateEKSNodegroupConfigErrors(unittest.TestCase):
         self.challenge.min_worker_instance = 0
         self.challenge.max_worker_instance = 4
         self.challenge.desired_worker_instance = 1
+        self.challenge.worker_capacity_type = "ON_DEMAND"
+        self.challenge.worker_extra_instance_types = ""
         self.eks_client = MagicMock()
         self.eks_client.describe_cluster.return_value = {
             "cluster": {"version": "1.36"}
@@ -8353,6 +8377,8 @@ class TestValidateNodegroupScaling(unittest.TestCase):
         self.challenge.min_worker_instance = 0
         self.challenge.max_worker_instance = 4
         self.challenge.desired_worker_instance = 1
+        self.challenge.worker_capacity_type = "ON_DEMAND"
+        self.challenge.worker_extra_instance_types = ""
 
         self.eks_client = MagicMock()
         self.eks_client.describe_cluster.return_value = {

@@ -567,6 +567,8 @@ EKS_NODEGROUP_IMMUTABLE_FIELDS = (
     "worker_instance_type",
     "worker_ami_type",
     "worker_disk_size",
+    "worker_capacity_type",
+    "worker_extra_instance_types",
 )
 
 # Challenge fields that map to the nodegroup's scalingConfig, which
@@ -575,6 +577,36 @@ EKS_NODEGROUP_SCALING_FIELDS = (
     "min_worker_instance",
     "max_worker_instance",
     "desired_worker_instance",
+)
+
+# Turn on EKS node auto repair for new nodegroups, so a node that stops
+# responding (a GPU failure, or memory exhaustion hanging the kubelet) is
+# replaced instead of holding the challenge's submissions, and costing a GPU
+# node, until someone notices. Needs a botocore that knows nodeRepairConfig
+# (1.35.76 or later); with an older one the nodegroup is created without it
+# and a warning logged.
+EKS_NODEGROUP_NODE_REPAIR = (
+    os.environ.get("EKS_NODEGROUP_NODE_REPAIR", "True").lower() == "true"
+)
+
+# Start new EKS nodes with Cilium's agent-not-ready taint, which keeps
+# submissions off a node until its network is up. The code-upload worker
+# installs Cilium as each cluster's network plugin, and Cilium's operator
+# removes the taint once the agent on the node is ready. Without it, a
+# submission placed on a node in its first seconds has no network, so its
+# setup and upload steps fail. Nodegroups that start empty, and Spot nodes,
+# make new nodes common.
+EKS_NODEGROUP_CILIUM_NOT_READY_TAINT = (
+    os.environ.get("EKS_NODEGROUP_CILIUM_NOT_READY_TAINT", "True").lower()
+    == "true"
+)
+
+# Untagged images in participant ECR repositories expire after this many
+# days. A participant pushing the same tag again leaves the old image
+# untagged, and submissions pull by tag, so nothing uses it any more. 0
+# disables the lifecycle policy.
+ECR_UNTAGGED_IMAGE_EXPIRY_DAYS = int(
+    os.environ.get("ECR_UNTAGGED_IMAGE_EXPIRY_DAYS", "7")
 )
 
 # amiType values accepted by the EKS CreateNodegroup API. CUSTOM is

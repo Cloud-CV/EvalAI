@@ -9,10 +9,12 @@ import string
 import uuid
 from http import HTTPStatus
 
+import botocore
 import yaml
 from accounts.models import JwtToken
 from base.utils import get_boto3_client
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.model import OperationNotFoundError
 from celery.exceptions import MaxRetriesExceededError
 from django.conf import settings
 from django.core import serializers
@@ -2612,6 +2614,84 @@ def get_nodegroup_name_for_challenge(challenge_obj):
     )
 
 
+def get_worker_instance_types(challenge_obj):
+    """
+    Return the instance types for a challenge's EKS nodegroup.
+
+    worker_instance_type comes first, then worker_extra_instance_types in
+    order, without blanks or duplicates.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        {list} -- instance type names
+    """
+    candidates = [challenge_obj.worker_instance_type]
+    extra = challenge_obj.worker_extra_instance_types
+    if isinstance(extra, str):
+        candidates.extend(extra.split(","))
+    instance_types = []
+    for instance_type in candidates:
+        if isinstance(instance_type, str):
+            instance_type = instance_type.strip()
+        if instance_type and instance_type not in instance_types:
+            instance_types.append(instance_type)
+    return instance_types
+
+
+def get_initial_nodegroup_scaling_config(challenge_obj):
+    """
+    Return the scalingConfig for a challenge's new EKS nodegroup.
+
+    With the node autoscale Lambda configured, the nodegroup starts with no
+    nodes. The Lambda adds a node as soon as a submission arrives and removes
+    it once no submission needs it, so starting at the challenge's minimum and
+    desired sizes only kept a GPU node running, idle, until the first
+    submission. Without the Lambda nothing would ever add a node, so the
+    challenge's own sizes are used.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        {dict} -- minSize, maxSize and desiredSize
+    """
+    max_size = challenge_obj.max_worker_instance
+    if _resolve_eks_node_autoscale_lambda_function_name():
+        return {"minSize": 0, "maxSize": max_size, "desiredSize": 0}
+    return {
+        "minSize": challenge_obj.min_worker_instance,
+        "maxSize": max_size,
+        "desiredSize": challenge_obj.desired_worker_instance,
+    }
+
+
+# Cilium's operator removes this taint from a node once the Cilium agent on
+# it is ready. See settings.EKS_NODEGROUP_CILIUM_NOT_READY_TAINT.
+CILIUM_NOT_READY_TAINT = {
+    "key": "node.cilium.io/agent-not-ready",
+    "value": "true",
+    "effect": "NO_EXECUTE",
+}
+
+
+def _client_accepts_parameter(client, operation_name, parameter):
+    """
+    Return whether the installed botocore knows an API parameter.
+
+    botocore rejects parameters missing from its service model before sending
+    the request, so a feature newer than the pinned botocore must be left out
+    rather than fail the whole call.
+    """
+    try:
+        input_shape = client.meta.service_model.operation_model(
+            operation_name
+        ).input_shape
+    except (BotoCoreError, OperationNotFoundError, AttributeError):
+        return False
+    members = getattr(input_shape, "members", None)
+    return isinstance(members, dict) and parameter in members
+
+
 def create_nodegroup_for_challenge(
     client, challenge_obj, cluster_name, nodegroup_name
 ):
@@ -2635,21 +2715,35 @@ def create_nodegroup_for_challenge(
     from .models import ChallengeEvaluationCluster
 
     cluster_meta = get_code_upload_setup_meta_for_challenge(challenge_obj.pk)
+    create_kwargs = {
+        "clusterName": cluster_name,
+        "nodegroupName": nodegroup_name,
+        "scalingConfig": get_initial_nodegroup_scaling_config(challenge_obj),
+        "diskSize": challenge_obj.worker_disk_size,
+        "subnets": [cluster_meta["SUBNET_1"], cluster_meta["SUBNET_2"]],
+        "instanceTypes": get_worker_instance_types(challenge_obj),
+        "amiType": challenge_obj.worker_ami_type,
+        "nodeRole": cluster_meta["EKS_NODEGROUP_ROLE_ARN"],
+        "capacityType": challenge_obj.worker_capacity_type or "ON_DEMAND",
+    }
+    if settings.EKS_NODEGROUP_CILIUM_NOT_READY_TAINT:
+        create_kwargs["taints"] = [CILIUM_NOT_READY_TAINT]
+    if settings.EKS_NODEGROUP_NODE_REPAIR:
+        if _client_accepts_parameter(
+            client, "CreateNodegroup", "nodeRepairConfig"
+        ):
+            create_kwargs["nodeRepairConfig"] = {"enabled": True}
+        else:
+            logger.warning(
+                "botocore %s does not support nodeRepairConfig, so nodegroup "
+                "%s for challenge %s is created without node auto repair. "
+                "Upgrade boto3 and botocore to turn it on.",
+                botocore.__version__,
+                nodegroup_name,
+                challenge_obj.pk,
+            )
     try:
-        response = client.create_nodegroup(
-            clusterName=cluster_name,
-            nodegroupName=nodegroup_name,
-            scalingConfig={
-                "minSize": challenge_obj.min_worker_instance,
-                "maxSize": challenge_obj.max_worker_instance,
-                "desiredSize": challenge_obj.desired_worker_instance,
-            },
-            diskSize=challenge_obj.worker_disk_size,
-            subnets=[cluster_meta["SUBNET_1"], cluster_meta["SUBNET_2"]],
-            instanceTypes=[challenge_obj.worker_instance_type],
-            amiType=challenge_obj.worker_ami_type,
-            nodeRole=cluster_meta["EKS_NODEGROUP_ROLE_ARN"],
-        )
+        response = client.create_nodegroup(**create_kwargs)
         logger.info("Nodegroup create: {}".format(response))
     except ClientError as e:
         logger.exception(e)
@@ -2741,31 +2835,46 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
 
     errors = []
 
-    instance_type = challenge_obj.worker_instance_type
-    if not instance_type:
+    if not challenge_obj.worker_instance_type:
         errors.append("worker_instance_type is empty.")
     else:
-        try:
-            ec2_client = get_boto3_client(
-                "ec2", get_aws_credentials_for_challenge(challenge_obj.pk)
-            )
-            offerings = ec2_client.describe_instance_type_offerings(
-                LocationType="region",
-                Filters=[{"Name": "instance-type", "Values": [instance_type]}],
-            )
-            if not offerings.get("InstanceTypeOfferings"):
+        instance_types = get_worker_instance_types(challenge_obj)
+        ec2_client = get_boto3_client(
+            "ec2", get_aws_credentials_for_challenge(challenge_obj.pk)
+        )
+        for instance_type in instance_types:
+            try:
+                offerings = ec2_client.describe_instance_type_offerings(
+                    LocationType="region",
+                    Filters=[
+                        {"Name": "instance-type", "Values": [instance_type]}
+                    ],
+                )
+                if not offerings.get("InstanceTypeOfferings"):
+                    errors.append(
+                        "Instance type {} is not offered in this "
+                        "region.".format(instance_type)
+                    )
+            except (ClientError, BotoCoreError) as e:
+                logger.exception(e)
                 errors.append(
-                    "Instance type {} is not offered in this region.".format(
-                        instance_type
+                    "Could not verify instance type {}: {}".format(
+                        instance_type, e
                     )
                 )
-        except (ClientError, BotoCoreError) as e:
-            logger.exception(e)
-            errors.append(
-                "Could not verify instance type {}: {}".format(
-                    instance_type, e
+        if len(instance_types) > 1:
+            errors.extend(
+                _validate_extra_instance_types(
+                    challenge_obj, ec2_client, instance_types[1:]
                 )
             )
+
+    if challenge_obj.worker_capacity_type not in ("ON_DEMAND", "SPOT"):
+        errors.append(
+            "worker_capacity_type must be ON_DEMAND or SPOT, not {}.".format(
+                challenge_obj.worker_capacity_type
+            )
+        )
 
     ami_type = challenge_obj.worker_ami_type
     if ami_type not in settings.EKS_SUPPORTED_AMI_TYPES:
@@ -2802,6 +2911,61 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
 
     errors.extend(_validate_nodegroup_scaling(challenge_obj))
 
+    return errors
+
+
+def _validate_extra_instance_types(challenge_obj, ec2_client, instance_types):
+    """
+    Check that extra instance types can run on the nodegroup's AMI.
+
+    CreateNodegroup rejects instance types whose architecture does not match
+    the AMI type, and recreating a nodegroup deletes the old one first, so the
+    mismatch must be caught here. A type without a GPU would also start
+    nodes that GPU submissions can never be scheduled on.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        ec2_client -- boto3 EC2 client authenticated for the challenge
+        instance_types {list} -- the extra instance types to check
+    Returns:
+        {list} -- human readable problems, empty when the types are usable
+    """
+    ami_type = challenge_obj.worker_ami_type or ""
+    architecture = "arm64" if "ARM_64" in ami_type else "x86_64"
+    try:
+        described = ec2_client.describe_instance_types(
+            InstanceTypes=instance_types
+        )["InstanceTypes"]
+    except (ClientError, BotoCoreError, KeyError) as e:
+        logger.exception(e)
+        return [
+            "Could not verify worker_extra_instance_types {}: {}".format(
+                ", ".join(instance_types), e
+            )
+        ]
+
+    errors = []
+    by_name = {item.get("InstanceType"): item for item in described}
+    for instance_type in instance_types:
+        details = by_name.get(instance_type)
+        if details is None:
+            errors.append(
+                "Instance type {} was not found.".format(instance_type)
+            )
+            continue
+        architectures = details.get("ProcessorInfo", {}).get(
+            "SupportedArchitectures", []
+        )
+        if architecture not in architectures:
+            errors.append(
+                "Instance type {} does not support {}, which AMI type {} "
+                "needs.".format(instance_type, architecture, ami_type)
+            )
+        if not challenge_obj.cpu_only_jobs and not details.get("GpuInfo"):
+            errors.append(
+                "Instance type {} has no GPU, but cpu_only_jobs is "
+                "disabled.".format(instance_type)
+            )
     return errors
 
 
