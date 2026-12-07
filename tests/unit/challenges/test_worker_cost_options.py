@@ -493,38 +493,56 @@ class TestFirstNodegroupInstanceTypes(unittest.TestCase):
             ["g4dn.xlarge"],
         )
 
-    @patch("challenges.aws_utils.get_nodegroup_name_for_challenge")
-    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
-    @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.utils.get_aws_credentials_for_challenge")
-    @patch("challenges.aws_utils.serializers.deserialize")
-    @patch("challenges.models.Challenge")
-    def test_create_eks_nodegroup_sends_only_usable_types(
-        self,
-        mock_model,
-        mock_deserialize,
-        _mock_credentials,
-        mock_get_boto3_client,
-        mock_create_nodegroup,
-        _mock_nodegroup_name,
+    @patch("challenges.aws_utils.logger")
+    def test_keeps_only_the_primary_type_without_an_ec2_client(
+        self, mock_logger
     ):
-        challenge = make_challenge(
-            worker_extra_instance_types="g5.xlarge,g4ad.xlarge"
-        )
-        mock_model.objects.get.return_value = challenge
-        mock_deserialize.return_value = [MagicMock(object=challenge)]
-        eks_client = MagicMock()
-        mock_get_boto3_client.side_effect = lambda service, keys: {
-            "eks": eks_client,
-            "ec2": self.ec2_client,
-        }[service]
-        # Stop after creating the nodegroup: no mail, no worker.
-        mock_create_nodegroup.return_value = None
-
-        with patch("challenges.aws_utils.logger"):
-            create_eks_nodegroup("serialized challenge", "test-cluster")
-
+        """get_boto3_client returns None when it can't create a client."""
         self.assertEqual(
-            mock_create_nodegroup.call_args.kwargs["instance_types"],
+            get_usable_worker_instance_types(
+                make_challenge(worker_extra_instance_types="g5.xlarge"), None
+            ),
+            ["g4dn.xlarge"],
+        )
+        mock_logger.error.assert_called_once()
+
+    def create_first_nodegroup(self, ec2_client, **fields):
+        """Run create_eks_nodegroup; return the instance types it sends."""
+        challenge = make_challenge(**fields)
+        eks_client = MagicMock()
+        with patch("challenges.models.Challenge") as mock_model, patch(
+            "challenges.aws_utils.serializers.deserialize",
+            return_value=[MagicMock(object=challenge)],
+        ), patch("challenges.utils.get_aws_credentials_for_challenge"), patch(
+            "challenges.aws_utils.get_boto3_client",
+            side_effect=lambda service, keys: {
+                "eks": eks_client,
+                "ec2": ec2_client,
+            }[service],
+        ), patch(
+            "challenges.aws_utils.get_nodegroup_name_for_challenge"
+        ), patch(
+            # Stop after creating the nodegroup: no mail, no worker.
+            "challenges.aws_utils.create_nodegroup_for_challenge",
+            return_value=None,
+        ) as mock_create_nodegroup, patch("challenges.aws_utils.logger"):
+            mock_model.objects.get.return_value = challenge
+            create_eks_nodegroup("serialized challenge", "test-cluster")
+        return mock_create_nodegroup.call_args.kwargs["instance_types"]
+
+    def test_create_eks_nodegroup_sends_only_usable_types(self):
+        self.assertEqual(
+            self.create_first_nodegroup(
+                self.ec2_client,
+                worker_extra_instance_types="g5.xlarge,g4ad.xlarge",
+            ),
             ["g4dn.xlarge", "g5.xlarge"],
+        )
+
+    def test_create_eks_nodegroup_survives_a_missing_ec2_client(self):
+        self.assertEqual(
+            self.create_first_nodegroup(
+                None, worker_extra_instance_types="g5.xlarge"
+            ),
+            ["g4dn.xlarge"],
         )

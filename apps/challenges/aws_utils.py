@@ -2942,12 +2942,21 @@ def get_usable_worker_instance_types(challenge_obj, ec2_client):
 
     Arguments:
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
-        ec2_client -- boto3 EC2 client authenticated for the challenge
+        ec2_client -- boto3 EC2 client authenticated for the challenge, or
+            None if get_boto3_client could not create one
     Returns:
         {list} -- worker_instance_type, then the usable extra types
     """
     instance_types = get_worker_instance_types(challenge_obj)
     usable = instance_types[:1]
+    if len(instance_types) > 1 and ec2_client is None:
+        logger.error(
+            "Leaving instance types %s out of the new nodegroup of challenge "
+            "%s: there is no EC2 client to check them with.",
+            ", ".join(instance_types[1:]),
+            challenge_obj.pk,
+        )
+        return usable
     for instance_type in instance_types[1:]:
         problems = [
             error
