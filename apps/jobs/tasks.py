@@ -2,16 +2,26 @@ import logging
 import os
 import shutil
 
+from base.utils import send_slack_notification
 from challenges.aws_utils import trigger_eks_node_autoscale
-from challenges.models import ChallengePhase
+from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import HttpRequest
+from django.utils import timezone
 from participants.models import ParticipantTeam
 from participants.utils import get_participant_team_id_of_user_for_a_challenge
 
 from evalai.celery import app
 
+from .code_upload_pending import (
+    PENDING_STATUSES,
+    WAITING_FOR_WORKER_STATUSES,
+    get_stale_pending_submissions,
+    has_live_worker,
+)
 from .models import Submission
 from .sender import publish_submission_message
 from .serializers import SubmissionSerializer
@@ -125,3 +135,166 @@ def tag_submission_artifact_retention_tags(submission_pk, artifact_paths):
     except Submission.DoesNotExist:
         return
     tag_submission_artifacts_for_retention(submission, artifact_paths)
+
+
+STALE_SUBMISSION_STDERR = (
+    "EvalAI marked this submission failed because it stayed '{status}' "
+    "longer than this challenge's time limit and queue wait allow, so it "
+    "could no longer be running. Please resubmit, or ask the challenge host "
+    "to re-run it.\n"
+)
+
+# How often the "submissions waiting but no worker" alert may repeat for one
+# challenge.
+NO_WORKER_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
+
+
+def _fail_stale_submissions(challenge, now):
+    """
+    Mark the challenge's stuck submissions failed.
+
+    The update only applies if the status is still the one that was found
+    stuck, so a submission that the worker or sidecar updated meanwhile is
+    left alone.
+
+    Returns:
+        list of (submission pk, previous status) tuples
+    """
+    failed = []
+    for submission in get_stale_pending_submissions(challenge, now):
+        previous_status = submission.status
+        updated = Submission.objects.filter(
+            pk=submission.pk, status=previous_status
+        ).update(status=Submission.FAILED, completed_at=now, modified_at=now)
+        if not updated:
+            continue
+        submission.stderr_file.save(
+            "stderr.txt",
+            ContentFile(
+                STALE_SUBMISSION_STDERR.format(status=previous_status)
+            ),
+            save=False,
+        )
+        Submission.objects.filter(pk=submission.pk).update(
+            stderr_file=submission.stderr_file.name
+        )
+        logger.warning(
+            "Failed stuck submission %s of challenge %s (was %s).",
+            submission.pk,
+            challenge.pk,
+            previous_status,
+        )
+        failed.append((submission.pk, previous_status))
+    return failed
+
+
+def _send_code_upload_alert(challenge, text, value):
+    send_slack_notification(
+        message={
+            "text": text,
+            "fields": [
+                {
+                    "title": "Challenge {} ({})".format(
+                        challenge.pk, challenge.title
+                    ),
+                    "value": value,
+                    "short": False,
+                }
+            ],
+        }
+    )
+
+
+def _alert_if_waiting_without_worker(challenge, now):
+    """
+    Alert when submissions are waiting and the challenge has no worker.
+
+    Nothing can start those submissions, and the node autoscaler no longer
+    keeps a node up for them, so they would otherwise sit unnoticed until
+    they are failed as stuck. Ended and disabled challenges are skipped.
+    """
+    if has_live_worker(challenge) or challenge.is_disabled:
+        return False
+    if challenge.end_date and challenge.end_date <= now:
+        return False
+    waiting = Submission.objects.filter(
+        challenge_phase__challenge=challenge,
+        status__in=WAITING_FOR_WORKER_STATUSES,
+    ).count()
+    if not waiting:
+        return False
+    # cache.add only sets a missing key, so the alert repeats at most once
+    # per interval while the problem lasts.
+    if not cache.add(
+        "code-upload-no-worker-alert-{}".format(challenge.pk),
+        True,
+        NO_WORKER_ALERT_INTERVAL_SECONDS,
+    ):
+        return False
+    _send_code_upload_alert(
+        challenge,
+        "Submissions are waiting, but the challenge has no worker",
+        "{} submission(s) are submitted or resuming, and the worker is {}. "
+        "Start the worker, or they will be failed as stuck once they pass "
+        "the queue wait limit.".format(
+            waiting,
+            "stopped"
+            if challenge.workers == 0
+            else "deleted or never started",
+        ),
+    )
+    return True
+
+
+@app.task
+def fail_stale_code_upload_submissions():
+    """
+    Fail stuck code-upload submissions and alert on challenges with no worker.
+
+    A submission stuck in a pending status kept its challenge's GPU node up
+    and, in the case of a deleted worker, sat unnoticed for days. Runs on a
+    schedule (see ``CELERY_BEAT_SCHEDULE``) over the docker-based, non-remote
+    challenges that have pending submissions. See
+    ``jobs.code_upload_pending`` for when a submission counts as stuck.
+
+    Returns:
+        int: the number of submissions failed
+    """
+    now = timezone.now()
+    challenge_pks = (
+        Submission.objects.filter(
+            status__in=PENDING_STATUSES,
+            challenge_phase__challenge__is_docker_based=True,
+            challenge_phase__challenge__remote_evaluation=False,
+        )
+        .values_list("challenge_phase__challenge", flat=True)
+        .distinct()
+    )
+    total_failed = 0
+    for challenge in Challenge.objects.filter(pk__in=list(challenge_pks)):
+        try:
+            failed = _fail_stale_submissions(challenge, now)
+            if failed:
+                total_failed += len(failed)
+                # Let the node autoscaler release nodes held for these.
+                trigger_eks_node_autoscale(
+                    challenge.pk, trigger_source="stale_submissions_failed"
+                )
+                _send_code_upload_alert(
+                    challenge,
+                    "Failed {} stuck code-upload submission(s)".format(
+                        len(failed)
+                    ),
+                    ", ".join(
+                        "{} (was {})".format(pk, status)
+                        for pk, status in failed
+                    ),
+                )
+            _alert_if_waiting_without_worker(challenge, now)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # One challenge must not stop the others from being checked.
+            logger.exception(
+                "Failed to check challenge %s for stuck submissions.",
+                challenge.pk,
+            )
+    return total_failed

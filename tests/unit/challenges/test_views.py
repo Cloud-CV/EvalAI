@@ -8957,6 +8957,8 @@ class ChallengeAutoscaleInternalAPITest(BaseAPITestClass):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_pending_submission_count_success(self):
+        # A live worker, so resuming submissions can still be picked up.
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=1)
         with self.settings(MEDIA_ROOT="/tmp/evalai"):
             phase = ChallengePhase.objects.create(
                 name="Phase 1",
@@ -9012,6 +9014,56 @@ class ChallengeAutoscaleInternalAPITest(BaseAPITestClass):
         self.assertEqual(response.data["status_counts"]["running"], 1)
         self.assertEqual(response.data["status_counts"]["queued"], 1)
         self.assertEqual(response.data["status_counts"]["resuming"], 1)
+        self.assertEqual(
+            response.data["excluded"],
+            {"awaiting_scoring": 0, "stale": 0, "waiting_for_worker": 0},
+        )
+        self.assertTrue(response.data["has_worker"])
+
+    def test_pending_submission_count_leaves_out_work_with_no_worker(self):
+        # With the worker deleted, nothing can start a submitted submission,
+        # so it must not keep a GPU node up.
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=None)
+        with self.settings(MEDIA_ROOT="/tmp/evalai"):
+            phase = ChallengePhase.objects.create(
+                name="Phase 1",
+                description="Description for Phase 1",
+                leaderboard_public=False,
+                is_public=True,
+                start_date=timezone.now() - timedelta(days=2),
+                end_date=timezone.now() + timedelta(days=1),
+                challenge=self.challenge,
+                codename="phase_1_codename_no_worker",
+                test_annotation=SimpleUploadedFile(
+                    "test_annotation_no_worker.txt",
+                    b"Dummy file content",
+                    content_type="text/plain",
+                ),
+            )
+            Submission.objects.create(
+                participant_team=self.participant_team,
+                challenge_phase=phase,
+                created_by=self.user,
+                status=Submission.SUBMITTED,
+                input_file=SimpleUploadedFile(
+                    "test_file_no_worker.txt",
+                    b"Dummy file content",
+                    content_type="text/plain",
+                ),
+            )
+
+        with mock.patch.dict(
+            os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}
+        ):
+            response = self._client_with_auth().get(
+                self.pending_url, format="json"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["pending_submissions"], 0)
+        self.assertEqual(response.data["status_counts"]["submitted"], 1)
+        self.assertEqual(response.data["excluded"]["waiting_for_worker"], 1)
+        self.assertFalse(response.data["has_worker"])
 
 
 class AutoscaleEligibleChallengesAPITest(BaseAPITestClass):

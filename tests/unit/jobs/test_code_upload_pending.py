@@ -1,0 +1,459 @@
+import os
+import shutil
+from datetime import timedelta
+from unittest import mock
+
+from challenges.models import Challenge, ChallengePhase
+from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from hosts.models import ChallengeHostTeam
+from jobs.code_upload_pending import (
+    STALE_GRACE,
+    get_code_upload_pending_breakdown,
+    get_stale_pending_submissions,
+    has_live_worker,
+)
+from jobs.models import Submission
+from jobs.tasks import (
+    STALE_SUBMISSION_STDERR,
+    fail_stale_code_upload_submissions,
+)
+from participants.models import ParticipantTeam
+
+MEDIA_ROOT = "/tmp/evalai-code-upload-pending"
+TIME_LIMIT_SECONDS = 2 * 60 * 60
+MAX_QUEUE_WAIT_SECONDS = 48 * 60 * 60
+
+
+@override_settings(
+    MEDIA_ROOT=MEDIA_ROOT,
+    CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS=MAX_QUEUE_WAIT_SECONDS,
+)
+class CodeUploadPendingTestCase(TestCase):
+    def setUp(self):
+        os.makedirs(MEDIA_ROOT, exist_ok=True)
+        self.now = timezone.now()
+        self.user = User.objects.create(
+            username="host", email="host@test.com", password="password"
+        )
+        self.participant_team = ParticipantTeam.objects.create(
+            team_name="Participant Team", created_by=self.user
+        )
+        host_team = ChallengeHostTeam.objects.create(
+            team_name="Host Team", created_by=self.user
+        )
+        self.challenge = Challenge.objects.create(
+            title="Code Upload Challenge",
+            description="Description",
+            terms_and_conditions="Terms",
+            submission_guidelines="Guidelines",
+            creator=host_team,
+            start_date=self.now - timedelta(days=10),
+            end_date=self.now + timedelta(days=10),
+            is_docker_based=True,
+            is_static_dataset_code_upload=True,
+            remote_evaluation=False,
+            submission_time_limit=TIME_LIMIT_SECONDS,
+            workers=1,
+        )
+        self.phase = ChallengePhase.objects.create(
+            name="Phase",
+            description="Description",
+            leaderboard_public=False,
+            is_public=True,
+            start_date=self.now - timedelta(days=10),
+            end_date=self.now + timedelta(days=10),
+            challenge=self.challenge,
+            codename="phase",
+            test_annotation=SimpleUploadedFile(
+                "annotation.txt", b"annotation", content_type="text/plain"
+            ),
+        )
+
+    def tearDown(self):
+        shutil.rmtree(MEDIA_ROOT, ignore_errors=True)
+
+    def make_submission(self, status, **fields):
+        """Create a submission, then set fields that save() would override."""
+        submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.phase,
+            created_by=self.user,
+            status=Submission.SUBMITTED,
+            input_file=SimpleUploadedFile(
+                "image.json", b"{}", content_type="application/json"
+            ),
+        )
+        Submission.objects.filter(pk=submission.pk).update(
+            status=status, **fields
+        )
+        submission.refresh_from_db()
+        return submission
+
+    def ago(self, **kwargs):
+        return self.now - timedelta(**kwargs)
+
+    # Deadlines: the waiting/queued limit is time limit + queue wait + grace
+    # (51 hours here), and the running limit is time limit + grace (3 hours).
+    def waiting_limit(self):
+        return (
+            timedelta(seconds=TIME_LIMIT_SECONDS + MAX_QUEUE_WAIT_SECONDS)
+            + STALE_GRACE
+        )
+
+    def running_limit(self):
+        return timedelta(seconds=TIME_LIMIT_SECONDS) + STALE_GRACE
+
+    def breakdown(self):
+        return get_code_upload_pending_breakdown(self.challenge, now=self.now)
+
+
+class PendingBreakdownTest(CodeUploadPendingTestCase):
+    def test_counts_every_fresh_pending_submission_with_a_worker(self):
+        self.make_submission(Submission.SUBMITTED)
+        self.make_submission(Submission.QUEUED, started_at=self.ago(hours=1))
+        self.make_submission(Submission.RUNNING, started_at=self.ago(hours=1))
+        self.make_submission(Submission.RESUMING)
+        self.make_submission(Submission.FINISHED)
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 4)
+        self.assertEqual(
+            result["status_counts"],
+            {"running": 1, "submitted": 1, "queued": 1, "resuming": 1},
+        )
+        self.assertEqual(
+            result["excluded"],
+            {"awaiting_scoring": 0, "stale": 0, "waiting_for_worker": 0},
+        )
+        self.assertTrue(result["has_worker"])
+
+    def test_without_a_worker_only_submissions_with_a_job_count(self):
+        # Nothing can create a Job for submitted or resuming submissions, but
+        # queued and running ones already have a Job that Kubernetes runs.
+        for workers in (None, 0):
+            with self.subTest(workers=workers):
+                Submission.objects.all().delete()
+                Challenge.objects.filter(pk=self.challenge.pk).update(
+                    workers=workers
+                )
+                self.challenge.refresh_from_db()
+                self.make_submission(Submission.SUBMITTED)
+                self.make_submission(Submission.RESUMING)
+                self.make_submission(
+                    Submission.QUEUED, started_at=self.ago(minutes=5)
+                )
+                self.make_submission(
+                    Submission.RUNNING, started_at=self.ago(minutes=5)
+                )
+
+                result = self.breakdown()
+
+                self.assertEqual(result["pending_submissions"], 2)
+                self.assertEqual(result["excluded"]["waiting_for_worker"], 2)
+                self.assertFalse(result["has_worker"])
+
+    def test_ec2_workers_count_as_live(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            workers=None, uses_ec2_worker=True
+        )
+        self.challenge.refresh_from_db()
+        self.assertTrue(has_live_worker(self.challenge))
+        self.make_submission(Submission.SUBMITTED)
+
+        self.assertEqual(self.breakdown()["pending_submissions"], 1)
+
+    def test_stale_submissions_are_not_counted(self):
+        just_inside = timedelta(minutes=1)
+        just_outside = timedelta(minutes=1)
+        fresh = [
+            self.make_submission(
+                Submission.SUBMITTED,
+                submitted_at=self.now - self.waiting_limit() + just_inside,
+            ),
+            self.make_submission(
+                Submission.QUEUED,
+                started_at=self.now - self.waiting_limit() + just_inside,
+            ),
+            self.make_submission(
+                Submission.RUNNING,
+                started_at=self.now - self.running_limit() + just_inside,
+            ),
+        ]
+        stale = [
+            self.make_submission(
+                Submission.SUBMITTED,
+                submitted_at=self.now - self.waiting_limit() - just_outside,
+            ),
+            self.make_submission(
+                Submission.RESUMING,
+                submitted_at=self.ago(days=30),
+                rerun_resumed_at=self.now
+                - self.waiting_limit()
+                - just_outside,
+            ),
+            self.make_submission(
+                Submission.QUEUED,
+                started_at=self.now - self.waiting_limit() - just_outside,
+            ),
+            self.make_submission(
+                Submission.RUNNING,
+                started_at=self.now - self.running_limit() - just_outside,
+            ),
+        ]
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], len(fresh))
+        self.assertEqual(result["excluded"]["stale"], len(stale))
+        self.assertCountEqual(
+            get_stale_pending_submissions(
+                self.challenge, now=self.now
+            ).values_list("pk", flat=True),
+            [submission.pk for submission in stale],
+        )
+
+    def test_a_rerun_is_not_stale_because_of_the_originals_start_time(self):
+        # A re-run copies the original submission, started_at included, and
+        # sets rerun_resumed_at. Waiting time counts from the re-run.
+        self.make_submission(
+            Submission.SUBMITTED,
+            submitted_at=self.ago(days=30),
+            started_at=self.ago(days=30),
+            rerun_resumed_at=self.ago(minutes=5),
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 1)
+        self.assertEqual(result["excluded"]["stale"], 0)
+
+    def test_static_submission_waiting_for_scoring_is_not_counted(self):
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(minutes=20),
+            submission_input_file="submission_files/predictions.pkl",
+        )
+        self.make_submission(
+            Submission.RUNNING, started_at=self.ago(minutes=5)
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 1)
+        self.assertEqual(result["excluded"]["awaiting_scoring"], 1)
+
+    def test_uploaded_file_does_not_matter_for_other_challenges(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_static_dataset_code_upload=False
+        )
+        self.challenge.refresh_from_db()
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(minutes=20),
+            submission_input_file="submission_files/predictions.pkl",
+        )
+
+        self.assertEqual(self.breakdown()["pending_submissions"], 1)
+
+    def test_each_submission_is_excluded_once(self):
+        # Waiting for scoring takes precedence over stale, and stale over
+        # waiting for a worker, so the count never goes negative.
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=None)
+        self.challenge.refresh_from_db()
+        old = self.now - self.waiting_limit() - timedelta(hours=1)
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=old,
+            submission_input_file="submission_files/predictions.pkl",
+        )
+        self.make_submission(Submission.SUBMITTED, submitted_at=old)
+        self.make_submission(Submission.SUBMITTED)
+
+        result = self.breakdown()
+
+        self.assertEqual(
+            result["excluded"],
+            {"awaiting_scoring": 1, "stale": 1, "waiting_for_worker": 1},
+        )
+        self.assertEqual(result["pending_submissions"], 0)
+
+    def test_stale_list_leaves_out_submissions_waiting_for_scoring(self):
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(days=5),
+            submission_input_file="submission_files/predictions.pkl",
+        )
+
+        self.assertFalse(
+            get_stale_pending_submissions(
+                self.challenge, now=self.now
+            ).exists()
+        )
+
+
+@mock.patch("jobs.tasks.send_slack_notification")
+@mock.patch("jobs.tasks.trigger_eks_node_autoscale")
+class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+
+    def test_fails_stuck_submissions_and_releases_their_nodes(
+        self, mock_autoscale, mock_slack
+    ):
+        stuck = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(days=3)
+        )
+        fresh = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(minutes=5)
+        )
+
+        failed = fail_stale_code_upload_submissions()
+
+        self.assertEqual(failed, 1)
+        stuck.refresh_from_db()
+        fresh.refresh_from_db()
+        self.assertEqual(stuck.status, Submission.FAILED)
+        self.assertIsNotNone(stuck.completed_at)
+        with stuck.stderr_file.open("rb") as stderr:
+            self.assertEqual(
+                stderr.read().decode(),
+                STALE_SUBMISSION_STDERR.format(status="running"),
+            )
+        self.assertEqual(fresh.status, Submission.RUNNING)
+        mock_autoscale.assert_called_once_with(
+            self.challenge.pk, trigger_source="stale_submissions_failed"
+        )
+        mock_slack.assert_called_once()
+        self.assertIn(
+            "{} (was running)".format(stuck.pk),
+            mock_slack.call_args.kwargs["message"]["fields"][0]["value"],
+        )
+
+    def test_leaves_a_submission_whose_status_changed_meanwhile(
+        self, mock_autoscale, mock_slack
+    ):
+        stuck = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(days=3)
+        )
+        found_stuck = list(
+            get_stale_pending_submissions(self.challenge, now=self.now)
+        )
+        # The sidecar reports a result between the query and the update.
+        Submission.objects.filter(pk=stuck.pk).update(
+            status=Submission.FINISHED
+        )
+
+        with mock.patch(
+            "jobs.tasks.get_stale_pending_submissions",
+            return_value=found_stuck,
+        ):
+            failed = fail_stale_code_upload_submissions()
+
+        self.assertEqual(failed, 0)
+        stuck.refresh_from_db()
+        self.assertEqual(stuck.status, Submission.FINISHED)
+        mock_autoscale.assert_not_called()
+        mock_slack.assert_not_called()
+
+    def test_skips_remote_and_non_docker_challenges(
+        self, mock_autoscale, mock_slack
+    ):
+        stuck = self.make_submission(
+            Submission.RUNNING, started_at=self.ago(days=3)
+        )
+        for changes in (
+            {"remote_evaluation": True},
+            {"is_docker_based": False},
+        ):
+            with self.subTest(**changes):
+                Challenge.objects.filter(pk=self.challenge.pk).update(
+                    **{
+                        "is_docker_based": True,
+                        "remote_evaluation": False,
+                        **changes,
+                    }
+                )
+
+                self.assertEqual(fail_stale_code_upload_submissions(), 0)
+                stuck.refresh_from_db()
+                self.assertEqual(stuck.status, Submission.RUNNING)
+
+    def test_alerts_when_submissions_wait_without_a_worker(
+        self, mock_autoscale, mock_slack
+    ):
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=None)
+        self.make_submission(Submission.SUBMITTED)
+
+        fail_stale_code_upload_submissions()
+
+        mock_slack.assert_called_once()
+        message = mock_slack.call_args.kwargs["message"]
+        self.assertEqual(
+            message["text"],
+            "Submissions are waiting, but the challenge has no worker",
+        )
+        self.assertIn(
+            "deleted or never started", message["fields"][0]["value"]
+        )
+
+    def test_no_worker_alert_repeats_only_after_the_interval(
+        self, mock_autoscale, mock_slack
+    ):
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=0)
+        self.make_submission(Submission.SUBMITTED)
+
+        with override_settings(
+            CACHES={
+                "default": {
+                    "BACKEND": "django.core.cache.backends.locmem.LocMemCache"
+                }
+            }
+        ):
+            cache.clear()
+            fail_stale_code_upload_submissions()
+            fail_stale_code_upload_submissions()
+
+        mock_slack.assert_called_once()
+        self.assertIn(
+            "stopped",
+            mock_slack.call_args.kwargs["message"]["fields"][0]["value"],
+        )
+
+    def test_no_worker_alert_skips_ended_and_disabled_challenges(
+        self, mock_autoscale, mock_slack
+    ):
+        self.make_submission(Submission.SUBMITTED)
+        for changes in (
+            {"end_date": self.ago(days=1)},
+            {"is_disabled": True},
+        ):
+            with self.subTest(**changes):
+                Challenge.objects.filter(pk=self.challenge.pk).update(
+                    workers=None,
+                    end_date=self.now + timedelta(days=10),
+                    is_disabled=False,
+                )
+                Challenge.objects.filter(pk=self.challenge.pk).update(
+                    **changes
+                )
+
+                fail_stale_code_upload_submissions()
+
+                mock_slack.assert_not_called()
+
+    def test_an_error_on_one_challenge_is_logged_not_raised(
+        self, mock_autoscale, mock_slack
+    ):
+        self.make_submission(Submission.RUNNING, started_at=self.ago(days=3))
+
+        with mock.patch(
+            "jobs.tasks._fail_stale_submissions",
+            side_effect=RuntimeError("boom"),
+        ):
+            self.assertEqual(fail_stale_code_upload_submissions(), 0)

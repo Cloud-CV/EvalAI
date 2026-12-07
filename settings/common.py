@@ -255,6 +255,13 @@ CELERY_BEAT_SCHEDULE = {
         "task": "accounts.tasks.deactivate_stale_bounced_accounts",
         "schedule": datetime.timedelta(hours=1),
     },
+    # Fails code-upload submissions stuck in a pending status, which would
+    # otherwise keep their challenge's GPU node up, and alerts on challenges
+    # with waiting submissions but no worker.
+    "fail-stale-code-upload-submissions": {
+        "task": "jobs.tasks.fail_stale_code_upload_submissions",
+        "schedule": datetime.timedelta(minutes=30),
+    },
     "scout-outreach-daily": {
         "task": "scout.tasks.send_daily_outreach",
         # 18:30 UTC = 10:30 AM PST (winter) / 11:30 AM PDT (summer).
@@ -540,6 +547,20 @@ if EKS_AUTOSCALE_SWEEP_GRACE_PERIOD_DAYS < 0:
     raise ImproperlyConfigured(
         "EKS_AUTOSCALE_SWEEP_GRACE_PERIOD_DAYS must be zero or greater, got "
         f"{EKS_AUTOSCALE_SWEEP_GRACE_PERIOD_DAYS}."
+    )
+
+# How long a code-upload Job may wait for a GPU before it ends. Keep this in
+# step with MAX_QUEUE_WAIT_SECONDS on the code-upload worker, whose default
+# it matches. A submission still pending well past this is stuck: the node
+# autoscaler stops counting it, and a periodic task fails it.
+CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS = int(
+    os.environ.get("CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS", str(48 * 60 * 60))
+)
+
+if CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS < 0:
+    raise ImproperlyConfigured(
+        "CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS must be zero or greater, got "
+        f"{CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS}."
     )
 
 EKS_AUTOSCALE_CROSS_ACCOUNT_POLICY_NAME = "evalai-autoscale-nodegroup-access"
