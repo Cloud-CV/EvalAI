@@ -2920,8 +2920,8 @@ def _validate_extra_instance_types(challenge_obj, ec2_client, instance_types):
 
     CreateNodegroup rejects instance types whose architecture does not match
     the AMI type, and recreating a nodegroup deletes the old one first, so the
-    mismatch must be caught here. A type without a GPU would also start
-    nodes that GPU submissions can never be scheduled on.
+    mismatch must be caught here. A type without an NVIDIA GPU would also
+    start nodes that GPU submissions can never be scheduled on.
 
     Arguments:
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
@@ -2961,9 +2961,15 @@ def _validate_extra_instance_types(challenge_obj, ec2_client, instance_types):
                 "Instance type {} does not support {}, which AMI type {} "
                 "needs.".format(instance_type, architecture, ami_type)
             )
-        if not challenge_obj.cpu_only_jobs and not details.get("GpuInfo"):
+        # Submissions request nvidia.com/gpu, which only an NVIDIA GPU
+        # provides: an AMD one, as on g4ad, would never run them.
+        gpus = (details.get("GpuInfo") or {}).get("Gpus") or []
+        has_nvidia_gpu = any(
+            (gpu.get("Manufacturer") or "").upper() == "NVIDIA" for gpu in gpus
+        )
+        if not challenge_obj.cpu_only_jobs and not has_nvidia_gpu:
             errors.append(
-                "Instance type {} has no GPU, but cpu_only_jobs is "
+                "Instance type {} has no NVIDIA GPU, but cpu_only_jobs is "
                 "disabled.".format(instance_type)
             )
     return errors

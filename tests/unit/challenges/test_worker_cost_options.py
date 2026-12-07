@@ -254,17 +254,22 @@ class TestValidateWorkerCostOptions(unittest.TestCase):
                 self.instance("g6.xlarge", "x86_64", gpu=True),
                 self.instance("m5.xlarge", "x86_64", gpu=False),
                 self.instance("g5g.xlarge", "arm64", gpu=True),
+                self.instance(
+                    "g4ad.xlarge", "x86_64", gpu=True, manufacturer="AMD"
+                ),
             ]
         }
 
     @staticmethod
-    def instance(name, architecture, gpu):
+    def instance(name, architecture, gpu, manufacturer="NVIDIA"):
         details = {
             "InstanceType": name,
             "ProcessorInfo": {"SupportedArchitectures": [architecture]},
         }
         if gpu:
-            details["GpuInfo"] = {"Gpus": [{"Count": 1}]}
+            details["GpuInfo"] = {
+                "Gpus": [{"Count": 1, "Manufacturer": manufacturer}]
+            }
         return details
 
     def validate(self, mock_get_boto3_client, challenge):
@@ -321,7 +326,25 @@ class TestValidateWorkerCostOptions(unittest.TestCase):
         )
 
         self.assertEqual(len(errors), 1)
-        self.assertIn("has no GPU", errors[0])
+        self.assertIn("has no NVIDIA GPU", errors[0])
+
+    def test_extra_type_with_a_non_nvidia_gpu(
+        self, mock_get_boto3_client, _mock_credentials
+    ):
+        """GPU submissions request nvidia.com/gpu, which an AMD GPU never
+        provides."""
+        errors = self.validate(
+            mock_get_boto3_client,
+            make_challenge(worker_extra_instance_types="g4ad.xlarge"),
+        )
+
+        self.assertEqual(
+            errors,
+            [
+                "Instance type g4ad.xlarge has no NVIDIA GPU, but "
+                "cpu_only_jobs is disabled."
+            ],
+        )
 
     def test_extra_type_without_a_gpu_is_fine_for_cpu_only_jobs(
         self, mock_get_boto3_client, _mock_credentials
@@ -431,6 +454,11 @@ class TestEcrLifecyclePolicy(unittest.TestCase):
     def test_keeps_an_existing_policy(self):
         self.client.get_lifecycle_policy.side_effect = None
 
+        self.assertFalse(ensure_ecr_lifecycle_policy(self.client, "repo"))
+        self.client.put_lifecycle_policy.assert_not_called()
+
+    def test_off_by_default(self):
+        self.assertEqual(settings.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS, 0)
         self.assertFalse(ensure_ecr_lifecycle_policy(self.client, "repo"))
         self.client.put_lifecycle_policy.assert_not_called()
 

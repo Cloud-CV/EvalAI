@@ -410,14 +410,17 @@ def complete_s3_multipart_file_upload(
 
 def get_untagged_image_lifecycle_policy(expiry_days):
     """
-    Return an ECR lifecycle policy that expires untagged images.
+    Return an ECR lifecycle policy that expires old untagged images.
 
-    Submissions name their image by tag, so an image is only left untagged
-    when the participant pushes the same tag again, and nothing pulls it any
-    more. Tagged images are never expired: a re-run pulls the original tag.
+    An image is left untagged when the participant pushes the same tag
+    again. Its age counts from when it was pushed, not from when it lost its
+    tag, so an old image can expire as soon as it is untagged. Tagged images
+    are never expired. See settings.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS for
+    submissions that name an image by digest.
 
     Arguments:
-        expiry_days {int} -- days an image stays after losing its tag
+        expiry_days {int} -- expire untagged images pushed more than this
+            many days ago
     Returns:
         {str} -- the lifecycle policy JSON
     """
@@ -427,8 +430,8 @@ def get_untagged_image_lifecycle_policy(expiry_days):
                 {
                     "rulePriority": 1,
                     "description": (
-                        "Expire images {} days after they lose their "
-                        "tag".format(expiry_days)
+                        "Expire untagged images pushed more than {} days "
+                        "ago".format(expiry_days)
                     ),
                     "selection": {
                         "tagStatus": "untagged",
@@ -447,9 +450,10 @@ def ensure_ecr_lifecycle_policy(client, name, registry_id=None):
     """
     Give a participant ECR repository a policy expiring untagged images.
 
-    A repository that already has a lifecycle policy keeps it. Every failure
-    is logged and never raised, because a missing policy only costs storage
-    and must not stop a participant from pushing. That includes the
+    Does nothing while settings.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS is 0, the
+    default. A repository that already has a lifecycle policy keeps it.
+    Every failure is logged and never raised, because a missing policy only
+    costs storage and must not stop a participant from pushing. That includes the
     NotImplementedError moto's ECR mock raises in development.
 
     Arguments:

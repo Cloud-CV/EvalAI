@@ -1,6 +1,8 @@
 asgi-redis==1.4.3
-boto3==1.42.97
-botocore==1.42.97
+boto3==1.42.97; python_version >= "3.9"
+boto3==1.28.78; python_version < "3.9"
+botocore==1.42.97; python_version >= "3.9"
+botocore==1.31.78; python_version < "3.9"
 celery[sqs]==4.3.0
 cfn-lint==0.48.3
 commonmark==0.9.1
