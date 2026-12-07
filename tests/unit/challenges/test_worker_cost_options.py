@@ -1,4 +1,6 @@
+import importlib
 import json
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -457,10 +459,25 @@ class TestEcrLifecyclePolicy(unittest.TestCase):
         self.assertFalse(ensure_ecr_lifecycle_policy(self.client, "repo"))
         self.client.put_lifecycle_policy.assert_not_called()
 
+    def load_common_settings(self, **environment):
+        """Rebuild settings.common under ``environment``, isolated from the
+        variable's value in the environment the tests run in."""
+        common = importlib.import_module("settings.common")
+        self.addCleanup(importlib.reload, common)
+        with patch.dict(os.environ, environment):
+            if "ECR_UNTAGGED_IMAGE_EXPIRY_DAYS" not in environment:
+                os.environ.pop("ECR_UNTAGGED_IMAGE_EXPIRY_DAYS", None)
+            return importlib.reload(common)
+
     def test_off_by_default(self):
-        self.assertEqual(settings.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS, 0)
-        self.assertFalse(ensure_ecr_lifecycle_policy(self.client, "repo"))
-        self.client.put_lifecycle_policy.assert_not_called()
+        self.assertEqual(
+            self.load_common_settings().ECR_UNTAGGED_IMAGE_EXPIRY_DAYS, 0
+        )
+
+    def test_a_configured_value_is_used(self):
+        common = self.load_common_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS="7")
+
+        self.assertEqual(common.ECR_UNTAGGED_IMAGE_EXPIRY_DAYS, 7)
 
     @override_settings(ECR_UNTAGGED_IMAGE_EXPIRY_DAYS=0)
     def test_zero_days_turns_it_off(self):
