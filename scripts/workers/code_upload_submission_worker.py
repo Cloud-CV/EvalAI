@@ -4,7 +4,7 @@ import os
 import signal
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import yaml
 from kubernetes import client
@@ -108,21 +108,25 @@ ACTIVE_DEADLINE_BUFFER_SECONDS = get_active_deadline_buffer_seconds()
 MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 
 
-# The static code-upload sidecar (monitor_submission.sh) looks for the
-# submission's result file every SIDECAR_POLL_SECONDS and uploads it with
-# make_submission.sh when it appears. Each upload attempt is cut off after
-# SIDECAR_UPLOAD_TIMEOUT_SECONDS, and transient failures are retried
-# SIDECAR_UPLOAD_RETRIES times, SIDECAR_UPLOAD_RETRY_DELAY_SECONDS apart, so an
-# upload ends within SIDECAR_UPLOAD_MAX_SECONDS. The sidecar exits 0 only once
-# EvalAI accepted the upload, or the failure it reports at the time limit, and
-# exits 1 when either request fails.
+# The static code-upload sidecar installs curl, then runs monitor_submission.sh,
+# which looks for the submission's result file right away and then every
+# SIDECAR_POLL_SECONDS, and uploads it with make_submission.sh when it appears.
+# The install is cut off after SIDECAR_STARTUP_TIMEOUT_SECONDS, after which the
+# sidecar exits with an error, so it starts polling within that long of
+# starting. Each upload attempt is cut off after SIDECAR_UPLOAD_TIMEOUT_SECONDS,
+# and transient failures are retried SIDECAR_UPLOAD_RETRIES times,
+# SIDECAR_UPLOAD_RETRY_DELAY_SECONDS apart, so an upload ends within
+# SIDECAR_UPLOAD_MAX_SECONDS. The sidecar exits 0 only once EvalAI accepted the
+# upload, or the failure it reports at the time limit, and exits with an error
+# when either request fails.
 #
-# A submission container can exit just after a poll, so the sidecar's next
-# poll comes up to SIDECAR_POLL_SECONDS later and its upload ends within
-# SIDECAR_UPLOAD_MAX_SECONDS after that. While the sidecar runs, the worker
-# waits that long, plus one more poll for the sidecar's startup, before failing
-# a submission whose container has terminated.
+# Once both the submission container has exited and the sidecar is polling,
+# the sidecar's next poll comes within SIDECAR_POLL_SECONDS and its upload ends
+# within SIDECAR_UPLOAD_MAX_SECONDS after that. While the sidecar runs, the
+# worker waits that long, plus one more poll of slack for the polling loop's
+# own timing, before failing a submission whose container has terminated.
 SIDECAR_CONTAINER_NAME = "sidecar-container"
+SIDECAR_STARTUP_TIMEOUT_SECONDS = 600
 SIDECAR_POLL_SECONDS = 300
 SIDECAR_UPLOAD_TIMEOUT_SECONDS = 120
 SIDECAR_UPLOAD_RETRIES = 2
@@ -135,6 +139,12 @@ SIDECAR_UPLOAD_MAX_SECONDS = (
 SIDECAR_UPLOAD_GRACE_SECONDS = (
     2 * SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS
 )
+# A timed-out install exits 124, so the sidecar exits with an error and never
+# runs monitor_submission.sh.
+SIDECAR_COMMAND = (
+    "timeout -k 10 {} sh -c 'apt update && apt install -y curl' && "
+    "sh /evalai_scripts/monitor_submission.sh"
+).format(SIDECAR_STARTUP_TIMEOUT_SECONDS)
 
 
 def sidecar_decides_outcome(container_statuses, finished_at, now=None):
@@ -147,16 +157,22 @@ def sidecar_decides_outcome(container_statuses, finished_at, now=None):
     the submission while the sidecar can still upload, or after it has
     uploaded, would mark a successful submission FAILED. True when:
 
-    - the sidecar exited 0: EvalAI has the result or the failure; or
-    - the sidecar is running and the submission container finished less
-      than SIDECAR_UPLOAD_GRACE_SECONDS ago: it may still be uploading, or
-      about to poll and upload.
+    - the sidecar exited 0: EvalAI has the result or the failure;
+    - the sidecar has not started running yet, or its start time is
+      unknown: it has not polled; or
+    - the sidecar is running and less than SIDECAR_UPLOAD_GRACE_SECONDS
+      have passed since both the submission container finished and the
+      sidecar's startup ended at the latest (SIDECAR_STARTUP_TIMEOUT_SECONDS
+      after it started): it may still be starting, uploading, or about to
+      poll and upload.
 
-    False when the pod has no sidecar, the sidecar exited with an error (the
-    upload or the failure report did not go through), or it is still running
-    past the grace period: it polled since the container exited and found
-    nothing to upload, so the submission can no longer succeed. A missing
-    finish time is treated as past the grace period.
+    False when the pod has no sidecar, the sidecar exited with an error (its
+    startup timed out, or the upload or the failure report did not go
+    through), or it is still running past the grace period: it has polled
+    since the container exited and found nothing to upload, so the
+    submission can no longer succeed. A missing finish time is treated as
+    past the grace period. Waiting is also bounded by the Pod's
+    activeDeadlineSeconds, which ends the sidecar with an error.
     """
     sidecar = next(
         (
@@ -168,13 +184,20 @@ def sidecar_decides_outcome(container_statuses, finished_at, now=None):
     )
     if sidecar is None:
         return False
-    terminated = sidecar.state.terminated if sidecar.state else None
-    if terminated is not None:
-        return terminated.exit_code == 0
+    state = sidecar.state
+    if state is not None and state.terminated is not None:
+        return state.terminated.exit_code == 0
     if finished_at is None:
         return False
+    started_at = state.running.started_at if state and state.running else None
+    if started_at is None:
+        return True
+    polling_by = max(
+        finished_at,
+        started_at + timedelta(seconds=SIDECAR_STARTUP_TIMEOUT_SECONDS),
+    )
     now = now or datetime.now(timezone.utc)
-    return (now - finished_at).total_seconds() < SIDECAR_UPLOAD_GRACE_SECONDS
+    return (now - polling_by).total_seconds() < SIDECAR_UPLOAD_GRACE_SECONDS
 
 
 def get_active_deadline_seconds(submission_time_limit):
@@ -564,7 +587,7 @@ def create_static_code_upload_submission_job_object(message, challenge):
         command=[
             "/bin/sh",
             "-c",
-            "apt update && apt install -y curl && sh /evalai_scripts/monitor_submission.sh",
+            SIDECAR_COMMAND,
         ],
         env=[
             SUBMISSION_PATH_ENV,

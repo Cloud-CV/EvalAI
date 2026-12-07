@@ -14,6 +14,7 @@ from scripts.workers.code_upload_submission_worker import (
     EVALAI_API_SERVER,
     QUEUE_NAME,
     SIDECAR_POLL_SECONDS,
+    SIDECAR_STARTUP_TIMEOUT_SECONDS,
     SIDECAR_UPLOAD_GRACE_SECONDS,
     SIDECAR_UPLOAD_MAX_SECONDS,
     SIDECAR_UPLOAD_RETRIES,
@@ -817,7 +818,8 @@ class TestConfigFunctions(unittest.TestCase):
             command=[
                 "/bin/sh",
                 "-c",
-                "apt update && apt install -y curl && sh /evalai_scripts/monitor_submission.sh",
+                "timeout -k 10 600 sh -c 'apt update && apt install -y curl' && "
+                "sh /evalai_scripts/monitor_submission.sh",
             ],
             env=[
                 "mock-envvar-SUBMISSION_PATH",
@@ -1808,9 +1810,14 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
         )
 
     @staticmethod
-    def _running():
+    def _running(minutes_ago=60):
+        """A running container that started minutes_ago, by default long
+        enough ago that a sidecar's startup has ended."""
         return client.V1ContainerState(
-            running=client.V1ContainerStateRunning()
+            running=client.V1ContainerStateRunning(
+                started_at=datetime.now(timezone.utc)
+                - timedelta(minutes=minutes_ago)
+            )
         )
 
     def _inspect(self, pods, disable_logs):
@@ -1945,6 +1952,49 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
                 core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
                 mock_cleanup_submission.assert_not_called()
 
+    def test_waits_while_the_sidecar_may_still_be_starting(self):
+        """The grace period counts from when the sidecar polls at the latest.
+
+        A sidecar still installing curl has not polled yet, so a submission
+        container that finished more than the grace period ago is not proof
+        that nothing will be uploaded. Nor is one next to a sidecar that has
+        not started running.
+        """
+        past_grace_minutes = SIDECAR_UPLOAD_GRACE_SECONDS / 60 + 1
+        slow_startup = self._running(
+            minutes_ago=past_grace_minutes + 1,
+        )
+        cases = {
+            "startup still within its time limit": (
+                slow_startup,
+                self._terminated(past_grace_minutes),
+            ),
+            "sidecar not started yet": (
+                client.V1ContainerState(
+                    waiting=client.V1ContainerStateWaiting(
+                        reason="ContainerCreating"
+                    )
+                ),
+                self._terminated(past_grace_minutes),
+            ),
+        }
+        for name, (sidecar_state, submission_state) in cases.items():
+            with self.subTest(name):
+                pods = [
+                    self._pod(
+                        "pod-done",
+                        ("sidecar-container", sidecar_state),
+                        ("submission", submission_state),
+                    )
+                ]
+
+                core_v1_api_instance, mock_cleanup_submission = self._inspect(
+                    pods, disable_logs=False
+                )
+
+                core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
+                mock_cleanup_submission.assert_not_called()
+
     def test_leaves_the_outcome_to_evalai_once_the_sidecar_has_reported(self):
         """The sidecar exited 0: EvalAI accepted the result, or the failure.
 
@@ -2015,13 +2065,17 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
 class TestSidecarDecidesOutcome(unittest.TestCase):
     NOW = datetime(2026, 12, 7, 0, 30, tzinfo=timezone.utc)
 
+    LONG_STARTED = NOW - timedelta(hours=1)
+
     @staticmethod
-    def _status(name, terminated, exit_code=0):
+    def _status(name, terminated, exit_code=0, started_at=LONG_STARTED):
         state = client.V1ContainerState(
             terminated=client.V1ContainerStateTerminated(exit_code=exit_code)
             if terminated
             else None,
-            running=None if terminated else client.V1ContainerStateRunning(),
+            running=None
+            if terminated
+            else client.V1ContainerStateRunning(started_at=started_at),
         )
         return client.V1ContainerStatus(
             name=name,
@@ -2075,6 +2129,41 @@ class TestSidecarDecidesOutcome(unittest.TestCase):
                 False,
             ),
             "running sidecar, no finish time": (running_sidecar, None, False),
+            "sidecar startup still within its time limit": (
+                [
+                    self._status(
+                        "sidecar-container",
+                        terminated=False,
+                        started_at=long_ago - timedelta(minutes=1),
+                    ),
+                    self._status("submission", terminated=True),
+                ],
+                long_ago,
+                True,
+            ),
+            "sidecar startup ended long ago": (
+                [
+                    self._status(
+                        "sidecar-container",
+                        terminated=False,
+                        started_at=long_ago
+                        - timedelta(seconds=SIDECAR_STARTUP_TIMEOUT_SECONDS),
+                    ),
+                    self._status("submission", terminated=True),
+                ],
+                long_ago,
+                False,
+            ),
+            "sidecar running, start time unknown": (
+                [
+                    self._status(
+                        "sidecar-container", terminated=False, started_at=None
+                    ),
+                    self._status("submission", terminated=True),
+                ],
+                long_ago,
+                True,
+            ),
             "sidecar exited cleanly long ago": (
                 [
                     self._status("sidecar-container", terminated=True),
