@@ -14,6 +14,7 @@ from scripts.workers.code_upload_submission_worker import (
     EVALAI_API_SERVER,
     QUEUE_NAME,
     SIDECAR_POLL_SECONDS,
+    SIDECAR_STARTUP_TIMEOUT_ANNOTATION,
     SIDECAR_STARTUP_TIMEOUT_SECONDS,
     SIDECAR_UPLOAD_GRACE_SECONDS,
     SIDECAR_UPLOAD_MAX_SECONDS,
@@ -44,6 +45,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_max_queue_wait_seconds,
     get_pods_from_job,
     get_running_jobs,
+    get_sidecar_startup_timeout,
     get_submission_meta_update_curl,
     get_volume_list,
     get_volume_mount_list,
@@ -835,6 +837,13 @@ class TestConfigFunctions(unittest.TestCase):
                 "mock-envvar-SUBMISSION_UPLOAD_RETRY_DELAY",
             ],
             volume_mounts=MockGetVolumeMountList.return_value,
+        )
+
+        # The Pods carry the sidecar's startup timeout, which tells the
+        # worker that the sidecar's install is bounded.
+        self.assertEqual(
+            MockV1PodTemplateSpec.call_args.kwargs["metadata"].annotations,
+            {SIDECAR_STARTUP_TIMEOUT_ANNOTATION: "600"},
         )
 
         # The time limit is enforced on the Pod, counted from when it is
@@ -1775,10 +1784,16 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
     """The running path looks at every Pod when logs are enabled."""
 
     @staticmethod
-    def _pod(name, *container_states):
+    def _pod(
+        name,
+        *container_states,
+        startup_timeout=SIDECAR_STARTUP_TIMEOUT_SECONDS,
+    ):
         """A Pod whose containers have the given (name, state) pairs.
 
-        With no containers, the Pod is still pending a node.
+        With no containers, the Pod is still pending a node. It carries the
+        sidecar startup timeout annotation the worker sets, unless
+        startup_timeout is None, as on a Job created before the timeout.
         """
         statuses = [
             client.V1ContainerStatus(
@@ -1791,8 +1806,13 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
             )
             for container_name, state in container_states
         ]
+        annotations = None
+        if startup_timeout is not None:
+            annotations = {
+                SIDECAR_STARTUP_TIMEOUT_ANNOTATION: str(startup_timeout)
+            }
         return client.V1Pod(
-            metadata=client.V1ObjectMeta(name=name),
+            metadata=client.V1ObjectMeta(name=name, annotations=annotations),
             status=client.V1PodStatus(container_statuses=statuses or None),
         )
 
@@ -1995,6 +2015,34 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
                 core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
                 mock_cleanup_submission.assert_not_called()
 
+    def test_waits_for_an_older_jobs_sidecar_for_as_long_as_it_runs(self):
+        """A Job created before the startup timeout runs a sidecar whose
+        install has no bound, so elapsed time proves nothing: the worker
+        waits until the sidecar exits. A sidecar that exits with an error
+        still fails the submission.
+        """
+        past_grace_minutes = SIDECAR_UPLOAD_GRACE_SECONDS / 60 + 1
+        cases = {
+            "sidecar running": (self._running(), False),
+            "sidecar failed": (self._terminated(0, exit_code=1), True),
+        }
+        for name, (sidecar_state, fails) in cases.items():
+            with self.subTest(name):
+                pods = [
+                    self._pod(
+                        "pod-done",
+                        ("sidecar-container", sidecar_state),
+                        ("submission", self._terminated(past_grace_minutes)),
+                        startup_timeout=None,
+                    )
+                ]
+
+                _, mock_cleanup_submission = self._inspect(
+                    pods, disable_logs=False
+                )
+
+                self.assertEqual(mock_cleanup_submission.called, fails)
+
     def test_leaves_the_outcome_to_evalai_once_the_sidecar_has_reported(self):
         """The sidecar exited 0: EvalAI accepted the result, or the failure.
 
@@ -2195,10 +2243,54 @@ class TestSidecarDecidesOutcome(unittest.TestCase):
             with self.subTest(name):
                 self.assertIs(
                     sidecar_decides_outcome(
-                        statuses, finished_at, now=self.NOW
+                        statuses,
+                        finished_at,
+                        SIDECAR_STARTUP_TIMEOUT_SECONDS,
+                        now=self.NOW,
                     ),
                     expected,
                 )
+
+    def test_an_older_jobs_running_sidecar_decides_the_outcome(self):
+        """Without a startup timeout the sidecar may still be installing."""
+        long_ago = self.NOW - timedelta(days=1)
+        statuses = [
+            self._status(
+                "sidecar-container", terminated=False, started_at=long_ago
+            ),
+            self._status("submission", terminated=True),
+        ]
+
+        self.assertIs(
+            sidecar_decides_outcome(statuses, long_ago, None, now=self.NOW),
+            True,
+        )
+
+
+class TestGetSidecarStartupTimeout(unittest.TestCase):
+    @staticmethod
+    def _pod(annotations):
+        return client.V1Pod(
+            metadata=client.V1ObjectMeta(name="pod", annotations=annotations)
+        )
+
+    def test_reads_the_timeout_the_pod_was_created_with(self):
+        pod = self._pod({SIDECAR_STARTUP_TIMEOUT_ANNOTATION: "600"})
+
+        self.assertEqual(get_sidecar_startup_timeout(pod), 600)
+
+    def test_none_for_a_pod_without_a_readable_timeout(self):
+        for annotations in (
+            None,
+            {},
+            {"other": "1"},
+            {SIDECAR_STARTUP_TIMEOUT_ANNOTATION: "soon"},
+        ):
+            with self.subTest(annotations=annotations):
+                self.assertIsNone(
+                    get_sidecar_startup_timeout(self._pod(annotations))
+                )
+        self.assertIsNone(get_sidecar_startup_timeout(client.V1Pod()))
 
 
 class TestMainQueuedSubmission(unittest.TestCase):

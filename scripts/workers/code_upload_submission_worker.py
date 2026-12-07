@@ -145,9 +145,30 @@ SIDECAR_COMMAND = (
     "timeout -k 10 {} sh -c 'apt update && apt install -y curl' && "
     "sh /evalai_scripts/monitor_submission.sh"
 ).format(SIDECAR_STARTUP_TIMEOUT_SECONDS)
+# Set on the Pods of static Jobs to the sidecar's startup timeout. Jobs created
+# before the timeout existed run a sidecar whose startup has no bound, and their
+# Pods lack it: the worker then waits for as long as the sidecar runs.
+SIDECAR_STARTUP_TIMEOUT_ANNOTATION = (
+    "evalai.cloudcv.org/sidecar-startup-timeout-seconds"
+)
 
 
-def sidecar_decides_outcome(container_statuses, finished_at, now=None):
+def get_sidecar_startup_timeout(pod):
+    """Return the sidecar startup timeout a Pod was created with, or None.
+
+    None means the Pod's Job predates the timeout, or the annotation cannot be
+    read: the sidecar's startup is then treated as unbounded.
+    """
+    annotations = (pod.metadata.annotations if pod.metadata else None) or {}
+    try:
+        return int(annotations[SIDECAR_STARTUP_TIMEOUT_ANNOTATION])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def sidecar_decides_outcome(
+    container_statuses, finished_at, startup_timeout, now=None
+):
     """Return True if a pod's sidecar, not the worker, decides the outcome.
 
     The sidecar uploads the result for scoring, or marks the submission
@@ -159,12 +180,14 @@ def sidecar_decides_outcome(container_statuses, finished_at, now=None):
 
     - the sidecar exited 0: EvalAI has the result or the failure;
     - the sidecar has not started running yet, or its start time is
-      unknown: it has not polled; or
+      unknown: it has not polled;
+    - its startup has no known bound (startup_timeout is None, for a Job
+      created before the timeout existed): it may still be starting; or
     - the sidecar is running and less than SIDECAR_UPLOAD_GRACE_SECONDS
       have passed since both the submission container finished and the
-      sidecar's startup ended at the latest (SIDECAR_STARTUP_TIMEOUT_SECONDS
-      after it started): it may still be starting, uploading, or about to
-      poll and upload.
+      sidecar's startup ended at the latest (startup_timeout seconds after
+      it started): it may still be starting, uploading, or about to poll
+      and upload.
 
     False when the pod has no sidecar, the sidecar exited with an error (its
     startup timed out, or the upload or the failure report did not go
@@ -189,12 +212,13 @@ def sidecar_decides_outcome(container_statuses, finished_at, now=None):
         return state.terminated.exit_code == 0
     if finished_at is None:
         return False
+    if startup_timeout is None:
+        return True
     started_at = state.running.started_at if state and state.running else None
     if started_at is None:
         return True
     polling_by = max(
-        finished_at,
-        started_at + timedelta(seconds=SIDECAR_STARTUP_TIMEOUT_SECONDS),
+        finished_at, started_at + timedelta(seconds=startup_timeout)
     )
     now = now or datetime.now(timezone.utc)
     return (now - polling_by).total_seconds() < SIDECAR_UPLOAD_GRACE_SECONDS
@@ -604,7 +628,14 @@ def create_static_code_upload_submission_job_object(message, challenge):
     )
     # Create and configurate a spec section
     template = client.V1PodTemplateSpec(
-        metadata=client.V1ObjectMeta(labels={"app": "evaluation"}),
+        metadata=client.V1ObjectMeta(
+            labels={"app": "evaluation"},
+            annotations={
+                SIDECAR_STARTUP_TIMEOUT_ANNOTATION: str(
+                    SIDECAR_STARTUP_TIMEOUT_SECONDS
+                )
+            },
+        ),
         spec=client.V1PodSpec(
             init_containers=[init_container],
             containers=[sidecar_container, submission_container],
@@ -957,6 +988,7 @@ def update_failed_jobs_and_send_logs(
                     if sidecar_decides_outcome(
                         pod.status.container_statuses,
                         container.state.terminated.finished_at,
+                        get_sidecar_startup_timeout(pod),
                     ):
                         # Failing now would write FAILED over a result the
                         # sidecar has uploaded or may still upload, and
