@@ -2694,7 +2694,7 @@ def _client_accepts_parameter(client, operation_name, parameter):
 
 
 def create_nodegroup_for_challenge(
-    client, challenge_obj, cluster_name, nodegroup_name
+    client, challenge_obj, cluster_name, nodegroup_name, instance_types=None
 ):
     """
     Issue the create_nodegroup call for a challenge and record the name.
@@ -2707,6 +2707,8 @@ def create_nodegroup_for_challenge(
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
         cluster_name {str} -- name of eks cluster
         nodegroup_name {str} -- name of the nodegroup to create
+        instance_types {list} -- the instance types to use, if not all of the
+            challenge's (see get_usable_worker_instance_types)
     Returns:
         {dict or None} -- the create_nodegroup response, or None when the
             nodegroup was not created. A nodegroup that was created but did
@@ -2722,7 +2724,8 @@ def create_nodegroup_for_challenge(
         "scalingConfig": get_initial_nodegroup_scaling_config(challenge_obj),
         "diskSize": challenge_obj.worker_disk_size,
         "subnets": [cluster_meta["SUBNET_1"], cluster_meta["SUBNET_2"]],
-        "instanceTypes": get_worker_instance_types(challenge_obj),
+        "instanceTypes": instance_types
+        or get_worker_instance_types(challenge_obj),
         "amiType": challenge_obj.worker_ami_type,
         "nodeRole": cluster_meta["EKS_NODEGROUP_ROLE_ARN"],
         "capacityType": challenge_obj.worker_capacity_type or "ON_DEMAND",
@@ -2804,8 +2807,17 @@ def create_eks_nodegroup(challenge, cluster_name):
     nodegroup_name = get_nodegroup_name_for_challenge(challenge_obj)
     challenge_aws_keys = get_aws_credentials_for_challenge(challenge_obj.pk)
     client = get_boto3_client("eks", challenge_aws_keys)
+    instance_types = get_worker_instance_types(challenge_obj)
+    if len(instance_types) > 1:
+        instance_types = get_usable_worker_instance_types(
+            challenge_obj, get_boto3_client("ec2", challenge_aws_keys)
+        )
     response = create_nodegroup_for_challenge(
-        client, challenge_obj, cluster_name, nodegroup_name
+        client,
+        challenge_obj,
+        cluster_name,
+        nodegroup_name,
+        instance_types=instance_types,
     )
     if response is None:
         return
@@ -2844,25 +2856,9 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
             "ec2", get_aws_credentials_for_challenge(challenge_obj.pk)
         )
         for instance_type in instance_types:
-            try:
-                offerings = ec2_client.describe_instance_type_offerings(
-                    LocationType="region",
-                    Filters=[
-                        {"Name": "instance-type", "Values": [instance_type]}
-                    ],
-                )
-                if not offerings.get("InstanceTypeOfferings"):
-                    errors.append(
-                        "Instance type {} is not offered in this "
-                        "region.".format(instance_type)
-                    )
-            except (ClientError, BotoCoreError) as e:
-                logger.exception(e)
-                errors.append(
-                    "Could not verify instance type {}: {}".format(
-                        instance_type, e
-                    )
-                )
+            error = _instance_type_offering_error(ec2_client, instance_type)
+            if error:
+                errors.append(error)
         if len(instance_types) > 1:
             errors.extend(
                 _validate_extra_instance_types(
@@ -2913,6 +2909,69 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
     errors.extend(_validate_nodegroup_scaling(challenge_obj))
 
     return errors
+
+
+def _instance_type_offering_error(ec2_client, instance_type):
+    """Return why an instance type can't be used in the region, or None."""
+    try:
+        offerings = ec2_client.describe_instance_type_offerings(
+            LocationType="region",
+            Filters=[{"Name": "instance-type", "Values": [instance_type]}],
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
+        return "Could not verify instance type {}: {}".format(instance_type, e)
+    if not offerings.get("InstanceTypeOfferings"):
+        return "Instance type {} is not offered in this region.".format(
+            instance_type
+        )
+    return None
+
+
+def get_usable_worker_instance_types(challenge_obj, ec2_client):
+    """
+    Return the challenge's instance types, leaving out unusable extra types.
+
+    Used when a challenge's first nodegroup is created. Unlike a recreate,
+    there is no existing nodegroup to protect, and refusing would leave the
+    challenge without capacity or a worker. So an extra type that the region
+    does not offer, that does not match the AMI type's architecture, or that
+    has no NVIDIA GPU while cpu_only_jobs is off, is left out with an error
+    logged, as is one that could not be checked. worker_instance_type is
+    always kept, as before extra types existed.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        ec2_client -- boto3 EC2 client authenticated for the challenge
+    Returns:
+        {list} -- worker_instance_type, then the usable extra types
+    """
+    instance_types = get_worker_instance_types(challenge_obj)
+    usable = instance_types[:1]
+    for instance_type in instance_types[1:]:
+        problems = [
+            error
+            for error in [
+                _instance_type_offering_error(ec2_client, instance_type)
+            ]
+            if error
+        ]
+        problems.extend(
+            _validate_extra_instance_types(
+                challenge_obj, ec2_client, [instance_type]
+            )
+        )
+        if problems:
+            logger.error(
+                "Leaving instance type %s out of the new nodegroup of "
+                "challenge %s: %s",
+                instance_type,
+                challenge_obj.pk,
+                " ".join(problems),
+            )
+        else:
+            usable.append(instance_type)
+    return usable
 
 
 def _validate_extra_instance_types(challenge_obj, ec2_client, instance_types):

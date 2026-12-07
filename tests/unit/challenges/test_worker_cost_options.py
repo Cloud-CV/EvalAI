@@ -5,9 +5,11 @@ import boto3
 from botocore.exceptions import ClientError
 from challenges.aws_utils import (
     _client_accepts_parameter,
+    create_eks_nodegroup,
     create_nodegroup_for_challenge,
     eks_nodegroup_config_change_callback,
     get_initial_nodegroup_scaling_config,
+    get_usable_worker_instance_types,
     get_worker_instance_types,
     validate_eks_nodegroup_config,
 )
@@ -413,3 +415,116 @@ class TestCapacityChangesRecreateTheNodegroup(unittest.TestCase):
                 self.assertEqual(action, "recreate")
                 mock_recreate.delay.assert_called_once_with(1)
                 mock_scale.delay.assert_not_called()
+
+
+class TestFirstNodegroupInstanceTypes(unittest.TestCase):
+    """A challenge's first nodegroup leaves out unusable extra types."""
+
+    def setUp(self):
+        instance = TestValidateWorkerCostOptions.instance
+        self.ec2_client = MagicMock()
+        self.not_offered = set()
+        self.ec2_client.describe_instance_type_offerings.side_effect = (
+            lambda **kwargs: {
+                "InstanceTypeOfferings": []
+                if kwargs["Filters"][0]["Values"][0] in self.not_offered
+                else [{"InstanceType": "offered"}]
+            }
+        )
+        self.ec2_client.describe_instance_types.return_value = {
+            "InstanceTypes": [
+                instance("g5.xlarge", "x86_64", gpu=True),
+                instance("g6.xlarge", "x86_64", gpu=True),
+                instance("m5.xlarge", "x86_64", gpu=False),
+                instance("g5g.xlarge", "arm64", gpu=True),
+                instance(
+                    "g4ad.xlarge", "x86_64", gpu=True, manufacturer="AMD"
+                ),
+            ]
+        }
+
+    def usable(self, **fields):
+        return get_usable_worker_instance_types(
+            make_challenge(**fields), self.ec2_client
+        )
+
+    def test_keeps_every_usable_extra_type(self):
+        self.assertEqual(
+            self.usable(worker_extra_instance_types="g5.xlarge,g6.xlarge"),
+            ["g4dn.xlarge", "g5.xlarge", "g6.xlarge"],
+        )
+
+    @patch("challenges.aws_utils.logger")
+    def test_leaves_out_unusable_extra_types(self, mock_logger):
+        """AMD GPU, wrong architecture, no GPU, not offered."""
+        self.not_offered.add("g6.xlarge")
+
+        usable = self.usable(
+            worker_extra_instance_types=(
+                "g5.xlarge,g4ad.xlarge,g5g.xlarge,m5.xlarge,g6.xlarge"
+            )
+        )
+
+        self.assertEqual(usable, ["g4dn.xlarge", "g5.xlarge"])
+        left_out = [call.args[1] for call in mock_logger.error.call_args_list]
+        self.assertEqual(
+            left_out, ["g4ad.xlarge", "g5g.xlarge", "m5.xlarge", "g6.xlarge"]
+        )
+
+    def test_cpu_only_challenges_keep_types_without_a_gpu(self):
+        self.assertEqual(
+            self.usable(
+                cpu_only_jobs=True,
+                worker_instance_type="m5.large",
+                worker_ami_type="AL2023_x86_64_STANDARD",
+                worker_extra_instance_types="m5.xlarge",
+            ),
+            ["m5.large", "m5.xlarge"],
+        )
+
+    @patch("challenges.aws_utils.logger")
+    def test_leaves_out_types_it_cannot_check(self, _mock_logger):
+        self.ec2_client.describe_instance_types.side_effect = client_error(
+            "UnauthorizedOperation", "DescribeInstanceTypes"
+        )
+
+        self.assertEqual(
+            self.usable(worker_extra_instance_types="g5.xlarge"),
+            ["g4dn.xlarge"],
+        )
+
+    @patch("challenges.aws_utils.get_nodegroup_name_for_challenge")
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
+    @patch("challenges.aws_utils.serializers.deserialize")
+    @patch("challenges.models.Challenge")
+    def test_create_eks_nodegroup_sends_only_usable_types(
+        self,
+        mock_model,
+        mock_deserialize,
+        _mock_credentials,
+        mock_get_boto3_client,
+        mock_create_nodegroup,
+        _mock_nodegroup_name,
+    ):
+        challenge = make_challenge(
+            worker_extra_instance_types="g5.xlarge,g4ad.xlarge"
+        )
+        mock_model.objects.get.return_value = challenge
+        mock_deserialize.return_value = [MagicMock(object=challenge)]
+        eks_client = MagicMock()
+        mock_get_boto3_client.side_effect = lambda service, keys: {
+            "eks": eks_client,
+            "ec2": self.ec2_client,
+        }[service]
+        # Stop after creating the nodegroup: no mail, no worker.
+        mock_create_nodegroup.return_value = None
+
+        with patch("challenges.aws_utils.logger"):
+            create_eks_nodegroup("serialized challenge", "test-cluster")
+
+        self.assertEqual(
+            mock_create_nodegroup.call_args.kwargs["instance_types"],
+            ["g4dn.xlarge", "g5.xlarge"],
+        )
