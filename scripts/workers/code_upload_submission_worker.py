@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+from datetime import datetime, timezone
 
 import yaml
 from kubernetes import client
@@ -105,6 +106,55 @@ def get_max_queue_wait_seconds():
 
 ACTIVE_DEADLINE_BUFFER_SECONDS = get_active_deadline_buffer_seconds()
 MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
+
+
+# The static code-upload sidecar (monitor_submission.sh) looks for the
+# submission's result file every SIDECAR_POLL_SECONDS and uploads it when it
+# appears, so it can upload up to one poll after the submission container
+# exits. While the sidecar runs, the worker waits that long before failing a
+# submission whose container has terminated; a second poll covers the
+# sidecar's startup and the upload itself.
+SIDECAR_CONTAINER_NAME = "sidecar-container"
+SIDECAR_POLL_SECONDS = 300
+SIDECAR_UPLOAD_GRACE_SECONDS = 2 * SIDECAR_POLL_SECONDS
+
+
+def sidecar_decides_outcome(container_statuses, finished_at, now=None):
+    """Return True if a pod's sidecar, not the worker, decides the outcome.
+
+    The sidecar uploads the result for scoring, or marks the submission
+    failed itself once the time limit passes, and exits cleanly after
+    either. The upload leaves the submission running until the evaluation
+    worker scores it, so failing the submission while the sidecar can still
+    upload, or after it has uploaded, would mark a successful submission
+    FAILED. True when:
+
+    - the sidecar exited cleanly: it has already reported; or
+    - the sidecar is running and the submission container finished less
+      than SIDECAR_UPLOAD_GRACE_SECONDS ago: its next poll may upload.
+
+    False when the pod has no sidecar, the sidecar crashed, or it is still
+    running past the grace period: it polled since the container exited and
+    found nothing to upload, so the submission can no longer succeed. A
+    missing finish time is treated as past the grace period.
+    """
+    sidecar = next(
+        (
+            status
+            for status in container_statuses
+            if status.name == SIDECAR_CONTAINER_NAME
+        ),
+        None,
+    )
+    if sidecar is None:
+        return False
+    terminated = sidecar.state.terminated if sidecar.state else None
+    if terminated is not None:
+        return terminated.exit_code == 0
+    if finished_at is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    return (now - finished_at).total_seconds() < SIDECAR_UPLOAD_GRACE_SECONDS
 
 
 def get_active_deadline_seconds(submission_time_limit):
@@ -408,7 +458,7 @@ def create_static_code_upload_submission_job_object(message, challenge):
         value=str(submission_meta["submission_time_limit"]),
     )
     SUBMISSION_TIME_DELTA_ENV = client.V1EnvVar(
-        name="SUBMISSION_TIME_DELTA", value="300"
+        name="SUBMISSION_TIME_DELTA", value=str(SIDECAR_POLL_SECONDS)
     )
     AUTH_TOKEN_ENV = client.V1EnvVar(name="AUTH_TOKEN", value=AUTH_TOKEN)
     EVALAI_API_SERVER_ENV = client.V1EnvVar(
@@ -457,7 +507,7 @@ def create_static_code_upload_submission_job_object(message, challenge):
     )
     # Configure Pod sidecar container
     sidecar_container = client.V1Container(
-        name="sidecar-container",
+        name=SIDECAR_CONTAINER_NAME,
         image="ubuntu:latest",
         command=[
             "/bin/sh",
@@ -756,10 +806,13 @@ def update_failed_jobs_and_send_logs(
     Reads every one of the Job's pods, collects the logs of any terminated
     agent, submission or environment container, and hands off to
     cleanup_submission when the submission can no longer make progress: the
-    Job is missing, the Job owns no pod, or a container has terminated. When
-    the phase disables logs, a terminated container does not end the
-    submission; only a missing Job or pod does. Pods that exist but are still
-    pending a node are left alone so the next poll can pick them up.
+    Job is missing, the Job owns no pod, or a container has terminated. A
+    terminated container does not end the submission while its pod's sidecar
+    can still upload the result or has uploaded it (see
+    sidecar_decides_outcome). When the phase disables logs, a terminated
+    container does not end the submission; only a missing Job or pod does.
+    Pods that exist but are still pending a node are left alone so the next
+    poll can pick them up.
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for reading the job
@@ -824,6 +877,19 @@ def update_failed_jobs_and_send_logs(
                         not in ("agent", "submission", "environment")
                         or container.state.terminated is None
                     ):
+                        continue
+                    if sidecar_decides_outcome(
+                        pod.status.container_statuses,
+                        container.state.terminated.finished_at,
+                    ):
+                        # Failing now would write FAILED over a result the
+                        # sidecar has uploaded or may still upload, and
+                        # delete the Job under it.
+                        logger.info(
+                            "Container {} of submission {} has terminated; "
+                            "leaving the outcome to the sidecar's "
+                            "upload.".format(container.name, submission_pk)
+                        )
                         continue
                     try:
                         pod_log_response = (

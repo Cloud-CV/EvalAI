@@ -1,6 +1,7 @@
 import os
 import signal
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, mock_open, patch
 
 import yaml
@@ -12,6 +13,7 @@ from scripts.workers.code_upload_submission_worker import (
     DEFAULT_MAX_QUEUE_WAIT_SECONDS,
     EVALAI_API_SERVER,
     QUEUE_NAME,
+    SIDECAR_UPLOAD_GRACE_SECONDS,
     GracefulKiller,
     cleanup_submission,
     create_config_map_object,
@@ -46,6 +48,7 @@ from scripts.workers.code_upload_submission_worker import (
     process_next_message,
     process_submission_callback,
     read_job,
+    sidecar_decides_outcome,
     update_failed_jobs_and_send_logs,
 )
 
@@ -1756,9 +1759,16 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
         )
 
     @staticmethod
-    def _terminated():
+    def _terminated(minutes_ago=None, exit_code=1):
+        finished_at = None
+        if minutes_ago is not None:
+            finished_at = datetime.now(timezone.utc) - timedelta(
+                minutes=minutes_ago
+            )
         return client.V1ContainerState(
-            terminated=client.V1ContainerStateTerminated(exit_code=1)
+            terminated=client.V1ContainerStateTerminated(
+                exit_code=exit_code, finished_at=finished_at
+            )
         )
 
     @staticmethod
@@ -1805,8 +1815,8 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
             self._pod("pod-pending"),
             self._pod(
                 "pod-failed",
-                ("sidecar-container", self._running()),
-                ("submission", self._terminated()),
+                ("agent", self._terminated(2)),
+                ("environment", self._running()),
             ),
         ]
 
@@ -1819,7 +1829,7 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
             namespace="default",
             _return_http_data_only=True,
             _preload_content=False,
-            container="submission",
+            container="agent",
         )
         mock_cleanup_submission.assert_called_once()
         args = mock_cleanup_submission.call_args[0]
@@ -1861,6 +1871,172 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
 
                 core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
                 mock_cleanup_submission.assert_not_called()
+
+    def test_waits_while_the_sidecar_may_still_upload(self):
+        """A finished submission container next to a running sidecar.
+
+        The sidecar uploads the result on its next poll. Failing the
+        submission now would delete the Job under it and drop a successful
+        result, so the worker waits.
+        """
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code):
+                pods = [
+                    self._pod(
+                        "pod-done",
+                        ("sidecar-container", self._running()),
+                        ("submission", self._terminated(1, exit_code)),
+                    )
+                ]
+
+                core_v1_api_instance, mock_cleanup_submission = self._inspect(
+                    pods, disable_logs=False
+                )
+
+                core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
+                mock_cleanup_submission.assert_not_called()
+
+    def test_leaves_the_outcome_to_evalai_once_the_sidecar_has_reported(self):
+        """The sidecar exited cleanly: it uploaded the result, or failed it.
+
+        An upload leaves the submission running until the evaluation worker
+        scores it, which can take longer than the grace period. Failing it
+        here would write FAILED over a successful result.
+        """
+        for minutes_ago in (1, SIDECAR_UPLOAD_GRACE_SECONDS / 60 + 1):
+            with self.subTest(minutes_ago=minutes_ago):
+                pods = [
+                    self._pod(
+                        "pod-done",
+                        (
+                            "sidecar-container",
+                            self._terminated(0, exit_code=0),
+                        ),
+                        ("submission", self._terminated(minutes_ago)),
+                    )
+                ]
+
+                core_v1_api_instance, mock_cleanup_submission = self._inspect(
+                    pods, disable_logs=False
+                )
+
+                core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
+                mock_cleanup_submission.assert_not_called()
+
+    def test_fails_once_the_sidecar_can_no_longer_upload(self):
+        """The sidecar ran past the grace period without uploading, or crashed.
+
+        Either way it will not publish a successful result, so the
+        submission is failed with the container's log as before.
+        """
+        cases = {
+            "sidecar still running past the grace period": (
+                self._running(),
+                self._terminated(SIDECAR_UPLOAD_GRACE_SECONDS / 60 + 1),
+            ),
+            "sidecar crashed": (
+                self._terminated(0, exit_code=1),
+                self._terminated(1),
+            ),
+        }
+        for name, (sidecar_state, submission_state) in cases.items():
+            with self.subTest(name):
+                pods = [
+                    self._pod(
+                        "pod-done",
+                        ("sidecar-container", sidecar_state),
+                        ("submission", submission_state),
+                    )
+                ]
+
+                core_v1_api_instance, mock_cleanup_submission = self._inspect(
+                    pods, disable_logs=False
+                )
+
+                core_v1_api_instance.read_namespaced_pod_log.assert_called_once()
+                mock_cleanup_submission.assert_called_once()
+                self.assertEqual(
+                    mock_cleanup_submission.call_args[0][6],
+                    "Traceback: out of memory",
+                )
+
+
+class TestSidecarDecidesOutcome(unittest.TestCase):
+    NOW = datetime(2026, 12, 7, 0, 30, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _status(name, terminated, exit_code=0):
+        state = client.V1ContainerState(
+            terminated=client.V1ContainerStateTerminated(exit_code=exit_code)
+            if terminated
+            else None,
+            running=None if terminated else client.V1ContainerStateRunning(),
+        )
+        return client.V1ContainerStatus(
+            name=name,
+            image="image",
+            image_id="image-id",
+            ready=not terminated,
+            restart_count=0,
+            state=state,
+        )
+
+    def test_only_while_the_sidecar_can_upload_or_has_reported(self):
+        just_now = self.NOW - timedelta(seconds=30)
+        long_ago = self.NOW - timedelta(
+            seconds=SIDECAR_UPLOAD_GRACE_SECONDS + 1
+        )
+        running_sidecar = [
+            self._status("sidecar-container", terminated=False),
+            self._status("submission", terminated=True),
+        ]
+        cases = {
+            "running sidecar, just finished": (
+                running_sidecar,
+                just_now,
+                True,
+            ),
+            "running sidecar, grace expired": (
+                running_sidecar,
+                long_ago,
+                False,
+            ),
+            "running sidecar, no finish time": (running_sidecar, None, False),
+            "sidecar exited cleanly long ago": (
+                [
+                    self._status("sidecar-container", terminated=True),
+                    self._status("submission", terminated=True),
+                ],
+                long_ago,
+                True,
+            ),
+            "sidecar crashed": (
+                [
+                    self._status(
+                        "sidecar-container", terminated=True, exit_code=1
+                    ),
+                    self._status("submission", terminated=True),
+                ],
+                just_now,
+                False,
+            ),
+            "no sidecar": (
+                [
+                    self._status("agent", terminated=True),
+                    self._status("environment", terminated=False),
+                ],
+                just_now,
+                False,
+            ),
+        }
+        for name, (statuses, finished_at, expected) in cases.items():
+            with self.subTest(name):
+                self.assertIs(
+                    sidecar_decides_outcome(
+                        statuses, finished_at, now=self.NOW
+                    ),
+                    expected,
+                )
 
 
 class TestMainQueuedSubmission(unittest.TestCase):
