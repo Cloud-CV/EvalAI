@@ -109,34 +109,54 @@ MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 
 
 # The static code-upload sidecar (monitor_submission.sh) looks for the
-# submission's result file every SIDECAR_POLL_SECONDS and uploads it when it
-# appears, so it can upload up to one poll after the submission container
-# exits. While the sidecar runs, the worker waits that long before failing a
-# submission whose container has terminated; a second poll covers the
-# sidecar's startup and the upload itself.
+# submission's result file every SIDECAR_POLL_SECONDS and uploads it with
+# make_submission.sh when it appears. Each upload attempt is cut off after
+# SIDECAR_UPLOAD_TIMEOUT_SECONDS, and transient failures are retried
+# SIDECAR_UPLOAD_RETRIES times, SIDECAR_UPLOAD_RETRY_DELAY_SECONDS apart, so an
+# upload ends within SIDECAR_UPLOAD_MAX_SECONDS. The sidecar exits 0 only once
+# EvalAI accepted the upload, or the failure it reports at the time limit, and
+# exits 1 when either request fails.
+#
+# A submission container can exit just after a poll, so the sidecar's next
+# poll comes up to SIDECAR_POLL_SECONDS later and its upload ends within
+# SIDECAR_UPLOAD_MAX_SECONDS after that. While the sidecar runs, the worker
+# waits that long, plus one more poll for the sidecar's startup, before failing
+# a submission whose container has terminated.
 SIDECAR_CONTAINER_NAME = "sidecar-container"
 SIDECAR_POLL_SECONDS = 300
-SIDECAR_UPLOAD_GRACE_SECONDS = 2 * SIDECAR_POLL_SECONDS
+SIDECAR_UPLOAD_TIMEOUT_SECONDS = 120
+SIDECAR_UPLOAD_RETRIES = 2
+SIDECAR_UPLOAD_RETRY_DELAY_SECONDS = 5
+SIDECAR_UPLOAD_MAX_SECONDS = (
+    SIDECAR_UPLOAD_RETRIES + 1
+) * SIDECAR_UPLOAD_TIMEOUT_SECONDS + (
+    SIDECAR_UPLOAD_RETRIES * SIDECAR_UPLOAD_RETRY_DELAY_SECONDS
+)
+SIDECAR_UPLOAD_GRACE_SECONDS = (
+    2 * SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS
+)
 
 
 def sidecar_decides_outcome(container_statuses, finished_at, now=None):
     """Return True if a pod's sidecar, not the worker, decides the outcome.
 
     The sidecar uploads the result for scoring, or marks the submission
-    failed itself once the time limit passes, and exits cleanly after
-    either. The upload leaves the submission running until the evaluation
-    worker scores it, so failing the submission while the sidecar can still
-    upload, or after it has uploaded, would mark a successful submission
-    FAILED. True when:
+    failed itself once the time limit passes. It exits 0 only after EvalAI
+    accepted one of the two, and 1 when the request failed. An upload leaves
+    the submission running until the evaluation worker scores it, so failing
+    the submission while the sidecar can still upload, or after it has
+    uploaded, would mark a successful submission FAILED. True when:
 
-    - the sidecar exited cleanly: it has already reported; or
+    - the sidecar exited 0: EvalAI has the result or the failure; or
     - the sidecar is running and the submission container finished less
-      than SIDECAR_UPLOAD_GRACE_SECONDS ago: its next poll may upload.
+      than SIDECAR_UPLOAD_GRACE_SECONDS ago: it may still be uploading, or
+      about to poll and upload.
 
-    False when the pod has no sidecar, the sidecar crashed, or it is still
-    running past the grace period: it polled since the container exited and
-    found nothing to upload, so the submission can no longer succeed. A
-    missing finish time is treated as past the grace period.
+    False when the pod has no sidecar, the sidecar exited with an error (the
+    upload or the failure report did not go through), or it is still running
+    past the grace period: it polled since the container exited and found
+    nothing to upload, so the submission can no longer succeed. A missing
+    finish time is treated as past the grace period.
     """
     sidecar = next(
         (
@@ -234,19 +254,37 @@ def create_config_map_object(config_map_name, file_paths):
 
 
 def create_configmap(core_v1_api_instance, config_map):
+    """Create the sidecar scripts' ConfigMap, or update its scripts.
+
+    Jobs run the sidecar scripts from this ConfigMap, so a cluster whose
+    ConfigMap predates a change to the scripts would keep running the old
+    ones. When the ConfigMap exists with different scripts, its data is
+    replaced; Pods already running read the new scripts from their next poll.
+    """
     try:
-        config_maps = core_v1_api_instance.list_namespaced_config_map(
-            namespace="default"
-        )
-        if (
-            len(config_maps.items)
-            and config_maps.items[0].metadata.name == script_config_map_name
-        ):
+        try:
+            existing = core_v1_api_instance.read_namespaced_config_map(
+                name=config_map.metadata.name, namespace="default"
+            )
+        except ApiException as e:
+            if e.status != 404:
+                raise
+            core_v1_api_instance.create_namespaced_config_map(
+                namespace="default",
+                body=config_map,
+            )
             return
-        core_v1_api_instance.create_namespaced_config_map(
-            namespace="default",
-            body=config_map,
-        )
+        if existing.data != config_map.data:
+            core_v1_api_instance.patch_namespaced_config_map(
+                name=config_map.metadata.name,
+                namespace="default",
+                body={"data": config_map.data},
+            )
+            logger.info(
+                "Updated the scripts in ConfigMap {}".format(
+                    config_map.metadata.name
+                )
+            )
     except Exception as e:
         logger.exception(
             "Exception while creating configmap with error {}".format(e)
@@ -460,6 +498,20 @@ def create_static_code_upload_submission_job_object(message, challenge):
     SUBMISSION_TIME_DELTA_ENV = client.V1EnvVar(
         name="SUBMISSION_TIME_DELTA", value=str(SIDECAR_POLL_SECONDS)
     )
+    # The sidecar's upload bounds, from the constants the worker waits on.
+    SUBMISSION_UPLOAD_ENV = [
+        client.V1EnvVar(
+            name="SUBMISSION_UPLOAD_TIMEOUT",
+            value=str(SIDECAR_UPLOAD_TIMEOUT_SECONDS),
+        ),
+        client.V1EnvVar(
+            name="SUBMISSION_UPLOAD_RETRIES", value=str(SIDECAR_UPLOAD_RETRIES)
+        ),
+        client.V1EnvVar(
+            name="SUBMISSION_UPLOAD_RETRY_DELAY",
+            value=str(SIDECAR_UPLOAD_RETRY_DELAY_SECONDS),
+        ),
+    ]
     AUTH_TOKEN_ENV = client.V1EnvVar(name="AUTH_TOKEN", value=AUTH_TOKEN)
     EVALAI_API_SERVER_ENV = client.V1EnvVar(
         name="EVALAI_API_SERVER", value=EVALAI_API_SERVER
@@ -523,6 +575,7 @@ def create_static_code_upload_submission_job_object(message, challenge):
             EVALAI_API_SERVER_ENV,
             SUBMISSION_TIME_LIMIT_ENV,
             SUBMISSION_TIME_DELTA_ENV,
+            *SUBMISSION_UPLOAD_ENV,
         ],
         volume_mounts=volume_mount_list,
     )

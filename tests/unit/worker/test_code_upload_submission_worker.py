@@ -13,7 +13,12 @@ from scripts.workers.code_upload_submission_worker import (
     DEFAULT_MAX_QUEUE_WAIT_SECONDS,
     EVALAI_API_SERVER,
     QUEUE_NAME,
+    SIDECAR_POLL_SECONDS,
     SIDECAR_UPLOAD_GRACE_SECONDS,
+    SIDECAR_UPLOAD_MAX_SECONDS,
+    SIDECAR_UPLOAD_RETRIES,
+    SIDECAR_UPLOAD_RETRY_DELAY_SECONDS,
+    SIDECAR_UPLOAD_TIMEOUT_SECONDS,
     GracefulKiller,
     cleanup_submission,
     create_config_map_object,
@@ -271,58 +276,75 @@ class TestCreateConfigMapObject(unittest.TestCase):
 
 
 class TestCreateConfigMap(unittest.TestCase):
-    @patch("kubernetes.client.CoreV1Api")
-    def test_create_configmap_success(self, MockCoreV1Api):
-        # Mock the CoreV1Api instance
-        core_v1_api_instance = MockCoreV1Api.return_value
+    SCRIPTS = {"make_submission.sh": "new", "monitor_submission.sh": "new"}
 
-        # Define the mock config map
-        config_map = {
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {"name": "test-config-map"},
-            "data": {"key1": "value1", "key2": "value2"},
-        }
+    def _config_map(self, data):
+        return client.V1ConfigMap(
+            api_version="v1",
+            kind="ConfigMap",
+            metadata=client.V1ObjectMeta(name="evalai-scripts-cm"),
+            data=data,
+        )
 
-        # Call the function
+    def test_creates_the_configmap_when_it_is_missing(self):
+        core_v1_api_instance = MagicMock()
+        core_v1_api_instance.read_namespaced_config_map.side_effect = (
+            ApiException(status=404)
+        )
+        config_map = self._config_map(self.SCRIPTS)
+
         create_configmap(core_v1_api_instance, config_map)
 
-        # Check if the CoreV1Api method was called with the right parameters
         core_v1_api_instance.create_namespaced_config_map.assert_called_once_with(
             namespace="default", body=config_map
         )
+        core_v1_api_instance.patch_namespaced_config_map.assert_not_called()
 
-    @patch("kubernetes.client.CoreV1Api")
-    def test_create_configmap_exception(self, MockCoreV1Api):
-        # Mock the CoreV1Api instance
-        core_v1_api_instance = MockCoreV1Api.return_value
-
-        # Define the mock config map
-        config_map = {
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {"name": "test-config-map"},
-            "data": {"key1": "value1", "key2": "value2"},
-        }
-
-        # Mock the create_namespaced_config_map method to raise an exception
-        core_v1_api_instance.create_namespaced_config_map.side_effect = (
-            Exception("Test exception")
+    def test_updates_scripts_that_changed(self):
+        """A cluster created before a script change gets the new scripts."""
+        core_v1_api_instance = MagicMock()
+        core_v1_api_instance.read_namespaced_config_map.return_value = (
+            self._config_map(
+                {"make_submission.sh": "old", "monitor_submission.sh": "old"}
+            )
         )
 
-        # Call the function and check if the exception is logged
-        with patch(
-            "scripts.workers.code_upload_submission_worker.logger.exception"
-        ) as mock_logger:
-            try:
-                create_configmap(core_v1_api_instance, config_map)
-            except Exception as e:
-                mock_logger.assert_called_once_with(
-                    f"Exception while creating configmap with error Test exception {e}"
-                )
+        create_configmap(core_v1_api_instance, self._config_map(self.SCRIPTS))
 
-        # Ensure create_namespaced_config_map was called
-        core_v1_api_instance.create_namespaced_config_map.assert_called_once()
+        core_v1_api_instance.patch_namespaced_config_map.assert_called_once_with(
+            name="evalai-scripts-cm",
+            namespace="default",
+            body={"data": self.SCRIPTS},
+        )
+        core_v1_api_instance.create_namespaced_config_map.assert_not_called()
+
+    def test_leaves_up_to_date_scripts_alone(self):
+        core_v1_api_instance = MagicMock()
+        core_v1_api_instance.read_namespaced_config_map.return_value = (
+            self._config_map(dict(self.SCRIPTS))
+        )
+
+        create_configmap(core_v1_api_instance, self._config_map(self.SCRIPTS))
+
+        core_v1_api_instance.patch_namespaced_config_map.assert_not_called()
+        core_v1_api_instance.create_namespaced_config_map.assert_not_called()
+
+    def test_logs_an_error_reading_the_configmap(self):
+        core_v1_api_instance = MagicMock()
+        core_v1_api_instance.read_namespaced_config_map.side_effect = (
+            ApiException(status=500)
+        )
+
+        with patch(
+            "scripts.workers.code_upload_submission_worker.logger"
+        ) as mock_logger:
+            create_configmap(
+                core_v1_api_instance, self._config_map(self.SCRIPTS)
+            )
+
+        mock_logger.exception.assert_called_once()
+        core_v1_api_instance.create_namespaced_config_map.assert_not_called()
+        core_v1_api_instance.patch_namespaced_config_map.assert_not_called()
 
 
 class TestConfigFunctions(unittest.TestCase):
@@ -731,6 +753,17 @@ class TestConfigFunctions(unittest.TestCase):
             name="SUBMISSION_TIME_LIMIT", value="3600"
         )
         MockV1EnvVar.assert_any_call(name="SUBMISSION_TIME_DELTA", value="300")
+        MockV1EnvVar.assert_any_call(
+            name="SUBMISSION_UPLOAD_TIMEOUT",
+            value=str(SIDECAR_UPLOAD_TIMEOUT_SECONDS),
+        )
+        MockV1EnvVar.assert_any_call(
+            name="SUBMISSION_UPLOAD_RETRIES", value=str(SIDECAR_UPLOAD_RETRIES)
+        )
+        MockV1EnvVar.assert_any_call(
+            name="SUBMISSION_UPLOAD_RETRY_DELAY",
+            value=str(SIDECAR_UPLOAD_RETRY_DELAY_SECONDS),
+        )
         MockV1EnvVar.assert_any_call(name="AUTH_TOKEN", value="auth_token")
         MockV1EnvVar.assert_any_call(
             name="EVALAI_API_SERVER", value=EVALAI_API_SERVER
@@ -795,6 +828,9 @@ class TestConfigFunctions(unittest.TestCase):
                 "mock-envvar-EVALAI_API_SERVER",
                 "mock-envvar-SUBMISSION_TIME_LIMIT",
                 "mock-envvar-SUBMISSION_TIME_DELTA",
+                "mock-envvar-SUBMISSION_UPLOAD_TIMEOUT",
+                "mock-envvar-SUBMISSION_UPLOAD_RETRIES",
+                "mock-envvar-SUBMISSION_UPLOAD_RETRY_DELAY",
             ],
             volume_mounts=MockGetVolumeMountList.return_value,
         )
@@ -1877,15 +1913,28 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
 
         The sidecar uploads the result on its next poll. Failing the
         submission now would delete the Job under it and drop a successful
-        result, so the worker waits.
+        result, so the worker waits. That includes a slow upload: one that
+        started a full poll after the container exited and is still within
+        its retries and timeouts.
         """
-        for exit_code in (0, 1):
-            with self.subTest(exit_code=exit_code):
+        slow_upload_minutes = (
+            SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS
+        ) / 60
+        cases = [
+            (minutes_ago, exit_code)
+            for minutes_ago in (1, slow_upload_minutes)
+            for exit_code in (0, 1)
+        ]
+        for minutes_ago, exit_code in cases:
+            with self.subTest(minutes_ago=minutes_ago, exit_code=exit_code):
                 pods = [
                     self._pod(
                         "pod-done",
                         ("sidecar-container", self._running()),
-                        ("submission", self._terminated(1, exit_code)),
+                        (
+                            "submission",
+                            self._terminated(minutes_ago, exit_code),
+                        ),
                     )
                 ]
 
@@ -1897,7 +1946,7 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
                 mock_cleanup_submission.assert_not_called()
 
     def test_leaves_the_outcome_to_evalai_once_the_sidecar_has_reported(self):
-        """The sidecar exited cleanly: it uploaded the result, or failed it.
+        """The sidecar exited 0: EvalAI accepted the result, or the failure.
 
         An upload leaves the submission running until the evaluation worker
         scores it, which can take longer than the grace period. Failing it
@@ -1924,17 +1973,19 @@ class TestUpdateFailedJobsInspectsEveryPod(unittest.TestCase):
                 mock_cleanup_submission.assert_not_called()
 
     def test_fails_once_the_sidecar_can_no_longer_upload(self):
-        """The sidecar ran past the grace period without uploading, or crashed.
+        """The sidecar ran past the grace period without uploading, or failed.
 
-        Either way it will not publish a successful result, so the
-        submission is failed with the container's log as before.
+        The sidecar exits 1 when EvalAI did not accept the upload (or the
+        failure it reports at the time limit), and when it crashes. In every
+        case no successful result will be published, so the submission is
+        failed with the container's log as before.
         """
         cases = {
             "sidecar still running past the grace period": (
                 self._running(),
                 self._terminated(SIDECAR_UPLOAD_GRACE_SECONDS / 60 + 1),
             ),
-            "sidecar crashed": (
+            "upload failed": (
                 self._terminated(0, exit_code=1),
                 self._terminated(1),
             ),
@@ -1981,8 +2032,25 @@ class TestSidecarDecidesOutcome(unittest.TestCase):
             state=state,
         )
 
+    def test_the_grace_period_covers_a_poll_and_a_full_upload(self):
+        """A container can exit just after a poll, and the upload that the
+        next poll starts runs to its last retry's timeout.
+        """
+        self.assertEqual(
+            SIDECAR_UPLOAD_MAX_SECONDS,
+            (SIDECAR_UPLOAD_RETRIES + 1) * SIDECAR_UPLOAD_TIMEOUT_SECONDS
+            + SIDECAR_UPLOAD_RETRIES * SIDECAR_UPLOAD_RETRY_DELAY_SECONDS,
+        )
+        self.assertGreater(
+            SIDECAR_UPLOAD_GRACE_SECONDS,
+            SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS,
+        )
+
     def test_only_while_the_sidecar_can_upload_or_has_reported(self):
         just_now = self.NOW - timedelta(seconds=30)
+        slow_upload = self.NOW - timedelta(
+            seconds=SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS
+        )
         long_ago = self.NOW - timedelta(
             seconds=SIDECAR_UPLOAD_GRACE_SECONDS + 1
         )
@@ -1994,6 +2062,11 @@ class TestSidecarDecidesOutcome(unittest.TestCase):
             "running sidecar, just finished": (
                 running_sidecar,
                 just_now,
+                True,
+            ),
+            "running sidecar, upload still within its retries": (
+                running_sidecar,
+                slow_upload,
                 True,
             ),
             "running sidecar, grace expired": (
@@ -2010,7 +2083,7 @@ class TestSidecarDecidesOutcome(unittest.TestCase):
                 long_ago,
                 True,
             ),
-            "sidecar crashed": (
+            "sidecar's upload failed": (
                 [
                     self._status(
                         "sidecar-container", terminated=True, exit_code=1
