@@ -1240,6 +1240,14 @@ def get_submission_by_pk(request, submission_id):
                     "type": "string",
                     "description": "Updated status of submission from submitted i.e. RUNNING",
                 },
+                "submission_time_limit": {
+                    "type": "integer",
+                    "description": (
+                        "Optional, for QUEUED or RUNNING: the time limit in "
+                        "seconds the worker set the Job's deadlines from. "
+                        "Defaults to the challenge's current time limit."
+                    ),
+                },
             },
         },
     },

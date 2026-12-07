@@ -31,6 +31,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_job_constraints,
     get_job_deadline_seconds,
     get_job_object,
+    get_job_status_update,
     get_max_queue_wait_seconds,
     get_pods_from_job,
     get_running_jobs,
@@ -1766,11 +1767,71 @@ class TestMainQueuedSubmission(unittest.TestCase):
 
         main()
 
+        # The running report carries the time limit the worker read at
+        # startup, which its Job deadlines came from.
         mock_evalai_instance.update_submission_status.assert_called_once_with(
             {
                 "submission_status": "running",
                 "submission": 1,
                 "job_name": "job-123",
+                "submission_time_limit": 100,
+            },
+            1,
+        )
+
+
+class TestJobStatusUpdate(unittest.TestCase):
+    def test_reports_the_time_limit_the_job_was_made_with(self):
+        self.assertEqual(
+            get_job_status_update(
+                7, "queued", "job-7", {"submission_time_limit": 3600}
+            ),
+            {
+                "submission_status": "queued",
+                "submission": 7,
+                "job_name": "job-7",
+                "submission_time_limit": 3600,
+            },
+        )
+
+    def test_leaves_out_an_unknown_time_limit(self):
+        for submission_meta in (None, {}, {"submission_time_limit": None}):
+            with self.subTest(submission_meta=submission_meta):
+                self.assertEqual(
+                    get_job_status_update(
+                        7, "running", "job-7", submission_meta
+                    ),
+                    {
+                        "submission_status": "running",
+                        "submission": 7,
+                        "job_name": "job-7",
+                    },
+                )
+
+    @patch("scripts.workers.code_upload_submission_worker.create_job")
+    @patch("scripts.workers.code_upload_submission_worker.create_job_object")
+    def test_the_queued_report_carries_the_messages_time_limit(
+        self, mock_create_job_object, mock_create_job
+    ):
+        mock_create_job.return_value.metadata.name = "job-7"
+        evalai = MagicMock()
+        body = {
+            "submission_pk": 7,
+            "challenge_pk": 1,
+            "is_static_dataset_code_upload_submission": False,
+            "submission_meta": {"submission_time_limit": 3600},
+        }
+
+        process_submission_callback(
+            MagicMock(), body, {"environment_image": "image"}, {}, evalai
+        )
+
+        evalai.update_submission_status.assert_called_once_with(
+            {
+                "submission_status": "queued",
+                "submission": 7,
+                "job_name": "job-7",
+                "submission_time_limit": 3600,
             },
             1,
         )
