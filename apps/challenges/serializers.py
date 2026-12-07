@@ -454,6 +454,8 @@ class ZipChallengeSerializer(ChallengeSerializer):
             "worker_instance_type",
             "worker_ami_type",
             "worker_disk_size",
+            "worker_capacity_type",
+            "worker_extra_instance_types",
             "max_worker_instance",
             "min_worker_instance",
             "desired_worker_instance",
