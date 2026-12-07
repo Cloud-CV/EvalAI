@@ -111,12 +111,16 @@ MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 # The static code-upload sidecar installs curl, then runs monitor_submission.sh,
 # which looks for the submission's result file right away and then every
 # SIDECAR_POLL_SECONDS, and uploads it with make_submission.sh when it appears.
+# The GPU node is held until the upload, so the poll is short: looking for the
+# file is all a poll does. Before uploading, the sidecar waits
+# SIDECAR_FILE_SETTLE_SECONDS and skips the file if its size changed, so a
+# file the submission is still writing is left for the next poll.
 # The install is cut off after SIDECAR_STARTUP_TIMEOUT_SECONDS, after which the
 # sidecar exits with an error, so it starts polling within that long of
 # starting. Each upload attempt is cut off after SIDECAR_UPLOAD_TIMEOUT_SECONDS,
 # and transient failures are retried SIDECAR_UPLOAD_RETRIES times,
-# SIDECAR_UPLOAD_RETRY_DELAY_SECONDS apart, so an upload ends within
-# SIDECAR_UPLOAD_MAX_SECONDS. The sidecar exits 0 only once EvalAI accepted the
+# SIDECAR_UPLOAD_RETRY_DELAY_SECONDS apart, so an upload, settle wait
+# included, ends within SIDECAR_UPLOAD_MAX_SECONDS. The sidecar exits 0 only once EvalAI accepted the
 # upload, or the failure it reports at the time limit, and exits with an error
 # when either request fails.
 #
@@ -127,14 +131,15 @@ MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 # own timing, before failing a submission whose container has terminated.
 SIDECAR_CONTAINER_NAME = "sidecar-container"
 SIDECAR_STARTUP_TIMEOUT_SECONDS = 600
-SIDECAR_POLL_SECONDS = 300
+SIDECAR_POLL_SECONDS = 30
+SIDECAR_FILE_SETTLE_SECONDS = 5
 SIDECAR_UPLOAD_TIMEOUT_SECONDS = 120
 SIDECAR_UPLOAD_RETRIES = 2
 SIDECAR_UPLOAD_RETRY_DELAY_SECONDS = 5
 SIDECAR_UPLOAD_MAX_SECONDS = (
-    SIDECAR_UPLOAD_RETRIES + 1
-) * SIDECAR_UPLOAD_TIMEOUT_SECONDS + (
-    SIDECAR_UPLOAD_RETRIES * SIDECAR_UPLOAD_RETRY_DELAY_SECONDS
+    SIDECAR_FILE_SETTLE_SECONDS
+    + (SIDECAR_UPLOAD_RETRIES + 1) * SIDECAR_UPLOAD_TIMEOUT_SECONDS
+    + SIDECAR_UPLOAD_RETRIES * SIDECAR_UPLOAD_RETRY_DELAY_SECONDS
 )
 SIDECAR_UPLOAD_GRACE_SECONDS = (
     2 * SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS
@@ -151,6 +156,56 @@ SIDECAR_COMMAND = (
 SIDECAR_STARTUP_TIMEOUT_ANNOTATION = (
     "evalai.cloudcv.org/sidecar-startup-timeout-seconds"
 )
+
+
+# A Pod on a Spot node that AWS reclaims, or on a node that fails or is
+# drained, is ended by Kubernetes rather than by the submission. Kubernetes
+# marks it with a DisruptionTarget condition. The Job's pod failure policy
+# counts such a Pod towards backoffLimit, so the Job runs the submission again
+# on another node up to MAX_POD_DISRUPTIONS times, and fails the Job at once
+# when any container exits with an error, as backoffLimit 0 did before. A
+# Pod that failed with neither, such as one a node refused to admit, is
+# counted too. Needs Kubernetes 1.26 or later, which every EKS version in
+# support meets.
+MAX_POD_DISRUPTIONS = 2
+POD_FAILURE_POLICY = {
+    "rules": [
+        {
+            "action": "Count",
+            "onPodConditions": [
+                {"type": "DisruptionTarget", "status": "True"}
+            ],
+        },
+        {
+            "action": "FailJob",
+            "onExitCodes": {"operator": "NotIn", "values": [0]},
+        },
+    ]
+}
+
+
+def is_disrupted_pod(pod):
+    """Return True if Kubernetes ended the Pod, not the submission.
+
+    The Job replaces such a Pod while it has disruptions left, so its
+    terminated containers do not end the submission.
+    """
+    conditions = (pod.status.conditions if pod.status else None) or []
+    return any(
+        condition.type == "DisruptionTarget" and condition.status == "True"
+        for condition in conditions
+    )
+
+
+def get_job_body(api_instance, job):
+    """Return a Job as the request body, with its pod failure policy.
+
+    The pinned kubernetes client has no model for podFailurePolicy, so the
+    Job is serialised to a dict and the policy added to that.
+    """
+    body = api_instance.api_client.sanitize_for_serialization(job)
+    body["spec"]["podFailurePolicy"] = POD_FAILURE_POLICY
+    return body
 
 
 def get_sidecar_startup_timeout(pod):
@@ -540,11 +595,13 @@ def create_job_object(message, environment_image, challenge):
             ),
         ),
     )
-    # backoff_limit=0: a failed or timed-out Pod fails the submission instead
-    # of running the whole evaluation a second time. activeDeadlineSeconds on
-    # the Job bounds how long it may wait to be scheduled.
+    # backoff_limit counts only Pods that Kubernetes ended (see
+    # POD_FAILURE_POLICY, added by create_job): a failed or timed-out Pod
+    # fails the submission instead of running the whole evaluation a second
+    # time. activeDeadlineSeconds on the Job bounds how long it may wait to be
+    # scheduled, and how long its retries may take.
     spec = client.V1JobSpec(
-        backoff_limit=0,
+        backoff_limit=MAX_POD_DISRUPTIONS,
         template=template,
         active_deadline_seconds=get_job_deadline_seconds(
             submission_meta["submission_time_limit"]
@@ -589,6 +646,10 @@ def create_static_code_upload_submission_job_object(message, challenge):
     )
     # The sidecar's upload bounds, from the constants the worker waits on.
     SUBMISSION_UPLOAD_ENV = [
+        client.V1EnvVar(
+            name="SUBMISSION_FILE_SETTLE_SECONDS",
+            value=str(SIDECAR_FILE_SETTLE_SECONDS),
+        ),
         client.V1EnvVar(
             name="SUBMISSION_UPLOAD_TIMEOUT",
             value=str(SIDECAR_UPLOAD_TIMEOUT_SECONDS),
@@ -695,11 +756,13 @@ def create_static_code_upload_submission_job_object(message, challenge):
             ),
         ),
     )
-    # backoff_limit=0: a failed or timed-out Pod fails the submission instead
-    # of running the whole evaluation a second time. activeDeadlineSeconds on
-    # the Job bounds how long it may wait to be scheduled.
+    # backoff_limit counts only Pods that Kubernetes ended (see
+    # POD_FAILURE_POLICY, added by create_job): a failed or timed-out Pod
+    # fails the submission instead of running the whole evaluation a second
+    # time. activeDeadlineSeconds on the Job bounds how long it may wait to be
+    # scheduled, and how long its retries may take.
     spec = client.V1JobSpec(
-        backoff_limit=0,
+        backoff_limit=MAX_POD_DISRUPTIONS,
         template=template,
         active_deadline_seconds=get_job_deadline_seconds(
             submission_meta["submission_time_limit"]
@@ -722,7 +785,7 @@ def create_job(api_instance, job):
         For reference: https://github.com/kubernetes-client/python/blob/master/kubernetes/docs/V1Job.md
     """
     api_response = api_instance.create_namespaced_job(
-        body=job, namespace="default", pretty=True
+        body=get_job_body(api_instance, job), namespace="default", pretty=True
     )
     logger.info("Job created with status='%s'" % str(api_response.status))
     return api_response
@@ -957,10 +1020,13 @@ def update_failed_jobs_and_send_logs(
     Reads every one of the Job's pods, collects the logs of any terminated
     agent, submission or environment container, and hands off to
     cleanup_submission when the submission can no longer make progress: the
-    Job is missing, the Job owns no pod, or a container has terminated. A
-    terminated container does not end the submission while its pod's sidecar
-    can still upload the result or has uploaded it (see
-    sidecar_decides_outcome). When the phase disables logs, a terminated
+    Job is missing, the Job failed and owns no pod, or a container has
+    terminated. A terminated container does not end the submission while its
+    pod's sidecar can still upload the result or has uploaded it (see
+    sidecar_decides_outcome), or when Kubernetes ended its pod (see
+    is_disrupted_pod): the Job then runs the submission in a new pod, unless
+    it has run out of disruptions and failed. A Job that owns no pod and has
+    not failed is about to create one. When the phase disables logs, a terminated
     container does not end the submission; only a missing Job or pod does.
     Pods that exist but are still pending a node are left alone so the next
     poll can pick them up.
@@ -988,15 +1054,24 @@ def update_failed_jobs_and_send_logs(
         if pods_list and not pods_list.items:
             # The Job exists but owns no Pod. Kubernetes deletes the active
             # Pods when activeDeadlineSeconds expires, and Pods are garbage
-            # collected when their node is removed. A running submission whose
-            # Pods are gone cannot make progress, so fail it rather than poll
-            # a Job that will never report again.
-            logger.info(
-                "No pods found for job {}, submission {}. The job exists but "
-                "its pods were deleted or never created. Marking submission "
-                "failed.".format(job_name, submission_pk)
-            )
-            clean_submission = True
+            # collected when their node is removed. Unless the Job then
+            # replaces them, it has failed, and a running submission whose
+            # Pods are gone cannot make progress: fail it rather than poll a
+            # Job that will never report again. A Job that has not failed is
+            # between a disrupted Pod and its replacement.
+            if get_job_failure_reason(read_job(api_instance, job_name)):
+                logger.info(
+                    "No pods found for job {}, submission {}. The job exists "
+                    "but its pods were deleted or never created. Marking "
+                    "submission failed.".format(job_name, submission_pk)
+                )
+                clean_submission = True
+            else:
+                logger.info(
+                    "No pods found for job {}, submission {}, and the job "
+                    "has not failed. Waiting for it to replace its "
+                    "pod.".format(job_name, submission_pk)
+                )
         elif pods_list and disable_logs:
             # Unchanged from before: with logs disabled the worker does not
             # end a running submission on a terminated container. A static
@@ -1021,7 +1096,19 @@ def update_failed_jobs_and_send_logs(
                         submission_pk
                     )
                 )
+            disrupted_pods = []
             for pod in started_pods:
+                if is_disrupted_pod(pod):
+                    # The Job runs the submission again in a new Pod, or
+                    # fails if this was its last disruption.
+                    logger.info(
+                        "Pod {} of submission {} was ended by Kubernetes, "
+                        "not by the submission.".format(
+                            pod.metadata.name, submission_pk
+                        )
+                    )
+                    disrupted_pods.append(pod)
+                    continue
                 for container in pod.status.container_statuses:
                     if (
                         container.name
@@ -1064,6 +1151,21 @@ def update_failed_jobs_and_send_logs(
                         logger.exception(
                             "Exception while reading Job logs {}".format(e)
                         )
+            if disrupted_pods and not clean_submission:
+                # A Pod the kubelet evicted stays listed after the Job has
+                # run out of disruptions, so the Job's own status decides.
+                job_failure_reason = get_job_failure_reason(
+                    read_job(api_instance, job_name)
+                )
+                if job_failure_reason:
+                    logger.info(
+                        "Job {} of submission {} failed after its pods "
+                        "were disrupted ({}). Marking submission "
+                        "failed.".format(
+                            job_name, submission_pk, job_failure_reason
+                        )
+                    )
+                    clean_submission = True
         else:
             logger.exception(
                 "Exception while reading Job {}, does not exist.".format(

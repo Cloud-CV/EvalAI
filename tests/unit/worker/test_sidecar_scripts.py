@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 from scripts.workers.code_upload_submission_worker import (
+    SIDECAR_FILE_SETTLE_SECONDS,
     SIDECAR_UPLOAD_RETRIES,
     SIDECAR_UPLOAD_RETRY_DELAY_SECONDS,
     SIDECAR_UPLOAD_TIMEOUT_SECONDS,
@@ -34,6 +35,16 @@ echo "---" >> "$FAKE_CURL_LOG"
 exit "$FAKE_CURL_EXIT"
 """
 
+# Records each wait instead of waiting, and can make the submission file grow
+# meanwhile, as a submission still writing it would.
+FAKE_SLEEP = """#!/bin/sh
+echo "$1" >> "$FAKE_SLEEP_LOG"
+if [ -n "$GROW_FILE" ]
+then
+    echo "more" >> "$GROW_FILE"
+fi
+"""
+
 
 @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
 class SidecarScriptTestCase(unittest.TestCase):
@@ -48,7 +59,12 @@ class SidecarScriptTestCase(unittest.TestCase):
         with open(curl, "w") as f:
             f.write(FAKE_CURL)
         os.chmod(curl, os.stat(curl).st_mode | stat.S_IEXEC)
+        sleep = os.path.join(bin_dir, "sleep")
+        with open(sleep, "w") as f:
+            f.write(FAKE_SLEEP)
+        os.chmod(sleep, os.stat(sleep).st_mode | stat.S_IEXEC)
         self.curl_log = os.path.join(self.tmp, "curl.log")
+        self.sleep_log = os.path.join(self.tmp, "sleep.log")
         # monitor_submission.sh runs make_submission.sh from /evalai_scripts,
         # where the Job mounts the scripts' ConfigMap: run copies that point
         # at this directory instead.
@@ -64,6 +80,7 @@ class SidecarScriptTestCase(unittest.TestCase):
         self.env = {
             "PATH": bin_dir + os.pathsep + os.environ.get("PATH", ""),
             "FAKE_CURL_LOG": self.curl_log,
+            "FAKE_SLEEP_LOG": self.sleep_log,
             "SUBMISSION_PATH": self.submission_path,
             "EVALAI_API_SERVER": "http://evalai.test",
             "CHALLENGE_PK": "1",
@@ -80,8 +97,8 @@ class SidecarScriptTestCase(unittest.TestCase):
         ) as f:
             f.write("result\n")
 
-    def run_script(self, name, curl_exit=0):
-        env = dict(self.env, FAKE_CURL_EXIT=str(curl_exit))
+    def run_script(self, name, curl_exit=0, **extra_env):
+        env = dict(self.env, FAKE_CURL_EXIT=str(curl_exit), **extra_env)
         return subprocess.run(
             ["sh", os.path.join(self.scripts_dir, name)],
             env=env,
@@ -138,6 +155,30 @@ class TestMakeSubmission(SidecarScriptTestCase):
             ("--retry-delay", SIDECAR_UPLOAD_RETRY_DELAY_SECONDS),
         ):
             self.assertEqual(args[args.index(flag) + 1], str(value))
+
+    def test_waits_for_the_file_to_settle_before_uploading(self):
+        """Without the Job's env the wait matches the worker's constant."""
+        self.write_result()
+
+        self.run_script("make_submission.sh")
+
+        with open(self.sleep_log) as f:
+            self.assertEqual(
+                f.read().split(), [str(SIDECAR_FILE_SETTLE_SECONDS)]
+            )
+        self.assertEqual(len(self.curl_calls()), 1)
+
+    def test_a_file_still_being_written_is_left_for_the_next_poll(self):
+        self.write_result()
+
+        result = self.run_script(
+            "make_submission.sh",
+            GROW_FILE=os.path.join(self.submission_path, "submission.csv"),
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.curl_calls(), [])
+        self.assertFalse(self.completed())
 
     def test_a_failed_upload_is_not_reported_as_complete(self):
         self.write_result()

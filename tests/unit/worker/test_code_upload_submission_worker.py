@@ -12,7 +12,10 @@ from scripts.workers.code_upload_submission_worker import (
     DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
     DEFAULT_MAX_QUEUE_WAIT_SECONDS,
     EVALAI_API_SERVER,
+    MAX_POD_DISRUPTIONS,
+    POD_FAILURE_POLICY,
     QUEUE_NAME,
+    SIDECAR_FILE_SETTLE_SECONDS,
     SIDECAR_POLL_SECONDS,
     SIDECAR_STARTUP_TIMEOUT_ANNOTATION,
     SIDECAR_STARTUP_TIMEOUT_SECONDS,
@@ -38,6 +41,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_core_v1_api_object,
     get_empty_volume_object,
     get_init_container,
+    get_job_body,
     get_job_constraints,
     get_job_deadline_seconds,
     get_job_failure_reason,
@@ -54,6 +58,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_volume_mount_object,
     has_started_pod,
     install_gpu_drivers,
+    is_disrupted_pod,
     main,
     process_next_message,
     process_submission_callback,
@@ -658,7 +663,7 @@ class TestConfigFunctions(unittest.TestCase):
         )
 
         MockV1JobSpec.assert_called_once_with(
-            backoff_limit=0,
+            backoff_limit=MAX_POD_DISRUPTIONS,
             template="mock-podtemplatespec",
             active_deadline_seconds=3900 + 172800,
         )
@@ -757,7 +762,11 @@ class TestConfigFunctions(unittest.TestCase):
         MockV1EnvVar.assert_any_call(
             name="SUBMISSION_TIME_LIMIT", value="3600"
         )
-        MockV1EnvVar.assert_any_call(name="SUBMISSION_TIME_DELTA", value="300")
+        MockV1EnvVar.assert_any_call(name="SUBMISSION_TIME_DELTA", value="30")
+        MockV1EnvVar.assert_any_call(
+            name="SUBMISSION_FILE_SETTLE_SECONDS",
+            value=str(SIDECAR_FILE_SETTLE_SECONDS),
+        )
         MockV1EnvVar.assert_any_call(
             name="SUBMISSION_UPLOAD_TIMEOUT",
             value=str(SIDECAR_UPLOAD_TIMEOUT_SECONDS),
@@ -834,6 +843,7 @@ class TestConfigFunctions(unittest.TestCase):
                 "mock-envvar-EVALAI_API_SERVER",
                 "mock-envvar-SUBMISSION_TIME_LIMIT",
                 "mock-envvar-SUBMISSION_TIME_DELTA",
+                "mock-envvar-SUBMISSION_FILE_SETTLE_SECONDS",
                 "mock-envvar-SUBMISSION_UPLOAD_TIMEOUT",
                 "mock-envvar-SUBMISSION_UPLOAD_RETRIES",
                 "mock-envvar-SUBMISSION_UPLOAD_RETRY_DELAY",
@@ -860,7 +870,7 @@ class TestConfigFunctions(unittest.TestCase):
 
         # Verify job creation
         MockV1JobSpec.assert_called_once_with(
-            backoff_limit=0,
+            backoff_limit=MAX_POD_DISRUPTIONS,
             template="mock-podtemplatespec",
             active_deadline_seconds=3900 + 172800,
         )
@@ -870,18 +880,44 @@ class TestConfigFunctions(unittest.TestCase):
     def test_create_job(self, MockLogger):
         # Arrange
         mock_api_instance = MagicMock()
-        mock_job = MagicMock()
+        mock_api_instance.api_client = client.ApiClient()
+        job = client.V1Job(
+            api_version="batch/v1",
+            kind="Job",
+            metadata=client.V1ObjectMeta(name="submission-1"),
+            spec=client.V1JobSpec(
+                backoff_limit=MAX_POD_DISRUPTIONS,
+                template=client.V1PodTemplateSpec(
+                    spec=client.V1PodSpec(
+                        containers=[], restart_policy="Never"
+                    )
+                ),
+            ),
+        )
         mock_api_response = MagicMock()
         mock_api_instance.create_namespaced_job.return_value = (
             mock_api_response
         )
 
         # Act
-        response = create_job(mock_api_instance, mock_job)
+        response = create_job(mock_api_instance, job)
 
         # Assert
         mock_api_instance.create_namespaced_job.assert_called_once_with(
-            body=mock_job, namespace="default", pretty=True
+            body={
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {"name": "submission-1"},
+                "spec": {
+                    "backoffLimit": MAX_POD_DISRUPTIONS,
+                    "template": {
+                        "spec": {"containers": [], "restartPolicy": "Never"}
+                    },
+                    "podFailurePolicy": POD_FAILURE_POLICY,
+                },
+            },
+            namespace="default",
+            pretty=True,
         )
         MockLogger.info.assert_called_once_with(
             "Job created with status='%s'" % str(mock_api_response.status)
@@ -2142,7 +2178,8 @@ class TestSidecarDecidesOutcome(unittest.TestCase):
         """
         self.assertEqual(
             SIDECAR_UPLOAD_MAX_SECONDS,
-            (SIDECAR_UPLOAD_RETRIES + 1) * SIDECAR_UPLOAD_TIMEOUT_SECONDS
+            SIDECAR_FILE_SETTLE_SECONDS
+            + (SIDECAR_UPLOAD_RETRIES + 1) * SIDECAR_UPLOAD_TIMEOUT_SECONDS
             + SIDECAR_UPLOAD_RETRIES * SIDECAR_UPLOAD_RETRY_DELAY_SECONDS,
         )
         self.assertGreater(
@@ -2909,9 +2946,21 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
         pointed at nothing.
         """
         mock_get_pods_from_job.return_value = client.V1PodList(items=[])
+        api_instance = MagicMock()
+        api_instance.read_namespaced_job.return_value = client.V1Job(
+            status=client.V1JobStatus(
+                conditions=[
+                    client.V1JobCondition(
+                        type="Failed",
+                        status="True",
+                        reason="DeadlineExceeded",
+                    )
+                ]
+            )
+        )
 
         update_failed_jobs_and_send_logs(
-            MagicMock(),
+            api_instance,
             MagicMock(),
             MagicMock(),
             "test-job",
@@ -3180,3 +3229,209 @@ class TestMainSurvivesMessageErrors(unittest.TestCase):
             evalai.get_message_from_sqs_queue.side_effect = receive
             main()
         self.assertEqual(calls["count"], 2)
+
+
+class TestPodDisruptions(unittest.TestCase):
+    """A Pod that Kubernetes ended is replaced, not counted as a failure.
+
+    Spot capacity makes this routine: AWS reclaims the node, the Pod is
+    evicted with a DisruptionTarget condition, and the Job runs the
+    submission again on another node.
+    """
+
+    MODULE = "scripts.workers.code_upload_submission_worker"
+
+    @staticmethod
+    def _pod(name, *container_states, disrupted=False):
+        statuses = [
+            client.V1ContainerStatus(
+                name=container_name,
+                image="image",
+                image_id="image-id",
+                ready=False,
+                restart_count=0,
+                state=state,
+            )
+            for container_name, state in container_states
+        ]
+        conditions = None
+        if disrupted:
+            conditions = [
+                client.V1PodCondition(
+                    type="DisruptionTarget",
+                    status="True",
+                    reason="EvictionByEvictionAPI",
+                )
+            ]
+        return client.V1Pod(
+            metadata=client.V1ObjectMeta(name=name),
+            status=client.V1PodStatus(
+                container_statuses=statuses or None, conditions=conditions
+            ),
+        )
+
+    @staticmethod
+    def _terminated(exit_code=143):
+        return client.V1ContainerState(
+            terminated=client.V1ContainerStateTerminated(
+                exit_code=exit_code,
+                finished_at=datetime.now(timezone.utc) - timedelta(hours=2),
+            )
+        )
+
+    @staticmethod
+    def _running():
+        return client.V1ContainerState(
+            running=client.V1ContainerStateRunning(
+                started_at=datetime.now(timezone.utc) - timedelta(minutes=5)
+            )
+        )
+
+    @staticmethod
+    def _job(failed_reason=None):
+        conditions = None
+        if failed_reason:
+            conditions = [
+                client.V1JobCondition(
+                    type="Failed", status="True", reason=failed_reason
+                )
+            ]
+        return client.V1Job(status=client.V1JobStatus(conditions=conditions))
+
+    def _inspect(self, pods, job):
+        api_instance = MagicMock()
+        api_instance.read_namespaced_job.return_value = job
+        core_v1_api_instance = MagicMock()
+        core_v1_api_instance.read_namespaced_pod_log.return_value.data = (
+            b"Traceback"
+        )
+        with patch(
+            self.MODULE + ".get_pods_from_job",
+            return_value=client.V1PodList(items=pods),
+        ), patch(self.MODULE + ".cleanup_submission") as mock_cleanup, patch(
+            self.MODULE + ".logger"
+        ) as mock_logger:
+            update_failed_jobs_and_send_logs(
+                api_instance,
+                core_v1_api_instance,
+                MagicMock(),
+                "job-1",
+                1,
+                2,
+                3,
+                {},
+                "queue",
+                False,
+                False,
+            )
+        mock_logger.exception.assert_not_called()
+        return core_v1_api_instance, mock_cleanup
+
+    def test_is_disrupted_pod(self):
+        self.assertTrue(is_disrupted_pod(self._pod("pod", disrupted=True)))
+        self.assertFalse(is_disrupted_pod(self._pod("pod")))
+        self.assertFalse(is_disrupted_pod(client.V1Pod()))
+        not_true = self._pod("pod", disrupted=True)
+        not_true.status.conditions[0].status = "False"
+        self.assertFalse(is_disrupted_pod(not_true))
+
+    def test_policy_counts_disruptions_before_failing_on_exit_codes(self):
+        """Rules match in order, and a disrupted Pod's containers also exit
+        with an error, so the disruption rule must come first."""
+        first, second = POD_FAILURE_POLICY["rules"]
+        self.assertEqual(first["action"], "Count")
+        self.assertEqual(
+            first["onPodConditions"],
+            [{"type": "DisruptionTarget", "status": "True"}],
+        )
+        self.assertEqual(second["action"], "FailJob")
+        self.assertEqual(
+            second["onExitCodes"], {"operator": "NotIn", "values": [0]}
+        )
+
+    def test_job_body_carries_the_policy(self):
+        api_instance = MagicMock()
+        api_instance.api_client = client.ApiClient()
+        job = client.V1Job(
+            spec=client.V1JobSpec(
+                backoff_limit=MAX_POD_DISRUPTIONS,
+                template=client.V1PodTemplateSpec(),
+            )
+        )
+
+        body = get_job_body(api_instance, job)
+
+        self.assertEqual(body["spec"]["podFailurePolicy"], POD_FAILURE_POLICY)
+        self.assertEqual(body["spec"]["backoffLimit"], MAX_POD_DISRUPTIONS)
+
+    def test_a_disrupted_pod_does_not_fail_the_submission(self):
+        pods = [
+            self._pod(
+                "pod-evicted",
+                ("submission", self._terminated()),
+                ("sidecar-container", self._terminated()),
+                disrupted=True,
+            )
+        ]
+
+        core_v1, mock_cleanup = self._inspect(pods, self._job())
+
+        mock_cleanup.assert_not_called()
+        core_v1.read_namespaced_pod_log.assert_not_called()
+
+    def test_the_replacement_pod_is_watched_as_usual(self):
+        evicted = self._pod(
+            "pod-evicted", ("submission", self._terminated()), disrupted=True
+        )
+
+        with self.subTest("still running"):
+            _, mock_cleanup = self._inspect(
+                [evicted, self._pod("pod-2", ("submission", self._running()))],
+                self._job(),
+            )
+            mock_cleanup.assert_not_called()
+
+        with self.subTest("failed"):
+            core_v1, mock_cleanup = self._inspect(
+                [
+                    evicted,
+                    self._pod(
+                        "pod-2", ("submission", self._terminated(exit_code=1))
+                    ),
+                ],
+                self._job(),
+            )
+            mock_cleanup.assert_called_once()
+            core_v1.read_namespaced_pod_log.assert_called_once()
+            self.assertEqual(
+                core_v1.read_namespaced_pod_log.call_args.kwargs["name"],
+                "pod-2",
+            )
+
+    def test_fails_once_the_job_runs_out_of_disruptions(self):
+        """A Pod the kubelet evicted stays listed after the Job fails."""
+        pods = [
+            self._pod(
+                "pod-evicted",
+                ("submission", self._terminated()),
+                disrupted=True,
+            )
+        ]
+
+        _, mock_cleanup = self._inspect(
+            pods, self._job(failed_reason="BackoffLimitExceeded")
+        )
+
+        mock_cleanup.assert_called_once()
+
+    def test_waits_for_the_replacement_when_the_job_has_no_pod(self):
+        _, mock_cleanup = self._inspect([], self._job())
+
+        mock_cleanup.assert_not_called()
+
+    def test_a_job_with_no_pod_that_failed_fails_the_submission(self):
+        _, mock_cleanup = self._inspect(
+            [], self._job(failed_reason="DeadlineExceeded")
+        )
+
+        mock_cleanup.assert_called_once()
