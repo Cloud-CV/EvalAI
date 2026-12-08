@@ -1597,9 +1597,16 @@ def update_submission(request, challenge_pk):
                         submission, context={"request": request}
                     ).data
                     return Response(response_data, status=status.HTTP_200_OK)
+                # Only the predictions are saved: any other field in the
+                # request, such as challenge_phase, would change where they
+                # are scored.
                 serializer = SubmissionSerializer(
                     submission,
-                    data=request.data,
+                    data={
+                        "submission_input_file": request.FILES[
+                            "submission_input_file"
+                        ]
+                    },
                     context={
                         "request": request,
                     },

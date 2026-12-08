@@ -2977,6 +2977,59 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertFalse(self.submission.submission_input_file)
         mock_publish.assert_not_called()
 
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_an_upload_changes_nothing_but_the_predictions(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """Another challenge's phase in the upload would route its scoring
+        to that challenge's queue."""
+        self.make_static()
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING
+        )
+        other_team = ChallengeHostTeam.objects.create(
+            team_name="Other Host Team", created_by=self.user1
+        )
+        other = Challenge.objects.get(pk=self.challenge.pk)
+        other.pk = None
+        other.title = "Other Challenge"
+        other.creator = other_team
+        other.save()
+        other_phase = ChallengePhase.objects.get(pk=self.challenge_phase.pk)
+        other_phase.pk = None
+        other_phase.challenge = other
+        other_phase.save()
+        self.client.force_authenticate(user=self.challenge_host.user)
+
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "challenge_phase": other_phase.pk,
+                "status": Submission.FINISHED,
+                "submission_input_file": SimpleUploadedFile(
+                    "predictions.json", b"[1]", content_type="application/json"
+                ),
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission.refresh_from_db()
+        self.assertTrue(self.submission.submission_input_file)
+        self.assertEqual(
+            self.submission.challenge_phase_id, self.challenge_phase.pk
+        )
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        ((message,), _) = mock_publish.call_args
+        self.assertEqual(message["challenge_pk"], self.challenge.pk)
+        self.assertEqual(message["phase_pk"], self.challenge_phase.pk)
+
     def report_job_failure(self, **extra):
         """PUT FAILED as the code-upload worker does when a Job failed."""
         self.client.force_authenticate(user=self.challenge_host.user)
