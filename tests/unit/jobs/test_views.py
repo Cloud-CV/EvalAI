@@ -28,6 +28,7 @@ from jobs.code_upload_pending import (
     get_stale_pending_submissions,
 )
 from jobs.models import Submission
+from jobs.scoring_outbox import SCORING_PUBLISH_GRACE, queue_pending_scoring
 from moto import mock_s3
 from participants.models import Participant, ParticipantTeam
 from rest_framework import status
@@ -2776,7 +2777,7 @@ class UpdateSubmissionTest(BaseAPITestClass):
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
     @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
-    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
     def test_only_the_first_upload_of_a_static_run_is_scored(
         self, mock_publish, _mock_tagging, _mock_autoscale
     ):
@@ -2861,25 +2862,80 @@ class UpdateSubmissionTest(BaseAPITestClass):
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
     @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
-    @mock.patch("jobs.views.publish_submission_message")
-    def test_an_upload_that_could_not_be_queued_can_be_retried(
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_an_upload_is_queued_for_scoring(
         self, mock_publish, _mock_tagging, _mock_autoscale
     ):
-        """The sidecar's curl retries a 503, and the retry is scored."""
+        self.make_static()
+
+        response = self.upload_predictions()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(self.submission.submission_input_file)
+        self.assertIsNone(self.submission.scoring_publish_pending_since)
+        mock_publish.assert_called_once_with(
+            {
+                "challenge_pk": self.challenge.pk,
+                "phase_pk": self.challenge_phase.pk,
+                "submission_pk": self.submission.pk,
+                "is_static_dataset_code_upload_submission": False,
+            }
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_an_upload_whose_message_was_lost_is_queued_later(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """The predictions are accepted, a retried upload is still
+        ignored, and the outbox queues them."""
         self.make_static()
         mock_publish.side_effect = [Exception("SQS unavailable"), None]
 
         with mock.patch("jobs.views.logger"):
             response = self.upload_predictions()
-        self.assertEqual(
-            response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE
-        )
-        self.assertFalse(self.submission.submission_input_file)
-
-        response = self.upload_predictions()
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertTrue(self.submission.submission_input_file)
+        first = self.submission.submission_input_file.name
+        self.assertTrue(first)
+        self.assertIsNotNone(self.submission.scoring_publish_pending_since)
+
+        response = self.upload_predictions(b"[2]")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.submission.submission_input_file.name, first)
+        self.assertEqual(mock_publish.call_count, 1)
+
+        later = timezone.now() + SCORING_PUBLISH_GRACE
+        self.assertEqual(
+            queue_pending_scoring(now=later), [self.submission.pk]
+        )
         self.assertEqual(mock_publish.call_count, 2)
+        self.submission.refresh_from_db()
+        self.assertIsNone(self.submission.scoring_publish_pending_since)
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_a_job_failure_reported_while_the_message_is_lost_is_ignored(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """The worker deletes the Job, so no retry can come from it: the
+        outbox still queues the predictions."""
+        self.make_static()
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING
+        )
+        mock_publish.side_effect = [Exception("SQS unavailable"), None]
+        with mock.patch("jobs.views.logger"):
+            self.upload_predictions()
+
+        self.report_job_failure(job_failure="true")
+
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        later = timezone.now() + SCORING_PUBLISH_GRACE
+        self.assertEqual(
+            queue_pending_scoring(now=later), [self.submission.pk]
+        )
 
     def report_job_failure(self, **extra):
         """PUT FAILED as the code-upload worker does when a Job failed."""

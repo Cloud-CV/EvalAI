@@ -235,6 +235,7 @@ def handle_submission_rerun(submission, updated_status):
     submission.stdout_file = None
     submission.stderr_file = None
     submission.submission_input_file = None
+    submission.scoring_publish_pending_since = None
     submission.environment_log_file = None
     submission.submission_result_file = None
     submission.submission_metadata_file = None
@@ -311,6 +312,7 @@ def handle_submission_resume(submission, updated_status):
             # The new run uploads its own predictions, and update_submission
             # scores only the first upload while the file is set.
             reset["submission_input_file"] = None
+            reset["scoring_publish_pending_since"] = None
         serializer.save(**reset)
 
     message = {

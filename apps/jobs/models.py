@@ -100,6 +100,9 @@ class Submission(TimeStampedModel):
         null=True,
         blank=True,
     )
+    # Set with a static code-upload submission's predictions, and cleared
+    # once their scoring message is queued (see jobs.scoring_outbox).
+    scoring_publish_pending_since = models.DateTimeField(null=True, blank=True)
     # Model to store large submission file (> 400 MB's) URLs submitted by the
     # user
     input_file_url = models.URLField(max_length=1000, null=True, blank=True)

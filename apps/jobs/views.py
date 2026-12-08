@@ -76,6 +76,7 @@ from .s3_retention import (
     enqueue_submission_artifact_retention_tagging,
     log_submission_artifact_upload_context,
 )
+from .scoring_outbox import queue_for_scoring
 from .sender import publish_submission_message
 from .serializers import (
     CreateLeaderboardDataSerializer,
@@ -1562,6 +1563,7 @@ def update_submission(request, challenge_pk):
             # The row stays locked until the upload is saved, so a second
             # upload, or the worker's report that the Job failed, waits for
             # it and then sees it.
+            pending_since = timezone.now()
             with transaction.atomic():
                 submission = Submission.objects.select_for_update().get(
                     pk=submission.pk
@@ -1573,7 +1575,9 @@ def update_submission(request, challenge_pk):
                     # whose response was lost: either can send the
                     # predictions again. A re-run creates a new submission
                     # and a resume clears the file, so a file that is set
-                    # belongs to this run.
+                    # belongs to this run. The first upload queued it for
+                    # scoring or, if that was not confirmed, the
+                    # queue_pending_scoring_messages task does.
                     logger.info(
                         "Submission %s already has its predictions; "
                         "ignoring another upload.",
@@ -1595,40 +1599,22 @@ def update_submission(request, challenge_pk):
                     return Response(
                         serializer.errors, status=status.HTTP_400_BAD_REQUEST
                     )
-                serializer.save()
-            uploaded_name = serializer.instance.submission_input_file.name
+                # Saved with the predictions: their scoring message is
+                # pending until queue_for_scoring confirms it.
+                serializer.save(scoring_publish_pending_since=pending_since)
             enqueue_submission_artifact_retention_tagging(
-                serializer.instance, [uploaded_name]
+                serializer.instance,
+                [serializer.instance.submission_input_file.name],
             )
-            message = {
-                "challenge_pk": challenge_pk,
-                "phase_pk": submission.challenge_phase.pk,
-                "submission_pk": submission_pk,
-                "is_static_dataset_code_upload_submission": False,
-            }
             try:
-                # publish message in the queue
-                publish_submission_message(message)
+                queue_for_scoring(submission, pending_since)
             except Exception:
-                # The predictions are scored only once the message is
-                # queued. Clear them, so that the sidecar's retry uploads
-                # them again instead of being ignored as a second upload.
+                # The predictions are accepted: the
+                # queue_pending_scoring_messages task queues them.
                 logger.exception(
-                    "Could not queue submission %s for scoring; clearing "
-                    "its predictions so that the upload can be retried.",
+                    "Could not queue submission %s for scoring; it stays "
+                    "pending for the queue_pending_scoring_messages task.",
                     submission.pk,
-                )
-                Submission.objects.filter(
-                    pk=submission.pk, submission_input_file=uploaded_name
-                ).update(
-                    submission_input_file=None, modified_at=timezone.now()
-                )
-                response_data = {
-                    "error": "The submission could not be queued for "
-                    "scoring. Please upload it again."
-                }
-                return Response(
-                    response_data, status=status.HTTP_503_SERVICE_UNAVAILABLE
                 )
             trigger_eks_node_autoscale(
                 challenge_pk,
