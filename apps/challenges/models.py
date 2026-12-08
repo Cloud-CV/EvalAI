@@ -683,6 +683,28 @@ class Challenge(TimeStampedModel):
         default=100,
         help_text="Disk size of each EKS node, in GB.",
     )
+    worker_capacity_type = models.CharField(
+        max_length=16,
+        choices=(("ON_DEMAND", "On-Demand"), ("SPOT", "Spot")),
+        default="ON_DEMAND",
+        help_text=(
+            "Capacity type of the EKS nodes. Spot nodes cost about half as "
+            "much, but AWS can reclaim one at short notice, interrupting the "
+            "submission running on it. Changing this recreates the nodegroup."
+        ),
+    )
+    worker_extra_instance_types = models.CharField(
+        max_length=512,
+        blank=True,
+        default="",
+        help_text=(
+            "Comma-separated instance types the EKS nodegroup may use as well "
+            "as worker instance type, for example g5.xlarge,g6.xlarge. With "
+            "Spot capacity, listing a few similar GPU types makes nodes "
+            "easier to get. They must match the AMI type's architecture, and "
+            "have a GPU unless CPU only jobs is enabled."
+        ),
+    )
     max_worker_instance = models.IntegerField(
         null=True,
         blank=True,

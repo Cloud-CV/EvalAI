@@ -84,6 +84,13 @@ class Submission(TimeStampedModel):
         null=True, blank=True, db_index=True
     )
     started_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # The time limit, in seconds, of the code-upload Job running this
+    # submission (None if its worker did not report it), and when that Job
+    # must have ended. Both are recorded when the worker reports the
+    # submission queued or running. Hosts can change the challenge's time
+    # limit at any time, but a Job keeps the deadlines it was created with.
+    job_time_limit = models.PositiveIntegerField(null=True, blank=True)
+    job_deadline_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     when_made_public = models.DateTimeField(null=True, blank=True)
     # Model to store submitted submission files by the user

@@ -255,6 +255,13 @@ CELERY_BEAT_SCHEDULE = {
         "task": "accounts.tasks.deactivate_stale_bounced_accounts",
         "schedule": datetime.timedelta(hours=1),
     },
+    # Fails code-upload submissions stuck in a pending status, which would
+    # otherwise keep their challenge's GPU node up, and alerts on challenges
+    # with waiting submissions but no worker.
+    "fail-stale-code-upload-submissions": {
+        "task": "jobs.tasks.fail_stale_code_upload_submissions",
+        "schedule": datetime.timedelta(minutes=30),
+    },
     "scout-outreach-daily": {
         "task": "scout.tasks.send_daily_outreach",
         # 18:30 UTC = 10:30 AM PST (winter) / 11:30 AM PDT (summer).
@@ -542,6 +549,20 @@ if EKS_AUTOSCALE_SWEEP_GRACE_PERIOD_DAYS < 0:
         f"{EKS_AUTOSCALE_SWEEP_GRACE_PERIOD_DAYS}."
     )
 
+# How long a code-upload Job may wait for a GPU before it ends. Keep this in
+# step with MAX_QUEUE_WAIT_SECONDS on the code-upload worker, whose default
+# it matches. A submission still pending well past this is stuck: the node
+# autoscaler stops counting it, and a periodic task fails it.
+CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS = int(
+    os.environ.get("CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS", str(48 * 60 * 60))
+)
+
+if CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS < 0:
+    raise ImproperlyConfigured(
+        "CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS must be zero or greater, got "
+        f"{CODE_UPLOAD_MAX_QUEUE_WAIT_SECONDS}."
+    )
+
 EKS_AUTOSCALE_CROSS_ACCOUNT_POLICY_NAME = "evalai-autoscale-nodegroup-access"
 
 EKS_AUTOSCALE_CROSS_ACCOUNT_POLICY_DOCUMENT = {
@@ -567,6 +588,8 @@ EKS_NODEGROUP_IMMUTABLE_FIELDS = (
     "worker_instance_type",
     "worker_ami_type",
     "worker_disk_size",
+    "worker_capacity_type",
+    "worker_extra_instance_types",
 )
 
 # Challenge fields that map to the nodegroup's scalingConfig, which
@@ -575,6 +598,28 @@ EKS_NODEGROUP_SCALING_FIELDS = (
     "min_worker_instance",
     "max_worker_instance",
     "desired_worker_instance",
+)
+
+# Turn on EKS node auto repair for new nodegroups, so a node that stops
+# responding (a GPU failure, or memory exhaustion hanging the kubelet) is
+# replaced instead of holding the challenge's submissions, and costing a GPU
+# node, until someone notices. Needs a botocore that knows nodeRepairConfig
+# (1.35.76 or later); with an older one the nodegroup is created without it
+# and a warning logged.
+EKS_NODEGROUP_NODE_REPAIR = (
+    os.environ.get("EKS_NODEGROUP_NODE_REPAIR", "True").lower() == "true"
+)
+
+# Start new EKS nodes with Cilium's agent-not-ready taint, which keeps
+# submissions off a node until its network is up. The code-upload worker
+# installs Cilium as each cluster's network plugin, and Cilium's operator
+# removes the taint once the agent on the node is ready. Without it, a
+# submission placed on a node in its first seconds has no network, so its
+# setup and upload steps fail. Nodegroups that start empty, and Spot nodes,
+# make new nodes common.
+EKS_NODEGROUP_CILIUM_NOT_READY_TAINT = (
+    os.environ.get("EKS_NODEGROUP_CILIUM_NOT_READY_TAINT", "True").lower()
+    == "true"
 )
 
 # amiType values accepted by the EKS CreateNodegroup API. CUSTOM is
