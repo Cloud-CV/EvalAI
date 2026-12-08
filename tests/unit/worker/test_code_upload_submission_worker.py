@@ -50,6 +50,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_max_queue_wait_seconds,
     get_pod_time_limit,
     get_pods_from_job,
+    get_replacement_pod,
     get_running_jobs,
     get_sidecar_startup_timeout,
     get_submission_meta_update_curl,
@@ -60,9 +61,11 @@ from scripts.workers.code_upload_submission_worker import (
     install_gpu_drivers,
     is_disrupted_pod,
     main,
+    parse_api_datetime,
     process_next_message,
     process_submission_callback,
     read_job,
+    report_replacement_pod,
     sidecar_decides_outcome,
     update_failed_jobs_and_send_logs,
 )
@@ -3435,3 +3438,243 @@ class TestPodDisruptions(unittest.TestCase):
         )
 
         mock_cleanup.assert_called_once()
+
+
+class TestReplacementPodReport(unittest.TestCase):
+    """A Pod that replaces an ended one is reported running.
+
+    EvalAI sets a running submission's deadline when the worker reports it
+    running. After a Spot node is reclaimed, the Job's replacement Pod gets
+    the whole time limit again, so without a new report EvalAI would treat
+    the submission as stuck while it can still finish.
+    """
+
+    MODULE = "scripts.workers.code_upload_submission_worker"
+    REPORTED = datetime(2026, 12, 8, 1, 0, tzinfo=timezone.utc)
+
+    @classmethod
+    def _pod(cls, name, minutes_after_report, disrupted=False, started=True):
+        """A Pod that started this many minutes after the running report."""
+        conditions = None
+        if disrupted:
+            conditions = [
+                client.V1PodCondition(type="DisruptionTarget", status="True")
+            ]
+        statuses = None
+        if started:
+            statuses = [
+                client.V1ContainerStatus(
+                    name="submission",
+                    image="image",
+                    image_id="image-id",
+                    ready=True,
+                    restart_count=0,
+                    state=client.V1ContainerState(
+                        running=client.V1ContainerStateRunning()
+                    ),
+                )
+            ]
+        return client.V1Pod(
+            metadata=client.V1ObjectMeta(name=name),
+            spec=client.V1PodSpec(
+                containers=[
+                    client.V1Container(
+                        name="submission",
+                        env=[
+                            client.V1EnvVar(
+                                name="SUBMISSION_TIME_LIMIT", value="7200"
+                            )
+                        ],
+                    )
+                ]
+            ),
+            status=client.V1PodStatus(
+                start_time=cls.REPORTED
+                + timedelta(minutes=minutes_after_report),
+                container_statuses=statuses,
+                conditions=conditions,
+            ),
+        )
+
+    @staticmethod
+    def _pods(*pods):
+        return client.V1PodList(items=list(pods))
+
+    def test_parse_api_datetime(self):
+        self.assertEqual(
+            parse_api_datetime("2026-12-08T01:00:00.123456Z"),
+            self.REPORTED + timedelta(microseconds=123456),
+        )
+        self.assertEqual(
+            parse_api_datetime("2026-12-08T01:00:00Z"), self.REPORTED
+        )
+        self.assertEqual(
+            parse_api_datetime("2026-12-08T01:00:00"), self.REPORTED
+        )
+        for value in (None, "", "not a time"):
+            self.assertIsNone(parse_api_datetime(value))
+
+    def test_status_update_can_leave_out_the_job_name(self):
+        self.assertEqual(
+            get_job_status_update(7, "running", None, 3600),
+            {
+                "submission_status": "running",
+                "submission": 7,
+                "submission_time_limit": 3600,
+            },
+        )
+
+    def test_the_pod_already_reported_is_not_a_replacement(self):
+        """It started before EvalAI recorded the submission running."""
+        self.assertIsNone(
+            get_replacement_pod(
+                self._pods(self._pod("first", -1)), self.REPORTED
+            )
+        )
+
+    def test_finds_the_replacement_even_without_the_ended_pod(self):
+        """Pods on a reclaimed Spot node are deleted with the node."""
+        replacement = self._pod("replacement", 30)
+
+        self.assertIs(
+            get_replacement_pod(self._pods(replacement), self.REPORTED),
+            replacement,
+        )
+
+    def test_ignores_ended_and_pending_pods(self):
+        replacement = self._pod("replacement", 30)
+        pods = self._pods(
+            self._pod("ended", 40, disrupted=True),
+            self._pod("pending", 50, started=False),
+            replacement,
+        )
+
+        self.assertIs(get_replacement_pod(pods, self.REPORTED), replacement)
+
+    def test_picks_the_latest_replacement(self):
+        latest = self._pod("second-replacement", 90)
+        pods = self._pods(self._pod("replacement", 30), latest)
+
+        self.assertIs(get_replacement_pod(pods, self.REPORTED), latest)
+
+    def test_nothing_to_compare_with(self):
+        pods = self._pods(self._pod("replacement", 30))
+
+        self.assertIsNone(get_replacement_pod(pods, None))
+        self.assertIsNone(get_replacement_pod([], self.REPORTED))
+        self.assertIsNone(get_replacement_pod(self._pods(), self.REPORTED))
+
+    def _inspect(self, pods, running_since, disable_logs=False, evalai=None):
+        evalai = evalai or MagicMock()
+        with patch(
+            self.MODULE + ".get_pods_from_job", return_value=self._pods(*pods)
+        ), patch(self.MODULE + ".read_job"), patch(
+            self.MODULE + ".cleanup_submission"
+        ) as mock_cleanup, patch(self.MODULE + ".logger") as mock_logger:
+            update_failed_jobs_and_send_logs(
+                MagicMock(),
+                MagicMock(),
+                evalai,
+                "job-1",
+                1,
+                2,
+                3,
+                {},
+                "queue",
+                False,
+                disable_logs,
+                running_since=running_since,
+            )
+        return evalai, mock_cleanup, mock_logger
+
+    def test_reports_the_replacement_running_with_its_limit(self):
+        evalai, mock_cleanup, mock_logger = self._inspect(
+            [self._pod("ended", -5, disrupted=True), self._pod("new", 30)],
+            self.REPORTED,
+        )
+
+        evalai.update_submission_status.assert_called_once_with(
+            {
+                "submission_status": "running",
+                "submission": 1,
+                "submission_time_limit": 7200,
+            },
+            2,
+        )
+        mock_cleanup.assert_not_called()
+        mock_logger.exception.assert_not_called()
+
+    def test_reports_it_with_logs_disabled_too(self):
+        evalai, _, _ = self._inspect(
+            [self._pod("new", 30)], self.REPORTED, disable_logs=True
+        )
+
+        evalai.update_submission_status.assert_called_once()
+
+    def test_does_not_report_the_first_pod_again(self):
+        evalai, mock_cleanup, _ = self._inspect(
+            [self._pod("first", -1)], self.REPORTED
+        )
+
+        evalai.update_submission_status.assert_not_called()
+        mock_cleanup.assert_not_called()
+
+    def test_a_failed_report_does_not_fail_the_submission(self):
+        evalai = MagicMock()
+        evalai.update_submission_status.side_effect = Exception("HTTP 502")
+
+        _, mock_cleanup, mock_logger = self._inspect(
+            [self._pod("new", 30)], self.REPORTED, evalai=evalai
+        )
+
+        mock_cleanup.assert_not_called()
+        mock_logger.exception.assert_called_once()
+
+    def test_report_replacement_pod_sends_nothing_without_one(self):
+        evalai = MagicMock()
+
+        report_replacement_pod(
+            evalai, 1, 2, self._pods(self._pod("first", -1)), self.REPORTED
+        )
+
+        evalai.update_submission_status.assert_not_called()
+
+    def test_the_worker_compares_with_the_submissions_started_at(self):
+        """process_next_message passes EvalAI's started_at through."""
+        evalai = MagicMock()
+        evalai.get_message_from_sqs_queue.return_value = {
+            "body": {"submission_pk": 1, "challenge_pk": 2, "phase_pk": 3},
+            "receipt_handle": "abc",
+        }
+        evalai.get_challenge_phase_by_pk.return_value = {"disable_logs": False}
+        evalai.get_submission_by_pk.return_value = {
+            "status": "running",
+            "job_name": ["job-1"],
+            "started_at": "2026-12-08T01:00:00.000000Z",
+        }
+        pods = [self._pod("first", -1), self._pod("new", 30)]
+        with patch(self.MODULE + ".get_api_object"), patch(
+            self.MODULE + ".get_core_v1_api_object"
+        ), patch(
+            self.MODULE + ".get_pods_from_job", return_value=self._pods(*pods)
+        ), patch(self.MODULE + ".read_job"), patch(
+            self.MODULE + ".cleanup_submission"
+        ) as mock_cleanup, patch(self.MODULE + ".logger"):
+            process_next_message(
+                evalai,
+                {"is_static_dataset_code_upload": False},
+                "test-cluster",
+                "https://cluster-endpoint",
+                {"submission_time_limit": 100},
+                0,
+            )
+
+        evalai.update_submission_status.assert_called_once_with(
+            {
+                "submission_status": "running",
+                "submission": 1,
+                "submission_time_limit": 7200,
+            },
+            2,
+        )
+        mock_cleanup.assert_not_called()

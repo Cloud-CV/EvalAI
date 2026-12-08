@@ -302,6 +302,9 @@ def get_job_status_update(
     """Return the PATCH body reporting a submission's Job queued or running.
 
     Arguments:
+        job_name -- the Job's name, or None to leave it out: EvalAI appends
+            every name it is sent to the submission's job_name list, so a
+            second report on a Job it already has must not send it again.
         time_limit -- the Job's time limit in seconds, or None if unknown.
             EvalAI records when the Job must have ended from it, so a host
             changing the challenge's limit later cannot make the Job look
@@ -310,8 +313,9 @@ def get_job_status_update(
     data = {
         "submission_status": submission_status,
         "submission": submission_pk,
-        "job_name": job_name,
     }
+    if job_name is not None:
+        data["job_name"] = job_name
     if time_limit is not None:
         data["submission_time_limit"] = time_limit
     return data
@@ -336,6 +340,94 @@ def get_pod_time_limit(pod):
     except (AttributeError, TypeError, ValueError):
         pass
     return None
+
+
+def parse_api_datetime(value):
+    """Return a timestamp from the EvalAI API as an aware datetime, or None.
+
+    The API sends ISO 8601 times in UTC ending in "Z", which
+    datetime.fromisoformat only accepts from Python 3.11. None when the value
+    is missing or cannot be read.
+    """
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def get_replacement_pod(pods_list, running_since):
+    """Return a Pod the Job started after its submission was reported running.
+
+    When Kubernetes ends a Pod (see is_disrupted_pod), the Job runs the
+    submission again in a new Pod, which gets the whole time limit from its
+    own start. EvalAI still holds the deadline it set when the first Pod was
+    reported running. The ended Pod need not be listed any more: Pods on a
+    node that was removed, such as a reclaimed Spot node, are deleted with
+    it. So any started Pod whose start is later than ``running_since``, when
+    EvalAI recorded the submission running, is a replacement.
+
+    Returns the latest-started such Pod, or None when there is none or
+    ``running_since`` is unknown.
+    """
+    if running_since is None or not pods_list or not pods_list.items:
+        return None
+    replacements = [
+        pod
+        for pod in pods_list.items
+        if pod.status
+        and pod.status.container_statuses
+        and pod.status.start_time
+        and pod.status.start_time > running_since
+        and not is_disrupted_pod(pod)
+    ]
+    if not replacements:
+        return None
+    return max(replacements, key=lambda pod: pod.status.start_time)
+
+
+def report_replacement_pod(
+    evalai, submission_pk, challenge_pk, pods_list, running_since
+):
+    """Report a running submission's replacement Pod, so EvalAI moves its deadline.
+
+    Otherwise EvalAI would treat the submission as stuck once the first
+    Pod's deadline passed: it fails such submissions, and the node
+    autoscaler stops keeping a node up for them, while the replacement may
+    still have most of its time limit left. The report sends the replacement
+    Pod's time limit and leaves out the Job's name, which EvalAI already
+    has. EvalAI sets the submission's started_at to the time of the report,
+    so each replacement is reported once.
+
+    A report that fails is logged and made again on the next poll. It never
+    fails the submission.
+    """
+    try:
+        pod = get_replacement_pod(pods_list, running_since)
+        if pod is None:
+            return
+        logger.info(
+            "The Job of submission {} replaced its pod with {}. Reporting "
+            "the submission running again.".format(
+                submission_pk, pod.metadata.name
+            )
+        )
+        evalai.update_submission_status(
+            get_job_status_update(
+                submission_pk, "running", None, get_pod_time_limit(pod)
+            ),
+            challenge_pk,
+        )
+    except Exception as e:
+        logger.exception(
+            "Failed to report the replacement pod of submission {}: {}".format(
+                submission_pk, e
+            )
+        )
 
 
 def get_volume_mount_object(mount_path, name, read_only=False):
@@ -1014,6 +1106,7 @@ def update_failed_jobs_and_send_logs(
     queue_name,
     is_remote,
     disable_logs,
+    running_since=None,
 ):
     """Function to inspect a running submission's Job and fail it if it is done.
 
@@ -1029,7 +1122,9 @@ def update_failed_jobs_and_send_logs(
     not failed is about to create one. When the phase disables logs, a terminated
     container does not end the submission; only a missing Job or pod does.
     Pods that exist but are still pending a node are left alone so the next
-    poll can pick them up.
+    poll can pick them up. A Pod that the Job started after the submission
+    was reported running replaced an ended one, and is reported running (see
+    report_replacement_pod).
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for reading the job
@@ -1043,6 +1138,8 @@ def update_failed_jobs_and_send_logs(
         queue_name {[string]} -- Submission SQS queue name
         is_remote {[int]} -- Whether the challenge is remote evaluation
         disable_logs {[bool]} -- Whether the challenge phase suppresses submission logs
+        running_since {[datetime]} -- When EvalAI recorded the submission
+            running (its started_at), or None if unknown
     """
     clean_submission = False
     code_upload_environment_error = "Submission Job Failed."
@@ -1050,6 +1147,9 @@ def update_failed_jobs_and_send_logs(
     try:
         pods_list = get_pods_from_job(
             api_instance, core_v1_api_instance, job_name
+        )
+        report_replacement_pod(
+            evalai, submission_pk, challenge_pk, pods_list, running_since
         )
         if pods_list and not pods_list.items:
             # The Job exists but owns no Pod. Kubernetes deletes the active
@@ -1391,6 +1491,9 @@ def process_next_message(
                     QUEUE_NAME,
                     is_remote,
                     disable_logs,
+                    running_since=parse_api_datetime(
+                        submission.get("started_at")
+                    ),
                 )
             else:
                 logger.info(
