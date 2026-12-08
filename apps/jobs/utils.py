@@ -269,6 +269,28 @@ def handle_submission_rerun(submission, updated_status):
     return message
 
 
+def is_job_failure_superseded(submission):
+    """Return True if a code-upload Job's failure no longer decides the outcome.
+
+    The worker reads a submission, then its Job, then reports the failure,
+    and the submission can move on in between. A finished, partially
+    evaluated or cancelled submission keeps that status. A static
+    code-upload submission whose predictions were accepted belongs to the
+    scoring worker, which reports the outcome, failures included. A failed
+    submission is failed again, which adds the Job's logs.
+    """
+    if submission.status in (
+        Submission.FINISHED,
+        Submission.PARTIALLY_EVALUATED,
+        Submission.CANCELLED,
+    ):
+        return True
+    return bool(
+        submission.challenge_phase.challenge.is_static_dataset_code_upload
+        and submission.submission_input_file
+    )
+
+
 def handle_submission_resume(submission, updated_status):
     """
     Function to handle the submission resuming. It is handled in the following way -
@@ -284,7 +306,12 @@ def handle_submission_resume(submission, updated_status):
     if serializer.is_valid():
         submission.rerun_resumed_at = timezone.now()
         # The resumed submission gets a new Job, reported queued afresh.
-        serializer.save(job_time_limit=None, job_deadline_at=None)
+        reset = {"job_time_limit": None, "job_deadline_at": None}
+        if submission.challenge_phase.challenge.is_static_dataset_code_upload:
+            # The new run uploads its own predictions, and update_submission
+            # scores only the first upload while the file is set.
+            reset["submission_input_file"] = None
+        serializer.save(**reset)
 
     message = {
         "challenge_pk": submission.challenge_phase.challenge.pk,

@@ -90,6 +90,7 @@ from .utils import (
     get_submission_model,
     handle_submission_rerun,
     handle_submission_resume,
+    is_job_failure_superseded,
     is_url_valid,
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
@@ -1350,6 +1351,12 @@ def update_submission(request, challenge_pk):
         ]:
             response_data = {"error": "Sorry, submission status is invalid"}
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
+        # The code-upload worker marks the FAILED it sends when a
+        # submission's Job failed or is gone.
+        job_failure = (
+            submission_status == Submission.FAILED
+            and str(request.data.get("job_failure", "")).lower() == "true"
+        )
 
         if successful_submission:
             try:
@@ -1475,25 +1482,52 @@ def update_submission(request, challenge_pk):
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
 
-        log_submission_artifact_upload_context(
-            submission,
-            "jobs.views.update_submission.put",
-        )
+        with transaction.atomic():
+            if job_failure:
+                # Read the row under a lock: a static upload saved meanwhile
+                # is seen here, and one arriving now waits for this report.
+                submission = Submission.objects.select_for_update().get(
+                    pk=submission.pk
+                )
+                if is_job_failure_superseded(submission):
+                    logger.info(
+                        "Submission %s is %s%s; ignoring its Job's failure.",
+                        submission.pk,
+                        submission.status,
+                        (
+                            " with its predictions handed over for scoring"
+                            if submission.submission_input_file
+                            else ""
+                        ),
+                    )
+                    response_data = {
+                        "success": "The submission's outcome no longer "
+                        "depends on its Job; the failure was ignored"
+                    }
+                    return Response(response_data, status=status.HTTP_200_OK)
+            log_submission_artifact_upload_context(
+                submission,
+                "jobs.views.update_submission.put",
+            )
 
-        submission.status = submission_status
-        submission.completed_at = timezone.now()
-        submission.stdout_file.save("stdout.txt", ContentFile(stdout_content))
-        submission.stderr_file.save("stderr.txt", ContentFile(stderr_content))
-        submission.environment_log_file.save(
-            "environment_log.txt", ContentFile(environment_log_content)
-        )
-        submission.submission_result_file.save(
-            "submission_result.json", ContentFile(str(public_results))
-        )
-        submission.submission_metadata_file.save(
-            "submission_metadata_file.json", ContentFile(str(metadata))
-        )
-        submission.save()
+            submission.status = submission_status
+            submission.completed_at = timezone.now()
+            submission.stdout_file.save(
+                "stdout.txt", ContentFile(stdout_content)
+            )
+            submission.stderr_file.save(
+                "stderr.txt", ContentFile(stderr_content)
+            )
+            submission.environment_log_file.save(
+                "environment_log.txt", ContentFile(environment_log_content)
+            )
+            submission.submission_result_file.save(
+                "submission_result.json", ContentFile(str(public_results))
+            )
+            submission.submission_metadata_file.save(
+                "submission_metadata_file.json", ContentFile(str(metadata))
+            )
+            submission.save()
         trigger_eks_node_autoscale(
             challenge_pk,
             trigger_source="submission_status_changed",
@@ -1525,40 +1559,84 @@ def update_submission(request, challenge_pk):
             request.FILES.get("submission_input_file")
             and submission.challenge_phase.challenge.is_static_dataset_code_upload
         ):
-            serializer = SubmissionSerializer(
-                submission,
-                data=request.data,
-                context={
-                    "request": request,
-                },
-                partial=True,
-            )
-            if serializer.is_valid():
-                serializer.save()
-                enqueue_submission_artifact_retention_tagging(
-                    serializer.instance,
-                    [serializer.instance.submission_input_file.name],
+            # The row stays locked until the upload is saved, so a second
+            # upload, or the worker's report that the Job failed, waits for
+            # it and then sees it.
+            with transaction.atomic():
+                submission = Submission.objects.select_for_update().get(
+                    pk=submission.pk
                 )
-                message = {
-                    "challenge_pk": challenge_pk,
-                    "phase_pk": submission.challenge_phase.pk,
-                    "submission_pk": submission_pk,
-                    "is_static_dataset_code_upload_submission": False,
-                }
+                if submission.submission_input_file:
+                    # Only a run's first upload is scored. A Job runs the
+                    # submission again in a new Pod when Kubernetes ended
+                    # the previous one, and the sidecar retries an upload
+                    # whose response was lost: either can send the
+                    # predictions again. A re-run creates a new submission
+                    # and a resume clears the file, so a file that is set
+                    # belongs to this run.
+                    logger.info(
+                        "Submission %s already has its predictions; "
+                        "ignoring another upload.",
+                        submission.pk,
+                    )
+                    response_data = SubmissionSerializer(
+                        submission, context={"request": request}
+                    ).data
+                    return Response(response_data, status=status.HTTP_200_OK)
+                serializer = SubmissionSerializer(
+                    submission,
+                    data=request.data,
+                    context={
+                        "request": request,
+                    },
+                    partial=True,
+                )
+                if not serializer.is_valid():
+                    return Response(
+                        serializer.errors, status=status.HTTP_400_BAD_REQUEST
+                    )
+                serializer.save()
+            uploaded_name = serializer.instance.submission_input_file.name
+            enqueue_submission_artifact_retention_tagging(
+                serializer.instance, [uploaded_name]
+            )
+            message = {
+                "challenge_pk": challenge_pk,
+                "phase_pk": submission.challenge_phase.pk,
+                "submission_pk": submission_pk,
+                "is_static_dataset_code_upload_submission": False,
+            }
+            try:
                 # publish message in the queue
                 publish_submission_message(message)
-                trigger_eks_node_autoscale(
-                    challenge_pk,
-                    trigger_source="submission_message_republished",
-                    submission_pk=submission.id,
-                    submission_status=submission.status,
+            except Exception:
+                # The predictions are scored only once the message is
+                # queued. Clear them, so that the sidecar's retry uploads
+                # them again instead of being ignored as a second upload.
+                logger.exception(
+                    "Could not queue submission %s for scoring; clearing "
+                    "its predictions so that the upload can be retried.",
+                    submission.pk,
                 )
-                response_data = serializer.data
-                return Response(response_data, status=status.HTTP_200_OK)
-            else:
+                Submission.objects.filter(
+                    pk=submission.pk, submission_input_file=uploaded_name
+                ).update(
+                    submission_input_file=None, modified_at=timezone.now()
+                )
+                response_data = {
+                    "error": "The submission could not be queued for "
+                    "scoring. Please upload it again."
+                }
                 return Response(
-                    serializer.errors, status=status.HTTP_400_BAD_REQUEST
+                    response_data, status=status.HTTP_503_SERVICE_UNAVAILABLE
                 )
+            trigger_eks_node_autoscale(
+                challenge_pk,
+                trigger_source="submission_message_republished",
+                submission_pk=submission.id,
+                submission_status=submission.status,
+            )
+            return Response(serializer.data, status=status.HTTP_200_OK)
         submission_status = request.data.get("submission_status", "").lower()
         job_name = request.data.get("job_name", "").lower()
         jobs = submission.job_name
@@ -3406,6 +3484,21 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 def update_submission_started_at(request, submission_pk):
     """
     API Endpoint for updating the submission evaluation start time.
+
+    A code-upload Job's init container calls this each time the Job starts a
+    Pod. When Kubernetes ended the previous Pod, for example on a reclaimed
+    Spot node, the Job runs the submission again in a new Pod, which gets the
+    whole time limit from its own start. So when the challenge's host or
+    staff, whose token the worker uses, calls this for a submission that is
+    already running, the Job's deadline is recorded afresh from now, as a
+    "running" report would.
+
+    The start and the deadline are written in one targeted update, and only
+    while the submission is still running, rather than by saving the whole
+    submission. A status change made meanwhile, such as a host cancelling the
+    submission, is never written over. The stale-submission task compares
+    modified_at before it fails a submission, so it either sees the new
+    deadline or finds the row changed.
     """
     try:
         submission = Submission.objects.get(
@@ -3415,19 +3508,40 @@ def update_submission_started_at(request, submission_pk):
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    serializer = SubmissionSerializer(
-        submission,
-        data={"started_at": str(timezone.now())},
-        context={"request": request},
-        partial=True,
-    )
-
-    if serializer.is_valid():
-        serializer.save()
-        response_data = serializer.data
-        return Response(response_data, status=status.HTTP_200_OK)
-    else:
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    now = timezone.now()
+    challenge = submission.challenge_phase.challenge
+    refreshed = 0
+    if (
+        submission.status == Submission.RUNNING
+        and submission.job_deadline_at is not None
+        and (
+            is_user_a_staff(request.user)
+            or is_user_a_host_of_challenge(request.user, challenge.pk)
+        )
+    ):
+        job_time_limit, job_deadline_at = get_code_upload_job_timing(
+            Submission.RUNNING,
+            now,
+            None,
+            submission.job_time_limit,
+            submission.job_deadline_at,
+            challenge.submission_time_limit,
+        )
+        refreshed = Submission.objects.filter(
+            pk=submission.pk, status=Submission.RUNNING
+        ).update(
+            started_at=now,
+            modified_at=now,
+            job_time_limit=job_time_limit,
+            job_deadline_at=job_deadline_at,
+        )
+    if not refreshed:
+        Submission.objects.filter(pk=submission.pk).update(
+            started_at=now, modified_at=now
+        )
+    submission.refresh_from_db()
+    serializer = SubmissionSerializer(submission, context={"request": request})
+    return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 @api_view(["PATCH"])
