@@ -1,4 +1,5 @@
 import os
+import shlex
 import signal
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -398,19 +399,25 @@ class TestConfigFunctions(unittest.TestCase):
         "test-auth-token",
     )  # Mock the AUTH_TOKEN
     def test_get_submission_meta_update_curl(self):
-        submission_pk = 123
-        expected_url = (
-            "http://example.com/api/jobs/submission/123/update_started_at/"
-        )
-        expected_curl_request = "curl --location --request PATCH '{}' --header 'Authorization: Bearer {}'".format(
-            expected_url, "test-auth-token"
-        )
+        """The start report is retried, and an HTTP error that outlasts the
+        retries does not fail the Pod (no --fail)."""
+        args = shlex.split(get_submission_meta_update_curl(123))
 
-        # Call the function
-        result = get_submission_meta_update_curl(submission_pk)
-
-        # Assert the result matches the expected curl command
-        self.assertEqual(result, expected_curl_request)
+        self.assertEqual(args[0], "curl")
+        self.assertEqual(args[args.index("--request") + 1], "PATCH")
+        self.assertIn(
+            "http://example.com/api/jobs/submission/123/update_started_at/",
+            args,
+        )
+        self.assertEqual(
+            args[args.index("--header") + 1],
+            "Authorization: Bearer test-auth-token",
+        )
+        self.assertEqual(args[args.index("--retry") + 1], "5")
+        self.assertEqual(args[args.index("--retry-delay") + 1], "10")
+        self.assertEqual(args[args.index("--max-time") + 1], "30")
+        self.assertIn("--retry-connrefused", args)
+        self.assertFalse([a for a in args if a.startswith("--fail")])
 
     # Replace 'scripts.workers.code_upload_submission_worker' with the actual
     # module name
@@ -1603,6 +1610,32 @@ class TestCleanupSubmissionDeleteJobException(unittest.TestCase):
         mock_evalai.delete_message_from_sqs_queue.assert_called_once_with(
             "abc"
         )
+
+    def test_the_failure_is_reported_as_the_jobs(self):
+        """EvalAI then ignores it if the submission has moved on."""
+        mock_evalai = MagicMock()
+
+        with patch("scripts.workers.code_upload_submission_worker.delete_job"):
+            cleanup_submission(
+                MagicMock(),
+                mock_evalai,
+                "job-1",
+                1,
+                2,
+                3,
+                "stderr",
+                "env_log",
+                {},
+                "queue",
+                False,
+            )
+
+        ((data, challenge_pk, _), _) = (
+            mock_evalai.update_submission_data.call_args
+        )
+        self.assertEqual(challenge_pk, 2)
+        self.assertEqual(data["submission_status"], "FAILED")
+        self.assertEqual(data["job_failure"], "true")
 
 
 class TestUpdateFailedJobsAndSendLogsDisableLogs(unittest.TestCase):
@@ -3465,6 +3498,47 @@ class TestPodDisruptions(unittest.TestCase):
             pods, self._job(failed_reason="BackoffLimitExceeded")
         )
 
+        mock_cleanup.assert_not_called()
+
+    def test_a_pod_disrupted_before_its_containers_started_is_counted(self):
+        """A Pod that lost its node before reporting any container status
+        still lets a failed Job end the submission."""
+        pods = [self._pod("pod-evicted", disrupted=True)]
+
+        _, mock_cleanup = self._inspect(
+            pods, self._job(failed_reason="BackoffLimitExceeded")
+        )
+        mock_cleanup.assert_called_once()
+
+        core_v1_api_instance, mock_cleanup = self._inspect(pods, self._job())
+        mock_cleanup.assert_not_called()
+        core_v1_api_instance.read_namespaced_pod_log.assert_not_called()
+
+    def test_a_pod_still_waiting_for_a_node_does_not_read_the_job(self):
+        pods = [self._pod("pod-pending")]
+        api_instance = MagicMock()
+
+        with patch(
+            self.MODULE + ".get_pods_from_job",
+            return_value=client.V1PodList(items=pods),
+        ), patch(self.MODULE + ".cleanup_submission") as mock_cleanup, patch(
+            self.MODULE + ".read_job"
+        ) as mock_read_job:
+            update_failed_jobs_and_send_logs(
+                api_instance,
+                MagicMock(),
+                MagicMock(),
+                "job-1",
+                1,
+                2,
+                3,
+                {},
+                "queue",
+                False,
+                False,
+            )
+
+        mock_read_job.assert_not_called()
         mock_cleanup.assert_not_called()
 
     def test_with_logs_disabled_a_failed_job_fails_the_submission(self):

@@ -18,6 +18,8 @@ from challenges.models import (
 )
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
@@ -2813,6 +2815,148 @@ class UpdateSubmissionTest(BaseAPITestClass):
         upload(b"[2]")
         self.assertEqual(self.submission.submission_input_file.name, first)
         mock_publish.assert_called_once()
+
+    def test_the_start_and_deadline_are_written_in_one_update(self):
+        """The stale-submission task cannot fail the submission between
+        the two."""
+        self.set_job(
+            Submission.RUNNING, 7200, timezone.now() - timedelta(hours=2)
+        )
+
+        with CaptureQueriesContext(connection) as queries:
+            window = self.report_pod_started()
+
+        updates = [
+            q["sql"]
+            for q in queries.captured_queries
+            if q["sql"].startswith('UPDATE "submission" ')
+        ]
+        self.assertEqual(len(updates), 1)
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200))
+
+    def make_static(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_static_dataset_code_upload=True
+        )
+
+    def upload_predictions(self, content=b"[1]"):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_input_file": SimpleUploadedFile(
+                    "predictions.json",
+                    content,
+                    content_type="application/json",
+                ),
+            },
+            format="multipart",
+        )
+        self.submission.refresh_from_db()
+        return response
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.views.publish_submission_message")
+    def test_an_upload_that_could_not_be_queued_can_be_retried(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """The sidecar's curl retries a 503, and the retry is scored."""
+        self.make_static()
+        mock_publish.side_effect = [Exception("SQS unavailable"), None]
+
+        with mock.patch("jobs.views.logger"):
+            response = self.upload_predictions()
+        self.assertEqual(
+            response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        self.assertFalse(self.submission.submission_input_file)
+
+        response = self.upload_predictions()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(self.submission.submission_input_file)
+        self.assertEqual(mock_publish.call_count, 2)
+
+    def report_job_failure(self, **extra):
+        """PUT FAILED as the code-upload worker does when a Job failed."""
+        self.client.force_authenticate(user=self.challenge_host.user)
+        with mock.patch("jobs.views.trigger_eks_node_autoscale"), mock.patch(
+            "jobs.views.enqueue_submission_artifact_retention_tagging"
+        ):
+            response = self.client.put(
+                reverse_lazy(
+                    "jobs:update_submission",
+                    kwargs={"challenge_pk": self.challenge.pk},
+                ),
+                {
+                    "challenge_phase": self.challenge_phase.pk,
+                    "submission": self.submission.pk,
+                    "stdout": "",
+                    "stderr": "Submission Job Failed.",
+                    "environment_log": "",
+                    "submission_status": "FAILED",
+                    "result": "[]",
+                    "metadata": "",
+                    **extra,
+                },
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission.refresh_from_db()
+
+    def set_predictions(self, status_):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=status_, submission_input_file="predictions.json"
+        )
+
+    def test_a_jobs_failure_fails_a_submission_that_has_not_moved_on(self):
+        for status_ in (Submission.RUNNING, Submission.FAILED):
+            with self.subTest(status=status_):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=status_, stderr_file=""
+                )
+
+                self.report_job_failure(job_failure="true")
+
+                self.assertEqual(self.submission.status, Submission.FAILED)
+                self.assertTrue(self.submission.stderr_file)
+
+    def test_a_jobs_failure_leaves_a_handoff_or_an_outcome(self):
+        """The worker read the submission before it moved on."""
+        self.make_static()
+        cases = (
+            (Submission.RUNNING, True),
+            (Submission.FAILED, True),
+            (Submission.FINISHED, False),
+            (Submission.CANCELLED, False),
+        )
+        for status_, handed_off in cases:
+            with self.subTest(status=status_, handed_off=handed_off):
+                if handed_off:
+                    self.set_predictions(status_)
+                else:
+                    Submission.objects.filter(pk=self.submission.pk).update(
+                        status=status_, submission_input_file=None
+                    )
+
+                self.report_job_failure(job_failure="true")
+
+                self.assertEqual(self.submission.status, status_)
+                self.assertFalse(self.submission.stderr_file)
+
+    def test_other_failure_reports_are_applied_as_before(self):
+        """The scoring worker fails a submission whose predictions it was
+        handed."""
+        self.make_static()
+        self.set_predictions(Submission.RUNNING)
+
+        self.report_job_failure()
+
+        self.assertEqual(self.submission.status, Submission.FAILED)
+        self.assertTrue(self.submission.stderr_file)
 
     def test_update_submission_for_invalid_submission_status(self):
         self.url = reverse_lazy(

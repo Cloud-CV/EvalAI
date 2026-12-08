@@ -510,12 +510,29 @@ def create_script_config_map(config_map_name):
     return script_config_map
 
 
+# The init container reports each Pod's start, which also moves a running
+# submission's deadline when the Pod replaces one Kubernetes ended. curl
+# retries timeouts, refused connections and HTTP 408, 429 and 5xx responses.
+# An HTTP error that outlasts the retries does not fail the Pod, which then
+# runs without the report rather than not at all.
+STARTED_AT_REPORT_RETRIES = 5
+STARTED_AT_REPORT_RETRY_DELAY_SECONDS = 10
+STARTED_AT_REPORT_TIMEOUT_SECONDS = 30
+
+
 def get_submission_meta_update_curl(submission_pk):
     url = "{}/api/jobs/submission/{}/update_started_at/".format(
         EVALAI_API_SERVER, submission_pk
     )
-    curl_request = "curl --location --request PATCH '{}' --header 'Authorization: Bearer {}'".format(
-        url, AUTH_TOKEN
+    curl_request = (
+        "curl --max-time {} --retry {} --retry-delay {} --retry-connrefused "
+        "--location --request PATCH '{}' --header 'Authorization: Bearer {}'"
+    ).format(
+        STARTED_AT_REPORT_TIMEOUT_SECONDS,
+        STARTED_AT_REPORT_RETRIES,
+        STARTED_AT_REPORT_RETRY_DELAY_SECONDS,
+        url,
+        AUTH_TOKEN,
     )
     return curl_request
 
@@ -1046,6 +1063,10 @@ def cleanup_submission(
             "submission_status": "FAILED",
             "result": "[]",
             "metadata": "",
+            # EvalAI ignores the report if the submission has moved on
+            # meanwhile: handed its predictions over for scoring, finished
+            # or been cancelled.
+            "job_failure": "true",
         }
         evalai.update_submission_data(submission_data, challenge_pk, phase_pk)
         try:
@@ -1156,21 +1177,11 @@ def update_failed_jobs_and_send_logs(
         elif pods_list:
             # Inspect every Pod, the same set has_started_pod accepts: the
             # first listed Pod may not have started while another one has.
-            started_pods = [
-                pod
-                for pod in pods_list.items
-                if pod.status and pod.status.container_statuses
-            ]
-            if not started_pods:
-                # Prevents monitoring when Job created with pending pods state
-                # (not assigned to node)
-                logger.info(
-                    "Job pods in pending state, waiting for node assignment for submission {}".format(
-                        submission_pk
-                    )
-                )
+            # A Pod that Kubernetes ended counts as disrupted whether or not
+            # its containers had started.
             disrupted_pods = []
-            for pod in started_pods:
+            started_pods = []
+            for pod in pods_list.items:
                 if is_disrupted_pod(pod):
                     # The Job runs the submission again in a new Pod, or
                     # fails if this was its last disruption.
@@ -1181,7 +1192,17 @@ def update_failed_jobs_and_send_logs(
                         )
                     )
                     disrupted_pods.append(pod)
-                    continue
+                elif pod.status and pod.status.container_statuses:
+                    started_pods.append(pod)
+            if not started_pods and not disrupted_pods:
+                # Prevents monitoring when Job created with pending pods state
+                # (not assigned to node)
+                logger.info(
+                    "Job pods in pending state, waiting for node assignment for submission {}".format(
+                        submission_pk
+                    )
+                )
+            for pod in started_pods:
                 for container in pod.status.container_statuses:
                     if (
                         container.name
