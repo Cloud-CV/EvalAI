@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 import yaml
 from kubernetes import client
@@ -105,6 +106,122 @@ def get_max_queue_wait_seconds():
 
 ACTIVE_DEADLINE_BUFFER_SECONDS = get_active_deadline_buffer_seconds()
 MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
+
+
+# The static code-upload sidecar installs curl, then runs monitor_submission.sh,
+# which looks for the submission's result file right away and then every
+# SIDECAR_POLL_SECONDS, and uploads it with make_submission.sh when it appears.
+# The install is cut off after SIDECAR_STARTUP_TIMEOUT_SECONDS, after which the
+# sidecar exits with an error, so it starts polling within that long of
+# starting. Each upload attempt is cut off after SIDECAR_UPLOAD_TIMEOUT_SECONDS,
+# and transient failures are retried SIDECAR_UPLOAD_RETRIES times,
+# SIDECAR_UPLOAD_RETRY_DELAY_SECONDS apart, so an upload ends within
+# SIDECAR_UPLOAD_MAX_SECONDS. The sidecar exits 0 only once EvalAI accepted the
+# upload, or the failure it reports at the time limit, and exits with an error
+# when either request fails.
+#
+# Once both the submission container has exited and the sidecar is polling,
+# the sidecar's next poll comes within SIDECAR_POLL_SECONDS and its upload ends
+# within SIDECAR_UPLOAD_MAX_SECONDS after that. While the sidecar runs, the
+# worker waits that long, plus one more poll of slack for the polling loop's
+# own timing, before failing a submission whose container has terminated.
+SIDECAR_CONTAINER_NAME = "sidecar-container"
+SIDECAR_STARTUP_TIMEOUT_SECONDS = 600
+SIDECAR_POLL_SECONDS = 300
+SIDECAR_UPLOAD_TIMEOUT_SECONDS = 120
+SIDECAR_UPLOAD_RETRIES = 2
+SIDECAR_UPLOAD_RETRY_DELAY_SECONDS = 5
+SIDECAR_UPLOAD_MAX_SECONDS = (
+    SIDECAR_UPLOAD_RETRIES + 1
+) * SIDECAR_UPLOAD_TIMEOUT_SECONDS + (
+    SIDECAR_UPLOAD_RETRIES * SIDECAR_UPLOAD_RETRY_DELAY_SECONDS
+)
+SIDECAR_UPLOAD_GRACE_SECONDS = (
+    2 * SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS
+)
+# A timed-out install exits 124, so the sidecar exits with an error and never
+# runs monitor_submission.sh.
+SIDECAR_COMMAND = (
+    "timeout -k 10 {} sh -c 'apt update && apt install -y curl' && "
+    "sh /evalai_scripts/monitor_submission.sh"
+).format(SIDECAR_STARTUP_TIMEOUT_SECONDS)
+# Set on the Pods of static Jobs to the sidecar's startup timeout. Jobs created
+# before the timeout existed run a sidecar whose startup has no bound, and their
+# Pods lack it: the worker then waits for as long as the sidecar runs.
+SIDECAR_STARTUP_TIMEOUT_ANNOTATION = (
+    "evalai.cloudcv.org/sidecar-startup-timeout-seconds"
+)
+
+
+def get_sidecar_startup_timeout(pod):
+    """Return the sidecar startup timeout a Pod was created with, or None.
+
+    None means the Pod's Job predates the timeout, or the annotation cannot be
+    read: the sidecar's startup is then treated as unbounded.
+    """
+    annotations = (pod.metadata.annotations if pod.metadata else None) or {}
+    try:
+        return int(annotations[SIDECAR_STARTUP_TIMEOUT_ANNOTATION])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def sidecar_decides_outcome(
+    container_statuses, finished_at, startup_timeout, now=None
+):
+    """Return True if a pod's sidecar, not the worker, decides the outcome.
+
+    The sidecar uploads the result for scoring, or marks the submission
+    failed itself once the time limit passes. It exits 0 only after EvalAI
+    accepted one of the two, and 1 when the request failed. An upload leaves
+    the submission running until the evaluation worker scores it, so failing
+    the submission while the sidecar can still upload, or after it has
+    uploaded, would mark a successful submission FAILED. True when:
+
+    - the sidecar exited 0: EvalAI has the result or the failure;
+    - the sidecar has not started running yet, or its start time is
+      unknown: it has not polled;
+    - its startup has no known bound (startup_timeout is None, for a Job
+      created before the timeout existed): it may still be starting; or
+    - the sidecar is running and less than SIDECAR_UPLOAD_GRACE_SECONDS
+      have passed since both the submission container finished and the
+      sidecar's startup ended at the latest (startup_timeout seconds after
+      it started): it may still be starting, uploading, or about to poll
+      and upload.
+
+    False when the pod has no sidecar, the sidecar exited with an error (its
+    startup timed out, or the upload or the failure report did not go
+    through), or it is still running past the grace period: it has polled
+    since the container exited and found nothing to upload, so the
+    submission can no longer succeed. A missing finish time is treated as
+    past the grace period. Waiting is also bounded by the Pod's
+    activeDeadlineSeconds, which ends the sidecar with an error.
+    """
+    sidecar = next(
+        (
+            status
+            for status in container_statuses
+            if status.name == SIDECAR_CONTAINER_NAME
+        ),
+        None,
+    )
+    if sidecar is None:
+        return False
+    state = sidecar.state
+    if state is not None and state.terminated is not None:
+        return state.terminated.exit_code == 0
+    if finished_at is None:
+        return False
+    if startup_timeout is None:
+        return True
+    started_at = state.running.started_at if state and state.running else None
+    if started_at is None:
+        return True
+    polling_by = max(
+        finished_at, started_at + timedelta(seconds=startup_timeout)
+    )
+    now = now or datetime.now(timezone.utc)
+    return (now - polling_by).total_seconds() < SIDECAR_UPLOAD_GRACE_SECONDS
 
 
 def get_active_deadline_seconds(submission_time_limit):
@@ -226,19 +343,37 @@ def create_config_map_object(config_map_name, file_paths):
 
 
 def create_configmap(core_v1_api_instance, config_map):
+    """Create the sidecar scripts' ConfigMap, or update its scripts.
+
+    Jobs run the sidecar scripts from this ConfigMap, so a cluster whose
+    ConfigMap predates a change to the scripts would keep running the old
+    ones. When the ConfigMap exists with different scripts, its data is
+    replaced; Pods already running read the new scripts from their next poll.
+    """
     try:
-        config_maps = core_v1_api_instance.list_namespaced_config_map(
-            namespace="default"
-        )
-        if (
-            len(config_maps.items)
-            and config_maps.items[0].metadata.name == script_config_map_name
-        ):
+        try:
+            existing = core_v1_api_instance.read_namespaced_config_map(
+                name=config_map.metadata.name, namespace="default"
+            )
+        except ApiException as e:
+            if e.status != 404:
+                raise
+            core_v1_api_instance.create_namespaced_config_map(
+                namespace="default",
+                body=config_map,
+            )
             return
-        core_v1_api_instance.create_namespaced_config_map(
-            namespace="default",
-            body=config_map,
-        )
+        if existing.data != config_map.data:
+            core_v1_api_instance.patch_namespaced_config_map(
+                name=config_map.metadata.name,
+                namespace="default",
+                body={"data": config_map.data},
+            )
+            logger.info(
+                "Updated the scripts in ConfigMap {}".format(
+                    config_map.metadata.name
+                )
+            )
     except Exception as e:
         logger.exception(
             "Exception while creating configmap with error {}".format(e)
@@ -322,9 +457,22 @@ def get_pods_from_job(api_instance, core_v1_api_instance, job_name):
 
 
 def get_job_constraints(challenge):
+    """Return the resource limits for the container that runs a submission.
+
+    GPU jobs get one GPU and, when the challenge sets job_memory, a memory
+    limit. Without a memory limit a submission can use all of the node's
+    memory: the node then thrashes instead of killing the process, the kubelet
+    stops responding, and the node sits NotReady, running nothing, until it is
+    replaced. With the limit, a submission that needs too much memory is
+    OOM-killed on its own and the node keeps working.
+
+    CPU-only jobs get the challenge's job_cpu_cores and job_memory.
+    """
     constraints = {}
     if not challenge.get("cpu_only_jobs"):
         constraints["nvidia.com/gpu"] = "1"
+        if challenge.get("job_memory"):
+            constraints["memory"] = challenge["job_memory"]
     else:
         constraints["cpu"] = challenge.get("job_cpu_cores")
         constraints["memory"] = challenge.get("job_memory")
@@ -437,8 +585,22 @@ def create_static_code_upload_submission_job_object(message, challenge):
         value=str(submission_meta["submission_time_limit"]),
     )
     SUBMISSION_TIME_DELTA_ENV = client.V1EnvVar(
-        name="SUBMISSION_TIME_DELTA", value="300"
+        name="SUBMISSION_TIME_DELTA", value=str(SIDECAR_POLL_SECONDS)
     )
+    # The sidecar's upload bounds, from the constants the worker waits on.
+    SUBMISSION_UPLOAD_ENV = [
+        client.V1EnvVar(
+            name="SUBMISSION_UPLOAD_TIMEOUT",
+            value=str(SIDECAR_UPLOAD_TIMEOUT_SECONDS),
+        ),
+        client.V1EnvVar(
+            name="SUBMISSION_UPLOAD_RETRIES", value=str(SIDECAR_UPLOAD_RETRIES)
+        ),
+        client.V1EnvVar(
+            name="SUBMISSION_UPLOAD_RETRY_DELAY",
+            value=str(SIDECAR_UPLOAD_RETRY_DELAY_SECONDS),
+        ),
+    ]
     AUTH_TOKEN_ENV = client.V1EnvVar(name="AUTH_TOKEN", value=AUTH_TOKEN)
     EVALAI_API_SERVER_ENV = client.V1EnvVar(
         name="EVALAI_API_SERVER", value=EVALAI_API_SERVER
@@ -486,12 +648,12 @@ def create_static_code_upload_submission_job_object(message, challenge):
     )
     # Configure Pod sidecar container
     sidecar_container = client.V1Container(
-        name="sidecar-container",
+        name=SIDECAR_CONTAINER_NAME,
         image="ubuntu:latest",
         command=[
             "/bin/sh",
             "-c",
-            "apt update && apt install -y curl && sh /evalai_scripts/monitor_submission.sh",
+            SIDECAR_COMMAND,
         ],
         env=[
             SUBMISSION_PATH_ENV,
@@ -502,12 +664,20 @@ def create_static_code_upload_submission_job_object(message, challenge):
             EVALAI_API_SERVER_ENV,
             SUBMISSION_TIME_LIMIT_ENV,
             SUBMISSION_TIME_DELTA_ENV,
+            *SUBMISSION_UPLOAD_ENV,
         ],
         volume_mounts=volume_mount_list,
     )
     # Create and configurate a spec section
     template = client.V1PodTemplateSpec(
-        metadata=client.V1ObjectMeta(labels={"app": "evaluation"}),
+        metadata=client.V1ObjectMeta(
+            labels={"app": "evaluation"},
+            annotations={
+                SIDECAR_STARTUP_TIMEOUT_ANNOTATION: str(
+                    SIDECAR_STARTUP_TIMEOUT_SECONDS
+                )
+            },
+        ),
         spec=client.V1PodSpec(
             init_containers=[init_container],
             containers=[sidecar_container, submission_container],
@@ -679,6 +849,42 @@ def read_job(api_instance, job_name):
     return api_response
 
 
+def has_started_pod(pods_list):
+    """Return True if any of a Job's Pods reports container statuses.
+
+    A Pod reports container statuses once it is on a node. Before that there
+    are none, and there may be no Pod at all: the Job controller may not have
+    created it yet, and Pods are deleted when the Job exceeds
+    activeDeadlineSeconds or loses its node. A V1PodList defines neither
+    __bool__ nor __len__, so it is truthy even with no items.
+    """
+    return bool(
+        pods_list
+        and pods_list.items
+        and any(
+            pod.status and pod.status.container_statuses
+            for pod in pods_list.items
+        )
+    )
+
+
+def get_job_failure_reason(job):
+    """Return why a Job failed, or None if it has not failed.
+
+    The Job controller marks a Job Failed when it runs past its
+    activeDeadlineSeconds or uses up its backoffLimit. Recent Kubernetes
+    versions first add FailureTarget and add Failed once the Job's Pods have
+    stopped, so only Failed counts: a Job that is still stopping does not.
+    """
+    if job is None or job.status is None:
+        return None
+    for condition in job.status.conditions or []:
+        if condition.type == "Failed" and condition.status == "True":
+            parts = [p for p in (condition.reason, condition.message) if p]
+            return ": ".join(parts) or "Job failed"
+    return None
+
+
 def cleanup_submission(
     api_instance,
     evalai,
@@ -748,11 +954,16 @@ def update_failed_jobs_and_send_logs(
 ):
     """Function to inspect a running submission's Job and fail it if it is done.
 
-    Reads the Job's pods, collects the logs of any terminated agent, submission
-    or environment container, and hands off to cleanup_submission when the
-    submission can no longer make progress: the Job is missing, the Job owns no
-    pod, or a container has terminated. Pods that exist but are still pending a
-    node are left alone so the next poll can pick them up.
+    Reads every one of the Job's pods, collects the logs of any terminated
+    agent, submission or environment container, and hands off to
+    cleanup_submission when the submission can no longer make progress: the
+    Job is missing, the Job owns no pod, or a container has terminated. A
+    terminated container does not end the submission while its pod's sidecar
+    can still upload the result or has uploaded it (see
+    sidecar_decides_outcome). When the phase disables logs, a terminated
+    container does not end the submission; only a missing Job or pod does.
+    Pods that exist but are still pending a node are left alone so the next
+    poll can pick them up.
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for reading the job
@@ -786,59 +997,73 @@ def update_failed_jobs_and_send_logs(
                 "failed.".format(job_name, submission_pk)
             )
             clean_submission = True
+        elif pods_list and disable_logs:
+            # Unchanged from before: with logs disabled the worker does not
+            # end a running submission on a terminated container. A static
+            # code-upload submission container can exit before its sidecar
+            # uploads the result, and failing it then would mark a successful
+            # submission FAILED.
+            code_upload_environment_error = None
+            submission_error = None
         elif pods_list:
-            if disable_logs:
-                code_upload_environment_error = None
-                submission_error = None
-            else:
+            # Inspect every Pod, the same set has_started_pod accepts: the
+            # first listed Pod may not have started while another one has.
+            started_pods = [
+                pod
+                for pod in pods_list.items
+                if pod.status and pod.status.container_statuses
+            ]
+            if not started_pods:
                 # Prevents monitoring when Job created with pending pods state
                 # (not assigned to node)
-                if pods_list.items[0].status.container_statuses:
-                    container_state_map = {}
-                    for container in pods_list.items[
-                        0
-                    ].status.container_statuses:
-                        container_state_map[container.name] = container.state
-                    for (
-                        container_name,
-                        container_state,
-                    ) in container_state_map.items():
-                        if container_name in [
-                            "agent",
-                            "submission",
-                            "environment",
-                        ]:
-                            if container_state.terminated is not None:
-                                pod_name = pods_list.items[0].metadata.name
-                                try:
-                                    pod_log_response = core_v1_api_instance.read_namespaced_pod_log(
-                                        name=pod_name,
-                                        namespace="default",
-                                        _return_http_data_only=True,
-                                        _preload_content=False,
-                                        container=container_name,
-                                    )
-                                    pod_log = pod_log_response.data.decode(
-                                        "utf-8"
-                                    )
-                                    pod_log = pod_log[-10000:]
-                                    clean_submission = True
-                                    if container_name == "environment":
-                                        code_upload_environment_error = pod_log
-                                    else:
-                                        submission_error = pod_log
-                                except client.rest.ApiException as e:
-                                    logger.exception(
-                                        "Exception while reading Job logs {}".format(
-                                            e
-                                        )
-                                    )
-                else:
-                    logger.info(
-                        "Job pods in pending state, waiting for node assignment for submission {}".format(
-                            submission_pk
-                        )
+                logger.info(
+                    "Job pods in pending state, waiting for node assignment for submission {}".format(
+                        submission_pk
                     )
+                )
+            for pod in started_pods:
+                for container in pod.status.container_statuses:
+                    if (
+                        container.name
+                        not in ("agent", "submission", "environment")
+                        or container.state.terminated is None
+                    ):
+                        continue
+                    if sidecar_decides_outcome(
+                        pod.status.container_statuses,
+                        container.state.terminated.finished_at,
+                        get_sidecar_startup_timeout(pod),
+                    ):
+                        # Failing now would write FAILED over a result the
+                        # sidecar has uploaded or may still upload, and
+                        # delete the Job under it.
+                        logger.info(
+                            "Container {} of submission {} has terminated; "
+                            "leaving the outcome to the sidecar's "
+                            "upload.".format(container.name, submission_pk)
+                        )
+                        continue
+                    try:
+                        pod_log_response = (
+                            core_v1_api_instance.read_namespaced_pod_log(
+                                name=pod.metadata.name,
+                                namespace="default",
+                                _return_http_data_only=True,
+                                _preload_content=False,
+                                container=container.name,
+                            )
+                        )
+                        pod_log = pod_log_response.data.decode("utf-8")
+                        pod_log = pod_log[-10000:]
+                        clean_submission = True
+                        if container.name == "environment":
+                            code_upload_environment_error = pod_log
+                        else:
+                            submission_error = pod_log
+                    except client.rest.ApiException as e:
+                        logger.exception(
+                            "Exception while reading Job logs {}".format(e)
+                        )
         else:
             logger.exception(
                 "Exception while reading Job {}, does not exist.".format(
@@ -968,16 +1193,41 @@ def process_next_message(
                     pods_list = get_pods_from_job(
                         api_instance, core_v1_api_instance, job_name
                     )
-                    # A V1PodList defines neither __bool__ nor __len__, so
-                    # it is truthy even with no items. Check items before
-                    # indexing: the Job controller may not have created the
-                    # Pod yet, and Pods are deleted when the Job exceeds
-                    # activeDeadlineSeconds or loses its node.
-                    if (
-                        pods_list
-                        and pods_list.items
-                        and pods_list.items[0].status.container_statuses
-                    ):
+                    job_failure_reason = None
+                    if not has_started_pod(pods_list):
+                        # No Pod has started. While the Job is active, keep
+                        # waiting. A Job that failed first, for example
+                        # because it waited for a node past its
+                        # activeDeadlineSeconds (a Job whose memory request
+                        # no node can fit is never scheduled), will never
+                        # run: fail the submission and remove its message
+                        # rather than leave it queued for good.
+                        job_failure_reason = get_job_failure_reason(
+                            read_job(api_instance, job_name)
+                        )
+                        if job_failure_reason:
+                            # A Pod may have started and failed after the
+                            # first read. Read the Pods again: if one ran,
+                            # the running path collects its logs.
+                            pods_list = get_pods_from_job(
+                                api_instance, core_v1_api_instance, job_name
+                            )
+                            if not pods_list:
+                                # get_pods_from_job returns [] when it cannot
+                                # read the Job; a successful read returns a
+                                # V1PodList, truthy even with no items.
+                                # Without a read it is not known that no Pod
+                                # ran, so keep the submission queued and try
+                                # again on the next poll.
+                                logger.info(
+                                    "Could not re-read the Pods of failed "
+                                    "Job {} for queued submission {}. "
+                                    "Retrying on the next poll.".format(
+                                        job_name, submission_pk
+                                    )
+                                )
+                                job_failure_reason = None
+                    if has_started_pod(pods_list):
                         # Update submission to running
                         submission_data = get_job_status_update(
                             submission_pk,
@@ -987,6 +1237,33 @@ def process_next_message(
                         )
                         evalai.update_submission_status(
                             submission_data, challenge_pk
+                        )
+                    elif job_failure_reason:
+                        logger.info(
+                            "Job {} for queued submission {} failed before "
+                            "it started ({}). Marking submission "
+                            "failed.".format(
+                                job_name, submission_pk, job_failure_reason
+                            )
+                        )
+                        submission_error = None
+                        if not disable_logs:
+                            submission_error = (
+                                "Submission Job failed before it "
+                                "started. {}".format(job_failure_reason)
+                            )
+                        cleanup_submission(
+                            api_instance,
+                            evalai,
+                            job_name,
+                            submission_pk,
+                            challenge_pk,
+                            phase_pk,
+                            submission_error,
+                            submission_error,
+                            message,
+                            QUEUE_NAME,
+                            is_remote,
                         )
                 except Exception as e:
                     # Keep the worker alive: an unhandled error here used
@@ -1037,8 +1314,9 @@ def main():
     on the submission's current status: finished, failed and cancelled
     submissions have their job deleted and their message dropped; queued
     submissions are promoted to running once their pod reports container
-    statuses; running submissions are inspected for completion; anything else
-    is a new submission and gets a job created for it.
+    statuses, or failed if their Job fails before that; running submissions
+    are inspected for completion; anything else is a new submission and gets a
+    job created for it.
     """
     killer = GracefulKiller()
     evalai = EvalAI_Interface(
