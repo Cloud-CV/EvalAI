@@ -2937,6 +2937,46 @@ class UpdateSubmissionTest(BaseAPITestClass):
             queue_pending_scoring(now=later), [self.submission.pk]
         )
 
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_predictions_are_saved_only_on_the_urls_challenge(
+        self, mock_publish
+    ):
+        """The host of another challenge cannot have them scored."""
+        self.make_static()
+        other_team = ChallengeHostTeam.objects.create(
+            team_name="Other Host Team", created_by=self.user1
+        )
+        other = Challenge.objects.get(pk=self.challenge.pk)
+        other.pk = None
+        other.title = "Other Challenge"
+        other.creator = other_team
+        other.save()
+        ChallengeHost.objects.create(
+            user=self.user1,
+            team_name=other_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        self.client.force_authenticate(user=self.user1)
+
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission", kwargs={"challenge_pk": other.pk}
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_input_file": SimpleUploadedFile(
+                    "predictions.json", b"[1]", content_type="application/json"
+                ),
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.submission.refresh_from_db()
+        self.assertFalse(self.submission.submission_input_file)
+        mock_publish.assert_not_called()
+
     def report_job_failure(self, **extra):
         """PUT FAILED as the code-upload worker does when a Job failed."""
         self.client.force_authenticate(user=self.challenge_host.user)

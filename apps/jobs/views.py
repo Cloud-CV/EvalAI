@@ -1560,6 +1560,16 @@ def update_submission(request, challenge_pk):
             request.FILES.get("submission_input_file")
             and submission.challenge_phase.challenge.is_static_dataset_code_upload
         ):
+            # The host is authorized for the URL's challenge only, and the
+            # predictions are queued on the submission's own challenge.
+            if submission.challenge_phase.challenge_id != int(challenge_pk):
+                response_data = {
+                    "error": "Sorry, you are not authorized to make this "
+                    "request!"
+                }
+                return Response(
+                    response_data, status=status.HTTP_400_BAD_REQUEST
+                )
             # The row stays locked until the upload is saved, so a second
             # upload, or the worker's report that the Job failed, waits for
             # it and then sees it.

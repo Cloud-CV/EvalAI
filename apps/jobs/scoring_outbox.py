@@ -72,9 +72,12 @@ def queue_pending_scoring(now=None):
     queued = []
     for submission in pending:
         # Claim the mark first, so that another run of this task leaves the
-        # submission alone until the claim is SCORING_PUBLISH_GRACE old.
+        # submission alone until the claim is SCORING_PUBLISH_GRACE old. The
+        # claim rechecks the status: a submission scored meanwhile is not
+        # queued again.
         claimed = Submission.objects.filter(
             pk=submission.pk,
+            status__in=SCORABLE_STATUSES,
             scoring_publish_pending_since=(
                 submission.scoring_publish_pending_since
             ),

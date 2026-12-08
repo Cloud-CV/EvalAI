@@ -103,6 +103,31 @@ class ScoringOutboxTest(CodeUploadPendingTestCase):
         self.assertEqual(mock_publish.call_count, len(waiting))
 
     @mock.patch(PUBLISH)
+    def test_a_submission_scored_after_the_query_is_not_queued(
+        self, mock_publish
+    ):
+        """It finished between the task's query and its claim."""
+        submission = self.predictions_saved(ago=SCORING_PUBLISH_GRACE)
+        real_filter = Submission.objects.filter
+
+        def filter_then_finish(*args, **kwargs):
+            queryset = real_filter(*args, **kwargs)
+            if "scoring_publish_pending_since__lte" not in kwargs:
+                return queryset
+            found = list(queryset)
+            real_filter(pk=submission.pk).update(status=Submission.FINISHED)
+            pending = mock.MagicMock()
+            pending.select_related.return_value = found
+            return pending
+
+        with mock.patch.object(
+            Submission.objects, "filter", side_effect=filter_then_finish
+        ):
+            self.assertEqual(queue_pending_scoring(now=self.now), [])
+
+        mock_publish.assert_not_called()
+
+    @mock.patch(PUBLISH)
     def test_a_newer_runs_mark_is_kept(self, mock_publish):
         """A resumed run uploaded meanwhile: its own message is pending."""
         submission = self.predictions_saved()
