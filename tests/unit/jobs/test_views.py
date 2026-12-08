@@ -2685,6 +2685,135 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertIsNone(self.submission.job_time_limit)
         self.assertEqual(self.submission.job_deadline_at, queued_deadline)
 
+    def set_job(self, submission_status, time_limit, deadline):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=submission_status,
+            job_time_limit=time_limit,
+            job_deadline_at=deadline,
+        )
+        self.submission.refresh_from_db()
+
+    def report_pod_started(self, user=None):
+        """PATCH update_started_at as a Job's init container does."""
+        self.client.force_authenticate(user=user or self.challenge_host.user)
+        before = timezone.now()
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission_started_at",
+                kwargs={"submission_pk": self.submission.pk},
+            )
+        )
+        after = timezone.now()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission.refresh_from_db()
+        self.assertGreaterEqual(self.submission.started_at, before)
+        self.assertLessEqual(self.submission.started_at, after)
+        return before, after
+
+    def test_a_running_jobs_new_pod_moves_its_deadline(self):
+        """The Job replaced a Pod that Kubernetes ended: the new Pod has the
+        whole time limit from its start."""
+        self.set_job(
+            Submission.RUNNING, 7200, timezone.now() - timedelta(hours=1)
+        )
+
+        window = self.report_pod_started()
+
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200))
+        self.assertGreaterEqual(self.submission.modified_at, window[0])
+
+    def test_the_first_pod_leaves_the_queued_deadline(self):
+        deadline = timezone.now() + timedelta(hours=50)
+        self.set_job(Submission.QUEUED, 7200, deadline)
+
+        self.report_pod_started()
+
+        self.assertEqual(self.submission.status, Submission.QUEUED)
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    def test_only_hosts_and_staff_move_the_deadline(self):
+        deadline = timezone.now() - timedelta(hours=1)
+        self.set_job(Submission.RUNNING, 7200, deadline)
+
+        self.report_pod_started(user=self.user1)
+
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    def test_an_unknown_limit_never_moves_the_deadline_earlier(self):
+        self.set_challenge_time_limit(3600)
+        deadline = timezone.now() + timedelta(hours=100)
+        self.set_job(Submission.RUNNING, None, deadline)
+
+        self.report_pod_started()
+
+        self.assertIsNone(self.submission.job_time_limit)
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    def test_a_submission_without_a_deadline_gets_none(self):
+        self.set_job(Submission.RUNNING, None, None)
+
+        self.report_pod_started()
+
+        self.assertIsNone(self.submission.job_deadline_at)
+
+    def test_a_cancellation_meanwhile_is_not_written_over(self):
+        """The host cancels after the endpoint read the submission."""
+        deadline = timezone.now() - timedelta(hours=1)
+        self.set_job(Submission.RUNNING, 7200, deadline)
+        stale = Submission.objects.get(pk=self.submission.pk)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.CANCELLED
+        )
+
+        with mock.patch.object(Submission.objects, "get", return_value=stale):
+            self.report_pod_started()
+
+        self.assertEqual(self.submission.status, Submission.CANCELLED)
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.views.publish_submission_message")
+    def test_only_the_first_upload_of_a_static_run_is_scored(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """A replacement Pod, or a retried upload, sends the predictions
+        again."""
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_static_dataset_code_upload=True
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        url = reverse_lazy(
+            "jobs:update_submission",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+        def upload(content):
+            response = self.client.patch(
+                url,
+                {
+                    "submission": self.submission.id,
+                    "submission_input_file": SimpleUploadedFile(
+                        "predictions.json",
+                        content,
+                        content_type="application/json",
+                    ),
+                },
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.submission.refresh_from_db()
+
+        upload(b"[1]")
+        first = self.submission.submission_input_file.name
+        self.assertTrue(first)
+        mock_publish.assert_called_once()
+
+        upload(b"[2]")
+        self.assertEqual(self.submission.submission_input_file.name, first)
+        mock_publish.assert_called_once()
+
     def test_update_submission_for_invalid_submission_status(self):
         self.url = reverse_lazy(
             "jobs:update_submission",

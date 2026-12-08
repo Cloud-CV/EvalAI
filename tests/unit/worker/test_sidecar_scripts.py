@@ -35,13 +35,25 @@ echo "---" >> "$FAKE_CURL_LOG"
 exit "$FAKE_CURL_EXIT"
 """
 
-# Records each wait instead of waiting, and can make the submission file grow
-# meanwhile, as a submission still writing it would.
+# Records each wait instead of waiting, moves the fake clock on by it, and can
+# make the submission file grow meanwhile, as a submission still writing it
+# would.
 FAKE_SLEEP = """#!/bin/sh
 echo "$1" >> "$FAKE_SLEEP_LOG"
+echo $(( $(cat "$FAKE_CLOCK") + $1 )) > "$FAKE_CLOCK"
 if [ -n "$GROW_FILE" ]
 then
     echo "more" >> "$GROW_FILE"
+fi
+"""
+
+# A clock that only the fake sleep moves on.
+FAKE_DATE = """#!/bin/sh
+if [ "$1" = "+%s" ]
+then
+    cat "$FAKE_CLOCK"
+else
+    echo "Thu Jan  1 00:00:00 UTC 1970"
 fi
 """
 
@@ -59,10 +71,14 @@ class SidecarScriptTestCase(unittest.TestCase):
         with open(curl, "w") as f:
             f.write(FAKE_CURL)
         os.chmod(curl, os.stat(curl).st_mode | stat.S_IEXEC)
-        sleep = os.path.join(bin_dir, "sleep")
-        with open(sleep, "w") as f:
-            f.write(FAKE_SLEEP)
-        os.chmod(sleep, os.stat(sleep).st_mode | stat.S_IEXEC)
+        for name, script in (("sleep", FAKE_SLEEP), ("date", FAKE_DATE)):
+            path = os.path.join(bin_dir, name)
+            with open(path, "w") as f:
+                f.write(script)
+            os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        self.clock = os.path.join(self.tmp, "clock")
+        with open(self.clock, "w") as f:
+            f.write("1000\n")
         self.curl_log = os.path.join(self.tmp, "curl.log")
         self.sleep_log = os.path.join(self.tmp, "sleep.log")
         # monitor_submission.sh runs make_submission.sh from /evalai_scripts,
@@ -81,6 +97,7 @@ class SidecarScriptTestCase(unittest.TestCase):
             "PATH": bin_dir + os.pathsep + os.environ.get("PATH", ""),
             "FAKE_CURL_LOG": self.curl_log,
             "FAKE_SLEEP_LOG": self.sleep_log,
+            "FAKE_CLOCK": self.clock,
             "SUBMISSION_PATH": self.submission_path,
             "EVALAI_API_SERVER": "http://evalai.test",
             "CHALLENGE_PK": "1",
@@ -116,6 +133,12 @@ class SidecarScriptTestCase(unittest.TestCase):
                 for call in f.read().split("---\n")
                 if call.strip()
             ]
+
+    def sleeps(self):
+        if not os.path.exists(self.sleep_log):
+            return []
+        with open(self.sleep_log) as f:
+            return [int(seconds) for seconds in f.read().split()]
 
     def completed(self):
         return os.path.exists(
@@ -219,5 +242,39 @@ class TestMonitorSubmission(SidecarScriptTestCase):
         result = self.run_script("monitor_submission.sh", curl_exit=7)
 
         self.assertEqual(result.returncode, 1)
+        (args,) = self.curl_calls()
+        self.assertIn("PUT", args)
+
+    def test_checks_every_poll_and_once_more_at_the_time_limit(self):
+        result = self.run_script(
+            "monitor_submission.sh",
+            SUBMISSION_TIME_LIMIT="70",
+            SUBMISSION_TIME_DELTA="30",
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.sleeps(), [30, 30, 10])
+        self.assertEqual(
+            result.stdout.count("Checking for submission file"), 4
+        )
+        (args,) = self.curl_calls()
+        self.assertIn("PUT", args)
+
+    def test_time_spent_checking_counts_towards_the_time_limit(self):
+        """A file that keeps growing makes every check wait for it to settle;
+        the limit still ends the run at most one check after it passes."""
+        self.write_result()
+
+        result = self.run_script(
+            "monitor_submission.sh",
+            SUBMISSION_TIME_LIMIT="60",
+            SUBMISSION_TIME_DELTA="30",
+            GROW_FILE=os.path.join(self.submission_path, "submission.csv"),
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertLessEqual(
+            sum(self.sleeps()), 60 + SIDECAR_FILE_SETTLE_SECONDS
+        )
         (args,) = self.curl_calls()
         self.assertIn("PUT", args)

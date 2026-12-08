@@ -1525,6 +1525,22 @@ def update_submission(request, challenge_pk):
             request.FILES.get("submission_input_file")
             and submission.challenge_phase.challenge.is_static_dataset_code_upload
         ):
+            if submission.submission_input_file:
+                # Only a run's first upload is scored. A Job runs the
+                # submission again in a new Pod when Kubernetes ended the
+                # previous one, and the sidecar retries an upload whose
+                # response was lost: either can send the predictions again.
+                # A re-run creates a new submission and a resume clears the
+                # file, so a file that is set belongs to this run.
+                logger.info(
+                    "Submission %s already has its predictions; ignoring "
+                    "another upload.",
+                    submission.pk,
+                )
+                response_data = SubmissionSerializer(
+                    submission, context={"request": request}
+                ).data
+                return Response(response_data, status=status.HTTP_200_OK)
             serializer = SubmissionSerializer(
                 submission,
                 data=request.data,
@@ -3406,6 +3422,18 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 def update_submission_started_at(request, submission_pk):
     """
     API Endpoint for updating the submission evaluation start time.
+
+    A code-upload Job's init container calls this each time the Job starts a
+    Pod. When Kubernetes ended the previous Pod, for example on a reclaimed
+    Spot node, the Job runs the submission again in a new Pod, which gets the
+    whole time limit from its own start. So when the challenge's host or
+    staff, whose token the worker uses, calls this for a submission that is
+    already running, the Job's deadline is recorded afresh from now, as a
+    "running" report would.
+
+    Both changes are written with targeted updates rather than by saving the
+    whole submission, so a status change made meanwhile, such as a host
+    cancelling the submission, is never written over.
     """
     try:
         submission = Submission.objects.get(
@@ -3415,19 +3443,37 @@ def update_submission_started_at(request, submission_pk):
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    serializer = SubmissionSerializer(
-        submission,
-        data={"started_at": str(timezone.now())},
-        context={"request": request},
-        partial=True,
+    now = timezone.now()
+    Submission.objects.filter(pk=submission.pk).update(
+        started_at=now, modified_at=now
     )
-
-    if serializer.is_valid():
-        serializer.save()
-        response_data = serializer.data
-        return Response(response_data, status=status.HTTP_200_OK)
-    else:
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    challenge = submission.challenge_phase.challenge
+    if (
+        submission.status == Submission.RUNNING
+        and submission.job_deadline_at is not None
+        and (
+            is_user_a_staff(request.user)
+            or is_user_a_host_of_challenge(request.user, challenge.pk)
+        )
+    ):
+        job_time_limit, job_deadline_at = get_code_upload_job_timing(
+            Submission.RUNNING,
+            now,
+            None,
+            submission.job_time_limit,
+            submission.job_deadline_at,
+            challenge.submission_time_limit,
+        )
+        Submission.objects.filter(
+            pk=submission.pk, status=Submission.RUNNING
+        ).update(
+            job_time_limit=job_time_limit,
+            job_deadline_at=job_deadline_at,
+            modified_at=now,
+        )
+    submission.refresh_from_db()
+    serializer = SubmissionSerializer(submission, context={"request": request})
+    return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 @api_view(["PATCH"])

@@ -125,13 +125,18 @@ MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 # when either request fails.
 #
 # Once both the submission container has exited and the sidecar is polling,
-# the sidecar's next poll comes within SIDECAR_POLL_SECONDS and its upload ends
+# the sidecar's next poll comes within its poll interval and its upload ends
 # within SIDECAR_UPLOAD_MAX_SECONDS after that. While the sidecar runs, the
 # worker waits that long, plus one more poll of slack for the polling loop's
-# own timing, before failing a submission whose container has terminated.
+# own timing, before failing a submission whose container has terminated. The
+# poll interval is fixed in each Pod's environment when its Job is created:
+# Pods created before it was shortened keep polling every
+# LEGACY_SIDECAR_POLL_SECONDS, so the wait is worked out per Pod (see
+# get_sidecar_poll_seconds).
 SIDECAR_CONTAINER_NAME = "sidecar-container"
 SIDECAR_STARTUP_TIMEOUT_SECONDS = 600
 SIDECAR_POLL_SECONDS = 30
+LEGACY_SIDECAR_POLL_SECONDS = 300
 SIDECAR_FILE_SETTLE_SECONDS = 5
 SIDECAR_UPLOAD_TIMEOUT_SECONDS = 120
 SIDECAR_UPLOAD_RETRIES = 2
@@ -141,8 +146,15 @@ SIDECAR_UPLOAD_MAX_SECONDS = (
     + (SIDECAR_UPLOAD_RETRIES + 1) * SIDECAR_UPLOAD_TIMEOUT_SECONDS
     + SIDECAR_UPLOAD_RETRIES * SIDECAR_UPLOAD_RETRY_DELAY_SECONDS
 )
-SIDECAR_UPLOAD_GRACE_SECONDS = (
-    2 * SIDECAR_POLL_SECONDS + SIDECAR_UPLOAD_MAX_SECONDS
+
+
+def get_sidecar_upload_grace_seconds(poll_seconds):
+    """Return how long to leave a sidecar polling every poll_seconds."""
+    return 2 * poll_seconds + SIDECAR_UPLOAD_MAX_SECONDS
+
+
+SIDECAR_UPLOAD_GRACE_SECONDS = get_sidecar_upload_grace_seconds(
+    SIDECAR_POLL_SECONDS
 )
 # A timed-out install exits 124, so the sidecar exits with an error and never
 # runs monitor_submission.sh.
@@ -221,8 +233,54 @@ def get_sidecar_startup_timeout(pod):
         return None
 
 
+def get_sidecar_poll_seconds(pod):
+    """Return how often a Pod's sidecar looks for the result, in seconds.
+
+    It is the sidecar's SUBMISSION_TIME_DELTA, set when the Job was created,
+    so a Pod created before the poll was shortened keeps the old interval.
+    LEGACY_SIDECAR_POLL_SECONDS, the longest interval a sidecar has used, when
+    the value is missing or cannot be read.
+    """
+    try:
+        for container in pod.spec.containers or []:
+            if container.name != SIDECAR_CONTAINER_NAME:
+                continue
+            for env in container.env or []:
+                if env.name == "SUBMISSION_TIME_DELTA":
+                    return int(env.value)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return LEGACY_SIDECAR_POLL_SECONDS
+
+
+def sidecar_has_handed_off(pods_list):
+    """Return True if a listed Pod's sidecar exited 0.
+
+    The sidecar exits 0 only once EvalAI accepted the predictions, or the
+    failure it reports at the time limit, so the outcome is no longer the
+    Job's to decide: failing the submission because the Job later failed
+    would write FAILED over predictions that are being, or have been, scored.
+    """
+    for pod in getattr(pods_list, "items", None) or []:
+        for status in (
+            pod.status.container_statuses if pod.status else None
+        ) or []:
+            terminated = status.state.terminated if status.state else None
+            if (
+                status.name == SIDECAR_CONTAINER_NAME
+                and terminated is not None
+                and terminated.exit_code == 0
+            ):
+                return True
+    return False
+
+
 def sidecar_decides_outcome(
-    container_statuses, finished_at, startup_timeout, now=None
+    container_statuses,
+    finished_at,
+    startup_timeout,
+    now=None,
+    poll_seconds=SIDECAR_POLL_SECONDS,
 ):
     """Return True if a pod's sidecar, not the worker, decides the outcome.
 
@@ -238,8 +296,9 @@ def sidecar_decides_outcome(
       unknown: it has not polled;
     - its startup has no known bound (startup_timeout is None, for a Job
       created before the timeout existed): it may still be starting; or
-    - the sidecar is running and less than SIDECAR_UPLOAD_GRACE_SECONDS
-      have passed since both the submission container finished and the
+    - the sidecar is running and less than its upload grace (see
+      get_sidecar_upload_grace_seconds, for a sidecar polling every
+      poll_seconds) has passed since both the submission container finished and the
       sidecar's startup ended at the latest (startup_timeout seconds after
       it started): it may still be starting, uploading, or about to poll
       and upload.
@@ -276,7 +335,9 @@ def sidecar_decides_outcome(
         finished_at, started_at + timedelta(seconds=startup_timeout)
     )
     now = now or datetime.now(timezone.utc)
-    return (now - polling_by).total_seconds() < SIDECAR_UPLOAD_GRACE_SECONDS
+    return (
+        now - polling_by
+    ).total_seconds() < get_sidecar_upload_grace_seconds(poll_seconds)
 
 
 def get_active_deadline_seconds(submission_time_limit):
@@ -302,9 +363,6 @@ def get_job_status_update(
     """Return the PATCH body reporting a submission's Job queued or running.
 
     Arguments:
-        job_name -- the Job's name, or None to leave it out: EvalAI appends
-            every name it is sent to the submission's job_name list, so a
-            second report on a Job it already has must not send it again.
         time_limit -- the Job's time limit in seconds, or None if unknown.
             EvalAI records when the Job must have ended from it, so a host
             changing the challenge's limit later cannot make the Job look
@@ -313,9 +371,8 @@ def get_job_status_update(
     data = {
         "submission_status": submission_status,
         "submission": submission_pk,
+        "job_name": job_name,
     }
-    if job_name is not None:
-        data["job_name"] = job_name
     if time_limit is not None:
         data["submission_time_limit"] = time_limit
     return data
@@ -340,94 +397,6 @@ def get_pod_time_limit(pod):
     except (AttributeError, TypeError, ValueError):
         pass
     return None
-
-
-def parse_api_datetime(value):
-    """Return a timestamp from the EvalAI API as an aware datetime, or None.
-
-    The API sends ISO 8601 times in UTC ending in "Z", which
-    datetime.fromisoformat only accepts from Python 3.11. None when the value
-    is missing or cannot be read.
-    """
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-def get_replacement_pod(pods_list, running_since):
-    """Return a Pod the Job started after its submission was reported running.
-
-    When Kubernetes ends a Pod (see is_disrupted_pod), the Job runs the
-    submission again in a new Pod, which gets the whole time limit from its
-    own start. EvalAI still holds the deadline it set when the first Pod was
-    reported running. The ended Pod need not be listed any more: Pods on a
-    node that was removed, such as a reclaimed Spot node, are deleted with
-    it. So any started Pod whose start is later than ``running_since``, when
-    EvalAI recorded the submission running, is a replacement.
-
-    Returns the latest-started such Pod, or None when there is none or
-    ``running_since`` is unknown.
-    """
-    if running_since is None or not pods_list or not pods_list.items:
-        return None
-    replacements = [
-        pod
-        for pod in pods_list.items
-        if pod.status
-        and pod.status.container_statuses
-        and pod.status.start_time
-        and pod.status.start_time > running_since
-        and not is_disrupted_pod(pod)
-    ]
-    if not replacements:
-        return None
-    return max(replacements, key=lambda pod: pod.status.start_time)
-
-
-def report_replacement_pod(
-    evalai, submission_pk, challenge_pk, pods_list, running_since
-):
-    """Report a running submission's replacement Pod, so EvalAI moves its deadline.
-
-    Otherwise EvalAI would treat the submission as stuck once the first
-    Pod's deadline passed: it fails such submissions, and the node
-    autoscaler stops keeping a node up for them, while the replacement may
-    still have most of its time limit left. The report sends the replacement
-    Pod's time limit and leaves out the Job's name, which EvalAI already
-    has. EvalAI sets the submission's started_at to the time of the report,
-    so each replacement is reported once.
-
-    A report that fails is logged and made again on the next poll. It never
-    fails the submission.
-    """
-    try:
-        pod = get_replacement_pod(pods_list, running_since)
-        if pod is None:
-            return
-        logger.info(
-            "The Job of submission {} replaced its pod with {}. Reporting "
-            "the submission running again.".format(
-                submission_pk, pod.metadata.name
-            )
-        )
-        evalai.update_submission_status(
-            get_job_status_update(
-                submission_pk, "running", None, get_pod_time_limit(pod)
-            ),
-            challenge_pk,
-        )
-    except Exception as e:
-        logger.exception(
-            "Failed to report the replacement pod of submission {}: {}".format(
-                submission_pk, e
-            )
-        )
 
 
 def get_volume_mount_object(mount_path, name, read_only=False):
@@ -1106,7 +1075,6 @@ def update_failed_jobs_and_send_logs(
     queue_name,
     is_remote,
     disable_logs,
-    running_since=None,
 ):
     """Function to inspect a running submission's Job and fail it if it is done.
 
@@ -1122,9 +1090,7 @@ def update_failed_jobs_and_send_logs(
     not failed is about to create one. When the phase disables logs, a terminated
     container does not end the submission; only a missing Job or pod does.
     Pods that exist but are still pending a node are left alone so the next
-    poll can pick them up. A Pod that the Job started after the submission
-    was reported running replaced an ended one, and is reported running (see
-    report_replacement_pod).
+    poll can pick them up.
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for reading the job
@@ -1138,8 +1104,6 @@ def update_failed_jobs_and_send_logs(
         queue_name {[string]} -- Submission SQS queue name
         is_remote {[int]} -- Whether the challenge is remote evaluation
         disable_logs {[bool]} -- Whether the challenge phase suppresses submission logs
-        running_since {[datetime]} -- When EvalAI recorded the submission
-            running (its started_at), or None if unknown
     """
     clean_submission = False
     code_upload_environment_error = "Submission Job Failed."
@@ -1147,9 +1111,6 @@ def update_failed_jobs_and_send_logs(
     try:
         pods_list = get_pods_from_job(
             api_instance, core_v1_api_instance, job_name
-        )
-        report_replacement_pod(
-            evalai, submission_pk, challenge_pk, pods_list, running_since
         )
         if pods_list and not pods_list.items:
             # The Job exists but owns no Pod. Kubernetes deletes the active
@@ -1173,13 +1134,25 @@ def update_failed_jobs_and_send_logs(
                     "pod.".format(job_name, submission_pk)
                 )
         elif pods_list and disable_logs:
-            # Unchanged from before: with logs disabled the worker does not
-            # end a running submission on a terminated container. A static
-            # code-upload submission container can exit before its sidecar
-            # uploads the result, and failing it then would mark a successful
-            # submission FAILED.
+            # With logs disabled the worker does not end a running submission
+            # on a terminated container: a static code-upload submission
+            # container can exit before its sidecar uploads the result, and
+            # failing it then would mark a successful submission FAILED. A
+            # failed Job runs nothing more, so it still ends the submission,
+            # without logs, unless a sidecar handed the outcome over.
             code_upload_environment_error = None
             submission_error = None
+            job_failure_reason = get_job_failure_reason(
+                read_job(api_instance, job_name)
+            )
+            if job_failure_reason and not sidecar_has_handed_off(pods_list):
+                logger.info(
+                    "Job {} of submission {} failed ({}). Marking submission "
+                    "failed.".format(
+                        job_name, submission_pk, job_failure_reason
+                    )
+                )
+                clean_submission = True
         elif pods_list:
             # Inspect every Pod, the same set has_started_pod accepts: the
             # first listed Pod may not have started while another one has.
@@ -1220,6 +1193,7 @@ def update_failed_jobs_and_send_logs(
                         pod.status.container_statuses,
                         container.state.terminated.finished_at,
                         get_sidecar_startup_timeout(pod),
+                        poll_seconds=get_sidecar_poll_seconds(pod),
                     ):
                         # Failing now would write FAILED over a result the
                         # sidecar has uploaded or may still upload, and
@@ -1251,9 +1225,14 @@ def update_failed_jobs_and_send_logs(
                         logger.exception(
                             "Exception while reading Job logs {}".format(e)
                         )
-            if disrupted_pods and not clean_submission:
+            if (
+                disrupted_pods
+                and not clean_submission
+                and not sidecar_has_handed_off(pods_list)
+            ):
                 # A Pod the kubelet evicted stays listed after the Job has
-                # run out of disruptions, so the Job's own status decides.
+                # run out of disruptions, so the Job's own status decides,
+                # unless a sidecar already handed the outcome over.
                 job_failure_reason = get_job_failure_reason(
                     read_job(api_instance, job_name)
                 )
@@ -1290,6 +1269,22 @@ def update_failed_jobs_and_send_logs(
             queue_name,
             is_remote,
         )
+
+
+def is_awaiting_scoring(challenge, submission):
+    """Return True if a static code-upload submission's run has handed off.
+
+    The sidecar uploads the predictions as submission_input_file, and the
+    submission stays running until the scoring worker scores them. A re-run
+    creates a new submission and a resume clears the file, so a file that is
+    set belongs to this run. From then on the outcome is the scoring
+    worker's: the Job may still fail, or be gone, without failing the
+    submission. Matches awaiting_scoring_filter on the server.
+    """
+    return bool(
+        challenge.get("is_static_dataset_code_upload")
+        and submission.get("submission_input_file")
+    )
 
 
 def install_gpu_drivers(api_instance):
@@ -1477,6 +1472,13 @@ def process_next_message(
                             submission_pk, e
                         )
                     )
+            elif submission.get("status") == "running" and (
+                is_awaiting_scoring(challenge, submission)
+            ):
+                logger.info(
+                    "Submission {} handed its predictions over for scoring. "
+                    "Leaving it to the scoring worker.".format(submission_pk)
+                )
             elif submission.get("status") == "running":
                 job_name = submission.get("job_name")[-1]
                 update_failed_jobs_and_send_logs(
@@ -1491,9 +1493,6 @@ def process_next_message(
                     QUEUE_NAME,
                     is_remote,
                     disable_logs,
-                    running_since=parse_api_datetime(
-                        submission.get("started_at")
-                    ),
                 )
             else:
                 logger.info(

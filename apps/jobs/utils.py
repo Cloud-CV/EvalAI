@@ -284,7 +284,12 @@ def handle_submission_resume(submission, updated_status):
     if serializer.is_valid():
         submission.rerun_resumed_at = timezone.now()
         # The resumed submission gets a new Job, reported queued afresh.
-        serializer.save(job_time_limit=None, job_deadline_at=None)
+        reset = {"job_time_limit": None, "job_deadline_at": None}
+        if submission.challenge_phase.challenge.is_static_dataset_code_upload:
+            # The new run uploads its own predictions, and update_submission
+            # scores only the first upload while the file is set.
+            reset["submission_input_file"] = None
+        serializer.save(**reset)
 
     message = {
         "challenge_pk": submission.challenge_phase.challenge.pk,
