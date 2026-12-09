@@ -482,7 +482,14 @@ class TestHandleSubmissionResume(unittest.TestCase):
         mock_serializer.is_valid.return_value = True
         reset = {"job_time_limit": None, "job_deadline_at": None}
         for static, expected in (
-            (True, dict(reset, submission_input_file=None)),
+            (
+                True,
+                dict(
+                    reset,
+                    submission_input_file=None,
+                    scoring_publish_pending_since=None,
+                ),
+            ),
             (False, reset),
         ):
             with self.subTest(static=static):
@@ -524,8 +531,10 @@ class TestHandleSubmissionResume(unittest.TestCase):
         }
 
         message = handle_submission_rerun(mock_submission, "resumed")
-        # The re-run has no Job yet, so no deadline.
+        # The re-run has no Job yet, so no deadline, and no predictions.
         self.assertIsNone(mock_submission.job_deadline_at)
+        self.assertIsNone(mock_submission.submission_input_file)
+        self.assertIsNone(mock_submission.scoring_publish_pending_since)
         self.assertEqual(message["challenge_pk"], 3)
         self.assertEqual(message["phase_pk"], 2)
         self.assertIsNone(

@@ -262,6 +262,12 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.fail_stale_code_upload_submissions",
         "schedule": datetime.timedelta(minutes=30),
     },
+    # Queues static code-upload predictions for scoring when the upload
+    # that saved them did not confirm queueing them.
+    "queue-pending-scoring-messages": {
+        "task": "jobs.tasks.queue_pending_scoring_messages",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     "scout-outreach-daily": {
         "task": "scout.tasks.send_daily_outreach",
         # 18:30 UTC = 10:30 AM PST (winter) / 11:30 AM PDT (summer).

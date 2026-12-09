@@ -24,6 +24,7 @@ from .code_upload_pending import (
     has_live_worker,
 )
 from .models import Submission
+from .scoring_outbox import queue_pending_scoring
 from .sender import publish_submission_message
 from .serializers import SubmissionSerializer
 from .utils import get_file_from_url
@@ -290,6 +291,20 @@ def _alert_if_waiting_without_worker(challenge, now):
         ),
     )
     return True
+
+
+@app.task
+def queue_pending_scoring_messages():
+    """
+    Queue static code-upload predictions whose scoring message was lost.
+
+    Runs on a schedule (see ``CELERY_BEAT_SCHEDULE``). See
+    ``jobs.scoring_outbox`` for when a scoring message counts as lost.
+
+    Returns:
+        int: the number of submissions queued for scoring
+    """
+    return len(queue_pending_scoring())
 
 
 @app.task
