@@ -32,8 +32,15 @@ if [ -z "$CELERY_MAX_TASKS_PER_CHILD" ]; then
     fi
 fi
 
+# --beat also runs beat, which sends the periodic tasks in
+# CELERY_BEAT_SCHEDULE, inside this worker. Forked from the worker it adds
+# about 160 MB; a separate beat container would load Django again, about
+# 400 MB. Each worker started with --beat sends every task, so run one celery
+# container per environment, or move beat to a service of its own.
 cd /code && \
 celery -A evalai worker \
+    --beat \
+    --schedule=/tmp/celerybeat-schedule \
     --loglevel=INFO \
     --concurrency=${CELERY_CONCURRENCY} \
     --prefetch-multiplier=1 \

@@ -15,7 +15,6 @@ import os
 import sys
 from datetime import timedelta
 
-from celery.schedules import crontab
 from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: os.path.join(BASE_DIR, ...)
@@ -249,12 +248,16 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
     "polling_interval": 1,  # Check for new messages every second
 }
 
-# Celery Beat schedule — periodic tasks
+# Celery Beat schedule: periodic tasks, sent by the celery-beat service (see
+# docker-compose-production.yml) and run by the celery service.
+#
+# Beat did not run in production until this schedule was first loaded, so two
+# tasks written for it never ran, and each would act on everything since on its
+# first run. They are left out until someone reviews them:
+# accounts.tasks.deactivate_stale_bounced_accounts, which deactivates users
+# whose email bounced, and scout.tasks.send_daily_outreach, which emails
+# challenge organizers.
 CELERY_BEAT_SCHEDULE = {
-    "deactivate-stale-bounced-accounts": {
-        "task": "accounts.tasks.deactivate_stale_bounced_accounts",
-        "schedule": datetime.timedelta(hours=1),
-    },
     # Fails code-upload submissions stuck in a pending status, which would
     # otherwise keep their challenge's GPU node up, and alerts on challenges
     # with waiting submissions but no worker.
@@ -267,13 +270,6 @@ CELERY_BEAT_SCHEDULE = {
     "queue-pending-scoring-messages": {
         "task": "jobs.tasks.queue_pending_scoring_messages",
         "schedule": datetime.timedelta(minutes=5),
-    },
-    "scout-outreach-daily": {
-        "task": "scout.tasks.send_daily_outreach",
-        # 18:30 UTC = 10:30 AM PST (winter) / 11:30 AM PDT (summer).
-        # Beat runs in UTC because TIME_ZONE = "UTC"; set CELERY_TIMEZONE
-        # to "America/Los_Angeles" if year-round 10:30 Pacific is required.
-        "schedule": crontab(hour=18, minute=30),
     },
 }
 
