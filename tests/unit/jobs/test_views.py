@@ -720,6 +720,60 @@ class BaseAPITestClass(APITestCase):
         )
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.download_file_and_publish_submission_message.delay")
+    @mock.patch("jobs.views.is_url_valid", return_value=True)
+    def test_challenge_submission_rejects_unsupported_file_url_extension(
+        self, mock_is_url_valid, mock_delay, mock_ensure_workers
+    ):
+        self.challenge.participant_teams.add(self.participant_team)
+        self.challenge.save()
+        self.challenge_phase.allowed_submission_file_types = ".json, .zip"
+        self.challenge_phase.save()
+
+        response = self.client.post(
+            self.url,
+            {
+                "status": "submitting",
+                "file_url": "https://example.com/submission.py?download=1",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data,
+            {
+                "error": (
+                    "The file type .py is not supported. "
+                    "Supported file types: .json, .zip."
+                )
+            },
+        )
+        mock_delay.assert_not_called()
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.download_file_and_publish_submission_message.delay")
+    @mock.patch("jobs.views.is_url_valid", return_value=True)
+    def test_challenge_submission_accepts_supported_file_url_extension(
+        self, mock_is_url_valid, mock_delay, mock_ensure_workers
+    ):
+        self.challenge.participant_teams.add(self.participant_team)
+        self.challenge.save()
+        self.challenge_phase.allowed_submission_file_types = ".json, .zip"
+        self.challenge_phase.save()
+
+        response = self.client.post(
+            self.url,
+            {
+                "status": "submitting",
+                "file_url": "https://example.com/submission.ZIP?token=secret",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        mock_delay.assert_called_once()
 
 
 class GetChallengeSubmissionTest(BaseAPITestClass):
