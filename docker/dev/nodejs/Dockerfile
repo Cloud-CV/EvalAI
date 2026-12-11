@@ -36,7 +36,7 @@ RUN apt-get update && \
 WORKDIR /code
 
 # Copy package files first for better caching
-COPY package.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
+COPY package.json package-lock.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
 
 # Configure npm with optimized settings
 RUN npm config set fetch-timeout 600000 && \
@@ -53,9 +53,9 @@ RUN --mount=type=cache,target=/root/.npm \
     npm link gulp && \
     npm cache clean --force
 
-# Install project dependencies with BuildKit cache mount
+# Install project dependencies exactly as locked in package-lock.json
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --no-audit --no-fund
+    npm ci --no-audit --no-fund
 
 # Install bower components in builder stage (git available here)
 RUN bower install --allow-root
@@ -115,7 +115,7 @@ RUN chmod +x /usr/local/bin/nodejs-entrypoint.sh
 
 # Copy package files and source code (excluding node_modules and bower_components)
 # These will be copied from builder stage after to ensure precompiled versions are used
-COPY package.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
+COPY package.json package-lock.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
 COPY . /code/
 
 # Re-copy node_modules and bower_components from builder to overwrite any empty directories

@@ -43,7 +43,7 @@ RUN apt-get update && \
 WORKDIR /code
 
 # Copy package files first for better caching
-COPY package.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
+COPY package.json package-lock.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
 
 # Configure npm with optimized settings
 RUN npm config set fetch-timeout 600000 && \
@@ -60,9 +60,9 @@ RUN --mount=type=cache,target=/root/.npm \
     npm link gulp && \
     npm cache clean --force
 
-# Install project dependencies with BuildKit cache mount (production only)
+# Install project dependencies exactly as locked in package-lock.json (production only)
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --only=production --no-audit --no-fund
+    npm ci --omit=dev --no-audit --no-fund
 
 # Copy frontend source
 COPY frontend /code/frontend
@@ -107,8 +107,10 @@ RUN rm -rf /root/.npm && \
     rm -rf /root/.cache/bower && \
     rm -rf /tmp/*
 
-# Stage 2: Nginx stage (already minimal with alpine)
-FROM nginx:1.13-alpine
+# Stage 2: Nginx stage (already minimal with alpine). nginx 1.25.1 removed the
+# "ssl on;" directive; TLS is enabled per listener ("listen 443 ssl;") instead,
+# so the nginx_*.conf copies kept in S3 for deploys must not use it either.
+FROM nginx:1.30.8-alpine
 
 ARG NODE_ENV=production
 

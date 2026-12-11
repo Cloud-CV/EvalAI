@@ -493,11 +493,19 @@ def send_slack_notification(webhook=settings.SLACK_WEB_HOOK_URL, message=""):
     return None
 
 
-def mock_if_non_prod_aws(aws_mocker):
+def mock_if_non_prod_aws(aws_mocker_name):
+    """Wrap a function in moto's ``aws_mocker_name`` mock outside production.
+
+    moto is a dev/test dependency (requirements/dev.txt), so it is imported
+    only when DEBUG or TEST is set; production images do not install it.
+    """
+
     def decorator(func):
         if not (settings.DEBUG or settings.TEST):
             return func
-        return aws_mocker(func)
+        import moto  # pylint: disable=import-outside-toplevel
+
+        return getattr(moto, aws_mocker_name)(func)
 
     return decorator
 

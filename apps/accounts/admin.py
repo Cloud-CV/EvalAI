@@ -7,7 +7,7 @@ from django.contrib.auth.models import User
 from import_export import resources
 from import_export.admin import ExportMixin
 from rest_framework.authtoken.admin import TokenAdmin
-from rest_framework.authtoken.models import Token
+from rest_framework.authtoken.models import Token, TokenProxy
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
     OutstandingToken,
@@ -77,8 +77,10 @@ class TokenAdmin(TokenAdmin):
     search_fields = ("user__username",)
 
 
-admin.site.unregister(Token)
-admin.site.register(Token, TokenAdmin)
+# DRF registers its TokenAdmin on TokenProxy (not Token) so that admin URLs
+# carry the user id instead of the secret token key, which is Token's pk.
+admin.site.unregister(TokenProxy)
+admin.site.register(TokenProxy, TokenAdmin)
 
 
 def _get_outstanding_token_for_jwt(jwt_token):
