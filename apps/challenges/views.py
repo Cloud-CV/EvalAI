@@ -120,6 +120,8 @@ from .aws_utils import (
     describe_ec2_instance,
     get_log_group_name,
     get_logs_from_cloudwatch,
+    get_on_demand_fallback_nodegroup_name,
+    is_on_demand_fallback_enabled,
     restart_ec2_instance,
     restart_workers,
     sanitize_ecs_resource_name,
@@ -3569,7 +3571,12 @@ def get_challenge_by_queue_name(request, queue_name):
     serializer = ZipChallengeSerializer(
         challenge, context={"request": request}
     )
-    response_data = serializer.data
+    response_data = dict(serializer.data)
+    # The code-upload worker reads this to decide whether to pin its Jobs to
+    # Spot nodes and move them to the On-Demand fallback nodegroup.
+    response_data["on_demand_fallback"] = is_on_demand_fallback_enabled(
+        challenge
+    )
     return Response(response_data, status=status.HTTP_200_OK)
 
 
@@ -5776,6 +5783,13 @@ def get_challenge_autoscale_meta(request, challenge_pk):
         ),
         "cluster_name": cluster_name,
         "nodegroup_name": nodegroup_name,
+        # Set only while the challenge has an On-Demand fallback nodegroup to
+        # scale, for the submissions in pending_on_demand_submissions.
+        "fallback_nodegroup_name": (
+            get_on_demand_fallback_nodegroup_name(nodegroup_name)
+            if nodegroup_name and is_on_demand_fallback_enabled(challenge)
+            else None
+        ),
         "is_disabled": challenge.is_disabled,
         "queue": challenge.queue,
         "aws_region": challenge.aws_region

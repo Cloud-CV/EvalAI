@@ -108,6 +108,28 @@ ACTIVE_DEADLINE_BUFFER_SECONDS = get_active_deadline_buffer_seconds()
 MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 
 
+# A challenge on Spot has an On-Demand fallback nodegroup, which EvalAI
+# reports as the challenge's on_demand_fallback. Its Jobs are then pinned to
+# Spot nodes, and a submission moves to a new Job pinned to On-Demand nodes
+# when its Spot Job used up its disruptions (see MAX_POD_DISRUPTIONS), or
+# waited for a node for SPOT_CAPACITY_WAIT_SECONDS while no Spot node was up.
+# EKS labels every node of a managed nodegroup with its capacity type.
+CAPACITY_TYPE_LABEL = "eks.amazonaws.com/capacityType"
+SPOT = "SPOT"
+ON_DEMAND = "ON_DEMAND"
+# Names the On-Demand Job "submission-<pk>-on-demand". EvalAI's
+# ON_DEMAND_JOB_NAME_SUFFIX in apps/jobs/code_upload_pending.py must match:
+# the autoscale Lambda scales the fallback nodegroup for those submissions.
+ON_DEMAND_JOB_NAME_SUFFIX = "-on-demand"
+DEFAULT_SPOT_CAPACITY_WAIT_SECONDS = 30 * 60
+SPOT_CAPACITY_WAIT_SECONDS = _get_non_negative_int_env(
+    "SPOT_CAPACITY_WAIT_SECONDS", DEFAULT_SPOT_CAPACITY_WAIT_SECONDS
+)
+# How often the worker reads the challenge again, so a change of capacity
+# type reaches it without a restart.
+CHALLENGE_REFRESH_SECONDS = 5 * 60
+
+
 # The static code-upload sidecar installs curl, then runs monitor_submission.sh,
 # which looks for the submission's result file right away and then every
 # SIDECAR_POLL_SECONDS, and uploads it with make_submission.sh when it appears.
@@ -537,26 +559,47 @@ def get_submission_meta_update_curl(submission_pk):
     return curl_request
 
 
-def get_job_object(submission_pk, spec):
+def get_job_object(submission_pk, spec, capacity_type=None):
     """Function to instantiate the AWS EKS Job object
 
     Arguments:
         submission_pk {[int]} -- Submission id
         spec {[V1JobSpec]} -- Specification of deployment of job
+        capacity_type {[string]} -- ON_DEMAND for a Job on a Spot
+            challenge's On-Demand fallback nodegroup, which gets its own
+            name; anything else keeps the usual name
 
     Returns:
         [AWS EKS Job class object] -- AWS EKS Job class object
     """
 
+    name = "submission-{0}".format(submission_pk)
+    if capacity_type == ON_DEMAND:
+        name += ON_DEMAND_JOB_NAME_SUFFIX
     job = client.V1Job(
         api_version="batch/v1",
         kind="Job",
-        metadata=client.V1ObjectMeta(
-            name="submission-{0}".format(submission_pk)
-        ),
+        metadata=client.V1ObjectMeta(name=name),
         spec=spec,
     )
     return job
+
+
+def get_job_capacity_type(challenge):
+    """Return the capacity type a challenge's new Jobs are pinned to, or None.
+
+    Only a Spot challenge with an On-Demand fallback pins its Jobs: to Spot,
+    so that none lands on the fallback nodegroup by chance. Any other
+    challenge has a single nodegroup, and its Jobs run wherever they fit.
+    """
+    return SPOT if challenge.get("on_demand_fallback") else None
+
+
+def get_node_selector(capacity_type):
+    """Return the Pod nodeSelector for a capacity type, or None."""
+    if capacity_type is None:
+        return None
+    return {CAPACITY_TYPE_LABEL: capacity_type}
 
 
 def get_init_container(submission_pk):
@@ -612,11 +655,15 @@ def get_job_constraints(challenge):
     return constraints
 
 
-def create_job_object(message, environment_image, challenge):
+def create_job_object(
+    message, environment_image, challenge, capacity_type=None
+):
     """Function to create the AWS EKS Job object
 
     Arguments:
         message {[dict]} -- Submission message from AWS SQS queue
+        capacity_type {[string]} -- SPOT or ON_DEMAND to pin the Job's Pods
+            to that capacity type, or None (see get_job_capacity_type)
 
     Returns:
         [AWS EKS Job class object] -- AWS EKS Job class object
@@ -666,6 +713,7 @@ def create_job_object(message, environment_image, challenge):
             containers=[environment_container, agent_container],
             restart_policy="Never",
             volumes=volume_list,
+            node_selector=get_node_selector(capacity_type),
             # Hard backstop for the time limit, counted from when the Pod is
             # placed on a node rather than from Job creation.
             active_deadline_seconds=get_active_deadline_seconds(
@@ -686,16 +734,20 @@ def create_job_object(message, environment_image, challenge):
         ),
     )
     # Instantiate the job object
-    job = get_job_object(submission_pk, spec)
+    job = get_job_object(submission_pk, spec, capacity_type)
     return job
 
 
-def create_static_code_upload_submission_job_object(message, challenge):
+def create_static_code_upload_submission_job_object(
+    message, challenge, capacity_type=None
+):
     """Function to create the static code upload pod AWS EKS Job object
 
     Arguments:
         message {[dict]} -- Submission message from AWS SQS queue
         challenge {challenges.Challenge} - Challenge model for the related challenge
+        capacity_type {[string]} -- SPOT or ON_DEMAND to pin the Job's Pods
+            to that capacity type, or None (see get_job_capacity_type)
 
     Returns:
         [AWS EKS Job class object] -- AWS EKS Job class object
@@ -823,6 +875,7 @@ def create_static_code_upload_submission_job_object(message, challenge):
             restart_policy="Never",
             termination_grace_period_seconds=600,
             volumes=volume_list,
+            node_selector=get_node_selector(capacity_type),
             # Hard backstop for the time limit, counted from when the Pod is
             # placed on a node rather than from Job creation. Worst-case GPU
             # time is this deadline plus termination_grace_period_seconds
@@ -847,7 +900,7 @@ def create_static_code_upload_submission_job_object(message, challenge):
         ),
     )
     # Instantiate the job object
-    job = get_job_object(submission_pk, spec)
+    job = get_job_object(submission_pk, spec, capacity_type)
     return job
 
 
@@ -886,6 +939,28 @@ def delete_job(api_instance, job_name):
     logger.info("Job deleted with status='%s'" % str(api_response.status))
 
 
+def build_job_object(body, challenge_phase, challenge, capacity_type):
+    """Return the Job object for a submission message.
+
+    Arguments:
+        body {[dict]} -- Submission message body from AWS SQS Queue
+        challenge_phase {[dict]} -- The submission's challenge phase
+        challenge {[dict]} -- The challenge this worker serves
+        capacity_type {[string]} -- SPOT, ON_DEMAND or None, see
+            get_job_capacity_type
+    """
+    if body.get("is_static_dataset_code_upload_submission"):
+        return create_static_code_upload_submission_job_object(
+            body, challenge, capacity_type
+        )
+    return create_job_object(
+        body,
+        challenge_phase.get("environment_image"),
+        challenge,
+        capacity_type,
+    )
+
+
 def process_submission_callback(
     api_instance, body, challenge_phase, challenge, evalai
 ):
@@ -897,13 +972,12 @@ def process_submission_callback(
     """
     try:
         logger.info("[x] Received submission message %s" % body)
-        if body.get("is_static_dataset_code_upload_submission"):
-            job = create_static_code_upload_submission_job_object(
-                body, challenge
-            )
-        else:
-            environment_image = challenge_phase.get("environment_image")
-            job = create_job_object(body, environment_image, challenge)
+        job = build_job_object(
+            body,
+            challenge_phase,
+            challenge,
+            get_job_capacity_type(challenge),
+        )
         response = create_job(api_instance, job)
         # This worker just created the Job, from its own time limit.
         submission_data = get_job_status_update(
@@ -1308,6 +1382,247 @@ def is_awaiting_scoring(challenge, submission):
     )
 
 
+def is_spot_job(challenge, job_name):
+    """Return True if a Job may move to the On-Demand fallback nodegroup.
+
+    That is any Job of a challenge with the fallback that is not already an
+    On-Demand Job. A Job created before the fallback existed is not pinned
+    to Spot, but runs on the challenge's only nodegroup, which is Spot.
+    """
+    return bool(
+        challenge.get("on_demand_fallback")
+        and job_name
+        and not job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX)
+    )
+
+
+def has_used_up_disruptions(job):
+    """Return True if a Job failed because Kubernetes kept ending its Pods.
+
+    The pod failure policy fails a Job at once, with reason PodFailurePolicy,
+    when a submission exits with an error. BackoffLimitExceeded means
+    Kubernetes ended MAX_POD_DISRUPTIONS + 1 of its Pods instead, as when
+    AWS reclaims Spot nodes.
+    """
+    if job is None or job.status is None:
+        return False
+    return any(
+        condition.type == "Failed"
+        and condition.status == "True"
+        and condition.reason == "BackoffLimitExceeded"
+        for condition in job.status.conditions or []
+    )
+
+
+def is_waiting_for_node(pods_list):
+    """Return True if a Job's Pod waits for a node and none of its Pods has one.
+
+    A Pod that has ended, such as one Kubernetes ended when its node went
+    away, does not count. With no Pod at all, the Job is between Pods.
+    """
+    waiting = False
+    for pod in (pods_list.items if pods_list else None) or []:
+        if pod.status and pod.status.phase in ("Succeeded", "Failed"):
+            continue
+        if pod.spec and pod.spec.node_name:
+            return False
+        waiting = True
+    return waiting
+
+
+def is_ready_for_jobs(node):
+    """Return True if a node is Ready and not cordoned."""
+    if node.spec and node.spec.unschedulable:
+        return False
+    conditions = (node.status.conditions if node.status else None) or []
+    return any(
+        condition.type == "Ready" and condition.status == "True"
+        for condition in conditions
+    )
+
+
+class SpotCapacityWatch:
+    """Remember since when no Spot node has been ready to run a Job.
+
+    Kept in memory: after a restart the worker starts counting again, which
+    only delays a move to On-Demand.
+    """
+
+    def __init__(self):
+        self.unavailable_since = None
+
+    def get_unavailable_since(self, core_v1_api_instance, now):
+        """Return since when no Spot node has been ready, or None.
+
+        Raises ApiException when the nodes cannot be listed.
+        """
+        nodes = core_v1_api_instance.list_node(
+            label_selector="{}={}".format(CAPACITY_TYPE_LABEL, SPOT),
+            timeout_seconds=10,
+        )
+        if any(is_ready_for_jobs(node) for node in nodes.items or []):
+            self.unavailable_since = None
+        elif self.unavailable_since is None:
+            self.unavailable_since = now
+        return self.unavailable_since
+
+
+spot_capacity_watch = SpotCapacityWatch()
+
+
+def get_on_demand_move_reason(
+    api_instance, core_v1_api_instance, challenge, job_name, now=None
+):
+    """Return why a submission's Spot Job should move to On-Demand, or None.
+
+    It moves when the Job used up its disruptions, or when it has waited for
+    a node for SPOT_CAPACITY_WAIT_SECONDS while no Spot node was ready. A Job
+    waiting while a Spot node is up is waiting for its turn, not for Spot
+    capacity, and stays.
+    """
+    if not is_spot_job(challenge, job_name):
+        return None
+    job = read_job(api_instance, job_name)
+    if job is None:
+        return None
+    if has_used_up_disruptions(job):
+        return "Kubernetes ended its Pod {} times".format(
+            MAX_POD_DISRUPTIONS + 1
+        )
+    if get_job_failure_reason(job):
+        # Failed for another reason, such as its deadline or the
+        # submission's own error: handled as on any challenge.
+        return None
+    pods_list = get_pods_from_job(api_instance, core_v1_api_instance, job_name)
+    if not is_waiting_for_node(pods_list):
+        return None
+    now = now or datetime.now(timezone.utc)
+    try:
+        unavailable_since = spot_capacity_watch.get_unavailable_since(
+            core_v1_api_instance, now
+        )
+    except ApiException as e:
+        logger.exception("Could not list the Spot nodes: {}".format(e))
+        return None
+    if unavailable_since is None:
+        return None
+    created_at = job.metadata.creation_timestamp if job.metadata else None
+    waiting_since = max(unavailable_since, created_at or unavailable_since)
+    waited = (now - waiting_since).total_seconds()
+    if waited < SPOT_CAPACITY_WAIT_SECONDS:
+        return None
+    return "it waited {} minutes for a node with no Spot node up".format(
+        int(waited // 60)
+    )
+
+
+def move_to_on_demand(
+    api_instance,
+    evalai,
+    challenge,
+    challenge_phase,
+    message_body,
+    spot_job_name,
+    reason,
+):
+    """Run a submission again on the challenge's On-Demand fallback nodegroup.
+
+    Creates the On-Demand Job, reports it to EvalAI as queued, which makes
+    the autoscale Lambda add an On-Demand node, and only then deletes the
+    Spot Job. If creating or reporting fails, it raises and the next poll
+    repeats the move: an On-Demand Job left by an earlier attempt is reused
+    if it has not ended.
+
+    Returns:
+        {bool} -- True if the submission moved, False if a finished
+            On-Demand Job from before was in the way and was deleted, so
+            the next poll can move it
+    """
+    submission_pk = message_body["submission_pk"]
+    challenge_pk = message_body["challenge_pk"]
+    job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
+    job_name = job.metadata.name
+    try:
+        create_job(api_instance, job)
+    except ApiException as e:
+        if e.status != 409:
+            raise
+        existing = read_job(api_instance, job_name)
+        if existing is None:
+            raise
+        if get_job_failure_reason(existing) or (
+            existing.status and existing.status.succeeded
+        ):
+            logger.info(
+                "On-Demand Job {} of submission {} is left from an earlier "
+                "run. Deleting it before moving the submission.".format(
+                    job_name, submission_pk
+                )
+            )
+            delete_job(api_instance, job_name)
+            return False
+    evalai.update_submission_status(
+        get_job_status_update(
+            submission_pk,
+            "queued",
+            job_name,
+            (message_body.get("submission_meta") or {}).get(
+                "submission_time_limit"
+            ),
+        ),
+        challenge_pk,
+    )
+    # The move is recorded, so no later poll comes back to the Spot Job.
+    try:
+        delete_job(api_instance, spot_job_name)
+    except ApiException as e:
+        if e.status != 404:
+            logger.error(
+                "Submission {} moved to On-Demand Job {}, but its Spot Job "
+                "{} could not be deleted and may still run: {}".format(
+                    submission_pk, job_name, spot_job_name, e
+                )
+            )
+    logger.info(
+        "Moved submission {} from Spot Job {} to On-Demand Job {}: {}.".format(
+            submission_pk, spot_job_name, job_name, reason
+        )
+    )
+    return True
+
+
+def move_to_on_demand_if_needed(
+    api_instance,
+    core_v1_api_instance,
+    evalai,
+    challenge,
+    challenge_phase,
+    message_body,
+    job_name,
+):
+    """Move a submission to On-Demand if its Spot Job needs it.
+
+    Returns:
+        {bool} -- True if the submission is being moved, so this poll must
+            not otherwise act on its Spot Job
+    """
+    reason = get_on_demand_move_reason(
+        api_instance, core_v1_api_instance, challenge, job_name
+    )
+    if reason is None:
+        return False
+    move_to_on_demand(
+        api_instance,
+        evalai,
+        challenge,
+        challenge_phase,
+        message_body,
+        job_name,
+        reason,
+    )
+    return True
+
+
 def install_gpu_drivers(api_instance):
     """Function to get the status of a running job on AWS EKS cluster
     Arguments:
@@ -1408,6 +1723,16 @@ def process_next_message(
             elif submission.get("status") == "queued":
                 try:
                     job_name = submission.get("job_name")[-1]
+                    if move_to_on_demand_if_needed(
+                        api_instance,
+                        core_v1_api_instance,
+                        evalai,
+                        challenge,
+                        challenge_phase,
+                        message_body,
+                        job_name,
+                    ):
+                        return
                     pods_list = get_pods_from_job(
                         api_instance, core_v1_api_instance, job_name
                     )
@@ -1502,6 +1827,27 @@ def process_next_message(
                 )
             elif submission.get("status") == "running":
                 job_name = submission.get("job_name")[-1]
+                try:
+                    moving = move_to_on_demand_if_needed(
+                        api_instance,
+                        core_v1_api_instance,
+                        evalai,
+                        challenge,
+                        challenge_phase,
+                        message_body,
+                        job_name,
+                    )
+                except Exception as e:
+                    # Failing the submission instead would end a run that
+                    # only needs another node. The next poll tries again.
+                    logger.exception(
+                        "Failed to move submission {} to On-Demand: {}".format(
+                            submission_pk, e
+                        )
+                    )
+                    moving = True
+                if moving:
+                    return
                 update_failed_jobs_and_send_logs(
                     api_instance,
                     core_v1_api_instance,
@@ -1529,6 +1875,29 @@ def process_next_message(
                     challenge,
                     evalai,
                 )
+
+
+def refresh_challenge(evalai, challenge):
+    """Read the challenge again, keeping the copy in hand if that fails.
+
+    Picks up a change of on_demand_fallback, when a host switches the
+    challenge to or from Spot, without restarting the worker.
+    """
+    try:
+        refreshed = evalai.get_challenge_by_queue_name()
+    except Exception as e:
+        logger.exception("Could not read the challenge again: {}".format(e))
+        return challenge
+    if not isinstance(refreshed, dict) or refreshed.get("id") != challenge.get(
+        "id"
+    ):
+        logger.error(
+            "Ignoring a challenge read that is not challenge {}.".format(
+                challenge.get("id")
+            )
+        )
+        return challenge
+    return refreshed
 
 
 def main():
@@ -1576,8 +1945,12 @@ def main():
     submission_meta["submission_time_limit"] = challenge.get(
         "submission_time_limit"
     )
+    challenge_read_at = time.monotonic()
     while True:
         time.sleep(2)
+        if time.monotonic() - challenge_read_at >= CHALLENGE_REFRESH_SECONDS:
+            challenge = refresh_challenge(evalai, challenge)
+            challenge_read_at = time.monotonic()
         try:
             process_next_message(
                 evalai,

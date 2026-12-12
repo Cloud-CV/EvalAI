@@ -587,6 +587,78 @@ class PendingBreakdownTest(CodeUploadPendingTestCase):
         )
 
 
+class OnDemandPendingTest(CodeUploadPendingTestCase):
+    """Submissions whose current Job the worker moved to a Spot challenge's
+    On-Demand fallback nodegroup, which the Lambda scales for them."""
+
+    def test_counts_submissions_whose_latest_job_is_on_demand(self):
+        recent = self.ago(minutes=5)
+        self.make_submission(
+            Submission.QUEUED,
+            started_at=recent,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=recent,
+            job_name=["submission-2-on-demand"],
+        )
+        self.make_submission(
+            Submission.RUNNING, started_at=recent, job_name=["submission-3"]
+        )
+        self.make_submission(Submission.QUEUED, started_at=recent, job_name=[])
+        self.make_submission(
+            Submission.QUEUED, started_at=recent, job_name=None
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 5)
+        self.assertEqual(result["pending_on_demand_submissions"], 2)
+
+    def test_only_the_latest_job_counts(self):
+        # Moved to On-Demand once, then resumed onto a new Spot Job.
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(minutes=5),
+            job_name=[
+                "submission-1",
+                "submission-1-on-demand",
+                "submission-1",
+            ],
+        )
+
+        self.assertEqual(self.breakdown()["pending_on_demand_submissions"], 0)
+
+    def test_resumed_submission_waits_for_a_spot_job(self):
+        self.make_submission(
+            Submission.RESUMING, job_name=["submission-1-on-demand"]
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 1)
+        self.assertEqual(result["pending_on_demand_submissions"], 0)
+
+    def test_submissions_that_need_no_node_are_not_counted(self):
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.now - self.running_limit() - timedelta(minutes=1),
+            job_name=["submission-1-on-demand"],
+        )
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(minutes=5),
+            submission_input_file="submission_files/predictions.pkl",
+            job_name=["submission-2-on-demand"],
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 0)
+        self.assertEqual(result["pending_on_demand_submissions"], 0)
+
+
 @mock.patch("jobs.tasks.send_slack_notification")
 @mock.patch("jobs.tasks.trigger_eks_node_autoscale")
 class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):

@@ -44,9 +44,11 @@ from challenges.aws_utils import (
     get_evalai_submission_worker_ecr_prefixes,
     get_image_settings_for_challenge,
     get_logs_from_cloudwatch,
+    get_on_demand_fallback_nodegroup_name,
     get_task_definition_log_groups,
     get_worker_image_for_challenge,
     is_evalai_managed_submission_worker_image,
+    is_on_demand_fallback_enabled,
     load_aws_api_kwargs,
     recreate_eks_nodegroup,
     refresh_task_definition_for_challenge,
@@ -70,6 +72,7 @@ from challenges.aws_utils import (
     stop_ec2_instance,
     stop_workers,
     strip_fifo_suffix,
+    sync_on_demand_fallback_nodegroup,
     terminate_ec2_instance,
     trigger_eks_node_autoscale,
     update_challenge_cleanup_schedule,
@@ -9734,3 +9737,275 @@ class TestGetTaskDefinitionLogGroups:
 
     def test_definition_without_containers(self):
         assert get_task_definition_log_groups({"family": "test"}) == []
+
+
+class TestOnDemandFallbackNodegroup(unittest.TestCase):
+    """A Spot challenge gets an On-Demand nodegroup, held at zero nodes, for
+    the submissions the worker moves off Spot."""
+
+    def setUp(self):
+        self.challenge = MagicMock()
+        self.challenge.pk = 1
+        self.challenge.worker_capacity_type = "SPOT"
+        self.challenge.max_worker_instance = 2
+        self.client = MagicMock()
+        self.client.list_nodegroups.return_value = {"nodegroups": ["ng"]}
+        self.lambda_patcher = patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        )
+        self.lambda_patcher.start()
+
+    def tearDown(self):
+        self.lambda_patcher.stop()
+
+    def test_name_is_the_main_name_plus_a_suffix(self):
+        self.assertEqual(
+            get_on_demand_fallback_nodegroup_name("ng"), "ng-on-demand"
+        )
+
+    def test_name_stays_within_the_eks_limit(self):
+        name = get_on_demand_fallback_nodegroup_name("n" * 63)
+        self.assertEqual(len(name), 63)
+        self.assertTrue(name.endswith("-on-demand"))
+
+    def test_fallback_is_only_for_spot_challenges_with_the_lambda(self):
+        self.assertTrue(is_on_demand_fallback_enabled(self.challenge))
+        self.challenge.worker_capacity_type = "ON_DEMAND"
+        self.assertFalse(is_on_demand_fallback_enabled(self.challenge))
+        self.challenge.worker_capacity_type = "SPOT"
+        with patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="",
+        ):
+            # Nothing would ever add a node to the fallback nodegroup.
+            self.assertFalse(is_on_demand_fallback_enabled(self.challenge))
+
+    @patch("challenges.models.ChallengeEvaluationCluster")
+    @patch("challenges.aws_utils.get_code_upload_setup_meta_for_challenge")
+    def test_fallback_nodegroup_is_on_demand_with_no_nodes(
+        self, mock_meta, mock_evaluation_cluster
+    ):
+        mock_meta.return_value = {
+            "SUBNET_1": "subnet-123",
+            "SUBNET_2": "subnet-456",
+            "EKS_NODEGROUP_ROLE_ARN": "arn:aws:iam::123456789012:role/ng",
+        }
+        self.client.create_nodegroup.return_value = {"nodegroup": "created"}
+
+        create_nodegroup_for_challenge(
+            self.client,
+            self.challenge,
+            "cluster",
+            "ng-on-demand",
+            on_demand_fallback=True,
+        )
+
+        kwargs = self.client.create_nodegroup.call_args.kwargs
+        self.assertEqual(kwargs["nodegroupName"], "ng-on-demand")
+        self.assertEqual(kwargs["capacityType"], "ON_DEMAND")
+        self.assertEqual(
+            kwargs["scalingConfig"],
+            {"minSize": 0, "maxSize": 2, "desiredSize": 0},
+        )
+        # The recorded name is the main nodegroup's, which autoscaling uses.
+        mock_evaluation_cluster.objects.filter.assert_not_called()
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_creates_the_fallback_for_a_spot_challenge(self, mock_create):
+        mock_create.return_value = {"nodegroup": "created"}
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng", ["g4dn.xlarge"]
+        )
+
+        self.assertIsNone(error)
+        self.client.delete_nodegroup.assert_not_called()
+        mock_create.assert_called_once_with(
+            self.client,
+            self.challenge,
+            "cluster",
+            "ng-on-demand",
+            instance_types=["g4dn.xlarge"],
+            on_demand_fallback=True,
+        )
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_replaces_an_existing_fallback(self, mock_create):
+        """Instance types, AMI and disk size cannot change in place."""
+        self.client.list_nodegroups.return_value = {
+            "nodegroups": ["ng", "ng-on-demand"]
+        }
+        mock_create.return_value = {"nodegroup": "created"}
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIsNone(error)
+        self.client.delete_nodegroup.assert_called_once_with(
+            clusterName="cluster", nodegroupName="ng-on-demand"
+        )
+        self.client.get_waiter.assert_called_once_with("nodegroup_deleted")
+        mock_create.assert_called_once()
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_removes_the_fallback_of_an_on_demand_challenge(
+        self, mock_create
+    ):
+        self.challenge.worker_capacity_type = "ON_DEMAND"
+        self.client.list_nodegroups.return_value = {
+            "nodegroups": ["ng", "ng-on-demand"]
+        }
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIsNone(error)
+        self.client.delete_nodegroup.assert_called_once_with(
+            clusterName="cluster", nodegroupName="ng-on-demand"
+        )
+        mock_create.assert_not_called()
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_does_nothing_for_an_on_demand_challenge_without_one(
+        self, mock_create
+    ):
+        self.challenge.worker_capacity_type = "ON_DEMAND"
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIsNone(error)
+        self.client.delete_nodegroup.assert_not_called()
+        mock_create.assert_not_called()
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_does_not_create_over_a_fallback_it_could_not_delete(
+        self, mock_create
+    ):
+        self.client.list_nodegroups.return_value = {
+            "nodegroups": ["ng", "ng-on-demand"]
+        }
+        self.client.delete_nodegroup.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "no"}},
+            "DeleteNodegroup",
+        )
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIn("Could not delete nodegroup ng-on-demand", error)
+        mock_create.assert_not_called()
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_reports_a_failed_create(self, mock_create):
+        mock_create.return_value = None
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIn("Could not create nodegroup ng-on-demand", error)
+
+    @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    @patch("challenges.aws_utils.validate_eks_nodegroup_config")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
+    def test_recreate_also_syncs_the_fallback(
+        self,
+        mock_credentials,
+        mock_get_boto3_client,
+        mock_validate,
+        mock_create,
+        mock_sync,
+    ):
+        cluster = MagicMock()
+        cluster.name = "cluster"
+        cluster.nodegroup_name = "ng"
+        mock_get_boto3_client.return_value = self.client
+        self.client.describe_nodegroup.return_value = {
+            "nodegroup": {"status": "ACTIVE"}
+        }
+        mock_validate.return_value = []
+        mock_create.return_value = {"nodegroup": "created"}
+        mock_sync.return_value = None
+
+        with patch(
+            "challenges.aws_utils._get_challenge_cluster",
+            return_value=(self.challenge, cluster),
+        ):
+            result = recreate_eks_nodegroup(1)
+
+        mock_sync.assert_called_once_with(
+            self.client, self.challenge, "cluster", "ng"
+        )
+        self.assertIn("message", result)
+
+        mock_sync.return_value = "Could not create nodegroup ng-on-demand."
+        with patch(
+            "challenges.aws_utils._get_challenge_cluster",
+            return_value=(self.challenge, cluster),
+        ):
+            result = recreate_eks_nodegroup(1)
+        self.assertIn("not its On-Demand fallback", result["error"])
+
+    @patch("challenges.models.ChallengeEvaluationCluster")
+    def test_unrecorded_main_nodegroup_is_never_the_fallback(
+        self, mock_cluster
+    ):
+        cluster = MagicMock()
+        cluster.name = "cluster"
+        cluster.nodegroup_name = None
+        self.client.list_nodegroups.return_value = {
+            "nodegroups": ["ng-on-demand", "ng"]
+        }
+
+        self.assertEqual(
+            _resolve_nodegroup_name(self.client, 1, cluster), "ng"
+        )
+
+    @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
+    @patch("challenges.aws_utils.create_service_by_challenge_pk")
+    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
+    @patch("challenges.aws_utils.serializers.deserialize")
+    @patch("challenges.models.Challenge")
+    def test_first_setup_creates_the_fallback_and_starts_the_worker(
+        self,
+        mock_challenge_model,
+        mock_deserialize,
+        mock_credentials,
+        mock_get_boto3_client,
+        mock_create,
+        mock_mail,
+        mock_token,
+        mock_service,
+        mock_sync,
+    ):
+        self.challenge.title = "Test Challenge"
+        self.challenge.worker_instance_type = "g4dn.xlarge"
+        self.challenge.worker_extra_instance_types = ""
+        mock_deserialize.return_value = [MagicMock(object=self.challenge)]
+        mock_challenge_model.DoesNotExist = Challenge.DoesNotExist
+        mock_challenge_model.objects.get.return_value = self.challenge
+        mock_create.return_value = {"nodegroup": "created"}
+        mock_sync.return_value = "Could not create nodegroup ng-on-demand."
+
+        create_eks_nodegroup("[]", "test-cluster")
+
+        args, kwargs = mock_sync.call_args
+        self.assertIs(args[1], self.challenge)
+        self.assertEqual(args[3], mock_create.call_args.args[3])
+        self.assertEqual(kwargs["instance_types"], ["g4dn.xlarge"])
+        # Spot submissions still run without the fallback.
+        mock_service.assert_called_once()

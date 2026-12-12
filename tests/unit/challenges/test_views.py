@@ -9066,6 +9066,71 @@ class ChallengeAutoscaleInternalAPITest(BaseAPITestClass):
         self.assertFalse(response.data["has_worker"])
 
 
+class OnDemandFallbackAPITest(BaseAPITestClass):
+    """EvalAI tells the autoscale Lambda which nodegroup is a Spot
+    challenge's On-Demand fallback, and the worker whether there is one."""
+
+    def setUp(self):
+        super().setUp()
+        self.auth_token = "test-lambda-secret-token"
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_docker_based=True, queue="fallback-queue"
+        )
+        ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="fallback-cluster",
+            nodegroup_name="test-ng",
+        )
+
+    def _get(self, url, capacity_type, lambda_name="autoscale-lambda"):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type=capacity_type
+        )
+        client = self.client
+        if url == "meta":
+            url = reverse_lazy(
+                "challenges:get_challenge_autoscale_meta",
+                kwargs={"challenge_pk": self.challenge.pk},
+            )
+            client = APIClient()
+            client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.auth_token}")
+        else:
+            url = reverse_lazy(
+                "challenges:get_challenge_by_queue_name",
+                kwargs={"queue_name": "fallback-queue"},
+            )
+        with mock.patch.dict(
+            os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}
+        ), mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value=lambda_name,
+        ):
+            response = client.get(url, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.data
+
+    def test_meta_names_the_fallback_nodegroup_of_a_spot_challenge(self):
+        data = self._get("meta", "SPOT")
+        self.assertEqual(data["fallback_nodegroup_name"], "test-ng-on-demand")
+
+    def test_meta_has_no_fallback_nodegroup_otherwise(self):
+        for capacity_type, lambda_name in (
+            ("ON_DEMAND", "autoscale-lambda"),
+            ("SPOT", ""),
+        ):
+            with self.subTest(capacity_type=capacity_type):
+                data = self._get("meta", capacity_type, lambda_name)
+                self.assertIsNone(data["fallback_nodegroup_name"])
+
+    def test_worker_learns_whether_it_falls_back_to_on_demand(self):
+        for capacity_type, expected in (("SPOT", True), ("ON_DEMAND", False)):
+            with self.subTest(capacity_type=capacity_type):
+                data = self._get("queue", capacity_type)
+                self.assertIs(data["on_demand_fallback"], expected)
+                self.assertEqual(data["worker_capacity_type"], capacity_type)
+
+
 class AutoscaleEligibleChallengesAPITest(BaseAPITestClass):
     def setUp(self):
         super().setUp()

@@ -667,3 +667,222 @@ class TestDesiredSizeLogic(unittest.TestCase):
             module = _import_lambda_module()
             with self.assertRaises(RuntimeError):
                 module._validate_env()
+
+
+class TestOnDemandFallbackNodegroup(unittest.TestCase):
+    """A Spot challenge's On-Demand fallback nodegroup is scaled for the
+    submissions the worker moved there, and the main one for the rest."""
+
+    def setUp(self):
+        self.env_patcher = patch.dict(os.environ, ENV_VARS)
+        self.env_patcher.start()
+        self.module = _import_lambda_module()
+        self.eks = MagicMock()
+        self.scaling = {}
+        self.missing = set()
+
+        def describe_nodegroup(clusterName, nodegroupName):
+            if nodegroupName in self.missing:
+                raise ClientError(
+                    {
+                        "Error": {
+                            "Code": "ResourceNotFoundException",
+                            "Message": "not found",
+                        }
+                    },
+                    "DescribeNodegroup",
+                )
+            return {
+                "nodegroup": {"scalingConfig": self.scaling[nodegroupName]}
+            }
+
+        self.eks.describe_nodegroup.side_effect = describe_nodegroup
+        self.eks.update_nodegroup_config.return_value = {
+            "update": {"id": "upd"}
+        }
+
+    def tearDown(self):
+        self.env_patcher.stop()
+
+    @staticmethod
+    def _meta(fallback="ng-main-on-demand", cap=3):
+        return {
+            "is_docker_based": True,
+            "remote_evaluation": False,
+            "cluster_name": "cluster-1",
+            "nodegroup_name": "ng-main",
+            "fallback_nodegroup_name": fallback,
+            "scale_up_cap": cap,
+            "end_date": None,
+        }
+
+    def _run(self, meta, pending, on_demand):
+        with patch("boto3.client", return_value=self.eks), patch(
+            "auto_scale_eks_nodes_lambda._call_evalai_api",
+            side_effect=[
+                meta,
+                {
+                    "pending_submissions": pending,
+                    "pending_on_demand_submissions": on_demand,
+                },
+            ],
+        ):
+            return self.module.handler({"challenge_pk": 7}, None)
+
+    def _updates(self):
+        return {
+            call.kwargs["nodegroupName"]: call.kwargs["scalingConfig"]
+            for call in self.eks.update_nodegroup_config.call_args_list
+        }
+
+    def test_scales_each_nodegroup_for_its_own_submissions(self):
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1},
+            "ng-main-on-demand": {
+                "minSize": 0,
+                "desiredSize": 0,
+                "maxSize": 1,
+            },
+        }
+
+        response = self._run(self._meta(), pending=3, on_demand=1)
+
+        self.assertEqual(
+            self._updates(),
+            {
+                "ng-main": {"minSize": 1, "desiredSize": 2, "maxSize": 3},
+                "ng-main-on-demand": {
+                    "minSize": 1,
+                    "desiredSize": 1,
+                    "maxSize": 3,
+                },
+            },
+        )
+        body = json.loads(response["body"])
+        self.assertEqual(body["pending_submissions"], 2)
+        self.assertEqual(body["on_demand_fallback"]["pending_submissions"], 1)
+
+    def test_main_nodegroup_scales_down_when_every_submission_moved(self):
+        self.scaling = {
+            "ng-main": {"minSize": 1, "desiredSize": 1, "maxSize": 3},
+            "ng-main-on-demand": {
+                "minSize": 1,
+                "desiredSize": 1,
+                "maxSize": 3,
+            },
+        }
+
+        self._run(self._meta(), pending=1, on_demand=1)
+
+        self.assertEqual(
+            self._updates(),
+            {"ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1}},
+        )
+
+    def test_fallback_scales_down_once_no_submission_needs_it(self):
+        self.scaling = {
+            "ng-main": {"minSize": 1, "desiredSize": 1, "maxSize": 3},
+            "ng-main-on-demand": {
+                "minSize": 1,
+                "desiredSize": 1,
+                "maxSize": 3,
+            },
+        }
+
+        response = self._run(self._meta(), pending=1, on_demand=0)
+
+        self.assertEqual(
+            self._updates(),
+            {
+                "ng-main-on-demand": {
+                    "minSize": 0,
+                    "desiredSize": 0,
+                    "maxSize": 1,
+                }
+            },
+        )
+        body = json.loads(response["body"])
+        self.assertNotIn("scaling_config", body)
+        self.assertEqual(
+            body["on_demand_fallback"]["nodegroup_name"], "ng-main-on-demand"
+        )
+
+    def test_without_fallback_every_submission_runs_on_the_main_nodegroup(
+        self,
+    ):
+        """A challenge switched back to On-Demand runs moved Jobs on its
+        main nodegroup, so they must keep a node there."""
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1}
+        }
+
+        self._run(self._meta(fallback=None), pending=2, on_demand=1)
+
+        self.assertEqual(
+            self._updates(),
+            {"ng-main": {"minSize": 1, "desiredSize": 2, "maxSize": 3}},
+        )
+
+    def test_on_demand_count_never_exceeds_the_pending_count(self):
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1},
+            "ng-main-on-demand": {
+                "minSize": 0,
+                "desiredSize": 0,
+                "maxSize": 1,
+            },
+        }
+
+        self._run(self._meta(), pending=1, on_demand=5)
+
+        self.assertEqual(
+            self._updates(),
+            {
+                "ng-main-on-demand": {
+                    "minSize": 1,
+                    "desiredSize": 1,
+                    "maxSize": 3,
+                }
+            },
+        )
+
+    def test_missing_fallback_nodegroup_is_ignored_while_unused(self):
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1}
+        }
+        self.missing = {"ng-main-on-demand"}
+
+        response = self._run(self._meta(), pending=1, on_demand=0)
+
+        self.assertEqual(response["statusCode"], 200)
+        self.assertEqual(list(self._updates()), ["ng-main"])
+
+    def test_missing_fallback_nodegroup_raises_after_scaling_main(self):
+        """The Spot submissions still get their node, and the alarm says the
+        moved one has none."""
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1}
+        }
+        self.missing = {"ng-main-on-demand"}
+
+        with self.assertRaises(self.module.AutoscaleError):
+            self._run(self._meta(), pending=2, on_demand=1)
+
+        self.assertEqual(
+            self._updates(),
+            {"ng-main": {"minSize": 1, "desiredSize": 1, "maxSize": 3}},
+        )
+
+    def test_unrecorded_main_nodegroup_is_never_the_fallback(self):
+        meta = self._meta(fallback=None)
+        meta["nodegroup_name"] = None
+        self.eks.list_nodegroups.return_value = {
+            "nodegroups": ["ng-main-on-demand", "ng-main"]
+        }
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1}
+        }
+
+        self._run(meta, pending=1, on_demand=0)
+
+        self.assertEqual(list(self._updates()), ["ng-main"])
