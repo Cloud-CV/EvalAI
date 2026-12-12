@@ -20,6 +20,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
+from django.db.models.query import QuerySet
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse_lazy
 from django.utils import timezone
@@ -929,16 +930,87 @@ class GetChallengeSubmissionTest(BaseAPITestClass):
             self.assertEqual(response.status_code, status.HTTP_200_OK)
             return [q["sql"] for q in queries]
 
+        page_size = settings.REST_FRAMEWORK["PAGE_SIZE"]
         few = get_with_queries()
-        self._add_submissions(30)
+        self._add_submissions(page_size + 5)
         many = get_with_queries()
 
         # The number of queries doesn't grow with the team's submissions
         self.assertEqual(len(many), len(few))
+        submission_queries = [
+            sql for sql in many if 'FROM "submission"' in sql
+        ]
         # The challenge is read once, never joined onto each submission row
-        for sql in many:
-            if 'FROM "submission"' in sql:
-                self.assertNotIn('"challenge"."description"', sql)
+        for sql in submission_queries:
+            self.assertNotIn('"challenge"."description"', sql)
+        # Ranking reads only the columns the comparator uses, for every
+        # submission of the team
+        (ranking,) = [
+            sql
+            for sql in submission_queries
+            if '"submission"."ignore_submission" = false' in sql
+        ]
+        columns = ranking[len("SELECT ") : ranking.index(" FROM ")]
+        self.assertEqual(
+            {column.strip() for column in columns.split(",")},
+            {
+                '"submission"."id"',
+                '"submission"."status"',
+                '"submission"."submitted_at"',
+            },
+        )
+        # Full rows are read for one page only
+        (full_rows,) = [
+            sql
+            for sql in submission_queries
+            if '"submission"."id" IN (' in sql
+        ]
+        ids = full_rows.split('"submission"."id" IN (')[1].split(")")[0]
+        self.assertEqual(len(ids.split(",")), page_size)
+
+    def test_get_challenge_submissions_shows_the_status_it_ranked_by(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        newer = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.challenge_host_team.created_by,
+        )
+        # Saving a new submission resets its status, so set it afterwards
+        Submission.objects.filter(pk=newer.pk).update(
+            status="running",
+            submitted_at=self.submission.submitted_at + timedelta(minutes=1),
+        )
+        # Submissions in progress are listed oldest first
+        before = self.client.get(self.url, {})
+        self.assertEqual(
+            [(s["id"], s["status"]) for s in before.data["results"]],
+            [(self.submission.pk, "submitted"), (newer.pk, "running")],
+        )
+
+        in_bulk = QuerySet.in_bulk
+
+        def finish_older_then_read(queryset, *args, **kwargs):
+            # The worker finishes the older submission between the view's
+            # ranking read and its read of the page's full rows.
+            Submission.objects.filter(pk=self.submission.pk).update(
+                status="finished"
+            )
+            return in_bulk(queryset, *args, **kwargs)
+
+        with mock.patch.object(
+            QuerySet,
+            "in_bulk",
+            autospec=True,
+            side_effect=finish_older_then_read,
+        ):
+            response = self.client.get(self.url, {})
+
+        # Listed by the status it was ranked by; the next request shows
+        # the finished status, in the place that status gives it.
+        self.assertEqual(
+            [(s["id"], s["status"]) for s in response.data["results"]],
+            [(self.submission.pk, "submitted"), (newer.pk, "running")],
+        )
 
 
 class GetRemainingSubmissionTest(BaseAPITestClass):

@@ -983,6 +983,35 @@ describe('Unit tests for challenge controller', function () {
             expect(pollRequests).toEqual(2);
         });
 
+        it('refreshes every 10 seconds again once a page with a running submission is opened', function () {
+            vm.submissionResult = { results: [{ id: 1, status: "finished" }] };
+            pollResponse = { results: [{ id: 1, status: "finished" }] };
+            vm.start();
+            $interval.flush(60000);
+            expect(pollRequests).toEqual(1);
+            // Previous/Next puts another page's list on screen
+            vm.submissionResult = { results: [{ id: 2, status: "running" }] };
+            $interval.flush(10000);
+            expect(pollRequests).toEqual(2);
+        });
+
+        it('ignores a refresh that returns after another page was opened', function () {
+            var runningPage = { results: [{ id: 2, status: "running" }] };
+            var send = utilities.sendRequest;
+            vm.submissionResult = { results: [{ id: 1, status: "finished" }] };
+            pollResponse = { results: [{ id: 1, status: "finished" }] };
+            utilities.sendRequest = function (parameters) {
+                // The page changes while the refresh is on its way
+                vm.submissionResult = runningPage;
+                send(parameters);
+            };
+            vm.start();
+            $interval.flush(60000);
+            expect(pollRequests).toEqual(1);
+            $interval.flush(10000);
+            expect(pollRequests).toEqual(2);
+        });
+
         it('does not refresh while the tab is hidden', function () {
             spyOnProperty(document, 'hidden', 'get').and.returnValue(true);
             vm.submissionResult = { results: [{ id: 1, status: "running" }] };

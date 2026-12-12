@@ -1244,14 +1244,19 @@
             vm.start = function() {
                 vm.stopFetchingSubmissions();
                 var ticksSinceLastFetch = 0;
+                // Statuses from the last refresh, and the list on screen when it
+                // was sent; paging or a manual refresh replaces that list.
                 var latestSubmissions = null;
+                var latestSubmissionsFor = null;
                 vm.poller = $interval(function() {
                     ticksSinceLastFetch++;
                     // Nobody is looking at a hidden tab
                     if (document.hidden) {
                         return;
                     }
-                    var submissions = latestSubmissions || (vm.submissionResult && vm.submissionResult.results);
+                    var shownResult = vm.submissionResult;
+                    var submissions = latestSubmissionsFor === shownResult ?
+                        latestSubmissions : (shownResult && shownResult.results);
                     if (!vm.hasSubmissionInProgress(submissions) && ticksSinceLastFetch < IDLE_SUBMISSION_POLL_TICKS) {
                         return;
                     }
@@ -1263,6 +1268,7 @@
                         onSuccess: function(response) {
                             var details = response.data;
                             latestSubmissions = details.results;
+                            latestSubmissionsFor = shownResult;
 
                             // Set the is_public flag corresponding to each submission
                             for (var i = 0; i < details.results.length; i++) {

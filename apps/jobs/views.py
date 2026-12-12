@@ -218,11 +218,16 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             )
             .in_bulk([s.pk for s in result_page])
         )
-        result_page = [
-            page_submissions[s.pk]
-            for s in result_page
-            if s.pk in page_submissions
-        ]
+        # The two reads are separate statements, so a submission can finish
+        # between them. Show each one with the status it was ranked by, so
+        # the order agrees with the statuses in the response.
+        page_rows = []
+        for ranked in result_page:
+            page_row = page_submissions.get(ranked.pk)
+            if page_row is not None:
+                page_row.status = ranked.status
+                page_rows.append(page_row)
+        result_page = page_rows
         serializer = SubmissionSerializer(
             result_page, many=True, context={"request": request}
         )
