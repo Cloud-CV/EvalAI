@@ -36,20 +36,20 @@ validate_target_environment() {
     fi
 }
 
-resolve_deployment_instance_host() {
-    if [[ -n "${TARGET_INSTANCE_HOST:-}" ]]; then
-        echo "${TARGET_INSTANCE_HOST}"
+resolve_deployment_instance_id() {
+    if [[ -n "${TARGET_INSTANCE_ID:-}" ]]; then
+        echo "${TARGET_INSTANCE_ID}"
         return
     fi
 
     case "${target_environment}" in
         production)
-            require_variable PRODUCTION_INSTANCE
-            echo "${PRODUCTION_INSTANCE}"
+            require_variable PRODUCTION_INSTANCE_ID
+            echo "${PRODUCTION_INSTANCE_ID}"
             ;;
         staging)
-            require_variable STAGING_INSTANCE
-            echo "${STAGING_INSTANCE}"
+            require_variable STAGING_INSTANCE_ID
+            echo "${STAGING_INSTANCE_ID}"
             ;;
         *)
             echo ""
@@ -119,14 +119,20 @@ fetch_all_challenge_queue_names() {
 perform_auto_deploy() {
     validate_target_environment
     require_variable AWS_ACCOUNT_ID
-    require_variable JUMPBOX_INSTANCE
 
-    local deployment_instance_host
-    deployment_instance_host="$(resolve_deployment_instance_host)"
-    if [[ -z "${deployment_instance_host}" ]]; then
-        echo "Deployment target host is empty. Set TARGET_INSTANCE_HOST or STAGING_INSTANCE / PRODUCTION_INSTANCE for '${target_environment}'."
+    local deployment_instance_id
+    deployment_instance_id="$(resolve_deployment_instance_id)"
+    if [[ ! "${deployment_instance_id}" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]]; then
+        echo "Deployment target must be an EC2 instance ID (i-...). Set TARGET_INSTANCE_ID or STAGING_INSTANCE_ID / PRODUCTION_INSTANCE_ID for '${target_environment}'."
         exit 1
     fi
+
+    if ! command -v session-manager-plugin >/dev/null 2>&1; then
+        echo "session-manager-plugin is not installed. The deploy reaches the server through AWS Systems Manager Session Manager and needs it:"
+        echo "https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
+        exit 1
+    fi
+
     local ssh_private_key_path="${SSH_PRIVATE_KEY_PATH:-scripts/deployment/evalai.pem}"
     local deploy_ssh_known_hosts_path="${DEPLOY_SSH_KNOWN_HOSTS_PATH:-$HOME/.ssh/known_hosts}"
 
@@ -143,31 +149,26 @@ perform_auto_deploy() {
 
     chmod 600 "${ssh_private_key_path}"
 
-    # Host names and User ubuntu live only in a short-lived chmod 600 SSH client config so
-    # argv/logs show Host aliases (evalai-deploy-jump / evalai-deploy-target), not IPs/DNS/user.
-    # HostKeyAlias keeps known_hosts entries aligned with those aliases instead of the raw IPs.
+    # The instance ID and User ubuntu live only in a short-lived chmod 600 SSH client config so
+    # the ssh command line shows the Host alias evalai-deploy-target, not the instance or user.
+    # HostKeyAlias keeps the known_hosts entry under that alias, so it does not depend on how
+    # the server is reached.
+    #
+    # SSH runs inside a Session Manager session (AWS-StartSSHSession) instead of hopping
+    # through a jump host: the server needs no inbound SSH rule, and access is granted by
+    # the deploy role's ssm:StartSession permission. SSH still authenticates with the deploy
+    # key and checks the server's host key. ServerAliveInterval keeps quiet stretches of
+    # the deploy (migrations, image pulls) from reaching Session Manager's idle timeout.
     ssh_deploy_client_config="$(mktemp)"
     chmod 600 "${ssh_deploy_client_config}"
     trap 'rm -f "${ssh_deploy_client_config}"' EXIT
 
-    ssh_proxy_via_jump=$(printf 'ssh -F %q -W %%h:%%p evalai-deploy-jump' "${ssh_deploy_client_config}")
+    ssh_proxy_via_session_manager=$(printf 'aws ssm start-session --region %q --target %%h --document-name AWS-StartSSHSession --parameters portNumber=%%p' "${aws_region}")
 
     {
         printf '%s\n' \
-            'Host evalai-deploy-jump' \
-            "    HostName ${JUMPBOX_INSTANCE}" \
-            '    HostKeyAlias evalai-deploy-jump' \
-            '    User ubuntu' \
-            "    IdentityFile ${ssh_private_key_path}" \
-            '    IdentitiesOnly yes' \
-            '    StrictHostKeyChecking yes' \
-            '    CheckHostIP no' \
-            "    UserKnownHostsFile ${deploy_ssh_known_hosts_path}" \
-            '    BatchMode yes' \
-            '    LogLevel ERROR' \
-            '' \
             'Host evalai-deploy-target' \
-            "    HostName ${deployment_instance_host}" \
+            "    HostName ${deployment_instance_id}" \
             '    HostKeyAlias evalai-deploy-target' \
             '    User ubuntu' \
             "    IdentityFile ${ssh_private_key_path}" \
@@ -177,7 +178,8 @@ perform_auto_deploy() {
             "    UserKnownHostsFile ${deploy_ssh_known_hosts_path}" \
             '    BatchMode yes' \
             '    LogLevel ERROR' \
-            "    ProxyCommand ${ssh_proxy_via_jump}"
+            '    ServerAliveInterval 60' \
+            "    ProxyCommand ${ssh_proxy_via_session_manager}"
     } >"${ssh_deploy_client_config}"
 
     ssh -F "${ssh_deploy_client_config}" evalai-deploy-target <<ENDSSH

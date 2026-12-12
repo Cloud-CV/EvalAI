@@ -90,10 +90,17 @@ If the code is mergeable (you get a message saying “Able to merge”), go ahea
 
 The CI/CD workflow in `.github/workflows/ci-cd.yml` expects deployment configuration to be stored in GitHub Environments (`staging` and `production`) using descriptive secret names:
 
-- Environment secrets: `AWS_ACCOUNT_ID`, `AWS_REGION`, `AWS_OIDC_DEPLOYMENT_ROLE_ARN`, `JUMPBOX_INSTANCE`, `DEPLOYMENT_INSTANCE_HOST`, `DEPLOYMENT_SSH_PRIVATE_KEY`, `DEPLOYMENT_SSH_KNOWN_HOSTS`
+- Environment secrets: `AWS_ACCOUNT_ID`, `AWS_REGION`, `AWS_OIDC_DEPLOYMENT_ROLE_ARN`, `DEPLOYMENT_INSTANCE_ID`, `DEPLOYMENT_SSH_PRIVATE_KEY`, `DEPLOYMENT_SSH_KNOWN_HOSTS`
 - Repository secrets (optional for authenticated Docker Hub access): `DOCKER_USERNAME`, `DOCKER_PASSWORD`
 - Optional repository secret `CODECOV_TOKEN` for Codecov: the `upload_coverage` job in `.github/workflows/ci-cd.yml` runs after tests; uploads use the token when set, and for public repositories Codecov can accept GitHub Actions uploads without it. A failed upload fails the same `ci-cd` workflow run.
 
 The deployment job uses AWS OIDC role assumption and does not require long-lived AWS access keys in GitHub secrets.
+
+The deployment job reaches the server over SSH tunnelled through AWS Systems Manager Session Manager, so there is no jump host and the server needs no inbound SSH rule:
+
+- `DEPLOYMENT_INSTANCE_ID` is the EC2 instance ID of the environment's server (`i-...`).
+- The server runs the SSM agent and has an instance profile with the AWS-managed policy `AmazonSSMManagedInstanceCore`.
+- The role in `AWS_OIDC_DEPLOYMENT_ROLE_ARN` is allowed `ssm:StartSession` on that instance and on the `AWS-StartSSHSession` document.
+- `DEPLOYMENT_SSH_KNOWN_HOSTS` holds the server's host key under the name `evalai-deploy-target`, the `HostKeyAlias` that `scripts/deployment/deploy.sh` uses.
 
 Congratulations, you have successfully contributed to Project EvalAI!
