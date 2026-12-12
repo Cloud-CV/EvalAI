@@ -3,7 +3,12 @@ boto3==1.42.97; python_version >= "3.9"
 boto3==1.28.78; python_version < "3.9"
 botocore==1.42.97; python_version >= "3.9"
 botocore==1.31.78; python_version < "3.9"
-celery[sqs]==4.3.0
+# Celery 5.6 is the newest release that runs on Python 3.9. Its kombu speaks
+# the JSON protocol botocore now uses for SQS; kombu 4.6, under Celery 4.3,
+# cannot read those replies, so its workers drop every task. The Python 3.7
+# and 3.8 worker images install this file too and keep the old pins.
+celery[sqs]==5.6.3; python_version >= "3.9"
+celery[sqs]==4.3.0; python_version < "3.9"
 cfn-lint==0.48.3
 commonmark==0.9.1
 disposable-email-domains>=0.0.167
@@ -22,6 +27,7 @@ docker-compose==1.27.4
 drf-spectacular>=0.23.1,<1.0
 drfdocs==0.0.11
 importlib-metadata<5.0
+kombu==5.6.2; python_version >= "3.9"
 kubernetes==12.0.1
 moto==1.3.14
 networkx==2.4
@@ -31,11 +37,13 @@ Pillow==7.1.0
 proc==1.0
 pybars3==0.9.7
 psycopg2==2.8.4
-pycurl==7.43.0.6
+pycurl==7.45.7; python_version >= "3.9"
+pycurl==7.43.0.6; python_version < "3.9"
 PyJWT==2.13.0
 jsonschema==3.2.0
 PyYaml==5.1
 rstr==2.2.6
 sendgrid==6.4.8
 sentry-sdk==2.19.2
-vine==1.3.0
+vine==5.1.0; python_version >= "3.9"
+vine==1.3.0; python_version < "3.9"

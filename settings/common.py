@@ -228,28 +228,41 @@ AWS_REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
 # Broker url for celery
 CELERY_BROKER_URL = "sqs://%s:%s@" % (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY)
 
-# Celery Configuration - Base settings (can be overridden per environment)
-# Task execution settings
+# Celery configuration. evalai/celery.py loads every setting that starts with
+# CELERY_ under Celery's own name for it, in lowercase: CELERY_TASK_ACKS_LATE
+# is task_acks_late. prod.py and staging.py override some of these.
 CELERY_TASK_SOFT_TIME_LIMIT = 25 * 60  # 25 minutes soft limit
 CELERY_TASK_TIME_LIMIT = 30 * 60  # 30 minutes hard limit
-CELERY_TASK_REJECT_ON_WORKER_LOST = True  # Re-queue tasks if worker dies
-
-# Worker settings (defaults - override in prod/staging)
-CELERYD_PREFETCH_MULTIPLIER = 1  # Each worker reserves only 1 task at a time
-CELERY_ACKS_LATE = True  # Acknowledge tasks after completion (safer with SQS)
-CELERY_WORKER_MAX_TASKS_PER_CHILD = (
-    200  # Recycle workers to prevent memory leaks
-)
+# When a worker process dies mid-task, Celery records the task as failed
+# rather than queueing it again. A rerun would repeat whatever the first run
+# finished: download_file_and_publish_submission_message would create a
+# second submission, and the challenge setup tasks a second set of resources.
+CELERY_TASK_REJECT_ON_WORKER_LOST = False
+# Acknowledge tasks after they finish, so a task interrupted by a restart runs
+# again.
+CELERY_TASK_ACKS_LATE = True
+# Each process reserves one task at a time.
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+CELERY_WORKER_MAX_TASKS_PER_CHILD = 200  # Recycle processes to limit leaks
+# Retry the broker connection when the worker starts. Celery 5 already does,
+# but warns that Celery 6 will not unless this is set.
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
 # SQS-specific settings
 CELERY_BROKER_TRANSPORT_OPTIONS = {
     "region": AWS_REGION,
-    "visibility_timeout": 3600,  # 60 minutes
+    # How long SQS hides a message a worker has taken. Tasks are acknowledged
+    # when they finish, so a task still running when this ends is handed to
+    # another worker and runs twice. Keep it longer than the longest hard time
+    # limit, CELERY_TASK_TIME_LIMIT in prod.py. kombu applies it only to a
+    # queue it creates, so after changing it, set an existing queue's
+    # VisibilityTimeout to match (aws sqs set-queue-attributes).
+    "visibility_timeout": 2 * 60 * 60,
     "polling_interval": 1,  # Check for new messages every second
 }
 
-# Celery Beat schedule: periodic tasks, sent by the celery-beat service (see
-# docker-compose-production.yml) and run by the celery service.
+# Celery Beat schedule: periodic tasks. Beat runs inside the celery worker
+# (docker/prod/celery/container-start.sh), which also runs them.
 #
 # Beat did not run in production until this schedule was first loaded, so two
 # tasks written for it never ran, and each would act on everything since on its
