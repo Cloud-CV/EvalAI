@@ -1169,7 +1169,8 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
     if error_response:
         return error_response
 
-    set_log_group_retention(get_log_group_name(challenge.pk))
+    for log_group_name, region in get_task_definition_log_groups(definition):
+        set_log_group_retention(log_group_name, region)
 
     try:
         response = client.register_task_definition(**definition)
@@ -2587,7 +2588,30 @@ def get_logs_from_cloudwatch(
     return logs
 
 
-def set_log_group_retention(log_group_name):
+def get_task_definition_log_groups(definition):
+    """
+    Return the (log group, region) pairs a task definition's containers log to.
+
+    The awslogs driver writes to the group and region named in each
+    container's log configuration, which need not be the region EvalAI's own
+    AWS clients use, so retention has to be set there.
+    """
+    log_groups = []
+    for container in definition.get("containerDefinitions", []):
+        log_configuration = container.get("logConfiguration") or {}
+        if log_configuration.get("logDriver") != "awslogs":
+            continue
+        options = log_configuration.get("options") or {}
+        log_group = (
+            options.get("awslogs-group"),
+            options.get("awslogs-region"),
+        )
+        if all(log_group) and log_group not in log_groups:
+            log_groups.append(log_group)
+    return log_groups
+
+
+def set_log_group_retention(log_group_name, region):
     """
     Create a worker log group if it does not exist, and set its retention.
 
@@ -2600,7 +2624,7 @@ def set_log_group_retention(log_group_name):
     """
     if settings.DEBUG:
         return
-    client = get_boto3_client("logs", aws_keys)
+    client = get_boto3_client("logs", {**aws_keys, "AWS_REGION": region})
     if client is None:
         return
     try:
