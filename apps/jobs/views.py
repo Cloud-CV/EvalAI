@@ -37,7 +37,7 @@ from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Prefetch, Q
 from django.utils import dateparse, timezone
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -184,26 +184,19 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             }
             return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-        submission = (
-            Submission.objects.filter(
-                participant_team=participant_team_id,
-                challenge_phase=challenge_phase,
-                ignore_submission=False,
-            )
-            .select_related(
-                "participant_team",
-                "challenge_phase",
-                "challenge_phase__challenge",
-                "challenge_phase__challenge__creator",
-            )
-            .order_by("-submitted_at")
-        )
+        submission = Submission.objects.filter(
+            participant_team=participant_team_id,
+            challenge_phase=challenge_phase,
+            ignore_submission=False,
+        ).order_by("-submitted_at")
         filtered_submissions = SubmissionFilter(
             request.GET, queryset=submission
         )
-        # rerank in progress submissions in ascending order of submitted_at
+        # Rerank in-progress submissions in ascending order of submitted_at.
+        # The sort needs all of the team's submissions, so it reads only the
+        # columns the comparator uses; full rows are loaded for one page.
         reordered_submissions = sorted(
-            filtered_submissions.qs,
+            filtered_submissions.qs.only("pk", "status", "submitted_at"),
             key=reorder_submissions_comparator_to_key(
                 reorder_submissions_comparator
             ),
@@ -211,6 +204,30 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
         paginator, result_page = paginated_queryset(
             reordered_submissions, request
         )
+        # Every submission on the page shares one phase, so the phase and its
+        # challenge are fetched once rather than joined onto each row.
+        page_submissions = (
+            Submission.objects.select_related("participant_team")
+            .prefetch_related(
+                Prefetch(
+                    "challenge_phase",
+                    queryset=ChallengePhase.objects.select_related(
+                        "challenge__creator"
+                    ),
+                )
+            )
+            .in_bulk([s.pk for s in result_page])
+        )
+        # The two reads are separate statements, so a submission can finish
+        # between them. Show each one with the status it was ranked by, so
+        # the order agrees with the statuses in the response.
+        page_rows = []
+        for ranked in result_page:
+            page_row = page_submissions.get(ranked.pk)
+            if page_row is not None:
+                page_row.status = ranked.status
+                page_rows.append(page_row)
+        result_page = page_rows
         serializer = SubmissionSerializer(
             result_page, many=True, context={"request": request}
         )
