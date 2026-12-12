@@ -233,7 +233,11 @@ CELERY_BROKER_URL = "sqs://%s:%s@" % (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY)
 # is task_acks_late. prod.py and staging.py override some of these.
 CELERY_TASK_SOFT_TIME_LIMIT = 25 * 60  # 25 minutes soft limit
 CELERY_TASK_TIME_LIMIT = 30 * 60  # 30 minutes hard limit
-CELERY_TASK_REJECT_ON_WORKER_LOST = True  # Re-queue tasks if worker dies
+# When a worker process dies mid-task, Celery records the task as failed
+# rather than queueing it again. A rerun would repeat whatever the first run
+# finished: download_file_and_publish_submission_message would create a
+# second submission, and the challenge setup tasks a second set of resources.
+CELERY_TASK_REJECT_ON_WORKER_LOST = False
 # Acknowledge tasks after they finish, so a task interrupted by a restart runs
 # again.
 CELERY_TASK_ACKS_LATE = True
@@ -250,7 +254,9 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
     # How long SQS hides a message a worker has taken. Tasks are acknowledged
     # when they finish, so a task still running when this ends is handed to
     # another worker and runs twice. Keep it longer than the longest hard time
-    # limit, CELERY_TASK_TIME_LIMIT in prod.py.
+    # limit, CELERY_TASK_TIME_LIMIT in prod.py. kombu applies it only to a
+    # queue it creates, so after changing it, set an existing queue's
+    # VisibilityTimeout to match (aws sqs set-queue-attributes).
     "visibility_timeout": 2 * 60 * 60,
     "polling_interval": 1,  # Check for new messages every second
 }

@@ -71,7 +71,10 @@ class CelerySettingsTest(SimpleTestCase):
             conf.task_soft_time_limit, settings.CELERY_TASK_SOFT_TIME_LIMIT
         )
         self.assertIs(conf.task_acks_late, True)
-        self.assertIs(conf.task_reject_on_worker_lost, True)
+        self.assertEqual(
+            conf.task_reject_on_worker_lost,
+            settings.CELERY_TASK_REJECT_ON_WORKER_LOST,
+        )
         self.assertEqual(conf.worker_prefetch_multiplier, 1)
         self.assertEqual(
             conf.broker_transport_options,
