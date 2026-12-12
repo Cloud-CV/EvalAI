@@ -1227,17 +1227,42 @@
             });
         };
 
+        // Statuses of a submission that is still being evaluated
+        var SUBMISSION_IN_PROGRESS_STATUSES = ["submitting", "submitted", "queued", "running", "resuming"];
+        // While nothing on the page is being evaluated, refresh on every
+        // sixth tick of the 10s poller, i.e. once a minute.
+        var IDLE_SUBMISSION_POLL_TICKS = 6;
+
+        vm.hasSubmissionInProgress = function(submissions) {
+            return (submissions || []).some(function(submission) {
+                return SUBMISSION_IN_PROGRESS_STATUSES.indexOf(submission.status) !== -1;
+            });
+        };
+
         vm.getResults = function(phaseId) {
-            // long polling (5s) for leaderboard
+            // poll (10s) for status changes of the listed submissions
             vm.start = function() {
                 vm.stopFetchingSubmissions();
+                var ticksSinceLastFetch = 0;
+                var latestSubmissions = null;
                 vm.poller = $interval(function() {
+                    ticksSinceLastFetch++;
+                    // Nobody is looking at a hidden tab
+                    if (document.hidden) {
+                        return;
+                    }
+                    var submissions = latestSubmissions || (vm.submissionResult && vm.submissionResult.results);
+                    if (!vm.hasSubmissionInProgress(submissions) && ticksSinceLastFetch < IDLE_SUBMISSION_POLL_TICKS) {
+                        return;
+                    }
+                    ticksSinceLastFetch = 0;
                     parameters.url = "jobs/challenge/" + vm.challengeId + "/challenge_phase/" + vm.phaseId + "/submission/?page=" + Math.ceil(vm.currentPage);
                     parameters.method = 'GET';
                     parameters.data = {};
                     parameters.callback = {
                         onSuccess: function(response) {
                             var details = response.data;
+                            latestSubmissions = details.results;
 
                             // Set the is_public flag corresponding to each submission
                             for (var i = 0; i < details.results.length; i++) {

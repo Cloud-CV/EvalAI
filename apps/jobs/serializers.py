@@ -15,6 +15,9 @@ class SubmissionSerializer(serializers.ModelSerializer):
     def __init__(self, *args, **kwargs):
         context = kwargs.get("context")
         self.created_by = None
+        # Host user ids by host team, kept for this serializer only (one
+        # request), so a change to a host team shows up on the next request.
+        self._challenge_hosts_cache = {}
         if context:
             created_by = context.get("request").user
             self.created_by = created_by
@@ -68,29 +71,22 @@ class SubmissionSerializer(serializers.ModelSerializer):
             "is_verified_by_host",
         )
 
-    # Cache for challenge_hosts_pk to avoid repeated queries within same
-    # serialization context
-    _challenge_hosts_cache = {}
-
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        # Use the already-loaded relationship from select_related instead of a
-        # new query
+        # Use the already-loaded relationship instead of a new query
         challenge_host_team = instance.challenge_phase.challenge.creator
 
         # Cache the challenge_hosts_pk lookup since it's the same for all
         # submissions in a request
         cache_key = challenge_host_team.id if challenge_host_team else None
-        if cache_key not in SubmissionSerializer._challenge_hosts_cache:
-            SubmissionSerializer._challenge_hosts_cache[cache_key] = list(
+        if cache_key not in self._challenge_hosts_cache:
+            self._challenge_hosts_cache[cache_key] = list(
                 ChallengeHost.objects.filter(
                     team_name=challenge_host_team
                 ).values_list("user__pk", flat=True)
             )
 
-        challenge_hosts_pk = SubmissionSerializer._challenge_hosts_cache[
-            cache_key
-        ]
+        challenge_hosts_pk = self._challenge_hosts_cache[cache_key]
         if self.created_by and self.created_by.pk not in challenge_hosts_pk:
             ret.pop("environment_log_file", None)
         return ret

@@ -16,6 +16,7 @@ from challenges.models import (
     Leaderboard,
     LeaderboardData,
 )
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
@@ -29,6 +30,10 @@ from jobs.code_upload_pending import (
 )
 from jobs.models import Submission
 from jobs.scoring_outbox import SCORING_PUBLISH_GRACE, queue_pending_scoring
+from jobs.utils import (
+    reorder_submissions_comparator,
+    reorder_submissions_comparator_to_key,
+)
 from moto import mock_s3
 from participants.models import Participant, ParticipantTeam
 from rest_framework import status
@@ -864,6 +869,76 @@ class GetChallengeSubmissionTest(BaseAPITestClass):
         response = self.client.get(self.url, {})
         self.assertEqual(response.data["results"], expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def _add_submissions(self, count):
+        """Add submissions with mixed statuses and distinct times."""
+        statuses = ["finished", "submitted", "running", "failed", "queued"]
+        Submission.objects.bulk_create(
+            Submission(
+                participant_team=self.participant_team,
+                challenge_phase=self.challenge_phase,
+                created_by=self.challenge_host_team.created_by,
+                status=statuses[i % len(statuses)],
+            )
+            for i in range(count)
+        )
+        start = timezone.now() - timedelta(days=1)
+        for i, pk in enumerate(
+            Submission.objects.order_by("pk").values_list("pk", flat=True)
+        ):
+            Submission.objects.filter(pk=pk).update(
+                submitted_at=start + timedelta(minutes=(i * 37) % 1000)
+            )
+
+    def test_get_challenge_submissions_keeps_the_order_across_pages(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        page_size = settings.REST_FRAMEWORK["PAGE_SIZE"]
+        self._add_submissions(page_size + 5)
+
+        # The order the view produced when it sorted the full rows
+        expected = [
+            s.pk
+            for s in sorted(
+                Submission.objects.filter(
+                    participant_team=self.participant_team,
+                    challenge_phase=self.challenge_phase,
+                    ignore_submission=False,
+                ).order_by("-submitted_at"),
+                key=reorder_submissions_comparator_to_key(
+                    reorder_submissions_comparator
+                ),
+            )
+        ]
+
+        page_1 = self.client.get(self.url, {"page": 1})
+        page_2 = self.client.get(self.url, {"page": 2})
+
+        self.assertEqual(page_1.status_code, status.HTTP_200_OK)
+        self.assertEqual(page_1.data["count"], len(expected))
+        received = [s["id"] for s in page_1.data["results"]] + [
+            s["id"] for s in page_2.data["results"]
+        ]
+        self.assertEqual(received, expected)
+
+    def test_get_challenge_submissions_reads_one_page_of_full_rows(self):
+        self.challenge.participant_teams.add(self.participant_team)
+
+        def get_with_queries():
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(self.url, {})
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            return [q["sql"] for q in queries]
+
+        few = get_with_queries()
+        self._add_submissions(30)
+        many = get_with_queries()
+
+        # The number of queries doesn't grow with the team's submissions
+        self.assertEqual(len(many), len(few))
+        # The challenge is read once, never joined onto each submission row
+        for sql in many:
+            if 'FROM "submission"' in sql:
+                self.assertNotIn('"challenge"."description"', sql)
 
 
 class GetRemainingSubmissionTest(BaseAPITestClass):

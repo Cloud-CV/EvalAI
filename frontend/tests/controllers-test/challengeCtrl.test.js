@@ -906,6 +906,98 @@ describe('Unit tests for challenge controller', function () {
         });
     });
 
+    describe('Unit tests for the My Submissions poller', function () {
+        var pollRequests, pollResponse;
+
+        beforeEach(inject(function ($httpBackend) {
+            // Accept the requests the controller sends on load: the digests
+            // run by $interval.flush send them, and without a definition the
+            // mock backend rejects them. They are never flushed.
+            $httpBackend.whenGET(/.*/).respond(200, {});
+            // The first digest starts the router's initial state change, whose
+            // $stateChangeStart handler stops the poller; let it happen first.
+            $rootScope.$digest();
+        }));
+
+        beforeEach(function () {
+            vm.challengeId = 1;
+            vm.phases = {
+                results: [
+                    {
+                        id: 1,
+                        name: "Challenge phase name",
+                        description: "Challenge phase description",
+                        leaderboard_public: true
+                    },
+                ]
+            };
+            utilities.sendRequest = function () {};
+            // defines vm.start for phase 1
+            vm.getResults(1);
+            vm.currentPage = 1;
+
+            pollRequests = 0;
+            pollResponse = null;
+            utilities.sendRequest = function (parameters) {
+                if (parameters.url === "jobs/challenge/1/challenge_phase/1/submission/?page=1") {
+                    pollRequests++;
+                    if (pollResponse) {
+                        parameters.callback.onSuccess({ data: pollResponse });
+                    }
+                }
+            };
+        });
+
+        afterEach(function () {
+            vm.stopFetchingSubmissions();
+        });
+
+        it('refreshes every 10 seconds while a submission is in progress', function () {
+            vm.submissionResult = { results: [{ id: 1, status: "running" }] };
+            vm.start();
+            $interval.flush(30000);
+            expect(pollRequests).toEqual(3);
+        });
+
+        it('refreshes once a minute when no submission is in progress', function () {
+            vm.submissionResult = { results: [{ id: 1, status: "finished" }] };
+            vm.start();
+            $interval.flush(50000);
+            expect(pollRequests).toEqual(0);
+            $interval.flush(10000);
+            expect(pollRequests).toEqual(1);
+            $interval.flush(60000);
+            expect(pollRequests).toEqual(2);
+        });
+
+        it('slows down once the running submission has finished', function () {
+            vm.submissionResult = { results: [{ id: 1, status: "running" }] };
+            pollResponse = { results: [{ id: 1, status: "finished" }] };
+            vm.start();
+            $interval.flush(10000);
+            expect(pollRequests).toEqual(1);
+            expect(vm.showUpdate).toEqual(true);
+            $interval.flush(50000);
+            expect(pollRequests).toEqual(1);
+            $interval.flush(10000);
+            expect(pollRequests).toEqual(2);
+        });
+
+        it('does not refresh while the tab is hidden', function () {
+            spyOnProperty(document, 'hidden', 'get').and.returnValue(true);
+            vm.submissionResult = { results: [{ id: 1, status: "running" }] };
+            vm.start();
+            $interval.flush(120000);
+            expect(pollRequests).toEqual(0);
+        });
+
+        it('knows which statuses are still being evaluated', function () {
+            expect(vm.hasSubmissionInProgress([{ status: "queued" }, { status: "finished" }])).toEqual(true);
+            expect(vm.hasSubmissionInProgress([{ status: "failed" }, { status: "finished" }])).toEqual(false);
+            expect(vm.hasSubmissionInProgress(undefined)).toEqual(false);
+        });
+    });
+
     describe('Unit tests for getResults function', function () {
         var submissionCountSuccess, submissionListSuccess, successResponse, errorResponse;
         var submission_list = [

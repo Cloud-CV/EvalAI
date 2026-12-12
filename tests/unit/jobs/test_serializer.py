@@ -6,6 +6,8 @@ from accounts.models import Profile
 from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from jobs.models import Submission
@@ -179,9 +181,6 @@ class TestSubmissionSerializerQueryOptimization:
             test_annotation=test_file,
         )
 
-        # Clear the serializer cache before each test
-        SubmissionSerializer._challenge_hosts_cache = {}
-
     def test_serializer_uses_prefetched_participant_team(self):
         """Test that serializer correctly uses prefetched participant_team."""
         submission = Submission.objects.create(
@@ -268,23 +267,22 @@ class TestSubmissionSerializerQueryOptimization:
         mock_request.method = "GET"
         mock_request.user = self.participant_user
 
-        # Clear cache
-        SubmissionSerializer._challenge_hosts_cache = {}
-
         serializer = SubmissionSerializer(
             submissions_with_prefetch,
             many=True,
             context={"request": mock_request},
         )
-        data = serializer.data
+        with CaptureQueriesContext(connection) as queries:
+            data = serializer.data
 
-        # After serialization, cache should have one entry for the
-        # challenge_host_team
-        assert len(SubmissionSerializer._challenge_hosts_cache) == 1
-        assert (
+        # The host lookup runs once for all five submissions
+        host_lookups = [
+            q for q in queries if 'FROM "challenge_host"' in q["sql"]
+        ]
+        assert len(host_lookups) == 1
+        assert list(serializer.child._challenge_hosts_cache) == [
             self.challenge_host_team.pk
-            in SubmissionSerializer._challenge_hosts_cache
-        )
+        ]
 
         # All submissions should have correct data
         assert len(data) == 5
@@ -351,11 +349,43 @@ class TestSubmissionSerializerQueryOptimization:
         # Host user should see environment_log_file
         assert "environment_log_file" in data
 
+    def test_serializer_sees_host_added_after_an_earlier_request(self):
+        """A user made a host after a request sees the log on the next one."""
+        submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.participant_user,
+            status="submitted",
+            environment_log_file="some_log_file.txt",
+        )
+        submission_with_prefetch = Submission.objects.select_related(
+            "participant_team",
+            "challenge_phase__challenge__creator",
+        ).get(pk=submission.pk)
+
+        mock_request = MagicMock()
+        mock_request.method = "GET"
+        mock_request.user = self.participant_user
+
+        before = SubmissionSerializer(
+            submission_with_prefetch, context={"request": mock_request}
+        ).data
+        assert "environment_log_file" not in before
+
+        ChallengeHost.objects.create(
+            user=self.participant_user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+
+        after = SubmissionSerializer(
+            submission_with_prefetch, context={"request": mock_request}
+        ).data
+        assert "environment_log_file" in after
+
     def test_serializer_cache_handles_none_creator(self):
         """Test that cache handles challenges without a creator gracefully."""
-        # Clear cache
-        SubmissionSerializer._challenge_hosts_cache = {}
-
         submission = Submission.objects.create(
             participant_team=self.participant_team,
             challenge_phase=self.challenge_phase,
