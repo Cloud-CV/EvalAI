@@ -472,6 +472,30 @@ EKS_NODEGROUP_ROLE_ARN = os.environ.get("EKS_NODEGROUP_ROLE_ARN")
 
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
 
+# How long CloudWatch keeps a challenge's worker logs. The ECS awslogs driver
+# creates each challenge's log group with no retention, so without this the
+# logs are stored, and billed, forever. Hosts only see the last 3 days of
+# worker logs in EvalAI, so this is for debugging and support, not for users.
+CHALLENGE_WORKER_LOG_RETENTION_DAYS = int(
+    os.environ.get(
+        "CHALLENGE_WORKER_LOG_RETENTION_DAYS",
+        "90" if ENVIRONMENT == "production" else "30",
+    )
+)
+
+# CloudWatch accepts only these periods; any other value would fail every
+# PutRetentionPolicy call, quietly leaving new log groups with no retention.
+CLOUDWATCH_LOG_RETENTION_PERIODS = (
+    1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096,
+    1827, 2192, 2557, 2922, 3288, 3653,
+)  # fmt: skip
+if CHALLENGE_WORKER_LOG_RETENTION_DAYS not in CLOUDWATCH_LOG_RETENTION_PERIODS:
+    raise ImproperlyConfigured(
+        "CHALLENGE_WORKER_LOG_RETENTION_DAYS must be one of "
+        f"{CLOUDWATCH_LOG_RETENTION_PERIODS}, got "
+        f"{CHALLENGE_WORKER_LOG_RETENTION_DAYS}."
+    )
+
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(days=365),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=365),

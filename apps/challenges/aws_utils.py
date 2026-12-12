@@ -1169,6 +1169,9 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
     if error_response:
         return error_response
 
+    for log_group_name, region in get_task_definition_log_groups(definition):
+        set_log_group_retention(log_group_name, region)
+
     try:
         response = client.register_task_definition(**definition)
         if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
@@ -2583,6 +2586,59 @@ def get_logs_from_cloudwatch(
                 f"There is an error in displaying logs. Please find the full error traceback here {e}"
             ]
     return logs
+
+
+def get_task_definition_log_groups(definition):
+    """
+    Return the (log group, region) pairs a task definition's containers log to.
+
+    The awslogs driver writes to the group and region named in each
+    container's log configuration, which need not be the region EvalAI's own
+    AWS clients use, so retention has to be set there.
+    """
+    log_groups = []
+    for container in definition.get("containerDefinitions", []):
+        log_configuration = container.get("logConfiguration") or {}
+        if log_configuration.get("logDriver") != "awslogs":
+            continue
+        options = log_configuration.get("options") or {}
+        log_group = (
+            options.get("awslogs-group"),
+            options.get("awslogs-region"),
+        )
+        if all(log_group) and log_group not in log_groups:
+            log_groups.append(log_group)
+    return log_groups
+
+
+def set_log_group_retention(log_group_name, region):
+    """
+    Create a worker log group if it does not exist, and set its retention.
+
+    The ECS awslogs driver creates the group when the first task starts, with
+    no retention, so its logs would otherwise be kept and billed forever.
+    Creating it first means it has a retention period from the start.
+
+    Errors are logged, not raised: a log group without retention must never
+    stop a challenge's workers from being set up.
+    """
+    if settings.DEBUG:
+        return
+    client = get_boto3_client("logs", {**aws_keys, "AWS_REGION": region})
+    if client is None:
+        return
+    try:
+        try:
+            client.create_log_group(logGroupName=log_group_name)
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ResourceAlreadyExistsException":
+                raise
+        client.put_retention_policy(
+            logGroupName=log_group_name,
+            retentionInDays=settings.CHALLENGE_WORKER_LOG_RETENTION_DAYS,
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
 
 
 def delete_log_group(log_group_name):
