@@ -101,6 +101,7 @@ The deployment job reaches the server over SSH tunnelled through AWS Systems Man
 - `DEPLOYMENT_INSTANCE_ID` is the EC2 instance ID of the environment's server (`i-...`).
 - The server runs the SSM agent and has an instance profile with the AWS-managed policy `AmazonSSMManagedInstanceCore`.
 - The role in `AWS_OIDC_DEPLOYMENT_ROLE_ARN` is allowed `ssm:StartSession` on that instance and on the `AWS-StartSSHSession` document.
+- The same role is allowed `ssmmessages:OpenDataChannel` (plus `ssm:TerminateSession` to close its sessions) on `arn:aws:ssm:*:*:session/*`, limited to sessions whose `ssm:resourceTag/aws:ssmmessages:session-id` equals its `${aws:userid}`.
 - `DEPLOYMENT_SSH_KNOWN_HOSTS` holds the server's host key under the name `evalai-deploy-target`, the `HostKeyAlias` that `scripts/deployment/deploy.sh` uses.
 
 Congratulations, you have successfully contributed to Project EvalAI!
