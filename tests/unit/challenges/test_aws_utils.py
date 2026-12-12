@@ -57,6 +57,7 @@ from challenges.aws_utils import (
     scale_workers,
     schedule_challenge_cleanup,
     service_manager,
+    set_log_group_retention,
     setup_auto_scaling_for_service,
     setup_ec2,
     setup_eks_autoscale_cross_account_role,
@@ -4612,6 +4613,63 @@ def celery_queue_env(monkeypatch):
 
 @pytest.mark.usefixtures("celery_queue_env")
 class TestRegisterTaskDefByChallengePk:
+    @pytest.fixture(autouse=True)
+    def mock_set_log_group_retention(self):
+        # Test settings run with DEBUG off, so the real helper would call AWS.
+        with patch(
+            "challenges.aws_utils.set_log_group_retention"
+        ) as mock_retention:
+            yield mock_retention
+
+    @patch("challenges.aws_utils.ensure_challenge_worker_python_version")
+    @patch("challenges.aws_utils.build_task_definition_dict")
+    @patch(
+        "challenges.aws_utils.COMMON_SETTINGS_DICT",
+        {
+            "EXECUTION_ROLE_ARN": "arn:aws:iam::123456789012:role/ecsTaskExecutionRole"
+        },
+    )
+    def test_sets_log_retention_before_registering(
+        self,
+        mock_build_task_definition,
+        mock_ensure,
+        mock_set_log_group_retention,
+    ):
+        mock_client = MagicMock()
+        mock_challenge = MagicMock()
+        mock_challenge.task_def_arn = None
+        mock_challenge.pk = 42
+        mock_build_task_definition.return_value = ({"family": "test"}, None)
+        mock_client.register_task_definition.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK},
+            "taskDefinition": {"taskDefinitionArn": "arn:aws:ecs:task-def"},
+        }
+        # The log group must exist, with retention, before any task can
+        # start and have the awslogs driver create it without one.
+        mock_set_log_group_retention.side_effect = lambda name: (
+            mock_client.register_task_definition.assert_not_called()
+        )
+
+        register_task_def_by_challenge_pk(mock_client, "queue", mock_challenge)
+
+        mock_set_log_group_retention.assert_called_once_with(
+            f"challenge-pk-42-{settings.ENVIRONMENT}-workers"
+        )
+        mock_client.register_task_definition.assert_called_once()
+
+    @patch(
+        "challenges.aws_utils.COMMON_SETTINGS_DICT", {"EXECUTION_ROLE_ARN": ""}
+    )
+    def test_no_log_retention_when_registration_is_refused(
+        self, mock_set_log_group_retention
+    ):
+        mock_challenge = MagicMock()
+        mock_challenge.pk = 42
+
+        register_task_def_by_challenge_pk(MagicMock(), "queue", mock_challenge)
+
+        mock_set_log_group_retention.assert_not_called()
+
     @patch("challenges.aws_utils.JwtToken.objects.get")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
@@ -9479,3 +9537,93 @@ class TestEKSNodegroupConfigChangeCallback(unittest.TestCase):
         self.assertIsNone(action)
         mock_recreate.delay.assert_not_called()
         mock_scale.delay.assert_not_called()
+
+
+@patch("challenges.aws_utils.logger")
+@patch("challenges.aws_utils.get_boto3_client")
+@patch("challenges.aws_utils.settings")
+class TestSetLogGroupRetention:
+    def _client_error(self, code):
+        return ClientError({"Error": {"Code": code}}, "CreateLogGroup")
+
+    def test_does_nothing_in_debug_mode(
+        self, mock_settings, mock_get_boto3_client, mock_logger
+    ):
+        mock_settings.DEBUG = True
+
+        set_log_group_retention("challenge-pk-1-production-workers")
+
+        mock_get_boto3_client.assert_not_called()
+
+    def test_creates_group_and_sets_retention(
+        self, mock_settings, mock_get_boto3_client, mock_logger
+    ):
+        mock_settings.DEBUG = False
+        mock_settings.CHALLENGE_WORKER_LOG_RETENTION_DAYS = 90
+        mock_client = mock_get_boto3_client.return_value
+
+        set_log_group_retention("challenge-pk-1-production-workers")
+
+        assert mock_get_boto3_client.call_args[0][0] == "logs"
+        mock_client.create_log_group.assert_called_once_with(
+            logGroupName="challenge-pk-1-production-workers"
+        )
+        mock_client.put_retention_policy.assert_called_once_with(
+            logGroupName="challenge-pk-1-production-workers",
+            retentionInDays=90,
+        )
+        mock_logger.exception.assert_not_called()
+
+    def test_sets_retention_on_a_group_that_already_exists(
+        self, mock_settings, mock_get_boto3_client, mock_logger
+    ):
+        mock_settings.DEBUG = False
+        mock_settings.CHALLENGE_WORKER_LOG_RETENTION_DAYS = 30
+        mock_client = mock_get_boto3_client.return_value
+        mock_client.create_log_group.side_effect = self._client_error(
+            "ResourceAlreadyExistsException"
+        )
+
+        set_log_group_retention("challenge-pk-1-staging-workers")
+
+        mock_client.put_retention_policy.assert_called_once_with(
+            logGroupName="challenge-pk-1-staging-workers",
+            retentionInDays=30,
+        )
+        mock_logger.exception.assert_not_called()
+
+    def test_logs_and_continues_when_the_group_cannot_be_created(
+        self, mock_settings, mock_get_boto3_client, mock_logger
+    ):
+        mock_settings.DEBUG = False
+        mock_client = mock_get_boto3_client.return_value
+        error = self._client_error("AccessDeniedException")
+        mock_client.create_log_group.side_effect = error
+
+        set_log_group_retention("challenge-pk-1-production-workers")
+
+        mock_client.put_retention_policy.assert_not_called()
+        mock_logger.exception.assert_called_once_with(error)
+
+    def test_logs_and_continues_when_retention_cannot_be_set(
+        self, mock_settings, mock_get_boto3_client, mock_logger
+    ):
+        mock_settings.DEBUG = False
+        mock_settings.CHALLENGE_WORKER_LOG_RETENTION_DAYS = 90
+        mock_client = mock_get_boto3_client.return_value
+        error = self._client_error("AccessDeniedException")
+        mock_client.put_retention_policy.side_effect = error
+
+        set_log_group_retention("challenge-pk-1-production-workers")
+
+        mock_logger.exception.assert_called_once_with(error)
+
+    def test_does_nothing_without_a_client(
+        self, mock_settings, mock_get_boto3_client, mock_logger
+    ):
+        mock_settings.DEBUG = False
+        mock_get_boto3_client.return_value = None
+
+        set_log_group_retention("challenge-pk-1-production-workers")
+
+        mock_logger.exception.assert_not_called()
