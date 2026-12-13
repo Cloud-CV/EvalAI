@@ -16,6 +16,7 @@ import requests
 import yaml
 from accounts.permissions import HasVerifiedEmail
 from allauth.account.models import EmailAddress
+from base.throttles import WorkerRateThrottle
 from base.utils import (
     get_queue_name,
     get_slug,
@@ -5735,7 +5736,7 @@ def _authenticate_lambda_request(request):
 
 
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes(())
 @authentication_classes(())
 def get_challenge_autoscale_meta(request, challenge_pk):
@@ -5788,7 +5789,7 @@ def get_challenge_autoscale_meta(request, challenge_pk):
 
 
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes(())
 @authentication_classes(())
 def get_challenge_pending_submission_count(request, challenge_pk):
@@ -5820,7 +5821,7 @@ def get_challenge_pending_submission_count(request, challenge_pk):
 
 
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes(())
 @authentication_classes(())
 def get_autoscale_eligible_challenges(request):

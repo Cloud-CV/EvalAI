@@ -4,9 +4,11 @@ from unittest.mock import MagicMock, patch
 from accounts.models import JwtToken
 from accounts.views import PASSWORD_RESET_GENERIC_MESSAGE
 from allauth.account.models import EmailAddress
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import caches
 from django.db import IntegrityError
+from django.test import override_settings
 from django.urls import reverse_lazy
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
@@ -239,6 +241,9 @@ class SafeRegisterViewTest(APITestCase):
             email="taken@example.com",
             password="strongpass1",
         )
+        # Sign-ups are rate limited per address; start from a clean count.
+        caches["throttling"].clear()
+        self.addCleanup(caches["throttling"].clear)
 
     @patch("accounts.adapter.dns.resolver.resolve")
     def test_register_duplicate_email_returns_400(self, mock_resolve):
@@ -298,6 +303,60 @@ class SafeRegisterViewTest(APITestCase):
             self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
             self.assertIn("email", response.data)
             self.assertIn("already registered", str(response.data["email"]))
+
+
+class RegistrationThrottleTest(APITestCase):
+    url = reverse_lazy("rest_register")
+
+    def setUp(self):
+        caches["throttling"].clear()
+        self.addCleanup(caches["throttling"].clear)
+
+    def _sign_up(self, **headers):
+        # The limit is checked before the form is, so a sign-up that fails
+        # validation still counts, as the scripted attempts all did.
+        return self.client.post(
+            self.url, {"email": "not-an-email"}, format="json", **headers
+        )
+
+    def test_sign_up_is_limited_to_20_an_hour_per_address(self):
+        for _ in range(20):
+            response = self._sign_up(REMOTE_ADDR="198.51.100.7")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.assertEqual(
+            self._sign_up(REMOTE_ADDR="198.51.100.7").status_code,
+            status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+        # Another address keeps its own allowance
+        self.assertEqual(
+            self._sign_up(REMOTE_ADDR="198.51.100.8").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_a_forwarded_for_header_of_the_clients_own_does_not_evade_it(self):
+        # Production sets NUM_PROXIES to 2: the load balancer appends the
+        # address it saw and nginx appends the load balancer's.
+        with override_settings(
+            REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 2}
+        ):
+            for i in range(20):
+                response = self._sign_up(
+                    HTTP_X_FORWARDED_FOR=(
+                        "10.9.{}.1, 198.51.100.7, 172.30.4.10".format(i)
+                    )
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+
+            response = self._sign_up(
+                HTTP_X_FORWARDED_FOR="10.9.99.1, 198.51.100.7, 172.30.4.10"
+            )
+
+        self.assertEqual(
+            response.status_code, status.HTTP_429_TOO_MANY_REQUESTS
+        )
 
     def test_integrity_error_non_email_reraised(self):
         """IntegrityError not related to email unique constraint is re-raised."""
