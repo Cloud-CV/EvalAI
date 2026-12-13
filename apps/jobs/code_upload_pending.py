@@ -60,6 +60,20 @@ _NO_SUBMISSIONS = Q(pk__isnull=True)
 ON_DEMAND_JOB_NAME_SUFFIX = "-on-demand"
 
 
+def is_move_to_on_demand(job_name, previous_job_name):
+    """Return True if a reported Job is a submission's new On-Demand Job.
+
+    The worker reports one when it moves a submission off Spot. The
+    submission stays pending, but now needs a node in the fallback
+    nodegroup instead of the main one.
+    """
+    return (
+        bool(job_name)
+        and job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX)
+        and job_name != previous_job_name
+    )
+
+
 @ArrayField.register_lookup
 class LastElement(Transform):
     """

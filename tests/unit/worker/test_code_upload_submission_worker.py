@@ -37,6 +37,7 @@ from scripts.workers.code_upload_submission_worker import (
     create_script_config_map,
     create_static_code_upload_submission_job_object,
     delete_job,
+    delete_superseded_spot_job,
     get_active_deadline_buffer_seconds,
     get_active_deadline_seconds,
     get_api_client,
@@ -53,6 +54,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_job_object,
     get_job_status_update,
     get_max_queue_wait_seconds,
+    get_node_wait_start,
     get_on_demand_move_reason,
     get_pod_time_limit,
     get_pods_from_job,
@@ -1039,6 +1041,49 @@ class TestConfigFunctions(unittest.TestCase):
             },
             mock_body["challenge_pk"],
         )
+
+    @patch("scripts.workers.code_upload_submission_worker.create_job")
+    @patch("scripts.workers.code_upload_submission_worker.logger")
+    def test_process_submission_callback_pins_fallback_jobs_to_spot(
+        self, MockLogger, MockCreateJob
+    ):
+        """A challenge with an On-Demand fallback gets its new Jobs pinned
+        to Spot nodes, so none starts on the fallback nodegroup."""
+        mock_evalai = MagicMock()
+        for body, environment_image, challenge in (
+            (FALLBACK_MESSAGE, None, {"id": 1, "on_demand_fallback": True}),
+            (
+                dict(
+                    FALLBACK_MESSAGE,
+                    is_static_dataset_code_upload_submission=False,
+                ),
+                "environment:image",
+                {
+                    "id": 1,
+                    "on_demand_fallback": True,
+                    "cpu_only_jobs": True,
+                    "job_cpu_cores": "1",
+                    "job_memory": "1Gi",
+                },
+            ),
+        ):
+            with self.subTest(
+                static=body["is_static_dataset_code_upload_submission"]
+            ):
+                MockCreateJob.reset_mock()
+                process_submission_callback(
+                    MagicMock(),
+                    dict(body),
+                    {"environment_image": environment_image},
+                    challenge,
+                    mock_evalai,
+                )
+                job = MockCreateJob.call_args[0][1]
+                self.assertEqual(job.metadata.name, "submission-42")
+                self.assertEqual(
+                    job.spec.template.spec.node_selector,
+                    {CAPACITY_TYPE_LABEL: "SPOT"},
+                )
 
     @patch("scripts.workers.code_upload_submission_worker.create_job")
     @patch(
@@ -3843,8 +3888,9 @@ def _fallback_job(created=None, failed_reason=None, active=None):
     )
 
 
-def _fallback_pod(node_name=None, phase="Pending"):
+def _fallback_pod(node_name=None, phase="Pending", created=None):
     return client.V1Pod(
+        metadata=client.V1ObjectMeta(creation_timestamp=created),
         spec=client.V1PodSpec(containers=[], node_name=node_name),
         status=client.V1PodStatus(phase=phase),
     )
@@ -3935,6 +3981,7 @@ class TestOnDemandMoveReason(unittest.TestCase):
         challenge=FALLBACK_CHALLENGE,
         job_name="submission-42",
         list_error=None,
+        wait_seconds=30 * 60,
     ):
         core_v1_api_instance = MagicMock()
         if list_error is not None:
@@ -3949,7 +3996,9 @@ class TestOnDemandMoveReason(unittest.TestCase):
         ) as self.read_job, patch(
             WORKER_MODULE + ".get_pods_from_job",
             return_value=client.V1PodList(items=list(pods)),
-        ), patch(WORKER_MODULE + ".spot_capacity_watch", self.watch):
+        ), patch(WORKER_MODULE + ".spot_capacity_watch", self.watch), patch(
+            WORKER_MODULE + ".SPOT_CAPACITY_WAIT_SECONDS", wait_seconds
+        ):
             return get_on_demand_move_reason(
                 MagicMock(),
                 core_v1_api_instance,
@@ -4031,6 +4080,41 @@ class TestOnDemandMoveReason(unittest.TestCase):
         )
         self.assertIsNone(reason)
 
+    def test_wait_counts_from_the_replacement_pods_creation(self):
+        """A Job that ran on Spot and lost its node starts a new wait: the
+        time it ran, when no Job waited to check for Spot nodes, does not
+        count."""
+        reason = self._reason(
+            _fallback_job(),
+            pods=[
+                _fallback_pod(
+                    node_name="gone",
+                    phase="Failed",
+                    created=FALLBACK_NOW - timedelta(hours=2),
+                ),
+                _fallback_pod(created=FALLBACK_NOW - timedelta(minutes=5)),
+            ],
+            watch=self._watch(timedelta(hours=2)),
+        )
+        self.assertIsNone(reason)
+
+    def test_replacement_pod_moves_once_it_has_waited(self):
+        reason = self._reason(
+            _fallback_job(),
+            pods=[_fallback_pod(created=FALLBACK_NOW - timedelta(minutes=40))],
+            watch=self._watch(timedelta(hours=2)),
+        )
+        self.assertIn("40 minutes", reason)
+
+    def test_wait_follows_the_configured_threshold(self):
+        reason = self._reason(
+            _fallback_job(),
+            pods=[_fallback_pod()],
+            watch=self._watch(timedelta(minutes=31)),
+            wait_seconds=60 * 60,
+        )
+        self.assertIsNone(reason)
+
     def test_first_check_without_a_spot_node_starts_the_wait(self):
         reason = self._reason(_fallback_job(), pods=[_fallback_pod()])
         self.assertIsNone(reason)
@@ -4105,6 +4189,28 @@ class TestOnDemandFallbackHelpers(unittest.TestCase):
             )
         )
 
+    def test_node_wait_start_is_the_newest_live_pods_creation(self):
+        earlier = FALLBACK_NOW - timedelta(hours=1)
+        later = FALLBACK_NOW - timedelta(minutes=5)
+        self.assertEqual(
+            get_node_wait_start(
+                client.V1PodList(
+                    items=[
+                        _fallback_pod(
+                            node_name="gone", phase="Failed", created=later
+                        ),
+                        _fallback_pod(created=earlier),
+                    ]
+                )
+            ),
+            earlier,
+        )
+        self.assertIsNone(get_node_wait_start(client.V1PodList(items=[])))
+        self.assertIsNone(get_node_wait_start([]))
+        self.assertIsNone(
+            get_node_wait_start(client.V1PodList(items=[_fallback_pod()]))
+        )
+
     def test_ready_for_jobs(self):
         self.assertTrue(is_ready_for_jobs(_spot_node()))
         self.assertFalse(is_ready_for_jobs(_spot_node(ready=False)))
@@ -4146,7 +4252,9 @@ class TestMoveToOnDemand(unittest.TestCase):
             WORKER_MODULE + ".delete_job", side_effect=delete_error
         ) as mock_delete_job, patch(
             WORKER_MODULE + ".read_job", return_value=existing_job
-        ):
+        ), patch(
+            WORKER_MODULE + ".superseded_spot_jobs_deleted", set()
+        ) as self.deleted:
             steps.attach_mock(mock_create_job, "create_job")
             steps.attach_mock(mock_delete_job, "delete_job")
             steps.attach_mock(evalai.update_submission_status, "report")
@@ -4217,13 +4325,19 @@ class TestMoveToOnDemand(unittest.TestCase):
         self.delete_job.assert_not_called()
 
     def test_spot_job_that_cannot_be_deleted_is_logged(self):
-        """The move is already recorded, so it must not look like it failed."""
+        """The move is already recorded, so it must not look like it failed,
+        and the next poll deletes the Spot Job again."""
         with patch(WORKER_MODULE + ".logger") as mock_logger:
             self.assertTrue(self._move(delete_error=ApiException(status=500)))
         self.assertIn(
             "could not be deleted and may still run",
             mock_logger.error.call_args[0][0],
         )
+        self.assertEqual(self.deleted, set())
+
+    def test_deleted_spot_job_is_not_deleted_again(self):
+        self.assertTrue(self._move())
+        self.assertEqual(self.deleted, {"submission-42-on-demand"})
 
     def test_report_error_leaves_the_spot_job(self):
         with self.assertRaises(RuntimeError):
@@ -4289,6 +4403,139 @@ class TestProcessNextMessageMovesToOnDemand(unittest.TestCase):
         self.move.assert_called_once()
         self.get_pods.assert_not_called()
         evalai.update_submission_status.assert_not_called()
+
+
+class TestSupersededSpotJob(unittest.TestCase):
+    """A Spot Job a submission moved away from is deleted on every poll
+    until Kubernetes takes the delete, so it cannot run the submission a
+    second time when Spot capacity returns."""
+
+    def _delete(self, job_name, delete_error=None, deleted=None):
+        self.deleted = set() if deleted is None else deleted
+        with patch(
+            WORKER_MODULE + ".delete_job", side_effect=delete_error
+        ) as self.delete_job, patch(
+            WORKER_MODULE + ".superseded_spot_jobs_deleted", self.deleted
+        ), patch(WORKER_MODULE + ".logger"):
+            return delete_superseded_spot_job("api", job_name)
+
+    def test_deletes_the_spot_job_of_an_on_demand_job(self):
+        self.assertTrue(self._delete("submission-42-on-demand"))
+        self.delete_job.assert_called_once_with("api", "submission-42")
+        self.assertEqual(self.deleted, {"submission-42-on-demand"})
+
+    def test_a_spot_job_already_gone_counts_as_deleted(self):
+        self.assertTrue(
+            self._delete(
+                "submission-42-on-demand", delete_error=ApiException(404)
+            )
+        )
+        self.assertEqual(self.deleted, {"submission-42-on-demand"})
+
+    def test_a_failed_delete_is_tried_again(self):
+        self.assertFalse(
+            self._delete(
+                "submission-42-on-demand", delete_error=ApiException(500)
+            )
+        )
+        self.assertEqual(self.deleted, set())
+        self.assertTrue(self._delete("submission-42-on-demand"))
+        self.delete_job.assert_called_once_with("api", "submission-42")
+
+    def test_a_deleted_spot_job_is_left_alone(self):
+        self.assertTrue(
+            self._delete(
+                "submission-42-on-demand",
+                deleted={"submission-42-on-demand"},
+            )
+        )
+        self.delete_job.assert_not_called()
+
+    def test_other_jobs_are_left_alone(self):
+        for job_name in ("submission-42", None, ""):
+            with self.subTest(job_name=job_name):
+                self.assertTrue(self._delete(job_name))
+                self.delete_job.assert_not_called()
+
+    def _process(self, status):
+        evalai = MagicMock()
+        evalai.get_message_from_sqs_queue.return_value = {
+            "body": {"submission_pk": 42, "challenge_pk": 1, "phase_pk": 2},
+            "receipt_handle": "receipt",
+        }
+        evalai.get_challenge_phase_by_pk.return_value = {"disable_logs": False}
+        evalai.get_submission_by_pk.return_value = {
+            "status": status,
+            "job_name": ["submission-42", "submission-42-on-demand"],
+        }
+        with patch(
+            WORKER_MODULE + ".get_api_object", return_value="api"
+        ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
+            WORKER_MODULE + ".delete_job",
+            side_effect=[ApiException(500), None, None],
+        ) as delete_job, patch(
+            WORKER_MODULE + ".superseded_spot_jobs_deleted", set()
+        ), patch(
+            WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
+        ), patch(WORKER_MODULE + ".update_failed_jobs_and_send_logs"), patch(
+            WORKER_MODULE + ".get_pods_from_job",
+            return_value=client.V1PodList(items=[_fallback_pod()]),
+        ), patch(
+            WORKER_MODULE + ".read_job", return_value=_fallback_job(active=1)
+        ), patch(WORKER_MODULE + ".logger"):
+            for _ in range(3):
+                process_next_message(
+                    evalai,
+                    FALLBACK_CHALLENGE,
+                    "cluster",
+                    "https://endpoint",
+                    {"submission_time_limit": 3600},
+                    0,
+                )
+        return [
+            call.args[1]
+            for call in delete_job.call_args_list
+            if call.args[1] == "submission-42"
+        ]
+
+    def test_queued_and_running_polls_retry_until_it_is_deleted(self):
+        for status in ("queued", "running"):
+            with self.subTest(status=status):
+                self.assertEqual(
+                    self._process(status), ["submission-42", "submission-42"]
+                )
+
+    def test_a_finished_submission_deletes_it_too(self):
+        evalai = MagicMock()
+        evalai.get_message_from_sqs_queue.return_value = {
+            "body": {"submission_pk": 42, "challenge_pk": 1, "phase_pk": 2},
+            "receipt_handle": "receipt",
+        }
+        evalai.get_challenge_phase_by_pk.return_value = {"disable_logs": False}
+        evalai.get_submission_by_pk.return_value = {
+            "status": "finished",
+            "job_name": ["submission-42", "submission-42-on-demand"],
+        }
+        with patch(
+            WORKER_MODULE + ".get_api_object", return_value="api"
+        ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
+            WORKER_MODULE + ".delete_job"
+        ) as delete_job, patch(
+            WORKER_MODULE + ".superseded_spot_jobs_deleted", set()
+        ), patch(WORKER_MODULE + ".logger"):
+            process_next_message(
+                evalai,
+                FALLBACK_CHALLENGE,
+                "cluster",
+                "https://endpoint",
+                {"submission_time_limit": 3600},
+                0,
+            )
+        self.assertEqual(
+            [call.args[1] for call in delete_job.call_args_list],
+            ["submission-42", "submission-42-on-demand"],
+        )
+        evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
 
 
 class TestRefreshChallenge(unittest.TestCase):

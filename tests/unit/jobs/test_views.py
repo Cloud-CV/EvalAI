@@ -2792,6 +2792,35 @@ class UpdateSubmissionTest(BaseAPITestClass):
         )
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_to_on_demand_triggers_autoscaling(self, mock_autoscale):
+        """The submission stays pending, which a status change would not
+        report, but its new Job needs a node in the On-Demand fallback
+        nodegroup."""
+        spot_job = "submission-{}".format(self.submission.id)
+        on_demand_job = spot_job + "-on-demand"
+        self.report_job_status("queued", job_name=spot_job)
+        self.report_job_status("running", job_name=spot_job)
+        self.report_job_status("queued", job_name=on_demand_job)
+        self.report_job_status("running", job_name=on_demand_job)
+
+        self.assertEqual(
+            [
+                call.kwargs["trigger_source"]
+                for call in mock_autoscale.call_args_list
+            ],
+            [
+                "submission_status_changed",
+                "submission_status_changed",
+                "submission_moved_to_on_demand",
+                "submission_status_changed",
+            ],
+        )
+        self.assertEqual(
+            self.submission.job_name,
+            [spot_job, spot_job, on_demand_job, on_demand_job],
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
     def test_reporting_queued_or_running_records_the_job_deadline(
         self, _mock_autoscale
     ):

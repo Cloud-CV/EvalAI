@@ -47,12 +47,6 @@ CROSS_ACCOUNT_ROLE_NAME = os.environ.get(
 )
 
 
-# A Spot challenge also has an On-Demand fallback nodegroup, named after its
-# main nodegroup plus this suffix (see ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX in
-# apps/challenges/aws_utils.py). EvalAI reports it as fallback_nodegroup_name.
-ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX = "-on-demand"
-
-
 class AutoscaleError(Exception):
     """Raised for unrecoverable autoscale failures worth retrying/alarming."""
 
@@ -73,13 +67,20 @@ def _call_evalai_api(path):
     return json.loads(payload)
 
 
-def _get_nodegroup_name(eks_client, cluster_name, configured_nodegroup=None):
+def _get_nodegroup_name(
+    eks_client,
+    cluster_name,
+    configured_nodegroup=None,
+    fallback_nodegroup=None,
+):
     """
     Resolve the nodegroup to scale.
 
     Prefers the name recorded on the challenge at nodegroup creation. Falling
     back to the first entry of list_nodegroups is non-deterministic once a
-    cluster has more than one nodegroup, so it is only a last resort.
+    cluster has more than one nodegroup, so it is only a last resort. A Spot
+    challenge's On-Demand fallback nodegroup, which EvalAI reports by name,
+    is never the main one.
     """
     if configured_nodegroup:
         return configured_nodegroup
@@ -89,7 +90,7 @@ def _get_nodegroup_name(eks_client, cluster_name, configured_nodegroup=None):
         for name in eks_client.list_nodegroups(clusterName=cluster_name).get(
             "nodegroups", []
         )
-        if not name.endswith(ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX)
+        if name != fallback_nodegroup
     ]
     if not nodegroups:
         raise ValueError(
@@ -269,45 +270,47 @@ def _scale_challenge(challenge_pk):
 
     try:
         eks_client = _build_eks_client(aws_region, challenge_meta)
-        nodegroup_name = _get_nodegroup_name(
+    except (ClientError, ValueError) as err:
+        raise _fetch_error(challenge_pk, err) from err
+
+    # The two nodegroups are scaled independently: the submissions on one
+    # do not wait for the other, so a failure on the main nodegroup is
+    # raised only once the fallback has been scaled too.
+    update = None
+    main_error = None
+    try:
+        update = _reconcile_main_nodegroup(
             eks_client,
+            challenge_pk,
             cluster_name,
             challenge_meta.get("nodegroup_name"),
-        )
-        current = _get_scaling_config(eks_client, cluster_name, nodegroup_name)
-    except (ClientError, ValueError) as err:
-        logger.error(
-            "Failed to fetch EKS nodegroup details for challenge %s: %s",
-            challenge_pk,
-            err,
-        )
-        raise AutoscaleError(
-            "Failed to fetch EKS nodegroup for challenge {0}".format(
-                challenge_pk
-            )
-        ) from err
-
-    update = _reconcile_nodegroup(
-        eks_client,
-        challenge_pk,
-        cluster_name,
-        nodegroup_name,
-        current,
-        main_pending,
-        scale_up_cap,
-        force_scale_down,
-    )
-    fallback_update = None
-    if fallback_nodegroup_name:
-        fallback_update = _reconcile_fallback_nodegroup(
-            eks_client,
-            challenge_pk,
-            cluster_name,
             fallback_nodegroup_name,
-            on_demand_pending,
+            main_pending,
             scale_up_cap,
             force_scale_down,
         )
+    except AutoscaleError as err:
+        if not fallback_nodegroup_name:
+            raise
+        main_error = err
+    fallback_update = None
+    if fallback_nodegroup_name:
+        try:
+            fallback_update = _reconcile_fallback_nodegroup(
+                eks_client,
+                challenge_pk,
+                cluster_name,
+                fallback_nodegroup_name,
+                on_demand_pending,
+                scale_up_cap,
+                force_scale_down,
+            )
+        except AutoscaleError:
+            # Both failed, and both are logged: report the main one.
+            if main_error is None:
+                raise
+    if main_error is not None:
+        raise main_error
 
     if update is None and fallback_update is None:
         return {"statusCode": 200, "body": "No change"}
@@ -325,6 +328,59 @@ def _scale_challenge(challenge_pk):
             fallback_update, pending_submissions=on_demand_pending
         )
     return {"statusCode": 200, "body": json.dumps(body)}
+
+
+def _fetch_error(challenge_pk, err):
+    """Log a failure to read a challenge's nodegroup, and return the error
+    to raise for it."""
+    logger.error(
+        "Failed to fetch EKS nodegroup details for challenge %s: %s",
+        challenge_pk,
+        err,
+    )
+    return AutoscaleError(
+        "Failed to fetch EKS nodegroup for challenge {0}".format(challenge_pk)
+    )
+
+
+def _reconcile_main_nodegroup(
+    eks_client,
+    challenge_pk,
+    cluster_name,
+    configured_nodegroup,
+    fallback_nodegroup,
+    pending_submissions,
+    scale_up_cap,
+    force_scale_down,
+):
+    """
+    Scale a challenge's main nodegroup for the submissions that run on it.
+
+    Returns:
+        {dict or None} -- the update made, or None when nothing changed
+    Raises:
+        AutoscaleError: when the nodegroup cannot be read or updated.
+    """
+    try:
+        nodegroup_name = _get_nodegroup_name(
+            eks_client,
+            cluster_name,
+            configured_nodegroup,
+            fallback_nodegroup,
+        )
+        current = _get_scaling_config(eks_client, cluster_name, nodegroup_name)
+    except (ClientError, ValueError) as err:
+        raise _fetch_error(challenge_pk, err) from err
+    return _reconcile_nodegroup(
+        eks_client,
+        challenge_pk,
+        cluster_name,
+        nodegroup_name,
+        current,
+        pending_submissions,
+        scale_up_cap,
+        force_scale_down,
+    )
 
 
 def _reconcile_nodegroup(
@@ -454,9 +510,10 @@ def _reconcile_fallback_nodegroup(
     """
     Scale a Spot challenge's On-Demand fallback nodegroup.
 
-    Runs after the main nodegroup was reconciled, so a problem here never
-    holds up the Spot submissions. A missing fallback nodegroup only matters
-    while a submission waits for it.
+    Runs after the main nodegroup was reconciled, whether or not that
+    worked, so a problem on either one never holds up the other's
+    submissions. A missing fallback nodegroup only matters while a
+    submission waits for it.
 
     Returns:
         {dict or None} -- the update made, or None when nothing changed

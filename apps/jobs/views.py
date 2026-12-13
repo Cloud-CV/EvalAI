@@ -67,7 +67,10 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 
 from .aws_utils import generate_aws_eks_bearer_token
-from .code_upload_pending import get_code_upload_job_timing
+from .code_upload_pending import (
+    get_code_upload_job_timing,
+    is_move_to_on_demand,
+)
 from .constants import submission_status_to_exclude
 from .filters import SubmissionFilter
 from .models import Submission
@@ -1661,6 +1664,7 @@ def update_submission(request, challenge_pk):
         job_name = request.data.get("job_name", "").lower()
         jobs = submission.job_name
         previous_submission_status = submission.status
+        previous_job_name = jobs[-1] if jobs else None
         if job_name:
             jobs.append(job_name)
         if submission_status not in [Submission.QUEUED, Submission.RUNNING]:
@@ -1690,7 +1694,11 @@ def update_submission(request, challenge_pk):
             )
             trigger_eks_node_autoscale(
                 challenge_pk,
-                trigger_source="submission_status_changed",
+                trigger_source=(
+                    "submission_moved_to_on_demand"
+                    if is_move_to_on_demand(job_name, previous_job_name)
+                    else "submission_status_changed"
+                ),
                 submission_pk=submission.id,
                 submission_status=submission_status,
                 previous_submission_status=previous_submission_status,

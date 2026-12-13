@@ -7,7 +7,12 @@ from unittest import TestCase, mock
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
-from botocore.exceptions import ClientError, NoCredentialsError, WaiterError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    WaiterError,
+)
 from celery.exceptions import MaxRetriesExceededError
 from challenges import task_definitions
 from challenges.aws_utils import (
@@ -44,6 +49,7 @@ from challenges.aws_utils import (
     get_evalai_submission_worker_ecr_prefixes,
     get_image_settings_for_challenge,
     get_logs_from_cloudwatch,
+    get_on_demand_fallback_nodegroup,
     get_on_demand_fallback_nodegroup_name,
     get_task_definition_log_groups,
     get_worker_image_for_challenge,
@@ -3913,12 +3919,20 @@ class TestCreateEKSNodegroup(unittest.TestCase):
         )
 
         # The nodegroup name is recorded so autoscaling can target it directly
-        # instead of guessing the first entry from list_nodegroups.
-        mock_evaluation_cluster.objects.filter.assert_called_once_with(
+        # instead of guessing the first entry from list_nodegroups. Then
+        # sync_on_demand_fallback_nodegroup records that there is no
+        # fallback nodegroup.
+        mock_evaluation_cluster.objects.filter.assert_called_with(
             challenge_id=mock_challenge.pk
         )
-        mock_evaluation_cluster.objects.filter.return_value.update.assert_called_once_with(
-            nodegroup_name="Test-Challenge-1-test-env-nodegroup"
+        self.assertEqual(
+            mock_evaluation_cluster.objects.filter.return_value.update.call_args_list,
+            [
+                mock.call(
+                    nodegroup_name="Test-Challenge-1-test-env-nodegroup"
+                ),
+                mock.call(fallback_nodegroup_name=None),
+            ],
         )
 
     @patch("challenges.models.ChallengeEvaluationCluster")
@@ -8569,6 +8583,14 @@ class TestRecreateEKSNodegroup(unittest.TestCase):
         self.cluster.nodegroup_name = "test-nodegroup"
 
         self.client = MagicMock()
+        # Recording the On-Demand fallback nodegroup is tested in
+        # TestOnDemandFallbackNodegroup.
+        record_patcher = patch(
+            "challenges.aws_utils._record_fallback_nodegroup_name",
+            return_value=True,
+        )
+        record_patcher.start()
+        self.addCleanup(record_patcher.stop)
 
     def _patch_lookup(self):
         self.client.describe_nodegroup.return_value = {
@@ -8939,6 +8961,16 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
     applied by the post_save hook, because there is no nodegroup to recreate
     yet, so the create must read the current row instead of the snapshot.
     """
+
+    def setUp(self):
+        # Recording the On-Demand fallback nodegroup is tested in
+        # TestOnDemandFallbackNodegroup.
+        record_patcher = patch(
+            "challenges.aws_utils._record_fallback_nodegroup_name",
+            return_value=True,
+        )
+        record_patcher.start()
+        self.addCleanup(record_patcher.stop)
 
     @patch("challenges.aws_utils.create_service_by_challenge_pk")
     @patch("challenges.aws_utils.client_token_generator")
@@ -9756,9 +9788,18 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             return_value="autoscale-lambda",
         )
         self.lambda_patcher.start()
+        self.record_patcher = patch(
+            "challenges.aws_utils._record_fallback_nodegroup_name",
+            return_value=True,
+        )
+        self.record = self.record_patcher.start()
 
     def tearDown(self):
         self.lambda_patcher.stop()
+        self.record_patcher.stop()
+
+    def _recorded(self):
+        return [call.args for call in self.record.call_args_list]
 
     def test_name_is_the_main_name_plus_a_suffix(self):
         self.assertEqual(
@@ -9810,7 +9851,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             kwargs["scalingConfig"],
             {"minSize": 0, "maxSize": 2, "desiredSize": 0},
         )
-        # The recorded name is the main nodegroup's, which autoscaling uses.
+        # The main name stays recorded; sync records the fallback's.
         mock_evaluation_cluster.objects.filter.assert_not_called()
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
@@ -9831,6 +9872,8 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             instance_types=["g4dn.xlarge"],
             on_demand_fallback=True,
         )
+        # Submissions can move to it only once it is recorded.
+        self.assertEqual(self._recorded(), [(1, None), (1, "ng-on-demand")])
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_replaces_an_existing_fallback(self, mock_create):
@@ -9850,6 +9893,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         )
         self.client.get_waiter.assert_called_once_with("nodegroup_deleted")
         mock_create.assert_called_once()
+        self.assertEqual(self._recorded(), [(1, None), (1, "ng-on-demand")])
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_removes_the_fallback_of_an_on_demand_challenge(
@@ -9869,6 +9913,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             clusterName="cluster", nodegroupName="ng-on-demand"
         )
         mock_create.assert_not_called()
+        self.assertEqual(self._recorded(), [(1, None)])
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_does_nothing_for_an_on_demand_challenge_without_one(
@@ -9902,6 +9947,8 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
 
         self.assertIn("Could not delete nodegroup ng-on-demand", error)
         mock_create.assert_not_called()
+        # Cleared before the delete, so nothing moves to it meanwhile.
+        self.assertEqual(self._recorded(), [(1, None)])
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_reports_a_failed_create(self, mock_create):
@@ -9912,6 +9959,69 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         )
 
         self.assertIn("Could not create nodegroup ng-on-demand", error)
+        self.assertEqual(self._recorded(), [(1, None)])
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_reports_a_create_that_never_reached_eks(self, mock_create):
+        """A connection error is reported like a rejected create, so first
+        setup still starts the worker."""
+        mock_create.side_effect = EndpointConnectionError(
+            endpoint_url="https://eks.us-east-1.amazonaws.com"
+        )
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIn("Could not create nodegroup ng-on-demand", error)
+        self.assertEqual(self._recorded(), [(1, None)])
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_reports_a_fallback_it_could_not_record(self, mock_create):
+        mock_create.return_value = {"nodegroup": "created"}
+        self.record.side_effect = [True, False]
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIn("could not record it", error)
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_sync_leaves_the_fallback_while_the_record_stays(
+        self, mock_create
+    ):
+        self.client.list_nodegroups.return_value = {
+            "nodegroups": ["ng", "ng-on-demand"]
+        }
+        self.record.return_value = False
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIn("has no fallback", error)
+        self.client.delete_nodegroup.assert_not_called()
+        mock_create.assert_not_called()
+
+    @patch("challenges.models.ChallengeEvaluationCluster")
+    def test_fallback_is_the_recorded_one_while_the_challenge_needs_it(
+        self, mock_cluster
+    ):
+        values = mock_cluster.objects.filter.return_value.values_list
+        values.return_value.first.return_value = "ng-on-demand"
+        self.assertEqual(
+            get_on_demand_fallback_nodegroup(self.challenge), "ng-on-demand"
+        )
+        mock_cluster.objects.filter.assert_called_once_with(challenge_id=1)
+
+        values.return_value.first.return_value = None
+        self.assertIsNone(get_on_demand_fallback_nodegroup(self.challenge))
+
+        # Switched back to On-Demand: its fallback is about to go.
+        values.return_value.first.return_value = "ng-on-demand"
+        self.challenge.worker_capacity_type = "ON_DEMAND"
+        self.assertIsNone(get_on_demand_fallback_nodegroup(self.challenge))
 
     @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
@@ -9963,12 +10073,32 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         cluster = MagicMock()
         cluster.name = "cluster"
         cluster.nodegroup_name = None
+        cluster.fallback_nodegroup_name = "ng-on-demand"
         self.client.list_nodegroups.return_value = {
             "nodegroups": ["ng-on-demand", "ng"]
         }
 
         self.assertEqual(
             _resolve_nodegroup_name(self.client, 1, cluster), "ng"
+        )
+
+    @patch("challenges.models.ChallengeEvaluationCluster")
+    def test_unrecorded_main_nodegroup_may_end_like_a_fallback(
+        self, mock_cluster
+    ):
+        """Only the recorded fallback is one: a nodegroup someone named
+        "...-on-demand" to replace the main one by hand is still found."""
+        cluster = MagicMock()
+        cluster.name = "cluster"
+        cluster.nodegroup_name = None
+        cluster.fallback_nodegroup_name = None
+        self.client.list_nodegroups.return_value = {
+            "nodegroups": ["workers-on-demand"]
+        }
+
+        self.assertEqual(
+            _resolve_nodegroup_name(self.client, 1, cluster),
+            "workers-on-demand",
         )
 
     @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")

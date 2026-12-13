@@ -874,15 +874,126 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         )
 
     def test_unrecorded_main_nodegroup_is_never_the_fallback(self):
-        meta = self._meta(fallback=None)
+        meta = self._meta()
         meta["nodegroup_name"] = None
         self.eks.list_nodegroups.return_value = {
             "nodegroups": ["ng-main-on-demand", "ng-main"]
         }
         self.scaling = {
-            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1}
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1},
+            "ng-main-on-demand": {
+                "minSize": 0,
+                "desiredSize": 0,
+                "maxSize": 1,
+            },
         }
 
         self._run(meta, pending=1, on_demand=0)
 
         self.assertEqual(list(self._updates()), ["ng-main"])
+
+    def test_unrecorded_main_nodegroup_may_end_like_a_fallback(self):
+        """Only the nodegroup EvalAI reports as the fallback is one: a main
+        nodegroup someone named "...-on-demand" is still found."""
+        meta = self._meta(fallback=None)
+        meta["nodegroup_name"] = None
+        self.eks.list_nodegroups.return_value = {
+            "nodegroups": ["workers-on-demand"]
+        }
+        self.scaling = {
+            "workers-on-demand": {
+                "minSize": 0,
+                "desiredSize": 0,
+                "maxSize": 1,
+            }
+        }
+
+        self._run(meta, pending=1, on_demand=0)
+
+        self.assertEqual(list(self._updates()), ["workers-on-demand"])
+
+    def test_failed_main_update_still_scales_the_fallback(self):
+        """The moved submission gets its node, and the main failure is still
+        raised for the alarm."""
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1},
+            "ng-main-on-demand": {
+                "minSize": 0,
+                "desiredSize": 0,
+                "maxSize": 1,
+            },
+        }
+        main_error = ClientError(
+            {"Error": {"Code": "ResourceInUseException", "Message": "busy"}},
+            "UpdateNodegroupConfig",
+        )
+
+        def update_nodegroup_config(**kwargs):
+            if kwargs["nodegroupName"] == "ng-main":
+                raise main_error
+            return {"update": {"id": "upd"}}
+
+        self.eks.update_nodegroup_config.side_effect = update_nodegroup_config
+
+        with self.assertRaises(self.module.AutoscaleError) as raised:
+            self._run(self._meta(), pending=2, on_demand=1)
+
+        self.assertIs(raised.exception.__cause__, main_error)
+        self.assertEqual(
+            self._updates(),
+            {
+                "ng-main": {"minSize": 1, "desiredSize": 1, "maxSize": 3},
+                "ng-main-on-demand": {
+                    "minSize": 1,
+                    "desiredSize": 1,
+                    "maxSize": 3,
+                },
+            },
+        )
+
+    def test_unreadable_main_nodegroup_still_scales_the_fallback(self):
+        self.scaling = {
+            "ng-main-on-demand": {
+                "minSize": 0,
+                "desiredSize": 0,
+                "maxSize": 1,
+            }
+        }
+        self.missing = {"ng-main"}
+
+        with self.assertRaises(self.module.AutoscaleError):
+            self._run(self._meta(), pending=1, on_demand=1)
+
+        self.assertEqual(
+            self._updates(),
+            {
+                "ng-main-on-demand": {
+                    "minSize": 1,
+                    "desiredSize": 1,
+                    "maxSize": 3,
+                }
+            },
+        )
+
+    def test_both_failing_raises_the_main_error(self):
+        self.missing = {"ng-main", "ng-main-on-demand"}
+
+        with self.assertRaises(self.module.AutoscaleError) as raised:
+            self._run(self._meta(), pending=2, on_demand=1)
+
+        self.assertIn(
+            "Failed to fetch EKS nodegroup for", str(raised.exception)
+        )
+        self.assertNotIn("fallback", str(raised.exception))
+
+    def test_failed_main_update_without_fallback_raises_at_once(self):
+        self.scaling = {
+            "ng-main": {"minSize": 0, "desiredSize": 0, "maxSize": 1}
+        }
+        self.eks.update_nodegroup_config.side_effect = ClientError(
+            {"Error": {"Code": "ResourceInUseException", "Message": "busy"}},
+            "UpdateNodegroupConfig",
+        )
+
+        with self.assertRaises(self.module.AutoscaleError):
+            self._run(self._meta(fallback=None), pending=2, on_demand=1)

@@ -19,6 +19,7 @@ from jobs.code_upload_pending import (
     get_code_upload_pending_breakdown,
     get_stale_pending_submissions,
     has_live_worker,
+    is_move_to_on_demand,
 )
 from jobs.models import Submission
 from jobs.tasks import (
@@ -585,6 +586,22 @@ class PendingBreakdownTest(CodeUploadPendingTestCase):
                 self.challenge, now=self.now
             ).exists()
         )
+
+
+class IsMoveToOnDemandTest(SimpleTestCase):
+    def test_only_a_new_on_demand_job_is_a_move(self):
+        self.assertTrue(
+            is_move_to_on_demand("submission-1-on-demand", "submission-1")
+        )
+        self.assertTrue(is_move_to_on_demand("submission-1-on-demand", None))
+        # The same Job reported again, as when it starts running.
+        self.assertFalse(
+            is_move_to_on_demand(
+                "submission-1-on-demand", "submission-1-on-demand"
+            )
+        )
+        self.assertFalse(is_move_to_on_demand("submission-1", None))
+        self.assertFalse(is_move_to_on_demand("", "submission-1"))
 
 
 class OnDemandPendingTest(CodeUploadPendingTestCase):

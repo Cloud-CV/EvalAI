@@ -9076,10 +9076,11 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
         Challenge.objects.filter(pk=self.challenge.pk).update(
             is_docker_based=True, queue="fallback-queue"
         )
-        ChallengeEvaluationCluster.objects.create(
+        self.cluster = ChallengeEvaluationCluster.objects.create(
             challenge=self.challenge,
             name="fallback-cluster",
             nodegroup_name="test-ng",
+            fallback_nodegroup_name="test-ng-on-demand",
         )
 
     def _get(self, url, capacity_type, lambda_name="autoscale-lambda"):
@@ -9129,6 +9130,21 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
                 data = self._get("queue", capacity_type)
                 self.assertIs(data["on_demand_fallback"], expected)
                 self.assertEqual(data["worker_capacity_type"], capacity_type)
+
+    def test_spot_challenge_without_a_created_fallback_has_none(self):
+        """A Spot challenge whose fallback was never created, or could not
+        be, keeps its submissions on Spot, and the Lambda scales no
+        fallback."""
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).update(
+            fallback_nodegroup_name=None
+        )
+        self.assertIsNone(self._get("meta", "SPOT")["fallback_nodegroup_name"])
+        self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
+
+    def test_challenge_without_a_cluster_has_no_fallback(self):
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).delete()
+        self.assertIsNone(self._get("meta", "SPOT")["fallback_nodegroup_name"])
+        self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
 
 
 class AutoscaleEligibleChallengesAPITest(BaseAPITestClass):

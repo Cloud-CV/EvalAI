@@ -1430,6 +1430,23 @@ def is_waiting_for_node(pods_list):
     return waiting
 
 
+def get_node_wait_start(pods_list):
+    """Return when a Job's current wait for a node began, or None.
+
+    That is when its newest Pod that has not ended was created. A Pod that
+    ran on a node and was ended, as when AWS reclaims a Spot node, does not
+    count: its replacement starts a new wait.
+    """
+    starts = [
+        pod.metadata.creation_timestamp
+        for pod in (pods_list.items if pods_list else None) or []
+        if not (pod.status and pod.status.phase in ("Succeeded", "Failed"))
+        and pod.metadata
+        and pod.metadata.creation_timestamp
+    ]
+    return max(starts) if starts else None
+
+
 def is_ready_for_jobs(node):
     """Return True if a node is Ready and not cordoned."""
     if node.spec and node.spec.unschedulable:
@@ -1506,14 +1523,62 @@ def get_on_demand_move_reason(
         return None
     if unavailable_since is None:
         return None
-    created_at = job.metadata.creation_timestamp if job.metadata else None
-    waiting_since = max(unavailable_since, created_at or unavailable_since)
+    # The watch is only checked while some Job waits, so it can miss a
+    # Spot node that came and went. Counting from the start of this Job's
+    # current wait keeps time it spent running from counting as waiting.
+    wait_start = get_node_wait_start(pods_list) or (
+        job.metadata.creation_timestamp if job.metadata else None
+    )
+    waiting_since = max(unavailable_since, wait_start or unavailable_since)
     waited = (now - waiting_since).total_seconds()
     if waited < SPOT_CAPACITY_WAIT_SECONDS:
         return None
     return "it waited {} minutes for a node with no Spot node up".format(
         int(waited // 60)
     )
+
+
+# The On-Demand Jobs whose Spot Job this worker saw deleted, so that it stops
+# deleting it again. Kept in memory: after a restart each one is deleted once
+# more, which Kubernetes answers with 404.
+superseded_spot_jobs_deleted = set()
+
+
+def get_superseded_spot_job_name(job_name):
+    """Return the name of the Spot Job an On-Demand Job replaced, or None."""
+    if not job_name or not job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+        return None
+    return job_name[: -len(ON_DEMAND_JOB_NAME_SUFFIX)]
+
+
+def delete_superseded_spot_job(api_instance, job_name):
+    """Delete the Spot Job that a submission's On-Demand Job replaced.
+
+    move_to_on_demand deletes it once EvalAI has recorded the move, but that
+    delete can fail, and it never runs if EvalAI saved the move but its
+    response was lost. A Spot Job left behind starts when Spot capacity
+    returns and runs the submission a second time. So every poll of a
+    submission on an On-Demand Job deletes it, until Kubernetes accepts the
+    delete or reports the Job gone. Does nothing for any other Job.
+
+    Returns:
+        {bool} -- False if the delete failed, so the next poll tries again
+    """
+    spot_job_name = get_superseded_spot_job_name(job_name)
+    if spot_job_name is None or job_name in superseded_spot_jobs_deleted:
+        return True
+    try:
+        delete_job(api_instance, spot_job_name)
+    except ApiException as e:
+        if e.status != 404:
+            logger.error(
+                "Spot Job {}, which On-Demand Job {} replaced, could not be "
+                "deleted and may still run. Trying again on the next poll: "
+                "{}".format(spot_job_name, job_name, e)
+            )
+            return False
+    superseded_spot_jobs_deleted.add(job_name)
+    return True
 
 
 def move_to_on_demand(
@@ -1572,17 +1637,10 @@ def move_to_on_demand(
         ),
         challenge_pk,
     )
-    # The move is recorded, so no later poll comes back to the Spot Job.
-    try:
-        delete_job(api_instance, spot_job_name)
-    except ApiException as e:
-        if e.status != 404:
-            logger.error(
-                "Submission {} moved to On-Demand Job {}, but its Spot Job "
-                "{} could not be deleted and may still run: {}".format(
-                    submission_pk, job_name, spot_job_name, e
-                )
-            )
+    # The move is recorded. If this delete fails, each later poll of the
+    # submission, now on its On-Demand Job, tries it again.
+    superseded_spot_jobs_deleted.discard(job_name)
+    delete_superseded_spot_job(api_instance, job_name)
     logger.info(
         "Moved submission {} from Spot Job {} to On-Demand Job {}: {}.".format(
             submission_pk, spot_job_name, job_name, reason
@@ -1700,6 +1758,9 @@ def process_next_message(
                     message_receipt_handle = message.get("receipt_handle")
                     if job_name:
                         latest_job_name = job_name[-1]
+                        delete_superseded_spot_job(
+                            api_instance, latest_job_name
+                        )
                         delete_job(api_instance, latest_job_name)
                     else:
                         logger.info(
@@ -1723,6 +1784,7 @@ def process_next_message(
             elif submission.get("status") == "queued":
                 try:
                     job_name = submission.get("job_name")[-1]
+                    delete_superseded_spot_job(api_instance, job_name)
                     if move_to_on_demand_if_needed(
                         api_instance,
                         core_v1_api_instance,
@@ -1827,6 +1889,7 @@ def process_next_message(
                 )
             elif submission.get("status") == "running":
                 job_name = submission.get("job_name")[-1]
+                delete_superseded_spot_job(api_instance, job_name)
                 try:
                     moving = move_to_on_demand_if_needed(
                         api_instance,
