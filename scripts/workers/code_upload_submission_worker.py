@@ -109,13 +109,16 @@ ACTIVE_DEADLINE_BUFFER_SECONDS = get_active_deadline_buffer_seconds()
 MAX_QUEUE_WAIT_SECONDS = get_max_queue_wait_seconds()
 
 
-# A challenge on Spot has an On-Demand fallback nodegroup, which EvalAI
-# reports as the challenge's on_demand_fallback. Its Jobs are then pinned to
-# Spot nodes, and a submission moves to a new Job pinned to On-Demand nodes
-# when its Spot Job used up its disruptions (see MAX_POD_DISRUPTIONS), or
-# waited for a node for SPOT_CAPACITY_WAIT_SECONDS while no Spot node was up.
-# EKS labels every node of a managed nodegroup with its capacity type.
+# A challenge on Spot has an On-Demand fallback nodegroup. EvalAI reports its
+# name as the challenge's fallback_nodegroup_name while it exists, and
+# on_demand_fallback while submissions may move to it. A submission moves to
+# a new Job pinned to On-Demand nodes when its Spot Job used up its
+# disruptions (see MAX_POD_DISRUPTIONS), or waited for a node for
+# SPOT_CAPACITY_WAIT_SECONDS while no Spot node was up. Every other Job keeps
+# off the fallback nodegroup. EKS labels every node of a managed nodegroup
+# with its nodegroup's name and capacity type.
 CAPACITY_TYPE_LABEL = "eks.amazonaws.com/capacityType"
+NODEGROUP_LABEL = "eks.amazonaws.com/nodegroup"
 SPOT = "SPOT"
 ON_DEMAND = "ON_DEMAND"
 # Names the On-Demand Job "submission-<pk>-on-demand". EvalAI's
@@ -586,14 +589,38 @@ def get_job_object(submission_pk, spec, capacity_type=None):
     return job
 
 
-def get_job_capacity_type(challenge):
-    """Return the capacity type a challenge's new Jobs are pinned to, or None.
+def get_affinity(challenge, capacity_type):
+    """Return the Pod affinity that keeps a Job off the challenge's On-Demand
+    fallback nodegroup, or None.
 
-    Only a Spot challenge with an On-Demand fallback pins its Jobs: to Spot,
-    so that none lands on the fallback nodegroup by chance. Any other
-    challenge has a single nodegroup, and its Jobs run wherever they fit.
+    Every Job but a moved submission's On-Demand one keeps off it while it
+    exists, ready or not: the autoscale Lambda scales it for moved
+    submissions only, and its nodes bill at the On-Demand rate. Pinning
+    such Jobs to Spot nodes instead would strand them while the main
+    nodegroup is switched to or from Spot.
     """
-    return SPOT if challenge.get("on_demand_fallback") else None
+    fallback_nodegroup_name = challenge.get("fallback_nodegroup_name")
+    if capacity_type == ON_DEMAND or not fallback_nodegroup_name:
+        return None
+    return client.V1Affinity(
+        node_affinity=client.V1NodeAffinity(
+            required_during_scheduling_ignored_during_execution=(
+                client.V1NodeSelector(
+                    node_selector_terms=[
+                        client.V1NodeSelectorTerm(
+                            match_expressions=[
+                                client.V1NodeSelectorRequirement(
+                                    key=NODEGROUP_LABEL,
+                                    operator="NotIn",
+                                    values=[fallback_nodegroup_name],
+                                )
+                            ]
+                        )
+                    ]
+                )
+            )
+        )
+    )
 
 
 def get_node_selector(capacity_type):
@@ -663,8 +690,9 @@ def create_job_object(
 
     Arguments:
         message {[dict]} -- Submission message from AWS SQS queue
-        capacity_type {[string]} -- SPOT or ON_DEMAND to pin the Job's Pods
-            to that capacity type, or None (see get_job_capacity_type)
+        capacity_type {[string]} -- ON_DEMAND to pin the Job's Pods to
+            On-Demand nodes, for a moved submission, or None (see
+            get_affinity)
 
     Returns:
         [AWS EKS Job class object] -- AWS EKS Job class object
@@ -715,6 +743,7 @@ def create_job_object(
             restart_policy="Never",
             volumes=volume_list,
             node_selector=get_node_selector(capacity_type),
+            affinity=get_affinity(challenge, capacity_type),
             # Hard backstop for the time limit, counted from when the Pod is
             # placed on a node rather than from Job creation.
             active_deadline_seconds=get_active_deadline_seconds(
@@ -747,8 +776,9 @@ def create_static_code_upload_submission_job_object(
     Arguments:
         message {[dict]} -- Submission message from AWS SQS queue
         challenge {challenges.Challenge} - Challenge model for the related challenge
-        capacity_type {[string]} -- SPOT or ON_DEMAND to pin the Job's Pods
-            to that capacity type, or None (see get_job_capacity_type)
+        capacity_type {[string]} -- ON_DEMAND to pin the Job's Pods to
+            On-Demand nodes, for a moved submission, or None (see
+            get_affinity)
 
     Returns:
         [AWS EKS Job class object] -- AWS EKS Job class object
@@ -877,6 +907,7 @@ def create_static_code_upload_submission_job_object(
             termination_grace_period_seconds=600,
             volumes=volume_list,
             node_selector=get_node_selector(capacity_type),
+            affinity=get_affinity(challenge, capacity_type),
             # Hard backstop for the time limit, counted from when the Pod is
             # placed on a node rather than from Job creation. Worst-case GPU
             # time is this deadline plus termination_grace_period_seconds
@@ -947,8 +978,7 @@ def build_job_object(body, challenge_phase, challenge, capacity_type):
         body {[dict]} -- Submission message body from AWS SQS Queue
         challenge_phase {[dict]} -- The submission's challenge phase
         challenge {[dict]} -- The challenge this worker serves
-        capacity_type {[string]} -- SPOT, ON_DEMAND or None, see
-            get_job_capacity_type
+        capacity_type {[string]} -- ON_DEMAND or None, see get_affinity
     """
     if body.get("is_static_dataset_code_upload_submission"):
         return create_static_code_upload_submission_job_object(
@@ -973,12 +1003,8 @@ def process_submission_callback(
     """
     try:
         logger.info("[x] Received submission message %s" % body)
-        job = build_job_object(
-            body,
-            challenge_phase,
-            challenge,
-            get_job_capacity_type(challenge),
-        )
+        # A new Job is never pinned to a capacity type (see get_affinity).
+        job = build_job_object(body, challenge_phase, challenge, None)
         response = create_job(api_instance, job)
         # This worker just created the Job, from its own time limit.
         submission_data = get_job_status_update(
@@ -1539,17 +1565,28 @@ def get_on_demand_move_reason(
     )
 
 
-# The On-Demand Jobs whose Spot Job this worker saw deleted, so that it stops
-# deleting it again. Kept in memory: after a restart each one is deleted once
-# more, which Kubernetes answers with 404.
-superseded_spot_jobs_deleted = set()
+# The latest Jobs of submissions whose Job left by a move to On-Demand this
+# worker saw deleted, or found missing, so that it stops deleting it. Kept
+# in memory: after a restart each one is deleted once more, which
+# Kubernetes answers with 404.
+jobs_left_by_moves_deleted = set()
 
 
-def get_superseded_spot_job_name(job_name):
-    """Return the name of the Spot Job an On-Demand Job replaced, or None."""
-    if not job_name or not job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+def get_job_left_by_moves(job_name):
+    """Return the Job a move to On-Demand may have left beside a
+    submission's latest Job, or None.
+
+    For an On-Demand Job, the Spot Job it replaced: move_to_on_demand
+    deletes it once EvalAI records the move, but that delete can fail, and
+    never runs if EvalAI saved the move but its response was lost. For any
+    other Job, the On-Demand Job of a move EvalAI refused, if deleting it
+    failed then. Either can run the submission a second time.
+    """
+    if not job_name:
         return None
-    return job_name[: -len(ON_DEMAND_JOB_NAME_SUFFIX)]
+    if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+        return job_name[: -len(ON_DEMAND_JOB_NAME_SUFFIX)]
+    return job_name + ON_DEMAND_JOB_NAME_SUFFIX
 
 
 def delete_job_if_present(api_instance, job_name):
@@ -1572,55 +1609,35 @@ def delete_job_if_present(api_instance, job_name):
     return True
 
 
-def delete_superseded_spot_job(api_instance, job_name):
-    """Delete the Spot Job that a submission's On-Demand Job replaced.
-
-    move_to_on_demand deletes it once EvalAI has recorded the move, but that
-    delete can fail, and it never runs if EvalAI saved the move but its
-    response was lost. A Spot Job left behind starts when Spot capacity
-    returns and runs the submission a second time. So every poll of a
-    submission on an On-Demand Job deletes it, until Kubernetes accepts the
-    delete or reports the Job gone. Does nothing for any other Job.
-
-    Returns:
-        {bool} -- False if the delete failed, so the next poll tries again
-    """
-    spot_job_name = get_superseded_spot_job_name(job_name)
-    if spot_job_name is None or job_name in superseded_spot_jobs_deleted:
-        return True
-    if not delete_job_if_present(api_instance, spot_job_name):
-        logger.error(
-            "Spot Job {} was replaced by On-Demand Job {}. Trying to delete "
-            "it again on the next poll.".format(spot_job_name, job_name)
-        )
-        return False
-    superseded_spot_jobs_deleted.add(job_name)
-    return True
-
-
 def delete_jobs_left_by_moves(api_instance, job_name):
-    """Delete the Jobs a move to On-Demand may have left behind.
+    """Delete the Job a move may have left beside a submission's latest Job.
 
-    For a finished, failed or cancelled submission whose latest Job is
-    job_name: the Spot Job that an On-Demand Job replaced (see
-    delete_superseded_spot_job), or an On-Demand Job that EvalAI refused
-    to record, if move_to_on_demand could not delete it then. Both are
-    found by name alone, so this works after the worker restarts, and
-    after the challenge stops moving submissions to On-Demand. On any
-    challenge, a submission that never moved costs one delete that finds
-    no Job.
+    See get_job_left_by_moves. It is found by name alone, so this works
+    after the worker restarts, and after the challenge stops moving
+    submissions to On-Demand. Each poll of a submission tries until
+    Kubernetes takes the delete or finds no such Job; for a submission that
+    never moved, that is one delete per worker run.
 
     Returns:
-        {bool} -- False if Kubernetes refused a delete, so the submission's
-            message must stay for another try
+        {bool} -- False if Kubernetes refused the delete, so the next poll
+            must try again, and nothing may finish with the submission's
+            message meanwhile
     Raises:
         Exception: when the Kubernetes API cannot be reached
     """
-    if get_superseded_spot_job_name(job_name):
-        return delete_superseded_spot_job(api_instance, job_name)
-    return delete_job_if_present(
-        api_instance, job_name + ON_DEMAND_JOB_NAME_SUFFIX
-    )
+    left_job_name = get_job_left_by_moves(job_name)
+    if left_job_name is None or job_name in jobs_left_by_moves_deleted:
+        return True
+    if not delete_job_if_present(api_instance, left_job_name):
+        logger.error(
+            "Job {}, left beside Job {} by a move to On-Demand, is still "
+            "there. Trying to delete it again on the next poll.".format(
+                left_job_name, job_name
+            )
+        )
+        return False
+    jobs_left_by_moves_deleted.add(job_name)
+    return True
 
 
 def move_to_on_demand(
@@ -1690,14 +1707,16 @@ def move_to_on_demand(
             "is no longer queued or running on Spot Job {}. Deleting the "
             "On-Demand Job.".format(submission_pk, job_name, spot_job_name)
         )
-        # If this fails, delete_jobs_left_by_moves tries again once the
-        # submission has ended.
-        delete_job_if_present(api_instance, job_name)
+        # The submission may still be on its Spot Job, as when the
+        # fallback was not ready. If this delete fails, each later poll of
+        # it tries again (see delete_jobs_left_by_moves).
+        if not delete_job_if_present(api_instance, job_name):
+            jobs_left_by_moves_deleted.discard(spot_job_name)
         return False
     # The move is recorded. If this delete fails, each later poll of the
     # submission, now on its On-Demand Job, tries it again.
-    superseded_spot_jobs_deleted.discard(job_name)
-    delete_superseded_spot_job(api_instance, job_name)
+    jobs_left_by_moves_deleted.discard(job_name)
+    delete_jobs_left_by_moves(api_instance, job_name)
     logger.info(
         "Moved submission {} from Spot Job {} to On-Demand Job {}: {}.".format(
             submission_pk, spot_job_name, job_name, reason
@@ -1824,6 +1843,7 @@ def process_next_message(
                             api_instance, latest_job_name
                         )
                         delete_job(api_instance, latest_job_name)
+                        jobs_left_by_moves_deleted.discard(latest_job_name)
                     else:
                         logger.info(
                             "No job name found corresponding to submission: {} with status: {}."
@@ -1850,10 +1870,10 @@ def process_next_message(
             elif submission.get("status") == "queued":
                 try:
                     job_name = submission.get("job_name")[-1]
-                    # Until the Spot Job is gone, nothing here may finish
-                    # with the submission's message, so it stays for the
-                    # next poll.
-                    if not delete_superseded_spot_job(api_instance, job_name):
+                    # Until a Job left by a move is gone, nothing here may
+                    # finish with the submission's message, so it stays
+                    # for the next poll.
+                    if not delete_jobs_left_by_moves(api_instance, job_name):
                         return
                     if move_to_on_demand_if_needed(
                         api_instance,
@@ -1953,7 +1973,7 @@ def process_next_message(
             elif submission.get("status") == "running" and (
                 is_awaiting_scoring(challenge, submission)
             ):
-                delete_superseded_spot_job(
+                delete_jobs_left_by_moves(
                     api_instance, (submission.get("job_name") or [None])[-1]
                 )
                 logger.info(
@@ -1962,9 +1982,10 @@ def process_next_message(
                 )
             elif submission.get("status") == "running":
                 job_name = submission.get("job_name")[-1]
-                # Until the Spot Job is gone, the submission's message must
-                # stay, and inspecting the Job could finish with it.
-                if not delete_superseded_spot_job(api_instance, job_name):
+                # Until a Job left by a move is gone, the submission's
+                # message must stay, and inspecting the Job could finish
+                # with it.
+                if not delete_jobs_left_by_moves(api_instance, job_name):
                     return
                 try:
                     moving = move_to_on_demand_if_needed(

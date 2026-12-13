@@ -121,6 +121,7 @@ from .aws_utils import (
     get_log_group_name,
     get_logs_from_cloudwatch,
     get_on_demand_fallback_nodegroup,
+    get_recorded_fallback_nodegroup_name,
     restart_ec2_instance,
     restart_workers,
     sanitize_ecs_resource_name,
@@ -3571,10 +3572,14 @@ def get_challenge_by_queue_name(request, queue_name):
         challenge, context={"request": request}
     )
     response_data = dict(serializer.data)
-    # The code-upload worker reads this to decide whether to pin its Jobs to
-    # Spot nodes and move them to the On-Demand fallback nodegroup.
+    # The code-upload worker moves submissions to the On-Demand fallback
+    # nodegroup only while on_demand_fallback is true, and keeps every other
+    # Job off it while it exists.
     response_data["on_demand_fallback"] = bool(
         get_on_demand_fallback_nodegroup(challenge)
+    )
+    response_data["fallback_nodegroup_name"] = (
+        get_recorded_fallback_nodegroup_name(challenge.pk)
     )
     return Response(response_data, status=status.HTTP_200_OK)
 

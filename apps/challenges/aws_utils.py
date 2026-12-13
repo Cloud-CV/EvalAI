@@ -14,6 +14,7 @@ import botocore
 import yaml
 from accounts.models import JwtToken
 from base.utils import get_boto3_client
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from botocore.model import OperationNotFoundError
 from celery.exceptions import MaxRetriesExceededError
@@ -2682,45 +2683,85 @@ def get_nodegroup_name_for_challenge(challenge_obj):
 # Spot node up. The autoscale Lambda scales it like the main nodegroup.
 ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX = "-on-demand"
 EKS_NODEGROUP_NAME_MAX_LENGTH = 63
-# A fallback sync's waits on EKS, to delete the old fallback (under up to
-# two names) and for the new one to become ACTIVE, share one deadline: its
-# task's soft time limit, less this margin for its other calls to EKS and
-# the database. Each wait polls every FALLBACK_NODEGROUP_WAIT_DELAY_SECONDS.
+# A fallback sync's calls to EKS, including its waits to delete the old
+# fallback (under up to two names) and for the new one to become ACTIVE,
+# end by one deadline: its task's soft time limit, less a margin for its
+# calls to the database. Its EKS client gives up on a request, retries
+# included, within FALLBACK_EKS_REQUEST_MAX_SECONDS, and no request starts
+# with less time than that left.
 FALLBACK_SYNC_MARGIN_SECONDS = 5 * 60
-FALLBACK_NODEGROUP_WAIT_DELAY_SECONDS = 30
+FALLBACK_NODEGROUP_POLL_SECONDS = 30
+FALLBACK_EKS_CLIENT_CONFIG = Config(
+    connect_timeout=10,
+    read_timeout=30,
+    retries={"total_max_attempts": 3, "mode": "standard"},
+)
+FALLBACK_EKS_REQUEST_MAX_SECONDS = 3 * 60
 
 
 def get_fallback_sync_deadline():
-    """Return the time.monotonic() by which a fallback sync's waits end."""
+    """Return the time.monotonic() by which a fallback sync's calls end."""
     soft_time_limit = getattr(settings, "CELERY_TASK_SOFT_TIME_LIMIT", None)
     budget = (soft_time_limit or 25 * 60) - FALLBACK_SYNC_MARGIN_SECONDS
     return time.monotonic() + max(budget, 0)
 
 
+def _has_time_for_request(deadline):
+    """Return True if an EKS request started now ends by deadline."""
+    return deadline - time.monotonic() >= FALLBACK_EKS_REQUEST_MAX_SECONDS
+
+
+def _get_nodegroup_status(client, cluster_name, nodegroup_name):
+    """
+    Return a nodegroup's status, such as ACTIVE, or None if it is gone.
+
+    Raises:
+        ClientError, BotoCoreError: when EKS cannot be asked
+    """
+    try:
+        return client.describe_nodegroup(
+            clusterName=cluster_name, nodegroupName=nodegroup_name
+        )["nodegroup"]["status"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return None
+        raise
+
+
 def _wait_for_nodegroup(
-    client, waiter_name, cluster_name, nodegroup_name, deadline
+    client, cluster_name, nodegroup_name, wanted, deadline
 ):
     """
-    Wait with an EKS waiter, such as nodegroup_deleted, until deadline.
+    Poll a nodegroup until its status is wanted, or it is gone if wanted is
+    None, ending by deadline.
 
     Returns:
-        {str or None} -- what went wrong, including running out of time, or
-            None once the waiter succeeds
+        {str or None} -- None once it is as wanted, or why not: a status it
+            does not leave by itself, such as CREATE_FAILED or
+            DELETE_FAILED, an error from EKS, or running out of time
     """
-    delay = FALLBACK_NODEGROUP_WAIT_DELAY_SECONDS
-    attempts = int((deadline - time.monotonic()) // delay)
-    if attempts < 1:
-        return "no time was left to wait for it"
-    try:
-        client.get_waiter(waiter_name).wait(
-            clusterName=cluster_name,
-            nodegroupName=nodegroup_name,
-            WaiterConfig={"Delay": delay, "MaxAttempts": attempts},
-        )
-    except (ClientError, BotoCoreError) as e:
-        logger.exception(e)
-        return str(e)
-    return None
+    while True:
+        if not _has_time_for_request(deadline):
+            return "no time was left to check it"
+        try:
+            status = _get_nodegroup_status(
+                client, cluster_name, nodegroup_name
+            )
+        except (ClientError, BotoCoreError, KeyError) as e:
+            logger.exception(e)
+            return "could not check it: {}".format(e)
+        if status == wanted:
+            return None
+        if status is None:
+            return "it no longer exists"
+        if status.endswith("_FAILED") or status == "DEGRADED":
+            return "it is {}".format(status)
+        remaining = deadline - time.monotonic()
+        if remaining < (
+            FALLBACK_NODEGROUP_POLL_SECONDS + FALLBACK_EKS_REQUEST_MAX_SECONDS
+        ):
+            return "it was still {} when time ran out".format(status)
+        time.sleep(FALLBACK_NODEGROUP_POLL_SECONDS)
 
 
 def get_on_demand_fallback_nodegroup_name(nodegroup_name):
@@ -3042,6 +3083,10 @@ def _delete_fallback_nodegroup(client, cluster_name, fallback_name, deadline):
             None once it is gone. A deletion that EKS took but that has not
             finished, or that failed (DELETE_FAILED), is not gone.
     """
+    if not _has_time_for_request(deadline):
+        return False, "No time was left to delete nodegroup {}.".format(
+            fallback_name
+        )
     try:
         client.delete_nodegroup(
             clusterName=cluster_name, nodegroupName=fallback_name
@@ -3059,7 +3104,7 @@ def _delete_fallback_nodegroup(client, cluster_name, fallback_name, deadline):
             fallback_name, e
         )
     error = _wait_for_nodegroup(
-        client, "nodegroup_deleted", cluster_name, fallback_name, deadline
+        client, cluster_name, fallback_name, None, deadline
     )
     if error:
         return False, (
@@ -3067,17 +3112,6 @@ def _delete_fallback_nodegroup(client, cluster_name, fallback_name, deadline):
             "failed: {}".format(fallback_name, error)
         )
     return True, None
-
-
-def _get_nodegroup_status(client, cluster_name, nodegroup_name):
-    """Return a nodegroup's status, such as ACTIVE, or what went wrong."""
-    try:
-        return client.describe_nodegroup(
-            clusterName=cluster_name, nodegroupName=nodegroup_name
-        )["nodegroup"]["status"]
-    except (ClientError, BotoCoreError, KeyError) as e:
-        logger.exception(e)
-        return "unknown ({})".format(e)
 
 
 def sync_on_demand_fallback_nodegroup(
@@ -3103,8 +3137,9 @@ def sync_on_demand_fallback_nodegroup(
     that none moves to a fallback that is being deleted, or may be, and a
     fallback that could not be created leaves them on Spot.
 
-    Its waits on EKS end by one deadline within its task's soft time limit
-    (see get_fallback_sync_deadline). The new fallback is recorded as soon
+    Its calls to EKS, waits included, end by one deadline within its task's
+    soft time limit (see get_fallback_sync_deadline), given a client built
+    with FALLBACK_EKS_CLIENT_CONFIG. The new fallback is recorded as soon
     as EKS takes its creation, before waiting for it. Run it with
     sync_on_demand_fallback_nodegroup_task, so that it does not hold up the
     main nodegroup's setup or recreation.
@@ -3182,6 +3217,8 @@ def sync_on_demand_fallback_nodegroup(
     if not is_on_demand_fallback_enabled(challenge_obj):
         return None
 
+    if not _has_time_for_request(deadline):
+        return "No time was left to create nodegroup {}.".format(fallback_name)
     try:
         response = create_nodegroup_for_challenge(
             client,
@@ -3209,14 +3246,11 @@ def sync_on_demand_fallback_nodegroup(
             fallback_name
         )
     wait_error = _wait_for_nodegroup(
-        client, "nodegroup_active", cluster_name, fallback_name, deadline
+        client, cluster_name, fallback_name, "ACTIVE", deadline
     )
-    status = _get_nodegroup_status(client, cluster_name, fallback_name)
-    if status != "ACTIVE":
-        return "Nodegroup {} is {}, not ACTIVE{}.".format(
-            fallback_name,
-            status,
-            ": {}".format(wait_error) if wait_error else "",
+    if wait_error:
+        return "Nodegroup {} is not ACTIVE: {}.".format(
+            fallback_name, wait_error
         )
     if not _record_fallback_nodegroup(
         challenge_obj.pk, fallback_nodegroup_ready=True
@@ -3261,8 +3295,16 @@ def sync_on_demand_fallback_nodegroup_task(
             )
         }
     client = get_boto3_client(
-        "eks", get_aws_credentials_for_challenge(challenge_pk)
+        "eks",
+        get_aws_credentials_for_challenge(challenge_pk),
+        config=FALLBACK_EKS_CLIENT_CONFIG,
     )
+    if client is None:
+        message = "Could not build an EKS client for challenge {}.".format(
+            challenge_pk
+        )
+        logger.error(message)
+        return {"error": message}
     error = sync_on_demand_fallback_nodegroup(
         client,
         challenge,

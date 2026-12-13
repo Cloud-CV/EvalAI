@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, mock_open, patch
 
+import pytest
 import yaml
 from kubernetes import client
 from kubernetes.client.rest import ApiException
@@ -18,6 +19,7 @@ from scripts.workers.code_upload_submission_worker import (
     EVALAI_API_SERVER,
     LEGACY_SIDECAR_POLL_SECONDS,
     MAX_POD_DISRUPTIONS,
+    NODEGROUP_LABEL,
     POD_FAILURE_POLICY,
     QUEUE_NAME,
     SIDECAR_FILE_SETTLE_SECONDS,
@@ -39,7 +41,7 @@ from scripts.workers.code_upload_submission_worker import (
     create_script_config_map,
     create_static_code_upload_submission_job_object,
     delete_job,
-    delete_superseded_spot_job,
+    delete_jobs_left_by_moves,
     get_active_deadline_buffer_seconds,
     get_active_deadline_seconds,
     get_api_client,
@@ -49,7 +51,6 @@ from scripts.workers.code_upload_submission_worker import (
     get_empty_volume_object,
     get_init_container,
     get_job_body,
-    get_job_capacity_type,
     get_job_constraints,
     get_job_deadline_seconds,
     get_job_failure_reason,
@@ -76,6 +77,7 @@ from scripts.workers.code_upload_submission_worker import (
     is_ready_for_jobs,
     is_spot_job,
     is_waiting_for_node,
+    jobs_left_by_moves_deleted,
     main,
     move_to_on_demand,
     process_next_message,
@@ -682,6 +684,7 @@ class TestConfigFunctions(unittest.TestCase):
             volumes="mock-volume-list",
             active_deadline_seconds=3900,
             node_selector=None,
+            affinity=None,
         )
 
         MockV1PodTemplateSpec.assert_called_once_with(
@@ -1049,11 +1052,15 @@ class TestConfigFunctions(unittest.TestCase):
     def test_process_submission_callback_pins_fallback_jobs_to_spot(
         self, MockLogger, MockCreateJob
     ):
-        """A challenge with an On-Demand fallback gets its new Jobs pinned
-        to Spot nodes, so none starts on the fallback nodegroup."""
+        """A challenge with an On-Demand fallback nodegroup keeps its new
+        Jobs off it, ready or not."""
         mock_evalai = MagicMock()
         for body, environment_image, challenge in (
-            (FALLBACK_MESSAGE, None, {"id": 1, "on_demand_fallback": True}),
+            (
+                FALLBACK_MESSAGE,
+                None,
+                {"id": 1, "fallback_nodegroup_name": "ng-on-demand"},
+            ),
             (
                 dict(
                     FALLBACK_MESSAGE,
@@ -1063,6 +1070,7 @@ class TestConfigFunctions(unittest.TestCase):
                 {
                     "id": 1,
                     "on_demand_fallback": True,
+                    "fallback_nodegroup_name": "ng-on-demand",
                     "cpu_only_jobs": True,
                     "job_cpu_cores": "1",
                     "job_memory": "1Gi",
@@ -1082,9 +1090,10 @@ class TestConfigFunctions(unittest.TestCase):
                 )
                 job = MockCreateJob.call_args[0][1]
                 self.assertEqual(job.metadata.name, "submission-42")
+                self.assertIsNone(job.spec.template.spec.node_selector)
                 self.assertEqual(
-                    job.spec.template.spec.node_selector,
-                    {CAPACITY_TYPE_LABEL: "SPOT"},
+                    _avoided_nodegroups(job),
+                    [(NODEGROUP_LABEL, "NotIn", ["ng-on-demand"])],
                 )
 
     @patch("scripts.workers.code_upload_submission_worker.create_job")
@@ -3868,6 +3877,17 @@ class TestAwaitingScoring(unittest.TestCase):
 
 
 WORKER_MODULE = "scripts.workers.code_upload_submission_worker"
+
+
+@pytest.fixture(autouse=True)
+def forget_jobs_left_by_moves():
+    """The worker remembers, for its whole run, which Jobs left by moves it
+    saw deleted. Each test starts as a new run."""
+    jobs_left_by_moves_deleted.clear()
+    yield
+    jobs_left_by_moves_deleted.clear()
+
+
 FALLBACK_NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 FALLBACK_CHALLENGE = {"id": 1, "on_demand_fallback": True}
 FALLBACK_MESSAGE = {
@@ -3918,26 +3938,58 @@ def _spot_node(ready=True, unschedulable=None):
     )
 
 
+def _avoided_nodegroups(job):
+    """Return a Job's required node affinity as (key, operator, values)."""
+    affinity = job.spec.template.spec.affinity
+    if affinity is None:
+        return []
+    terms = affinity.node_affinity.required_during_scheduling_ignored_during_execution.node_selector_terms
+    return [
+        (requirement.key, requirement.operator, requirement.values)
+        for term in terms
+        for requirement in term.match_expressions
+    ]
+
+
 class TestOnDemandFallbackJobs(unittest.TestCase):
-    """A Spot challenge with an On-Demand fallback pins its Jobs to Spot,
-    and a moved submission's Job to On-Demand, under its own name."""
+    """Every Job keeps off a challenge's On-Demand fallback nodegroup, but a
+    moved submission's Job, which is pinned to On-Demand under its own
+    name."""
 
-    def test_capacity_type_follows_the_challenge(self):
-        self.assertEqual(
-            get_job_capacity_type({"on_demand_fallback": True}), "SPOT"
-        )
-        self.assertIsNone(get_job_capacity_type({"on_demand_fallback": False}))
-        self.assertIsNone(get_job_capacity_type({}))
+    def test_job_keeps_off_the_fallback_while_it_exists(self):
+        """Ready or not: it is scaled only for moved submissions."""
+        for challenge in (
+            {
+                "cpu_only_jobs": False,
+                "fallback_nodegroup_name": "ng-on-demand",
+            },
+            {
+                "cpu_only_jobs": False,
+                "fallback_nodegroup_name": "ng-on-demand",
+                "on_demand_fallback": True,
+            },
+        ):
+            with self.subTest(challenge=challenge):
+                job = create_static_code_upload_submission_job_object(
+                    FALLBACK_MESSAGE, challenge
+                )
+                self.assertEqual(job.metadata.name, "submission-42")
+                self.assertIsNone(job.spec.template.spec.node_selector)
+                self.assertEqual(
+                    _avoided_nodegroups(job),
+                    [(NODEGROUP_LABEL, "NotIn", ["ng-on-demand"])],
+                )
 
-    def test_spot_job_runs_only_on_spot_nodes(self):
+    def test_on_demand_job_may_run_on_the_fallback(self):
         job = create_static_code_upload_submission_job_object(
-            FALLBACK_MESSAGE, {"cpu_only_jobs": False}, "SPOT"
+            FALLBACK_MESSAGE,
+            {
+                "cpu_only_jobs": False,
+                "fallback_nodegroup_name": "ng-on-demand",
+            },
+            "ON_DEMAND",
         )
-        self.assertEqual(job.metadata.name, "submission-42")
-        self.assertEqual(
-            job.spec.template.spec.node_selector,
-            {CAPACITY_TYPE_LABEL: "SPOT"},
-        )
+        self.assertEqual(_avoided_nodegroups(job), [])
 
     def test_on_demand_job_has_its_own_name_and_nodes(self):
         job = create_static_code_upload_submission_job_object(
@@ -3949,12 +4001,13 @@ class TestOnDemandFallbackJobs(unittest.TestCase):
             {CAPACITY_TYPE_LABEL: "ON_DEMAND"},
         )
 
-    def test_job_without_a_capacity_type_is_not_pinned(self):
+    def test_job_without_a_fallback_runs_anywhere(self):
         job = create_static_code_upload_submission_job_object(
             FALLBACK_MESSAGE, {"cpu_only_jobs": False}
         )
         self.assertEqual(job.metadata.name, "submission-42")
         self.assertIsNone(job.spec.template.spec.node_selector)
+        self.assertIsNone(job.spec.template.spec.affinity)
 
     def test_environment_job_is_pinned_too(self):
         job = create_job_object(
@@ -4249,6 +4302,7 @@ class TestMoveToOnDemand(unittest.TestCase):
         existing_job=None,
         report_error=None,
         delete_error=None,
+        deleted=None,
     ):
         api_instance = MagicMock()
         evalai = MagicMock()
@@ -4262,7 +4316,8 @@ class TestMoveToOnDemand(unittest.TestCase):
         ) as mock_delete_job, patch(
             WORKER_MODULE + ".read_job", return_value=existing_job
         ), patch(
-            WORKER_MODULE + ".superseded_spot_jobs_deleted", set()
+            WORKER_MODULE + ".jobs_left_by_moves_deleted",
+            set() if deleted is None else deleted,
         ) as self.deleted:
             steps.attach_mock(mock_create_job, "create_job")
             steps.attach_mock(mock_delete_job, "delete_job")
@@ -4382,6 +4437,19 @@ class TestMoveToOnDemand(unittest.TestCase):
             mock_logger.error.call_args[0][0],
         )
 
+    def test_refused_move_whose_job_survives_is_retried_on_spot_polls(self):
+        """EvalAI can refuse a move while the submission still runs on its
+        Spot Job, as when the fallback is not ready: the next poll of that
+        Spot Job deletes the On-Demand Job again."""
+        with patch(WORKER_MODULE + ".logger"):
+            moved = self._move(
+                report_error=self._http_error(409),
+                delete_error=ApiException(status=500),
+                deleted={"submission-42"},
+            )
+        self.assertFalse(moved)
+        self.assertEqual(self.deleted, set())
+
     def test_refused_move_with_its_job_already_gone(self):
         self.assertFalse(
             self._move(
@@ -4457,18 +4525,19 @@ class TestProcessNextMessageMovesToOnDemand(unittest.TestCase):
 
 
 class TestSupersededSpotJob(unittest.TestCase):
-    """A Spot Job a submission moved away from is deleted on every poll
-    until Kubernetes takes the delete, so it cannot run the submission a
-    second time when Spot capacity returns."""
+    """A Job a move left beside a submission's latest Job, the Spot Job it
+    moved away from or the On-Demand Job of a refused move, is deleted on
+    every poll until Kubernetes takes the delete, so it cannot run the
+    submission a second time."""
 
     def _delete(self, job_name, delete_error=None, deleted=None):
         self.deleted = set() if deleted is None else deleted
         with patch(
             WORKER_MODULE + ".delete_job", side_effect=delete_error
         ) as self.delete_job, patch(
-            WORKER_MODULE + ".superseded_spot_jobs_deleted", self.deleted
+            WORKER_MODULE + ".jobs_left_by_moves_deleted", self.deleted
         ), patch(WORKER_MODULE + ".logger"):
-            return delete_superseded_spot_job("api", job_name)
+            return delete_jobs_left_by_moves("api", job_name)
 
     def test_deletes_the_spot_job_of_an_on_demand_job(self):
         self.assertTrue(self._delete("submission-42-on-demand"))
@@ -4502,8 +4571,19 @@ class TestSupersededSpotJob(unittest.TestCase):
         )
         self.delete_job.assert_not_called()
 
-    def test_other_jobs_are_left_alone(self):
-        for job_name in ("submission-42", None, ""):
+    def test_a_spot_job_is_checked_for_a_refused_on_demand_job_once(self):
+        self.assertTrue(
+            self._delete("submission-42", delete_error=ApiException(404))
+        )
+        self.delete_job.assert_called_once_with(
+            "api", "submission-42-on-demand"
+        )
+        self.assertEqual(self.deleted, {"submission-42"})
+        self.assertTrue(self._delete("submission-42", deleted=self.deleted))
+        self.delete_job.assert_not_called()
+
+    def test_no_job_is_left_alone(self):
+        for job_name in (None, ""):
             with self.subTest(job_name=job_name):
                 self.assertTrue(self._delete(job_name))
                 self.delete_job.assert_not_called()
@@ -4525,7 +4605,7 @@ class TestSupersededSpotJob(unittest.TestCase):
             WORKER_MODULE + ".delete_job",
             side_effect=[ApiException(500), None, None],
         ) as delete_job, patch(
-            WORKER_MODULE + ".superseded_spot_jobs_deleted", set()
+            WORKER_MODULE + ".jobs_left_by_moves_deleted", set()
         ), patch(
             WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
         ), patch(WORKER_MODULE + ".update_failed_jobs_and_send_logs"), patch(
@@ -4579,7 +4659,7 @@ class TestSupersededSpotJob(unittest.TestCase):
         ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
             WORKER_MODULE + ".delete_job", side_effect=delete_side_effect
         ) as self.delete_job, patch(
-            WORKER_MODULE + ".superseded_spot_jobs_deleted", set()
+            WORKER_MODULE + ".jobs_left_by_moves_deleted", set()
         ), patch(
             WORKER_MODULE + ".update_failed_jobs_and_send_logs"
         ) as self.inspect, patch(

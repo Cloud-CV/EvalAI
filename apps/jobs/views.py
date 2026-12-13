@@ -1663,6 +1663,15 @@ def update_submission(request, challenge_pk):
                 submission_status=submission.status,
             )
             return Response(serializer.data, status=status.HTTP_200_OK)
+        # The host is authorized for the URL's challenge only. A status
+        # report for another challenge's submission could otherwise change
+        # it, move it to On-Demand on that challenge's capacity, and scale
+        # the URL's challenge for it.
+        if submission.challenge_phase.challenge_id != int(challenge_pk):
+            response_data = {
+                "error": "Sorry, you are not authorized to make this request!"
+            }
+            return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
         submission_status = request.data.get("submission_status", "").lower()
         job_name = request.data.get("job_name", "").lower()
         if submission_status not in [Submission.QUEUED, Submission.RUNNING]:

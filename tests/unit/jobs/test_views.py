@@ -2837,6 +2837,49 @@ class UpdateSubmissionTest(BaseAPITestClass):
         mock_autoscale.assert_not_called()
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_status_report_for_another_challenge_is_refused(
+        self, mock_autoscale
+    ):
+        """The host is authorized for the URL's challenge: it must not
+        change, or move to On-Demand, another challenge's submission."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        other_challenge = Challenge.objects.create(
+            title="Other Challenge",
+            description="Description for other challenge",
+            terms_and_conditions="Terms and conditions",
+            submission_guidelines="Submission guidelines",
+            creator=self.challenge_host_team,
+            start_date=timezone.now() - timedelta(days=2),
+            end_date=timezone.now() + timedelta(days=1),
+        )
+        mock_autoscale.reset_mock()
+
+        self.client.force_authenticate(user=self.challenge_host.user)
+        for job_name in (spot_job, spot_job + "-on-demand"):
+            with self.subTest(job_name=job_name):
+                response = self.client.patch(
+                    reverse_lazy(
+                        "jobs:update_submission",
+                        kwargs={"challenge_pk": other_challenge.pk},
+                    ),
+                    {
+                        "submission": self.submission.id,
+                        "submission_status": "queued",
+                        "job_name": job_name,
+                    },
+                )
+
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, Submission.RUNNING)
+                self.assertEqual(self.submission.job_name, [spot_job])
+                mock_autoscale.assert_not_called()
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
     def test_a_move_to_on_demand_triggers_autoscaling(self, mock_autoscale):
         """The submission stays pending, which a status change would not
         report, but its new Job needs a node in the On-Demand fallback
