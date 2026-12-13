@@ -22,4 +22,9 @@ class Migration(migrations.Migration):
             name="fallback_nodegroup_ready",
             field=models.BooleanField(default=False),
         ),
+        migrations.AddField(
+            model_name="challengeevaluationcluster",
+            name="fallback_sync_id",
+            field=models.UUIDField(blank=True, null=True),
+        ),
     ]

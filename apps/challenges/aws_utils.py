@@ -2826,21 +2826,33 @@ def get_on_demand_fallback_nodegroup(challenge_obj, lock=False):
     Returns:
         {str or None}
     """
-    from .models import ChallengeEvaluationCluster
-
     if not is_on_demand_fallback_enabled(challenge_obj):
         return None
-    rows = ChallengeEvaluationCluster.objects.filter(
-        challenge_id=challenge_obj.pk
-    )
+    name, ready = get_fallback_nodegroup_state(challenge_obj.pk, lock=lock)
+    return name if ready else None
+
+
+def get_fallback_nodegroup_state(challenge_pk, lock=False):
+    """
+    Return a challenge's recorded On-Demand fallback nodegroup and whether
+    it is ready, from one read of its cluster row.
+
+    Arguments:
+        challenge_pk {int} -- challenge primary key
+        lock {bool} -- see get_on_demand_fallback_nodegroup
+    Returns:
+        {tuple} -- (name or None, ready)
+    """
+    from .models import ChallengeEvaluationCluster
+
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
     if lock:
         rows = rows.select_for_update()
-    name, ready = (
+    return (
         rows.values_list(
             "fallback_nodegroup_name", "fallback_nodegroup_ready"
         ).first()
     ) or (None, False)
-    return name if ready else None
 
 
 def get_recorded_fallback_nodegroup_name(challenge_pk):
@@ -2860,28 +2872,36 @@ def get_recorded_fallback_nodegroup_name(challenge_pk):
     )
 
 
-def _record_fallback_nodegroup(challenge_pk, **fields):
-    """Record fallback_nodegroup_name or fallback_nodegroup_ready for a
-    challenge's On-Demand fallback nodegroup.
+def _record_fallback_nodegroup(challenge_pk, only_for_sync=None, **fields):
+    """Record fallback fields, such as fallback_nodegroup_name or
+    fallback_nodegroup_ready, for a challenge's On-Demand fallback nodegroup.
 
+    Arguments:
+        only_for_sync {uuid.UUID} -- record only if this sync is still the
+            latest to have started (see sync_on_demand_fallback_nodegroup)
     Returns:
-        {bool} -- False if the database could not be updated, or the
-            challenge has no evaluation cluster to record it on
+        {bool} -- False if the database could not be updated, the challenge
+            has no evaluation cluster to record it on, or a later sync
+            started
     """
     from .models import ChallengeEvaluationCluster
 
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+    if only_for_sync is not None:
+        rows = rows.filter(fallback_sync_id=only_for_sync)
     try:
-        updated = ChallengeEvaluationCluster.objects.filter(
-            challenge_id=challenge_pk
-        ).update(**fields)
+        updated = rows.update(**fields)
     except DatabaseError as e:
         logger.exception(e)
         return False
     if updated == 0:
         logger.error(
-            "Challenge %s has no evaluation cluster to record %s on.",
+            "Challenge %s has no evaluation cluster to record %s on%s.",
             challenge_pk,
             fields,
+            ", or a later sync of its fallback started"
+            if only_for_sync
+            else "",
         )
         return False
     return True
@@ -2973,6 +2993,7 @@ def create_nodegroup_for_challenge(
     instance_types=None,
     on_demand_fallback=False,
     wait=True,
+    deadline=None,
 ):
     """
     Issue the create_nodegroup call for a challenge and record the name.
@@ -2992,6 +3013,8 @@ def create_nodegroup_for_challenge(
             until the autoscale Lambda adds them. Its name is recorded by
             sync_on_demand_fallback_nodegroup, not here
         wait {bool} -- wait for it to become ACTIVE before returning
+        deadline {float} -- a time.monotonic() by which the create request
+            must end, if any (see get_fallback_sync_deadline)
     Returns:
         {dict or None} -- the create_nodegroup response, or None when the
             nodegroup was not created. A nodegroup that was created but did
@@ -3036,6 +3059,13 @@ def create_nodegroup_for_challenge(
                 nodegroup_name,
                 challenge_obj.pk,
             )
+    if deadline is not None and not _has_time_for_request(deadline):
+        logger.error(
+            "No time was left to create nodegroup %s for challenge %s.",
+            nodegroup_name,
+            challenge_obj.pk,
+        )
+        return None
     try:
         response = client.create_nodegroup(**create_kwargs)
         logger.info("Nodegroup create: {}".format(response))
@@ -3165,11 +3195,21 @@ def sync_on_demand_fallback_nodegroup(
                 challenge_obj.pk, e
             )
         )
+    # Marks this sync as the latest. A sync that started earlier and is
+    # still waiting for its fallback to become ACTIVE then cannot mark it
+    # ready while this one replaces it.
+    sync_id = uuid.uuid4()
     if not _record_fallback_nodegroup(
-        challenge_obj.pk, fallback_nodegroup_ready=False
+        challenge_obj.pk,
+        fallback_nodegroup_ready=False,
+        fallback_sync_id=sync_id,
     ):
         return "Could not stop moves to the fallback of challenge {}.".format(
             challenge_obj.pk
+        )
+    if not _has_time_for_request(deadline):
+        return "No time was left to list the nodegroups of cluster {}.".format(
+            cluster_name
         )
     try:
         existing = client.list_nodegroups(clusterName=cluster_name).get(
@@ -3228,6 +3268,7 @@ def sync_on_demand_fallback_nodegroup(
             instance_types=instance_types,
             on_demand_fallback=True,
             wait=False,
+            deadline=deadline,
         )
     except BotoCoreError as e:
         # The request did not reach EKS, or its answer was lost. If EKS did
@@ -3253,10 +3294,11 @@ def sync_on_demand_fallback_nodegroup(
             fallback_name, wait_error
         )
     if not _record_fallback_nodegroup(
-        challenge_obj.pk, fallback_nodegroup_ready=True
+        challenge_obj.pk, only_for_sync=sync_id, fallback_nodegroup_ready=True
     ):
-        return "Could not record that nodegroup {} is ready.".format(
-            fallback_name
+        return (
+            "Could not record that nodegroup {} is ready, or a later sync "
+            "of it started.".format(fallback_name)
         )
     logger.info(
         "Created On-Demand fallback nodegroup %s for challenge %s.",

@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 import yaml
@@ -1565,11 +1566,37 @@ def get_on_demand_move_reason(
     )
 
 
+class RecentNames:
+    """A set of at most max_size names that forgets the oldest first."""
+
+    def __init__(self, max_size):
+        self.max_size = max_size
+        self._names = OrderedDict()
+
+    def __contains__(self, name):
+        return name in self._names
+
+    def __len__(self):
+        return len(self._names)
+
+    def add(self, name):
+        self._names[name] = None
+        self._names.move_to_end(name)
+        while len(self._names) > self.max_size:
+            self._names.popitem(last=False)
+
+    def discard(self, name):
+        self._names.pop(name, None)
+
+    def clear(self):
+        self._names.clear()
+
+
 # The latest Jobs of submissions whose Job left by a move to On-Demand this
-# worker saw deleted, or found missing, so that it stops deleting it. Kept
-# in memory: after a restart each one is deleted once more, which
-# Kubernetes answers with 404.
-jobs_left_by_moves_deleted = set()
+# worker saw deleted, or found missing, so that it stops checking. Kept in
+# memory and bounded: a name forgotten, or lost in a restart, costs one
+# more check.
+jobs_left_by_moves_deleted = RecentNames(10000)
 
 
 def get_job_left_by_moves(job_name):
@@ -1609,14 +1636,36 @@ def delete_job_if_present(api_instance, job_name):
     return True
 
 
-def delete_jobs_left_by_moves(api_instance, job_name):
+def has_job(api_instance, job_name):
+    """Return True if a Job exists.
+
+    Raises:
+        ApiException: for an error other than the Job not being found
+    """
+    try:
+        api_instance.read_namespaced_job(job_name, "default")
+    except ApiException as e:
+        if e.status == 404:
+            return False
+        raise
+    return True
+
+
+def delete_jobs_left_by_moves(
+    api_instance, job_name, evalai=None, submission_pk=None
+):
     """Delete the Job a move may have left beside a submission's latest Job.
 
     See get_job_left_by_moves. It is found by name alone, so this works
     after the worker restarts, and after the challenge stops moving
     submissions to On-Demand. Each poll of a submission tries until
     Kubernetes takes the delete or finds no such Job; for a submission that
-    never moved, that is one delete per worker run.
+    never moved, that is one check per worker run.
+
+    An On-Demand Job beside a Spot Job is looked for before it is deleted,
+    and, given evalai and submission_pk, the submission is read again: if
+    another worker's move has made it the submission's Job meanwhile, it
+    stays.
 
     Returns:
         {bool} -- False if Kubernetes refused the delete, so the next poll
@@ -1628,6 +1677,23 @@ def delete_jobs_left_by_moves(api_instance, job_name):
     left_job_name = get_job_left_by_moves(job_name)
     if left_job_name is None or job_name in jobs_left_by_moves_deleted:
         return True
+    if not job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+        try:
+            present = has_job(api_instance, left_job_name)
+        except ApiException as e:
+            logger.error(
+                "Could not look for Job {}: {}".format(left_job_name, e)
+            )
+            return False
+        if not present:
+            jobs_left_by_moves_deleted.add(job_name)
+            return True
+        if evalai is not None and submission_pk is not None:
+            jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
+                "job_name"
+            ) or [None]
+            if jobs[-1] == left_job_name:
+                return True
     if not delete_job_if_present(api_instance, left_job_name):
         logger.error(
             "Job {}, left beside Job {} by a move to On-Demand, is still "
@@ -1668,6 +1734,9 @@ def move_to_on_demand(
     challenge_pk = message_body["challenge_pk"]
     job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
     job_name = job.metadata.name
+    # From here an On-Demand Job may stand beside the Spot Job, so a check
+    # cached before no longer holds.
+    jobs_left_by_moves_deleted.discard(spot_job_name)
     try:
         create_job(api_instance, job)
     except ApiException as e:
@@ -1710,8 +1779,8 @@ def move_to_on_demand(
         # The submission may still be on its Spot Job, as when the
         # fallback was not ready. If this delete fails, each later poll of
         # it tries again (see delete_jobs_left_by_moves).
-        if not delete_job_if_present(api_instance, job_name):
-            jobs_left_by_moves_deleted.discard(spot_job_name)
+        if delete_job_if_present(api_instance, job_name):
+            jobs_left_by_moves_deleted.add(spot_job_name)
         return False
     # The move is recorded. If this delete fails, each later poll of the
     # submission, now on its On-Demand Job, tries it again.
@@ -1873,7 +1942,9 @@ def process_next_message(
                     # Until a Job left by a move is gone, nothing here may
                     # finish with the submission's message, so it stays
                     # for the next poll.
-                    if not delete_jobs_left_by_moves(api_instance, job_name):
+                    if not delete_jobs_left_by_moves(
+                        api_instance, job_name, evalai, submission_pk
+                    ):
                         return
                     if move_to_on_demand_if_needed(
                         api_instance,
@@ -1974,7 +2045,10 @@ def process_next_message(
                 is_awaiting_scoring(challenge, submission)
             ):
                 delete_jobs_left_by_moves(
-                    api_instance, (submission.get("job_name") or [None])[-1]
+                    api_instance,
+                    (submission.get("job_name") or [None])[-1],
+                    evalai,
+                    submission_pk,
                 )
                 logger.info(
                     "Submission {} handed its predictions over for scoring. "
@@ -1985,7 +2059,9 @@ def process_next_message(
                 # Until a Job left by a move is gone, the submission's
                 # message must stay, and inspecting the Job could finish
                 # with it.
-                if not delete_jobs_left_by_moves(api_instance, job_name):
+                if not delete_jobs_left_by_moves(
+                    api_instance, job_name, evalai, submission_pk
+                ):
                     return
                 try:
                     moving = move_to_on_demand_if_needed(

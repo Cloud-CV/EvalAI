@@ -1349,6 +1349,9 @@ class ChallengeEvaluationCluster(TimeStampedModel):
         max_length=512, null=True, blank=True
     )
     fallback_nodegroup_ready = models.BooleanField(default=False)
+    # The latest sync of the fallback to start: only it may mark the
+    # fallback ready.
+    fallback_sync_id = models.UUIDField(null=True, blank=True)
     ecr_all_access_policy_arn = models.CharField(
         max_length=512, null=True, blank=True
     )

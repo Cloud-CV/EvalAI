@@ -118,10 +118,10 @@ from .aws_utils import (
     create_ec2_instance,
     delete_workers,
     describe_ec2_instance,
+    get_fallback_nodegroup_state,
     get_log_group_name,
     get_logs_from_cloudwatch,
-    get_on_demand_fallback_nodegroup,
-    get_recorded_fallback_nodegroup_name,
+    is_on_demand_fallback_enabled,
     restart_ec2_instance,
     restart_workers,
     sanitize_ecs_resource_name,
@@ -3575,12 +3575,15 @@ def get_challenge_by_queue_name(request, queue_name):
     # The code-upload worker moves submissions to the On-Demand fallback
     # nodegroup only while on_demand_fallback is true, and keeps every other
     # Job off it while it exists.
+    fallback_nodegroup_name, fallback_ready = get_fallback_nodegroup_state(
+        challenge.pk
+    )
     response_data["on_demand_fallback"] = bool(
-        get_on_demand_fallback_nodegroup(challenge)
+        fallback_nodegroup_name
+        and fallback_ready
+        and is_on_demand_fallback_enabled(challenge)
     )
-    response_data["fallback_nodegroup_name"] = (
-        get_recorded_fallback_nodegroup_name(challenge.pk)
-    )
+    response_data["fallback_nodegroup_name"] = fallback_nodegroup_name
     return Response(response_data, status=status.HTTP_200_OK)
 
 
