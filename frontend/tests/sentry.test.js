@@ -98,10 +98,33 @@ describe('Unit tests for Sentry reporting', function () {
         });
 
         it('does not report a rejected API call, which the backend reports', function () {
-            handler('Possibly unhandled rejection: {"status":400}');
+            handler('Possibly unhandled rejection: {"data":{"detail":"Not found."},"status":404,' +
+                '"config":{"method":"GET","url":"https://eval.ai/api/challenges/1"},"statusText":"Not Found"}');
 
             expect($delegate).toHaveBeenCalled();
             expect(Sentry.captureException).not.toHaveBeenCalled();
+        });
+
+        it('does not report a rejection without a reason, such as a cancelled dialog', function () {
+            handler('Possibly unhandled rejection: undefined');
+
+            expect($delegate).toHaveBeenCalled();
+            expect(Sentry.captureException).not.toHaveBeenCalled();
+        });
+
+        it('reports any other unhandled rejection', function () {
+            var rejections = [
+                'Possibly unhandled rejection: frontend failure',
+                'Possibly unhandled rejection: {"status":"failed"}',
+                'Possibly unhandled rejection: null'
+            ];
+            rejections.forEach(function (rejection) {
+                handler(rejection);
+
+                expect(Sentry.captureException).toHaveBeenCalledWith(rejection, {
+                    extra: { cause: undefined }
+                });
+            });
         });
     });
 
@@ -113,8 +136,14 @@ describe('Unit tests for Sentry reporting', function () {
             sentryReporting.nameSpansByState(started, $rootScope);
         });
 
+        function transition(name, outcome) {
+            var state = { name: name };
+            $rootScope.$broadcast('$stateChangeStart', state);
+            $rootScope.$broadcast(outcome || '$stateChangeSuccess', state);
+        }
+
         it('names the page load after the first state', function () {
-            $rootScope.$broadcast('$stateChangeStart', { name: 'web.challenge-main.challenge-page.overview' });
+            transition('web.challenge-main.challenge-page.overview');
 
             expect(pageLoadSpan.updateName).toHaveBeenCalledWith('web.challenge-main.challenge-page.overview');
             expect(pageLoadSpan.setAttributes).toHaveBeenCalledWith({ 'sentry.segment.name.source': 'route' });
@@ -122,16 +151,48 @@ describe('Unit tests for Sentry reporting', function () {
             expect(Sentry.startBrowserTracingNavigationSpan).not.toHaveBeenCalled();
         });
 
-        it('starts a navigation span named after each later state', function () {
-            $rootScope.$broadcast('$stateChangeStart', { name: 'home' });
+        it('starts a navigation span named after each later state, from when it started', function () {
+            transition('home');
+            jasmine.clock().install();
+            jasmine.clock().mockDate(new Date(2026, 11, 13, 12, 0, 0));
             $rootScope.$broadcast('$stateChangeStart', { name: 'web.dashboard' });
+            jasmine.clock().tick(750);
+            $rootScope.$broadcast('$stateChangeSuccess', { name: 'web.dashboard' });
+            jasmine.clock().uninstall();
 
             expect(pageLoadSpan.updateName.calls.count()).toBe(1);
             expect(Sentry.startBrowserTracingNavigationSpan).toHaveBeenCalledWith(client, {
                 op: 'navigation',
                 name: 'web.dashboard',
-                attributes: { 'sentry.segment.name.source': 'route' }
+                attributes: { 'sentry.segment.name.source': 'route' },
+                startTime: new Date(2026, 11, 13, 12, 0, 0)
             });
+        });
+
+        it('names the page load after where a redirect lands, not the state it left', function () {
+            // As route-config does: cancel the parent state and go to its child
+            // while the parent's start is still being announced.
+            $rootScope.$on('$stateChangeStart', function (event, toState) {
+                if (toState.name === 'web.challenge-main') {
+                    event.preventDefault();
+                    $rootScope.$broadcast('$stateChangeStart', { name: 'web.challenge-main.challenge-list' });
+                }
+            });
+            $rootScope.$broadcast('$stateChangeStart', { name: 'web.challenge-main' });
+            $rootScope.$broadcast('$stateChangeCancel', { name: 'web.challenge-main' });
+            $rootScope.$broadcast('$stateChangeSuccess', { name: 'web.challenge-main.challenge-list' });
+
+            expect(pageLoadSpan.updateName.calls.allArgs()).toEqual([['web.challenge-main.challenge-list']]);
+            expect(scope.setTransactionName.calls.allArgs()).toEqual([['web.challenge-main.challenge-list']]);
+        });
+
+        it('leaves out transitions that are cancelled or fail', function () {
+            transition('home');
+            transition('web.dashboard', '$stateChangeCancel');
+            transition('web.profile', '$stateChangeError');
+
+            expect(Sentry.startBrowserTracingNavigationSpan).not.toHaveBeenCalled();
+            expect(scope.setTransactionName.calls.allArgs()).toEqual([['home']]);
         });
 
         it('does nothing while Sentry is off', function () {

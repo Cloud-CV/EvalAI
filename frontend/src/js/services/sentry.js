@@ -6,10 +6,9 @@
 
     'use strict';
 
-    // AngularJS passes a promise rejected with anything but an Error, such as
-    // an $http response, to $exceptionHandler as a string that starts with
-    // this. The backend reports its own failures, so these are not sent.
-    var UNHANDLED_REJECTION = 'Possibly unhandled rejection';
+    // AngularJS passes a promise rejected with anything but an Error to
+    // $exceptionHandler as this, followed by the reason as JSON.
+    var UNHANDLED_REJECTION = 'Possibly unhandled rejection: ';
 
     var sentryReporting = {
         setUp: setUp,
@@ -82,22 +81,58 @@
     function reportingExceptionHandler(Sentry, $delegate) {
         return function(exception, cause) {
             $delegate(exception, cause);
-            if (typeof exception === 'string' && exception.indexOf(UNHANDLED_REJECTION) === 0) {
+            if (typeof exception === 'string' && isUnreportedRejection(exception)) {
                 return;
             }
             Sentry.captureException(exception, { extra: { cause: cause } });
         };
     }
 
-    // Name the page load after the first state, then start a navigation span
-    // for each state change after it. A new span ends the one before.
+    // Whether an unhandled rejection is one of two kinds not worth sending:
+    // - A failed $http call, which the backend reports itself. JSON leaves
+    //   out the response's headers function, so look for its status and
+    //   config.
+    // - A rejection without a reason, which has nothing to debug by. Each
+    //   dialog closed with No or Escape makes one, since the app's
+    //   $mdDialog.show(...).then(...) calls do not handle the cancel.
+    function isUnreportedRejection(message) {
+        if (message.indexOf(UNHANDLED_REJECTION) !== 0) {
+            return false;
+        }
+        var reason = message.slice(UNHANDLED_REJECTION.length);
+        if (reason === 'undefined') {
+            return true;
+        }
+        try {
+            var value = JSON.parse(reason);
+            return Boolean(value) && typeof value.status === 'number' &&
+                Boolean(value.config) && typeof value.config === 'object';
+        } catch (notJson) {
+            return false;
+        }
+    }
+
+    // Name the page load after the first state ui-router enters, and trace
+    // each later state change. Only transitions that succeed count:
+    // route-config cancels some to send them elsewhere, such as a parent
+    // state to its first child or a signed-out user to the login page.
     function nameSpansByState(started, $rootScope) {
         if (!started) {
             return;
         }
+        var Sentry = started.Sentry;
+        var source = { 'sentry.segment.name.source': 'route' };
         var firstState = true;
+        // When each pending transition started, by state name. A redirect
+        // starts its destination while the cancelled transition is still
+        // being announced, so the last start is not always the destination.
+        var startTimes = {};
         $rootScope.$on('$stateChangeStart', function(event, toState) {
-            var source = { 'sentry.segment.name.source': 'route' };
+            startTimes[toState.name] = new Date();
+        });
+        $rootScope.$on('$stateChangeSuccess', function(event, toState) {
+            var startTime = startTimes[toState.name];
+            startTimes = {};
             if (firstState) {
                 firstState = false;
                 if (started.pageLoadSpan) {
@@ -106,13 +141,17 @@
                 }
                 // Errors are tagged with the scope's name, which the page
                 // load set to the URL.
-                started.Sentry.getCurrentScope().setTransactionName(toState.name);
+                Sentry.getCurrentScope().setTransactionName(toState.name);
                 return;
             }
-            started.Sentry.startBrowserTracingNavigationSpan(started.client, {
+            // Started back when the transition did, so the span covers the
+            // templates and data it waited for. A new span ends the one
+            // before.
+            Sentry.startBrowserTracingNavigationSpan(started.client, {
                 op: 'navigation',
                 name: toState.name,
-                attributes: source
+                attributes: source,
+                startTime: startTime
             });
         });
     }
