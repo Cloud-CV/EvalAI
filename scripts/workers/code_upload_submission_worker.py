@@ -1598,26 +1598,29 @@ def delete_superseded_spot_job(api_instance, job_name):
     return True
 
 
-def delete_jobs_left_by_moves(api_instance, challenge, job_name):
+def delete_jobs_left_by_moves(api_instance, job_name):
     """Delete the Jobs a move to On-Demand may have left behind.
 
     For a finished, failed or cancelled submission whose latest Job is
     job_name: the Spot Job that an On-Demand Job replaced (see
     delete_superseded_spot_job), or an On-Demand Job that EvalAI refused
     to record, if move_to_on_demand could not delete it then. Both are
-    found by name, so this also works after the worker restarts.
+    found by name alone, so this works after the worker restarts, and
+    after the challenge stops moving submissions to On-Demand. On any
+    challenge, a submission that never moved costs one delete that finds
+    no Job.
 
     Returns:
-        {bool} -- False if a delete failed, so the submission's message
-            must stay for another try
+        {bool} -- False if Kubernetes refused a delete, so the submission's
+            message must stay for another try
+    Raises:
+        Exception: when the Kubernetes API cannot be reached
     """
     if get_superseded_spot_job_name(job_name):
         return delete_superseded_spot_job(api_instance, job_name)
-    if is_spot_job(challenge, job_name):
-        return delete_job_if_present(
-            api_instance, job_name + ON_DEMAND_JOB_NAME_SUFFIX
-        )
-    return True
+    return delete_job_if_present(
+        api_instance, job_name + ON_DEMAND_JOB_NAME_SUFFIX
+    )
 
 
 def move_to_on_demand(
@@ -1806,9 +1809,6 @@ def process_next_message(
                 or submission.get("status") == "cancelled"
             ):
                 message_receipt_handle = message.get("receipt_handle")
-                # Set until the Jobs a move may have left behind are known
-                # to be gone, so that any failure keeps the message for
-                # another try.
                 keep_message = False
                 try:
                     # Fetch the last job name from the list as it is the
@@ -1816,9 +1816,17 @@ def process_next_message(
                     job_name = submission.get("job_name")
                     if job_name:
                         latest_job_name = job_name[-1]
-                        keep_message = True
+                        # A submission that moved to On-Demand keeps its
+                        # message on any error until its Spot Job is gone.
+                        # For any other, the delete only checks for a Job
+                        # its refused move left, and keeps the message only
+                        # when Kubernetes refuses to delete one; an error
+                        # reaching Kubernetes drops the message as before.
+                        keep_message = bool(
+                            get_superseded_spot_job_name(latest_job_name)
+                        )
                         keep_message = not delete_jobs_left_by_moves(
-                            api_instance, challenge, latest_job_name
+                            api_instance, latest_job_name
                         )
                         delete_job(api_instance, latest_job_name)
                     else:

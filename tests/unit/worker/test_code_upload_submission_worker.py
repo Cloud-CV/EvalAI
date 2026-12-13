@@ -3326,9 +3326,14 @@ class TestMainJobDeleteBlock(unittest.TestCase):
 
         main()
 
-        # Assert delete_job and message deletion were called
-        mock_delete_job.assert_called_once_with(
-            mock_get_api_object.return_value, "job-123"
+        # Assert delete_job and message deletion were called. The first
+        # delete looks for an On-Demand Job left by a refused move.
+        self.assertEqual(
+            [call.args for call in mock_delete_job.call_args_list],
+            [
+                (mock_get_api_object.return_value, "job-123-on-demand"),
+                (mock_get_api_object.return_value, "job-123"),
+            ],
         )
         mock_evalai_instance.delete_message_from_sqs_queue.assert_called_once_with(
             "abc"
@@ -4549,7 +4554,9 @@ class TestSupersededSpotJob(unittest.TestCase):
                     self._process(status), ["submission-42", "submission-42"]
                 )
 
-    def _process_once(self, submission, delete_side_effect=None):
+    def _process_once(
+        self, submission, delete_side_effect=None, challenge=None
+    ):
         evalai = MagicMock()
         evalai.get_message_from_sqs_queue.return_value = {
             "body": {
@@ -4562,7 +4569,7 @@ class TestSupersededSpotJob(unittest.TestCase):
         }
         evalai.get_challenge_phase_by_pk.return_value = {"disable_logs": False}
         evalai.get_submission_by_pk.return_value = submission
-        challenge = dict(
+        challenge = challenge or dict(
             FALLBACK_CHALLENGE, is_static_dataset_code_upload=True
         )
         with patch(
@@ -4638,9 +4645,27 @@ class TestSupersededSpotJob(unittest.TestCase):
         )
         evalai.delete_message_from_sqs_queue.assert_not_called()
 
+        # Retried by name, even once the challenge no longer moves
+        # submissions to On-Demand.
         evalai = self._process_once(
             {"status": "cancelled", "job_name": ["submission-42"]},
-            delete_side_effect=[ApiException(404), None],
+            delete_side_effect=[None, None],
+            challenge={"id": 1, "is_static_dataset_code_upload": True},
+        )
+        self.assertEqual(
+            [call.args[1] for call in self.delete_job.call_args_list],
+            ["submission-42-on-demand", "submission-42"],
+        )
+        evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
+
+    def test_a_submission_that_never_moved_drops_its_message_on_errors(
+        self,
+    ):
+        """Only a refusal from Kubernetes keeps it: an error reaching
+        Kubernetes drops it, as before moves existed."""
+        evalai = self._process_once(
+            {"status": "cancelled", "job_name": ["submission-42"]},
+            delete_side_effect=ConnectionError("connection reset"),
         )
         evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
 
