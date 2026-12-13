@@ -6,6 +6,7 @@ import os
 import random
 import re
 import string
+import time
 import uuid
 from http import HTTPStatus
 
@@ -2681,10 +2682,45 @@ def get_nodegroup_name_for_challenge(challenge_obj):
 # Spot node up. The autoscale Lambda scales it like the main nodegroup.
 ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX = "-on-demand"
 EKS_NODEGROUP_NAME_MAX_LENGTH = 63
-# Each wait on the fallback nodegroup, to delete it or for it to become
-# ACTIVE, stops after 15 minutes, so that one sync, deleting and creating
-# it, stays well within a Celery task's time limit.
-FALLBACK_NODEGROUP_WAITER_CONFIG = {"Delay": 30, "MaxAttempts": 30}
+# A fallback sync's waits on EKS, to delete the old fallback (under up to
+# two names) and for the new one to become ACTIVE, share one deadline: its
+# task's soft time limit, less this margin for its other calls to EKS and
+# the database. Each wait polls every FALLBACK_NODEGROUP_WAIT_DELAY_SECONDS.
+FALLBACK_SYNC_MARGIN_SECONDS = 5 * 60
+FALLBACK_NODEGROUP_WAIT_DELAY_SECONDS = 30
+
+
+def get_fallback_sync_deadline():
+    """Return the time.monotonic() by which a fallback sync's waits end."""
+    soft_time_limit = getattr(settings, "CELERY_TASK_SOFT_TIME_LIMIT", None)
+    budget = (soft_time_limit or 25 * 60) - FALLBACK_SYNC_MARGIN_SECONDS
+    return time.monotonic() + max(budget, 0)
+
+
+def _wait_for_nodegroup(
+    client, waiter_name, cluster_name, nodegroup_name, deadline
+):
+    """
+    Wait with an EKS waiter, such as nodegroup_deleted, until deadline.
+
+    Returns:
+        {str or None} -- what went wrong, including running out of time, or
+            None once the waiter succeeds
+    """
+    delay = FALLBACK_NODEGROUP_WAIT_DELAY_SECONDS
+    attempts = int((deadline - time.monotonic()) // delay)
+    if attempts < 1:
+        return "no time was left to wait for it"
+    try:
+        client.get_waiter(waiter_name).wait(
+            clusterName=cluster_name,
+            nodegroupName=nodegroup_name,
+            WaiterConfig={"Delay": delay, "MaxAttempts": attempts},
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
+        return str(e)
+    return None
 
 
 def get_on_demand_fallback_nodegroup_name(nodegroup_name):
@@ -2895,7 +2931,7 @@ def create_nodegroup_for_challenge(
     nodegroup_name,
     instance_types=None,
     on_demand_fallback=False,
-    waiter_config=None,
+    wait=True,
 ):
     """
     Issue the create_nodegroup call for a challenge and record the name.
@@ -2914,8 +2950,7 @@ def create_nodegroup_for_challenge(
             fallback nodegroup instead: On-Demand capacity, and no nodes
             until the autoscale Lambda adds them. Its name is recorded by
             sync_on_demand_fallback_nodegroup, not here
-        waiter_config {dict} -- how long to wait for it to become ACTIVE,
-            as botocore's WaiterConfig, if not the waiter's default
+        wait {bool} -- wait for it to become ACTIVE before returning
     Returns:
         {dict or None} -- the create_nodegroup response, or None when the
             nodegroup was not created. A nodegroup that was created but did
@@ -2976,15 +3011,12 @@ def create_nodegroup_for_challenge(
         except DatabaseError as e:
             logger.exception(e)
 
+    if not wait:
+        return response
+
     try:
         waiter = client.get_waiter("nodegroup_active")
-        wait_kwargs = {
-            "clusterName": cluster_name,
-            "nodegroupName": nodegroup_name,
-        }
-        if waiter_config:
-            wait_kwargs["WaiterConfig"] = waiter_config
-        waiter.wait(**wait_kwargs)
+        waiter.wait(clusterName=cluster_name, nodegroupName=nodegroup_name)
     except (ClientError, BotoCoreError) as e:
         # WaiterError is a BotoCoreError. Letting it escape would skip the
         # caller's error handling entirely; returning None would be worse
@@ -3001,7 +3033,7 @@ def create_nodegroup_for_challenge(
     return response
 
 
-def _delete_fallback_nodegroup(client, cluster_name, fallback_name):
+def _delete_fallback_nodegroup(client, cluster_name, fallback_name, deadline):
     """
     Delete an On-Demand fallback nodegroup and wait until it is gone.
 
@@ -3026,17 +3058,13 @@ def _delete_fallback_nodegroup(client, cluster_name, fallback_name):
         return False, "Could not delete nodegroup {}: {}".format(
             fallback_name, e
         )
-    try:
-        client.get_waiter("nodegroup_deleted").wait(
-            clusterName=cluster_name,
-            nodegroupName=fallback_name,
-            WaiterConfig=FALLBACK_NODEGROUP_WAITER_CONFIG,
-        )
-    except (ClientError, BotoCoreError) as e:
-        logger.exception(e)
+    error = _wait_for_nodegroup(
+        client, "nodegroup_deleted", cluster_name, fallback_name, deadline
+    )
+    if error:
         return False, (
             "Nodegroup {} was not deleted in time, or its deletion "
-            "failed: {}".format(fallback_name, e)
+            "failed: {}".format(fallback_name, error)
         )
     return True, None
 
@@ -3075,9 +3103,11 @@ def sync_on_demand_fallback_nodegroup(
     that none moves to a fallback that is being deleted, or may be, and a
     fallback that could not be created leaves them on Spot.
 
-    Each wait on EKS is bounded (see FALLBACK_NODEGROUP_WAITER_CONFIG).
-    Run it with sync_on_demand_fallback_nodegroup_task, so that it does not
-    hold up the main nodegroup's setup or recreation.
+    Its waits on EKS end by one deadline within its task's soft time limit
+    (see get_fallback_sync_deadline). The new fallback is recorded as soon
+    as EKS takes its creation, before waiting for it. Run it with
+    sync_on_demand_fallback_nodegroup_task, so that it does not hold up the
+    main nodegroup's setup or recreation.
 
     Arguments:
         client -- boto3 EKS client authenticated for the challenge
@@ -3089,6 +3119,7 @@ def sync_on_demand_fallback_nodegroup(
     Returns:
         {str or None} -- what went wrong, or None on success
     """
+    deadline = get_fallback_sync_deadline()
     fallback_name = get_on_demand_fallback_nodegroup_name(nodegroup_name)
     try:
         recorded = get_recorded_fallback_nodegroup_name(challenge_obj.pk)
@@ -3122,7 +3153,9 @@ def sync_on_demand_fallback_nodegroup(
         # its name.
         if not name or name not in existing or name == nodegroup_name:
             continue
-        gone, error = _delete_fallback_nodegroup(client, cluster_name, name)
+        gone, error = _delete_fallback_nodegroup(
+            client, cluster_name, name, deadline
+        )
         if gone and name == recorded:
             if not _record_fallback_nodegroup(
                 challenge_obj.pk, fallback_nodegroup_name=None
@@ -3157,7 +3190,7 @@ def sync_on_demand_fallback_nodegroup(
             fallback_name,
             instance_types=instance_types,
             on_demand_fallback=True,
-            waiter_config=FALLBACK_NODEGROUP_WAITER_CONFIG,
+            wait=False,
         )
     except BotoCoreError as e:
         # The request did not reach EKS, or its answer was lost. If EKS did
@@ -3175,9 +3208,16 @@ def sync_on_demand_fallback_nodegroup(
         return "Created nodegroup {}, but could not record it.".format(
             fallback_name
         )
+    wait_error = _wait_for_nodegroup(
+        client, "nodegroup_active", cluster_name, fallback_name, deadline
+    )
     status = _get_nodegroup_status(client, cluster_name, fallback_name)
     if status != "ACTIVE":
-        return "Nodegroup {} is {}, not ACTIVE.".format(fallback_name, status)
+        return "Nodegroup {} is {}, not ACTIVE{}.".format(
+            fallback_name,
+            status,
+            ": {}".format(wait_error) if wait_error else "",
+        )
     if not _record_fallback_nodegroup(
         challenge_obj.pk, fallback_nodegroup_ready=True
     ):

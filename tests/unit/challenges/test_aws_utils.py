@@ -9918,7 +9918,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             "ng-on-demand",
             instance_types=["g4dn.xlarge"],
             on_demand_fallback=True,
-            waiter_config={"Delay": 30, "MaxAttempts": 30},
+            wait=False,
         )
         # Submissions can move to it only once it is ACTIVE.
         self.assertEqual(
@@ -9942,7 +9942,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         self.client.delete_nodegroup.assert_called_once_with(
             clusterName="cluster", nodegroupName="ng-on-demand"
         )
-        self.client.get_waiter.assert_called_once_with("nodegroup_deleted")
+        self.client.get_waiter.assert_any_call("nodegroup_deleted")
         mock_create.assert_called_once()
         self.assertEqual(
             self._recorded(), ["not ready", None, "ng-on-demand", "ready"]
@@ -10028,12 +10028,11 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         self.assertIn("was not deleted in time, or its deletion failed", error)
         mock_create.assert_not_called()
         self.assertEqual(self._recorded(), ["not ready"])
-        self.assertEqual(
-            self.client.get_waiter.return_value.wait.call_args.kwargs[
-                "WaiterConfig"
-            ],
-            {"Delay": 30, "MaxAttempts": 30},
-        )
+        config = self.client.get_waiter.return_value.wait.call_args.kwargs[
+            "WaiterConfig"
+        ]
+        self.assertEqual(config["Delay"], 30)
+        self.assertGreaterEqual(config["MaxAttempts"], 1)
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_never_marks_a_fallback_that_is_not_active_ready(
@@ -10061,6 +10060,101 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
                 self.assertEqual(
                     self._recorded(), ["not ready", "ng-on-demand"]
                 )
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    @patch("challenges.aws_utils.time.monotonic")
+    def test_sync_waits_share_one_deadline(self, mock_monotonic, mock_create):
+        """Deleting two old fallbacks and creating the new one all end
+        within the task's soft time limit, less a margin."""
+        self.client.list_nodegroups.return_value = {
+            "nodegroups": ["ng-2", "ng-on-demand", "ng-2-on-demand"]
+        }
+        self.recorded_name.return_value = "ng-on-demand"
+        mock_create.return_value = {"nodegroup": "created"}
+        clock = [1000.0]
+        mock_monotonic.side_effect = lambda: clock[0]
+        waiter = self.client.get_waiter.return_value
+        latest_ends = []
+
+        def wait(**kwargs):
+            # Each wait may run for all the time it is given, and uses half.
+            config = kwargs["WaiterConfig"]
+            allowed = config["Delay"] * config["MaxAttempts"]
+            latest_ends.append(clock[0] + allowed)
+            clock[0] += allowed / 2
+
+        waiter.wait.side_effect = wait
+
+        with self.settings_soft_time_limit(25 * 60):
+            error = sync_on_demand_fallback_nodegroup(
+                self.client, self.challenge, "cluster", "ng-2"
+            )
+
+        self.assertIsNone(error)
+        # Two deletions and the creation, each ending by the deadline: the
+        # soft time limit less the 5-minute margin.
+        self.assertEqual(len(latest_ends), 3)
+        for latest_end in latest_ends:
+            self.assertLessEqual(latest_end, 1000.0 + 20 * 60)
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    @patch("challenges.aws_utils.time.monotonic")
+    def test_sync_out_of_time_leaves_the_fallback_unready(
+        self, mock_monotonic, mock_create
+    ):
+        mock_create.return_value = {"nodegroup": "created"}
+        clock = [1000.0]
+        mock_monotonic.side_effect = lambda: clock[0]
+
+        def create(*args, **kwargs):
+            clock[0] += 60 * 60
+            return {"nodegroup": "created"}
+
+        mock_create.side_effect = create
+        self.client.describe_nodegroup.return_value = {
+            "nodegroup": {"status": "CREATING"}
+        }
+
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+
+        self.assertIn("no time was left to wait for it", error)
+        self.client.get_waiter.return_value.wait.assert_not_called()
+        # Recorded before the wait, so the Lambda scales it.
+        self.assertEqual(self._recorded(), ["not ready", "ng-on-demand"])
+
+    @staticmethod
+    def settings_soft_time_limit(seconds):
+        return patch(
+            "challenges.aws_utils.settings.CELERY_TASK_SOFT_TIME_LIMIT",
+            seconds,
+            create=True,
+        )
+
+    @patch("challenges.models.ChallengeEvaluationCluster")
+    @patch("challenges.aws_utils.get_code_upload_setup_meta_for_challenge")
+    def test_fallback_create_does_not_wait(
+        self, mock_meta, mock_evaluation_cluster
+    ):
+        mock_meta.return_value = {
+            "SUBNET_1": "subnet-123",
+            "SUBNET_2": "subnet-456",
+            "EKS_NODEGROUP_ROLE_ARN": "arn:aws:iam::123456789012:role/ng",
+        }
+        self.client.create_nodegroup.return_value = {"nodegroup": "created"}
+
+        response = create_nodegroup_for_challenge(
+            self.client,
+            self.challenge,
+            "cluster",
+            "ng-on-demand",
+            on_demand_fallback=True,
+            wait=False,
+        )
+
+        self.assertEqual(response, {"nodegroup": "created"})
+        self.client.get_waiter.assert_not_called()
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_never_deletes_the_main_nodegroup(self, mock_create):
