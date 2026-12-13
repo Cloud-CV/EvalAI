@@ -6,12 +6,18 @@
     },
     "staging": {
         "EnvironmentConfig": {
-            "API": "https://staging.eval.ai/api/"
+            "API": "https://staging.eval.ai/api/",
+            "ENVIRONMENT": "staging",
+            "SENTRY_DSN": "",
+            "SENTRY_TRACES_SAMPLE_RATE": 1.0
         }
     },
     "production": {
         "EnvironmentConfig": {
-            "API": "https://eval.ai/api/"
+            "API": "https://eval.ai/api/",
+            "ENVIRONMENT": "production",
+            "SENTRY_DSN": "",
+            "SENTRY_TRACES_SAMPLE_RATE": 0.1
         }
     }
 }

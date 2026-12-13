@@ -23,7 +23,6 @@ var gulp = require('gulp'),
 
 // development task
 var production = false;
-let timestamp;
 var scripts = JSON.parse(fs.readFileSync('frontend/app.scripts.json'));
 var styles = JSON.parse(fs.readFileSync('frontend/app.styles.json'));
 var configJson = JSON.parse(fs.readFileSync('frontend/src/js/config.json'));
@@ -90,46 +89,40 @@ function css() {
 }
 
 /*
+Templates are fetched with ?t=<build time> (see preventTemplateCache in
+app.js), so a new deploy is never served templates the browser cached. It is
+filled in before the source maps start, so the maps match the files served.
+*/
+var buildTimestamp = String(Date.now());
+
+/*
+Concat one folder of angular scripts into dist/js. Production minifies it and
+writes its source map beside it, which Sentry fetches to show the original
+files and lines in a stack trace.
+*/
+function bundleScripts(sources, name) {
+    return gulp.src(sources)
+        .pipe(replace('___REPLACE_IN_GULP___', buildTimestamp))
+        .pipe(gulp_if(production, sourcemaps.init()))
+        .pipe(concat(name))
+        .pipe(gulp_if(production, rename({ suffix: '.min' })))
+        .pipe(gulp_if(production, uglify({ mangle: false })))
+        .pipe(gulp_if(production, sourcemaps.write('.')))
+        .pipe(gulp.dest('frontend/dist/js'));
+}
+
+/*
 minify angular scripts
 */
 function js() {
-    var app = gulp.src('frontend/src/js/app.js')
-        .pipe(concat('app.js'))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp_if(production, uglify({ mangle: false })))
-        .pipe(gulp.dest('frontend/dist/js'));
-
-    var configs = gulp.src('frontend/src/js/route-config/*.js')
-        .pipe(concat('route-config.js'))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp_if(production, uglify({ mangle: false })))
-        .pipe(gulp.dest('frontend/dist/js'));
-
-    var controllers = gulp.src('frontend/src/js/controllers/*.js')
-        .pipe(concat('controllers.js'))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp_if(production, uglify({ mangle: false })))
-        .pipe(gulp.dest('frontend/dist/js'));
-
-    var directives = gulp.src('frontend/src/js/directives/*.js')
-        .pipe(concat('directives.js'))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp_if(production, uglify({ mangle: false })))
-        .pipe(gulp.dest('frontend/dist/js'))
-
-    var filters = gulp.src('frontend/src/js/filters/*.js')
-        .pipe(concat('filters.js'))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp_if(production, uglify({ mangle: false })))
-        .pipe(gulp.dest('frontend/dist/js'));
-
-    var services = gulp.src('frontend/src/js/services/*.js')
-        .pipe(concat('services.js'))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp_if(production, uglify({ mangle: false })))
-        .pipe(gulp.dest('frontend/dist/js'))
-    return merge(app, configs, controllers, directives, filters, services)
-        .pipe(connect.reload());
+    return merge(
+        bundleScripts('frontend/src/js/app.js', 'app.js'),
+        bundleScripts('frontend/src/js/route-config/*.js', 'route-config.js'),
+        bundleScripts('frontend/src/js/controllers/*.js', 'controllers.js'),
+        bundleScripts('frontend/src/js/directives/*.js', 'directives.js'),
+        bundleScripts('frontend/src/js/filters/*.js', 'filters.js'),
+        bundleScripts('frontend/src/js/services/*.js', 'services.js')
+    ).pipe(connect.reload());
 }
 
 /*
@@ -175,51 +168,40 @@ function fonts() {
 }
 
 /*
-config for prod server
+Write the environment's settings from config.json to dist/js/config.js, as the
+EnvironmentConfig constant of the evalai-config module. A Docker build passes
+the commit it builds as EVALAI_GIT_REVISION (see docker/prod/nodejs/Dockerfile),
+which names the release of the frontend's Sentry events.
 */
+function writeConfig(environmentName) {
+    var environment = configJson[environmentName];
+    var constantName = Object.keys(environment)[0];
+    var environmentConfig = _.assign({}, environment[constantName]);
+    var revision = process.env.EVALAI_GIT_REVISION;
+    if (revision && revision !== 'unknown') {
+        environmentConfig.RELEASE = revision;
+    }
+    return gulp.src('frontend/src/js/config.sample.js')
+        .pipe(replace('moduleName', 'evalai-config'))
+        .pipe(replace('constantName', constantName))
+        .pipe(replace('{"configKey": "configValue"}', JSON.stringify(environmentConfig)))
+        .pipe(rename({
+            basename: 'config'
+        }))
+        .pipe(gulp_if(production, rename({ suffix: '.min' })))
+        .pipe(gulp.dest('frontend/dist/js'));
+}
+
 function configProd() {
-    return gulp.src('frontend/src/js/config.sample.js')
-        .pipe(replace('moduleName', 'evalai-config'))
-        .pipe(replace('constantName', Object.keys(configJson.production)))
-        .pipe(replace('configKey', Object.keys(configJson.production.EnvironmentConfig)))
-        .pipe(replace('configValue', configJson.production.EnvironmentConfig.API))
-        .pipe(rename({
-            basename: 'config'
-        }))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp.dest('frontend/dist/js'))
+    return writeConfig('production');
 }
 
-/* 
-config for staging server
-*/
 function configStaging() {
-    return gulp.src('frontend/src/js/config.sample.js')
-        .pipe(replace('moduleName', 'evalai-config'))
-        .pipe(replace('constantName', Object.keys(configJson.staging)))
-        .pipe(replace('configKey', Object.keys(configJson.staging.EnvironmentConfig)))
-        .pipe(replace('configValue', configJson.staging.EnvironmentConfig.API))
-        .pipe(rename({
-            basename: 'config'
-        }))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp.dest('frontend/dist/js/'))
+    return writeConfig('staging');
 }
 
-/*
-config for dev server
-*/
 function configDev() {
-    return gulp.src('frontend/src/js/config.sample.js')
-        .pipe(replace('moduleName', 'evalai-config'))
-        .pipe(replace('constantName', Object.keys(configJson.local)))
-        .pipe(replace('configKey', Object.keys(configJson.local.EnvironmentConfig)))
-        .pipe(replace('configValue', configJson.local.EnvironmentConfig.API))
-        .pipe(rename({
-            basename: 'config'
-        }))
-        .pipe(gulp_if(production, rename({ suffix: '.min' })))
-        .pipe(gulp.dest('frontend/dist/js/'))
+    return writeConfig('local');
 }
 
 /*
@@ -238,26 +220,10 @@ function injectpaths() {
         .pipe(gulp_if('*.js', production ? uglify() : through.obj()))
         .pipe(gulp_if('*.css', production ? cleanCSS() : through.obj()))
         .pipe(production ? cachebust({ type: 'timestamp' }) : through.obj())
-        .pipe(through.obj((file, enc, cb) => {
-            // Extract the timestamp value from the file contents
-            const fileContents = file.contents.toString();
-            const regex = /\?t=(\d+)/;
-            const matches = fileContents.match(regex);
-            if (matches && matches[1]) {
-              timestamp = matches[1];
-            }
-            cb(null, file);
-          }))
         .pipe(rename({
             basename: "index"
         }))
         .pipe(gulp.dest('frontend/'));
-}
-
-function replacetimestamp() {
-    return gulp.src('frontend/dist/**/*.*')
-    .pipe(replace('___REPLACE_IN_GULP___', timestamp))
-    .pipe(gulp.dest('frontend/dist'));
 }
 
 /*
@@ -325,12 +291,12 @@ var parallelTasks = gulp.parallel(vendorcss, vendorjs, css, js, html, images, fo
 gulp.task('production', gulp.series(clean, function(done) {
     production = true;
     done();
-}, parallelTasks, configProd, injectpaths, replacetimestamp, lint));
+}, parallelTasks, configProd, injectpaths, lint));
 
 gulp.task('staging', gulp.series(clean, function(done) {
     production = true;
     done();
-}, parallelTasks, configStaging, injectpaths, replacetimestamp, lint));
+}, parallelTasks, configStaging, injectpaths, lint));
 
 gulp.task('dev', gulp.series(clean, function(done) {
     production = false;
