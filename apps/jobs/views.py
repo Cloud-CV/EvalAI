@@ -6,6 +6,7 @@ import uuid
 
 import botocore
 from accounts.permissions import HasVerifiedEmail
+from base.throttles import WorkerRateThrottle
 from base.utils import (
     StandardResultSetPagination,
     get_boto3_client,
@@ -1083,7 +1084,7 @@ def get_remaining_submissions(request, challenge_pk):
 
 
 @api_view(["GET", "DELETE"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_submission_by_pk(request, submission_id):
@@ -1302,7 +1303,7 @@ def get_submission_by_pk(request, submission_id):
     },
 )
 @api_view(["PUT", "PATCH"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def update_submission(request, challenge_pk):
@@ -1926,7 +1927,7 @@ def update_submission(request, challenge_pk):
     },
 )
 @api_view(["PUT", "PATCH"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def update_partially_evaluated_submission(request, challenge_pk):
@@ -2631,7 +2632,7 @@ def get_submissions_for_challenge(request, challenge_pk):
     },
 )
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_submission_message_from_queue(request, queue_name):
@@ -2736,7 +2737,7 @@ def get_submission_message_from_queue(request, queue_name):
     },
 )
 @api_view(["POST"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def delete_submission_message_from_queue(request, queue_name):
@@ -2952,7 +2953,7 @@ def update_leaderboard_data(request, leaderboard_data_pk):
 
 
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_bearer_token(request, challenge_pk):
@@ -3557,7 +3558,7 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 
 
 @api_view(["PATCH"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def update_submission_started_at(request, submission_pk):

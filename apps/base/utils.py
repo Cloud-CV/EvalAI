@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -212,6 +213,18 @@ def _render_handlebars(template_str, data):
     return template(data)
 
 
+def email_rate_cache_key(recipient):
+    """
+    Cache key for the per-recipient email limit. memcached refuses keys
+    over 250 characters, and an address can be 254, so the key uses its
+    digest.
+    """
+    digest = hashlib.sha256(
+        recipient.strip().lower().encode("utf-8")
+    ).hexdigest()
+    return "email_rate:{}".format(digest)
+
+
 def send_email(
     sender=settings.DEFAULT_FROM_EMAIL,
     recipient=None,
@@ -258,7 +271,7 @@ def send_email(
     max_per_minute = getattr(
         settings, "EMAIL_RATE_LIMIT_PER_RECIPIENT_PER_MINUTE", 10
     )
-    cache_key = f"email_rate:{recipient}"
+    cache_key = email_rate_cache_key(recipient)
     current = cache.get(cache_key, 0)
     if current >= max_per_minute:
         logger.warning(

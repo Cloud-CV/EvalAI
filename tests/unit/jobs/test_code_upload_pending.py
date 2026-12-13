@@ -922,6 +922,33 @@ class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):
             mock_slack.call_args.kwargs["message"]["fields"][0]["value"],
         )
 
+    def test_no_worker_alert_is_retried_until_slack_takes_it(
+        self, mock_autoscale, mock_slack
+    ):
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=0)
+        self.make_submission(Submission.SUBMITTED)
+        # The post fails outright (send_slack_notification returns None),
+        # then Slack answers with an error, then it accepts the alert.
+        mock_slack.side_effect = [
+            None,
+            mock.Mock(ok=False),
+            mock.Mock(ok=True),
+        ]
+
+        with override_settings(
+            CACHES={
+                "default": {
+                    "BACKEND": "django.core.cache.backends.locmem.LocMemCache"
+                }
+            }
+        ):
+            cache.clear()
+            for _ in range(4):
+                fail_stale_code_upload_submissions()
+
+        # Tried again after each failure; quiet once it was delivered.
+        self.assertEqual(mock_slack.call_count, 3)
+
     def test_no_worker_alert_skips_ended_and_disabled_challenges(
         self, mock_autoscale, mock_slack
     ):

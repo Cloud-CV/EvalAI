@@ -236,7 +236,8 @@ def _fail_stale_submissions(challenge, now):
 
 
 def _send_code_upload_alert(challenge, text, value):
-    send_slack_notification(
+    """Post the alert to Slack and return whether Slack accepted it."""
+    response = send_slack_notification(
         message={
             "text": text,
             "fields": [
@@ -250,6 +251,8 @@ def _send_code_upload_alert(challenge, text, value):
             ],
         }
     )
+    # send_slack_notification returns None when the post itself fails.
+    return bool(response is not None and response.ok)
 
 
 def _alert_if_waiting_without_worker(challenge, now):
@@ -271,14 +274,12 @@ def _alert_if_waiting_without_worker(challenge, now):
     if not waiting:
         return False
     # cache.add only sets a missing key, so the alert repeats at most once
-    # per interval while the problem lasts.
-    if not cache.add(
-        "code-upload-no-worker-alert-{}".format(challenge.pk),
-        True,
-        NO_WORKER_ALERT_INTERVAL_SECONDS,
-    ):
+    # per interval while the problem lasts, and two runs at once cannot both
+    # send it.
+    alert_key = "code-upload-no-worker-alert-{}".format(challenge.pk)
+    if not cache.add(alert_key, True, NO_WORKER_ALERT_INTERVAL_SECONDS):
         return False
-    _send_code_upload_alert(
+    delivered = _send_code_upload_alert(
         challenge,
         "Submissions are waiting, but the challenge has no worker",
         "{} submission(s) are submitted or resuming, and the worker is {}. "
@@ -290,7 +291,11 @@ def _alert_if_waiting_without_worker(challenge, now):
             else "deleted or never started",
         ),
     )
-    return True
+    if not delivered:
+        # Free the slot so the next run tries again, rather than staying
+        # quiet for the rest of the interval.
+        cache.delete(alert_key)
+    return delivered
 
 
 @app.task

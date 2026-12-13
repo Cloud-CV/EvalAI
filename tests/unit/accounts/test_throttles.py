@@ -35,15 +35,27 @@ class TestResendEmailThrottle(TestCase):
 
 
 class TestPasswordResetEmailThrottle(TestCase):
-    def test_get_cache_key_normalizes_email(self):
-        throttle = PasswordResetEmailThrottle()
+    def _cache_key(self, email):
         request = MagicMock()
-        request.data = {"email": "  User@Example.COM  "}
+        request.data = {"email": email}
+        return PasswordResetEmailThrottle().get_cache_key(request, MagicMock())
 
-        cache_key = throttle.get_cache_key(request, MagicMock())
+    def test_get_cache_key_normalizes_email(self):
+        cache_key = self._cache_key("  User@Example.COM  ")
 
         self.assertIn("throttle_password_reset_email", cache_key)
-        self.assertIn("user@example.com", cache_key)
+        self.assertEqual(cache_key, self._cache_key("user@example.com"))
+        self.assertNotEqual(cache_key, self._cache_key("other@example.com"))
+
+    def test_get_cache_key_fits_memcached_whatever_the_client_sends(self):
+        # The address is unvalidated input, and memcached refuses keys over
+        # 250 characters or with spaces, raising instead of returning.
+        for email in ("a b@example.com", "x" * 300 + "@example.com"):
+            with self.subTest(email=email[:20]):
+                cache_key = self._cache_key(email)
+
+                self.assertLessEqual(len(cache_key), 200)
+                self.assertNotRegex(cache_key, r"\s")
 
     def test_get_cache_key_returns_none_without_email(self):
         throttle = PasswordResetEmailThrottle()
