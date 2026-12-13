@@ -10,6 +10,7 @@ import requests
 from allauth.account.models import EmailAddress
 from challenges.models import (
     Challenge,
+    ChallengeEvaluationCluster,
     ChallengePhase,
     ChallengePhaseSplit,
     DatasetSplit,
@@ -2790,6 +2791,190 @@ class UpdateSubmissionTest(BaseAPITestClass):
         Challenge.objects.filter(pk=self.challenge.pk).update(
             submission_time_limit=seconds
         )
+
+    def make_fallback_ready(self, ready=True):
+        """Put the challenge on Spot, with an On-Demand fallback nodegroup
+        that is ready or not, and the autoscale Lambda configured."""
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type="SPOT"
+        )
+        ChallengeEvaluationCluster.objects.update_or_create(
+            challenge=self.challenge,
+            defaults={
+                "name": "fallback-cluster",
+                "nodegroup_name": "ng",
+                "fallback_nodegroup_name": "ng-on-demand",
+                "fallback_nodegroup_ready": ready,
+            },
+        )
+        patcher = mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def request_move(self, job_name):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        return self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_status": "queued",
+                "job_name": job_name,
+            },
+        )
+
+    def assert_move_refused(self, response, mock_autoscale, spot_job, status_):
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, status_)
+        self.assertEqual(self.submission.job_name, [spot_job])
+        mock_autoscale.assert_not_called()
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_status_report_for_another_challenge_is_refused(
+        self, mock_autoscale
+    ):
+        """The host is authorized for the URL's challenge: it must not
+        change, or move to On-Demand, another challenge's submission."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        other_challenge = Challenge.objects.create(
+            title="Other Challenge",
+            description="Description for other challenge",
+            terms_and_conditions="Terms and conditions",
+            submission_guidelines="Submission guidelines",
+            creator=self.challenge_host_team,
+            start_date=timezone.now() - timedelta(days=2),
+            end_date=timezone.now() + timedelta(days=1),
+        )
+        mock_autoscale.reset_mock()
+
+        self.client.force_authenticate(user=self.challenge_host.user)
+        for job_name in (spot_job, spot_job + "-on-demand"):
+            with self.subTest(job_name=job_name):
+                response = self.client.patch(
+                    reverse_lazy(
+                        "jobs:update_submission",
+                        kwargs={"challenge_pk": other_challenge.pk},
+                    ),
+                    {
+                        "submission": self.submission.id,
+                        "submission_status": "queued",
+                        "job_name": job_name,
+                    },
+                )
+
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, Submission.RUNNING)
+                self.assertEqual(self.submission.job_name, [spot_job])
+                mock_autoscale.assert_not_called()
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_to_on_demand_triggers_autoscaling(self, mock_autoscale):
+        """The submission stays pending, which a status change would not
+        report, but its new Job needs a node in the On-Demand fallback
+        nodegroup."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        on_demand_job = spot_job + "-on-demand"
+        self.report_job_status("queued", job_name=spot_job)
+        self.report_job_status("running", job_name=spot_job)
+        self.report_job_status("queued", job_name=on_demand_job)
+        self.report_job_status("running", job_name=on_demand_job)
+
+        self.assertEqual(
+            [
+                call.kwargs["trigger_source"]
+                for call in mock_autoscale.call_args_list
+            ],
+            [
+                "submission_status_changed",
+                "submission_status_changed",
+                "submission_moved_to_on_demand",
+                "submission_status_changed",
+            ],
+        )
+        self.assertEqual(
+            self.submission.job_name,
+            [spot_job, spot_job, on_demand_job, on_demand_job],
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_of_a_submission_that_moved_on_is_refused(
+        self, mock_autoscale
+    ):
+        """A host's rerun cancels the original after the worker decided to
+        move it: the move must not make it queued again."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.CANCELLED
+        )
+        mock_autoscale.reset_mock()
+
+        response = self.request_move(spot_job + "-on-demand")
+
+        self.assert_move_refused(
+            response, mock_autoscale, spot_job, Submission.CANCELLED
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_reads_the_submission_again_under_its_lock(
+        self, mock_autoscale
+    ):
+        """The handler first reads the submission before the rerun's
+        cancellation commits: the locked read sees it."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        stale = Submission.objects.get(pk=self.submission.pk)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.CANCELLED
+        )
+        mock_autoscale.reset_mock()
+
+        with mock.patch("jobs.views.get_submission_model", return_value=stale):
+            response = self.request_move(spot_job + "-on-demand")
+
+        self.assertEqual(stale.status, Submission.RUNNING)
+        self.assert_move_refused(
+            response, mock_autoscale, spot_job, Submission.CANCELLED
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_to_a_fallback_that_is_not_ready_is_refused(
+        self, mock_autoscale
+    ):
+        """The worker's copy of the challenge can be minutes old: a sync may
+        have started deleting the fallback since."""
+        spot_job = "submission-{}".format(self.submission.id)
+        for ready, capacity_type in ((False, "SPOT"), (True, "ON_DEMAND")):
+            with self.subTest(ready=ready, capacity_type=capacity_type):
+                self.make_fallback_ready(ready)
+                Challenge.objects.filter(pk=self.challenge.pk).update(
+                    worker_capacity_type=capacity_type
+                )
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=Submission.RUNNING, job_name=[spot_job]
+                )
+                mock_autoscale.reset_mock()
+
+                response = self.request_move(spot_job + "-on-demand")
+
+                self.assert_move_refused(
+                    response, mock_autoscale, spot_job, Submission.RUNNING
+                )
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
     def test_reporting_queued_or_running_records_the_job_deadline(

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -212,6 +213,18 @@ def _render_handlebars(template_str, data):
     return template(data)
 
 
+def email_rate_cache_key(recipient):
+    """
+    Cache key for the per-recipient email limit. memcached refuses keys
+    over 250 characters, and an address can be 254, so the key uses its
+    digest.
+    """
+    digest = hashlib.sha256(
+        recipient.strip().lower().encode("utf-8")
+    ).hexdigest()
+    return "email_rate:{}".format(digest)
+
+
 def send_email(
     sender=settings.DEFAULT_FROM_EMAIL,
     recipient=None,
@@ -258,7 +271,7 @@ def send_email(
     max_per_minute = getattr(
         settings, "EMAIL_RATE_LIMIT_PER_RECIPIENT_PER_MINUTE", 10
     )
-    cache_key = f"email_rate:{recipient}"
+    cache_key = email_rate_cache_key(recipient)
     current = cache.get(cache_key, 0)
     if current >= max_per_minute:
         logger.warning(
@@ -327,13 +340,15 @@ def get_url_from_hostname(hostname):
     return url
 
 
-def get_boto3_client(resource, aws_keys):
+def get_boto3_client(resource, aws_keys, config=None):
     """
     Returns the boto3 client for a resource in AWS
     Arguments:
         resource {str} -- Name of the resource for which
             client is to be created
         aws_keys {dict} -- AWS keys which are to be used
+        config {botocore.config.Config} -- timeouts and retries, if not
+            the defaults
     Returns:
         Boto3 client object for the resource
     """
@@ -343,6 +358,7 @@ def get_boto3_client(resource, aws_keys):
             region_name=aws_keys["AWS_REGION"],
             aws_access_key_id=aws_keys["AWS_ACCESS_KEY_ID"],
             aws_secret_access_key=aws_keys["AWS_SECRET_ACCESS_KEY"],
+            config=config,
         )
         return client
     except Exception as e:  # pylint: disable=broad-exception-caught

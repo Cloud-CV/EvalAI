@@ -20,7 +20,8 @@ nothing to run on them:
 from datetime import timedelta
 
 from django.conf import settings
-from django.db.models import Count, Q
+from django.contrib.postgres.fields import ArrayField
+from django.db.models import Count, Q, Transform
 from django.utils import timezone
 
 from .models import Submission
@@ -52,6 +53,69 @@ UNKNOWN_TIME_LIMIT_MARGIN = timedelta(hours=48)
 # Matches no submission. Unlike pk__in=[], it can be negated and used in an
 # aggregate's filter.
 _NO_SUBMISSIONS = Q(pk__isnull=True)
+
+# The code-upload worker names a Job it moved to a Spot challenge's On-Demand
+# fallback nodegroup "submission-<pk>" plus this suffix (see
+# ON_DEMAND_JOB_NAME_SUFFIX in scripts/workers/code_upload_submission_worker.py).
+ON_DEMAND_JOB_NAME_SUFFIX = "-on-demand"
+
+
+def is_move_to_on_demand(job_name, previous_job_name):
+    """Return True if a reported Job is a submission's new On-Demand Job.
+
+    The worker reports one when it moves a submission off Spot. The
+    submission stays pending, but now needs a node in the fallback
+    nodegroup instead of the main one.
+    """
+    return (
+        bool(job_name)
+        and job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX)
+        and job_name != previous_job_name
+    )
+
+
+def can_move_to_on_demand(submission, job_name):
+    """Return True if a submission can still move to a new On-Demand Job.
+
+    The worker decides on a move from a submission it read earlier, and the
+    submission can move on in between: a host's rerun or an admin cancels
+    it, the stale-submission task fails it, or a static run hands its
+    predictions over for scoring. It moves only while it is still queued or
+    running on the Spot Job that the On-Demand Job replaces.
+    """
+    spot_job_name = job_name[: -len(ON_DEMAND_JOB_NAME_SUFFIX)]
+    jobs = submission.job_name or []
+    handed_over = bool(
+        submission.challenge_phase.challenge.is_static_dataset_code_upload
+        and submission.submission_input_file
+    )
+    return (
+        submission.status in (Submission.QUEUED, Submission.RUNNING)
+        and bool(jobs)
+        and jobs[-1] == spot_job_name
+        and not handed_over
+    )
+
+
+@ArrayField.register_lookup
+class LastElement(Transform):
+    """
+    ``<array field>__last``: the array's last element, NULL if it is empty.
+
+    For Submission.job_name that is the Job the worker made most recently.
+    Being a lookup, it can filter an aggregate directly, which an annotation
+    cannot in Django 2.2.
+    """
+
+    lookup_name = "last"
+
+    def as_sql(self, compiler, connection):
+        lhs, params = compiler.compile(self.lhs)
+        return "(%s)[array_length(%s, 1)]" % (lhs, lhs), params * 2
+
+    @property
+    def output_field(self):
+        return self.lhs.output_field.base_field
 
 
 def get_max_queue_wait():
@@ -257,6 +321,10 @@ def get_code_upload_pending_breakdown(challenge, now=None):
       under the first reason that applies, in this order:
       ``awaiting_scoring``, ``stale``, ``waiting_for_worker``.
     - ``has_worker``: whether the challenge has a live worker.
+    - ``pending_on_demand_submissions``: those of ``pending_submissions``
+      whose current Job the worker moved to the challenge's On-Demand
+      fallback nodegroup. The autoscale Lambda scales that nodegroup for
+      them, and the main nodegroup for the rest.
 
     Every count comes from one query, so all of them see the same
     submissions. Separate queries could disagree about a submission that
@@ -274,11 +342,20 @@ def get_code_upload_pending_breakdown(challenge, now=None):
         & ~awaiting_scoring_q
         & ~stale_q
     )
+    # Only a queued or running submission has a Job. A resumed one still
+    # lists its old Job until the worker makes a new one, on Spot.
+    on_demand_q = (
+        Q(status__in=(Submission.QUEUED, Submission.RUNNING))
+        & Q(job_name__last__endswith=ON_DEMAND_JOB_NAME_SUFFIX)
+        & ~awaiting_scoring_q
+        & ~stale_q
+    )
     counts = _pending_submissions(challenge).aggregate(
         total=Count("id"),
         awaiting_scoring=Count("id", filter=awaiting_scoring_q),
         stale=Count("id", filter=stale_q),
         waiting_for_worker=Count("id", filter=waiting_for_worker_q),
+        on_demand=Count("id", filter=on_demand_q),
         **{
             "status_{}".format(status): Count("id", filter=Q(status=status))
             for status in PENDING_STATUSES
@@ -296,4 +373,5 @@ def get_code_upload_pending_breakdown(challenge, now=None):
         "pending_submissions": counts["total"] - sum(excluded.values()),
         "excluded": excluded,
         "has_worker": worker,
+        "pending_on_demand_submissions": counts["on_demand"],
     }

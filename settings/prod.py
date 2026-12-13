@@ -116,10 +116,22 @@ EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS")
 # Hide API Docs on production environment
 REST_FRAMEWORK_DOCS = {"HIDE_DOCS": True}
 
-# Port number for the python-memcached cache backend.
-CACHES["default"]["LOCATION"] = os.environ.get(  # noqa: F405
-    "MEMCACHED_LOCATION"
-)
+# The memcached service that docker-compose-production.yml and
+# docker-compose-staging.yml run beside django and celery. The deployed env
+# files set MEMCACHED_LOCATION to "None", which python-memcached took as a
+# host it could not reach, failing silently: the cache held nothing, so the
+# rate limits and alerts built on it never took effect.
+DEFAULT_MEMCACHED_LOCATION = "memcached:11211"
+_memcached_location = os.environ.get("MEMCACHED_LOCATION", "").strip()
+if _memcached_location in ("", "None"):
+    _memcached_location = DEFAULT_MEMCACHED_LOCATION
+CACHES["default"]["LOCATION"] = _memcached_location  # noqa: F405
+
+# Requests reach Django through the load balancer and then nginx, and each
+# appends to X-Forwarded-For. Use the address the load balancer saw, so a
+# client cannot choose its own identity for the per-IP rate limits by
+# sending an X-Forwarded-For header of its own.
+REST_FRAMEWORK = {**REST_FRAMEWORK, "NUM_PROXIES": 2}  # noqa: F405
 
 # Initialize Sentry SDK
 sentry_sdk.init(

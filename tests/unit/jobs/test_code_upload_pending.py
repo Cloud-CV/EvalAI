@@ -15,10 +15,12 @@ from hosts.models import ChallengeHostTeam
 from jobs.code_upload_pending import (
     STALE_GRACE,
     UNKNOWN_TIME_LIMIT_MARGIN,
+    can_move_to_on_demand,
     get_code_upload_job_timing,
     get_code_upload_pending_breakdown,
     get_stale_pending_submissions,
     has_live_worker,
+    is_move_to_on_demand,
 )
 from jobs.models import Submission
 from jobs.tasks import (
@@ -587,6 +589,150 @@ class PendingBreakdownTest(CodeUploadPendingTestCase):
         )
 
 
+class IsMoveToOnDemandTest(SimpleTestCase):
+    def test_only_a_new_on_demand_job_is_a_move(self):
+        self.assertTrue(
+            is_move_to_on_demand("submission-1-on-demand", "submission-1")
+        )
+        self.assertTrue(is_move_to_on_demand("submission-1-on-demand", None))
+        # The same Job reported again, as when it starts running.
+        self.assertFalse(
+            is_move_to_on_demand(
+                "submission-1-on-demand", "submission-1-on-demand"
+            )
+        )
+        self.assertFalse(is_move_to_on_demand("submission-1", None))
+        self.assertFalse(is_move_to_on_demand("", "submission-1"))
+
+    @staticmethod
+    def _submission(status, jobs, static=False, predictions=""):
+        submission = mock.MagicMock()
+        submission.status = status
+        submission.job_name = jobs
+        submission.challenge_phase.challenge.is_static_dataset_code_upload = (
+            static
+        )
+        submission.submission_input_file = predictions
+        return submission
+
+    def test_moves_only_from_the_spot_job_of_a_pending_submission(self):
+        job = "submission-1-on-demand"
+        for status in (Submission.QUEUED, Submission.RUNNING):
+            self.assertTrue(
+                can_move_to_on_demand(
+                    self._submission(status, ["submission-1"]), job
+                )
+            )
+        # A host's rerun or an admin cancelled it, or it ended meanwhile.
+        for status in (
+            Submission.CANCELLED,
+            Submission.FAILED,
+            Submission.FINISHED,
+            Submission.SUBMITTED,
+        ):
+            self.assertFalse(
+                can_move_to_on_demand(
+                    self._submission(status, ["submission-1"]), job
+                )
+            )
+        # Its latest Job is no longer the Spot Job the move replaces.
+        self.assertFalse(
+            can_move_to_on_demand(
+                self._submission(Submission.RUNNING, ["submission-2"]), job
+            )
+        )
+        self.assertFalse(
+            can_move_to_on_demand(
+                self._submission(Submission.RUNNING, []), job
+            )
+        )
+
+    def test_a_static_run_that_handed_its_predictions_over_stays(self):
+        self.assertFalse(
+            can_move_to_on_demand(
+                self._submission(
+                    Submission.RUNNING,
+                    ["submission-1"],
+                    static=True,
+                    predictions="predictions.json",
+                ),
+                "submission-1-on-demand",
+            )
+        )
+
+
+class OnDemandPendingTest(CodeUploadPendingTestCase):
+    """Submissions whose current Job the worker moved to a Spot challenge's
+    On-Demand fallback nodegroup, which the Lambda scales for them."""
+
+    def test_counts_submissions_whose_latest_job_is_on_demand(self):
+        recent = self.ago(minutes=5)
+        self.make_submission(
+            Submission.QUEUED,
+            started_at=recent,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=recent,
+            job_name=["submission-2-on-demand"],
+        )
+        self.make_submission(
+            Submission.RUNNING, started_at=recent, job_name=["submission-3"]
+        )
+        self.make_submission(Submission.QUEUED, started_at=recent, job_name=[])
+        self.make_submission(
+            Submission.QUEUED, started_at=recent, job_name=None
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 5)
+        self.assertEqual(result["pending_on_demand_submissions"], 2)
+
+    def test_only_the_latest_job_counts(self):
+        # Moved to On-Demand once, then resumed onto a new Spot Job.
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(minutes=5),
+            job_name=[
+                "submission-1",
+                "submission-1-on-demand",
+                "submission-1",
+            ],
+        )
+
+        self.assertEqual(self.breakdown()["pending_on_demand_submissions"], 0)
+
+    def test_resumed_submission_waits_for_a_spot_job(self):
+        self.make_submission(
+            Submission.RESUMING, job_name=["submission-1-on-demand"]
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 1)
+        self.assertEqual(result["pending_on_demand_submissions"], 0)
+
+    def test_submissions_that_need_no_node_are_not_counted(self):
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.now - self.running_limit() - timedelta(minutes=1),
+            job_name=["submission-1-on-demand"],
+        )
+        self.make_submission(
+            Submission.RUNNING,
+            started_at=self.ago(minutes=5),
+            submission_input_file="submission_files/predictions.pkl",
+            job_name=["submission-2-on-demand"],
+        )
+
+        result = self.breakdown()
+
+        self.assertEqual(result["pending_submissions"], 0)
+        self.assertEqual(result["pending_on_demand_submissions"], 0)
+
+
 @mock.patch("jobs.tasks.send_slack_notification")
 @mock.patch("jobs.tasks.trigger_eks_node_autoscale")
 class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):
@@ -775,6 +921,33 @@ class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):
             "stopped",
             mock_slack.call_args.kwargs["message"]["fields"][0]["value"],
         )
+
+    def test_no_worker_alert_is_retried_until_slack_takes_it(
+        self, mock_autoscale, mock_slack
+    ):
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=0)
+        self.make_submission(Submission.SUBMITTED)
+        # The post fails outright (send_slack_notification returns None),
+        # then Slack answers with an error, then it accepts the alert.
+        mock_slack.side_effect = [
+            None,
+            mock.Mock(ok=False),
+            mock.Mock(ok=True),
+        ]
+
+        with override_settings(
+            CACHES={
+                "default": {
+                    "BACKEND": "django.core.cache.backends.locmem.LocMemCache"
+                }
+            }
+        ):
+            cache.clear()
+            for _ in range(4):
+                fail_stale_code_upload_submissions()
+
+        # Tried again after each failure; quiet once it was delivered.
+        self.assertEqual(mock_slack.call_count, 3)
 
     def test_no_worker_alert_skips_ended_and_disabled_challenges(
         self, mock_autoscale, mock_slack
