@@ -94,6 +94,7 @@ from .serializers import (
 from .tasks import download_file_and_publish_submission_message
 from .utils import (
     calculate_distinct_sorted_leaderboard_data,
+    get_job_that_superseded,
     get_leaderboard_data_model,
     get_submission_model,
     handle_submission_rerun,
@@ -1530,6 +1531,27 @@ def update_submission(request, challenge_pk):
                         "depends on its Job; the failure was ignored"
                     }
                     return Response(response_data, status=status.HTTP_200_OK)
+                failed_job_name = request.data.get("job_name")
+                latest_job_name = get_job_that_superseded(
+                    submission, failed_job_name
+                )
+                if latest_job_name:
+                    logger.info(
+                        "Submission %s now runs as Job %s; ignoring the "
+                        "failure of Job %s.",
+                        submission.pk,
+                        latest_job_name,
+                        failed_job_name,
+                    )
+                    response_data = {
+                        "error": "Submission {} now runs as Job {}; the "
+                        "failure of Job {} was not applied".format(
+                            submission.pk, latest_job_name, failed_job_name
+                        )
+                    }
+                    return Response(
+                        response_data, status=status.HTTP_409_CONFLICT
+                    )
             log_submission_artifact_upload_context(
                 submission,
                 "jobs.views.update_submission.put",

@@ -1169,8 +1169,26 @@ def cleanup_submission(
             # meanwhile: handed its predictions over for scoring, finished
             # or been cancelled.
             "job_failure": "true",
+            # And refuses it if the submission now runs as another Job, as
+            # when another worker moved it to On-Demand after this poll
+            # read it.
+            "job_name": job_name,
         }
-        evalai.update_submission_data(submission_data, challenge_pk, phase_pk)
+        try:
+            evalai.update_submission_data(
+                submission_data, challenge_pk, phase_pk
+            )
+        except HTTPError as e:
+            if e.response is None or e.response.status_code != 409:
+                raise
+            # The submission and its message belong to its new Job.
+            logger.info(
+                "Submission {} has moved on from Job {} since this poll "
+                "read it. Leaving it to the next poll.".format(
+                    submission_pk, job_name
+                )
+            )
+            return
         try:
             delete_job(api_instance, job_name)
         except Exception as e:
@@ -1805,6 +1823,42 @@ def move_to_on_demand(
     return True
 
 
+def recreate_lost_on_demand_job(
+    api_instance, challenge, challenge_phase, message_body, job_name
+):
+    """Create a queued submission's On-Demand Job again if it is gone.
+
+    A worker that read the submission before another worker's move was
+    recorded can take the move's On-Demand Job for one left by a refused
+    move and delete it (see delete_jobs_left_by_moves), and the move is then
+    recorded all the same. Otherwise a queued submission's Job is deleted
+    only once it has ended, so a missing one never ran.
+
+    Returns:
+        {bool} -- True if the Job was gone and has been created again, so
+            this poll must not otherwise act on it
+    Raises:
+        ApiException: when the Job cannot be read or created
+    """
+    if not (job_name or "").endswith(ON_DEMAND_JOB_NAME_SUFFIX) or has_job(
+        api_instance, job_name
+    ):
+        return False
+    submission_pk = message_body["submission_pk"]
+    logger.warning(
+        "On-Demand Job {} of queued submission {} is gone. Creating it "
+        "again.".format(job_name, submission_pk)
+    )
+    job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
+    try:
+        create_job(api_instance, job)
+    except ApiException as e:
+        # Another worker created it first.
+        if e.status != 409:
+            raise
+    return True
+
+
 def move_to_on_demand_if_needed(
     api_instance,
     core_v1_api_instance,
@@ -1961,6 +2015,14 @@ def process_next_message(
                         api_instance,
                         core_v1_api_instance,
                         evalai,
+                        challenge,
+                        challenge_phase,
+                        message_body,
+                        job_name,
+                    ):
+                        return
+                    if recreate_lost_on_demand_job(
+                        api_instance,
                         challenge,
                         challenge_phase,
                         message_body,

@@ -292,6 +292,20 @@ def is_job_failure_superseded(submission):
     )
 
 
+def get_job_that_superseded(submission, job_name):
+    """Return the submission's latest Job if it is not job_name, else None.
+
+    The code-upload worker names the Job whose failure it reports. A
+    worker that read the submission before another worker moved it to
+    On-Demand can find the Spot Job gone and report it failed: that
+    report is about a Job the submission no longer runs as.
+    """
+    jobs = submission.job_name or []
+    if job_name and jobs and jobs[-1] != job_name:
+        return jobs[-1]
+    return None
+
+
 def handle_submission_resume(submission, updated_status):
     """
     Function to handle the submission resuming. It is handled in the following way -

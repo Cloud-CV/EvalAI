@@ -3362,7 +3362,7 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(message["challenge_pk"], self.challenge.pk)
         self.assertEqual(message["phase_pk"], self.challenge_phase.pk)
 
-    def report_job_failure(self, **extra):
+    def report_job_failure(self, expected_status=status.HTTP_200_OK, **extra):
         """PUT FAILED as the code-upload worker does when a Job failed."""
         self.client.force_authenticate(user=self.challenge_host.user)
         with mock.patch("jobs.views.trigger_eks_node_autoscale"), mock.patch(
@@ -3385,8 +3385,9 @@ class UpdateSubmissionTest(BaseAPITestClass):
                     **extra,
                 },
             )
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.status_code, expected_status)
         self.submission.refresh_from_db()
+        return response
 
     def set_predictions(self, status_):
         Submission.objects.filter(pk=self.submission.pk).update(
@@ -3427,6 +3428,52 @@ class UpdateSubmissionTest(BaseAPITestClass):
 
                 self.assertEqual(self.submission.status, status_)
                 self.assertFalse(self.submission.stderr_file)
+
+    def test_a_jobs_failure_is_refused_once_the_submission_runs_as_another(
+        self,
+    ):
+        """A worker read the submission on its Spot Job, another worker then
+        moved it to On-Demand and deleted the Spot Job, and the first worker
+        found that Job gone."""
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.QUEUED,
+            job_name=["submission-1", "submission-1-on-demand"],
+            stderr_file="",
+        )
+
+        response = self.report_job_failure(
+            expected_status=status.HTTP_409_CONFLICT,
+            job_failure="true",
+            job_name="submission-1",
+        )
+
+        self.assertIn("submission-1-on-demand", response.data["error"])
+        self.assertEqual(self.submission.status, Submission.QUEUED)
+        self.assertFalse(self.submission.stderr_file)
+
+    def test_a_failure_of_the_submissions_latest_job_is_applied(self):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+
+        self.report_job_failure(
+            job_failure="true", job_name="submission-1-on-demand"
+        )
+
+        self.assertEqual(self.submission.status, Submission.FAILED)
+
+    def test_an_outcome_wins_over_a_stale_jobs_failure(self):
+        """The submission has finished: the failure is ignored, not refused,
+        so the worker can let go of the message."""
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.FINISHED,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+
+        self.report_job_failure(job_failure="true", job_name="submission-1")
+
+        self.assertEqual(self.submission.status, Submission.FINISHED)
 
     def test_other_failure_reports_are_applied_as_before(self):
         """The scoring worker fails a submission whose predictions it was

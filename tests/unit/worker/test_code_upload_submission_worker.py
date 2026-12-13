@@ -85,6 +85,7 @@ from scripts.workers.code_upload_submission_worker import (
     process_next_message,
     process_submission_callback,
     read_job,
+    recreate_lost_on_demand_job,
     refresh_challenge,
     sidecar_decides_outcome,
     sidecar_has_handed_off,
@@ -5008,3 +5009,172 @@ class TestRefreshChallenge(unittest.TestCase):
         old = {"id": 1}
         with patch(WORKER_MODULE + ".logger"):
             self.assertIs(refresh_challenge(evalai, old), old)
+
+
+class TestStaleFailureReport(unittest.TestCase):
+    """EvalAI refuses the failure of a Job the submission no longer runs
+    as: its message and Jobs then stay for the next poll."""
+
+    def _cleanup(self, report_error=None):
+        api_instance = MagicMock()
+        evalai = MagicMock()
+        if report_error is not None:
+            evalai.update_submission_data.side_effect = report_error
+        with patch(WORKER_MODULE + ".delete_job") as mock_delete_job, patch(
+            WORKER_MODULE + ".logger"
+        ):
+            cleanup_submission(
+                api_instance,
+                evalai,
+                "submission-42",
+                42,
+                1,
+                2,
+                "stderr",
+                "env",
+                {"receipt_handle": "receipt"},
+                "queue",
+                0,
+            )
+        self.delete_job = mock_delete_job
+        return evalai
+
+    @staticmethod
+    def _http_error(status_code):
+        response = Response()
+        response.status_code = status_code
+        return HTTPError(response=response)
+
+    def test_the_failure_report_names_its_job(self):
+        evalai = self._cleanup()
+        data = evalai.update_submission_data.call_args.args[0]
+        self.assertEqual(data["job_name"], "submission-42")
+        self.assertEqual(data["job_failure"], "true")
+        self.delete_job.assert_called_once()
+        evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
+
+    def test_a_refused_report_keeps_the_message_and_the_job(self):
+        evalai = self._cleanup(report_error=self._http_error(409))
+        self.delete_job.assert_not_called()
+        evalai.delete_message_from_sqs_queue.assert_not_called()
+
+    def test_other_report_errors_keep_them_too(self):
+        evalai = self._cleanup(report_error=self._http_error(500))
+        self.delete_job.assert_not_called()
+        evalai.delete_message_from_sqs_queue.assert_not_called()
+
+
+class TestRecreateLostOnDemandJob(unittest.TestCase):
+    def _recreate(self, job_name, present=True, create_error=None):
+        with patch(
+            WORKER_MODULE + ".has_job", return_value=present
+        ) as self.has_job, patch(
+            WORKER_MODULE + ".create_job", side_effect=create_error
+        ) as self.create_job, patch(WORKER_MODULE + ".logger"):
+            return recreate_lost_on_demand_job(
+                "api",
+                FALLBACK_CHALLENGE,
+                {"environment_image": None},
+                dict(FALLBACK_MESSAGE),
+                job_name,
+            )
+
+    def test_a_spot_job_is_left_to_the_usual_checks(self):
+        self.assertFalse(self._recreate("submission-42", present=False))
+        self.has_job.assert_not_called()
+        self.create_job.assert_not_called()
+
+    def test_an_on_demand_job_that_is_there_is_left_alone(self):
+        self.assertFalse(self._recreate("submission-42-on-demand"))
+        self.create_job.assert_not_called()
+
+    def test_a_lost_on_demand_job_is_created_again(self):
+        self.assertTrue(
+            self._recreate("submission-42-on-demand", present=False)
+        )
+        ((api_instance, job), _) = self.create_job.call_args
+        self.assertEqual(api_instance, "api")
+        self.assertEqual(job.metadata.name, "submission-42-on-demand")
+        self.assertEqual(
+            job.spec.template.spec.node_selector,
+            {CAPACITY_TYPE_LABEL: "ON_DEMAND"},
+        )
+
+    def test_one_another_worker_created_first_is_fine(self):
+        self.assertTrue(
+            self._recreate(
+                "submission-42-on-demand",
+                present=False,
+                create_error=ApiException(status=409),
+            )
+        )
+
+    def test_other_create_errors_raise(self):
+        with self.assertRaises(ApiException):
+            self._recreate(
+                "submission-42-on-demand",
+                present=False,
+                create_error=ApiException(status=500),
+            )
+
+
+class TestMoveRacingACleanup(unittest.TestCase):
+    """Worker B creates the On-Demand Job of a move and has not yet
+    recorded it. Worker A polls the Spot Job, finds that Job, reads the
+    submission still on Spot, and deletes it as a refused move's. B then
+    records the move and deletes the Spot Job. The next poll of the queued
+    submission creates the On-Demand Job again."""
+
+    def _poll(self, submission, has_job_results):
+        evalai = MagicMock()
+        evalai.get_message_from_sqs_queue.return_value = {
+            "body": dict(FALLBACK_MESSAGE),
+            "receipt_handle": "receipt",
+        }
+        evalai.get_challenge_phase_by_pk.return_value = {
+            "disable_logs": False,
+            "environment_image": None,
+        }
+        evalai.get_submission_by_pk.return_value = submission
+        with patch(
+            WORKER_MODULE + ".get_api_object", return_value="api"
+        ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
+            WORKER_MODULE + ".has_job", side_effect=has_job_results
+        ), patch(WORKER_MODULE + ".delete_job") as delete_job, patch(
+            WORKER_MODULE + ".create_job"
+        ) as create_job, patch(
+            WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
+        ), patch(WORKER_MODULE + ".update_failed_jobs_and_send_logs"), patch(
+            WORKER_MODULE + ".get_pods_from_job"
+        ) as get_pods, patch(WORKER_MODULE + ".logger"):
+            process_next_message(
+                evalai,
+                dict(FALLBACK_CHALLENGE, is_static_dataset_code_upload=True),
+                "cluster",
+                "https://endpoint",
+                {"submission_time_limit": 3600},
+                0,
+            )
+        return evalai, delete_job, create_job, get_pods
+
+    def test_the_next_poll_restores_the_moves_job(self):
+        # A's poll: the submission still reads as running on Spot.
+        _, delete_job, _, _ = self._poll(
+            {"status": "running", "job_name": ["submission-42"]}, [True]
+        )
+        delete_job.assert_called_once_with("api", "submission-42-on-demand")
+
+        # B recorded the move and deleted the Spot Job: the submission is
+        # queued on an On-Demand Job that A deleted.
+        evalai, delete_job, create_job, get_pods = self._poll(
+            {
+                "status": "queued",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+            },
+            [False],
+        )
+        ((_, job), _) = create_job.call_args
+        self.assertEqual(job.metadata.name, "submission-42-on-demand")
+        get_pods.assert_not_called()
+        evalai.update_submission_status.assert_not_called()
+        evalai.delete_message_from_sqs_queue.assert_not_called()
