@@ -24,6 +24,7 @@ from scripts.workers.code_upload_submission_worker import (
     MOVE_GATE,
     MOVE_REQUEST_TIMEOUT,
     NODEGROUP_LABEL,
+    ON_DEMAND_JOB_TTL_SECONDS,
     POD_FAILURE_POLICY,
     QUEUE_NAME,
     SIDECAR_FILE_SETTLE_SECONDS,
@@ -5618,3 +5619,27 @@ class TestRefusedMoveOfAnEndedSubmission(unittest.TestCase):
         delete_job.assert_called_once_with(
             "api", "submission-42-on-demand", uid="uid-new"
         )
+
+
+class TestOnDemandJobTtl(unittest.TestCase):
+    """Kubernetes deletes an On-Demand Job no poll comes back for, as the
+    held Job of a refused move whose submission's message is gone."""
+
+    def test_an_on_demand_job_is_deleted_after_it_ends(self):
+        on_demand = get_job_object(
+            42,
+            client.V1JobSpec(template=client.V1PodTemplateSpec()),
+            "ON_DEMAND",
+        )
+        self.assertEqual(
+            on_demand.spec.ttl_seconds_after_finished,
+            ON_DEMAND_JOB_TTL_SECONDS,
+        )
+        # Long after any worker is done with a Job that ended.
+        self.assertGreaterEqual(ON_DEMAND_JOB_TTL_SECONDS, 24 * 60 * 60)
+
+    def test_other_jobs_are_left_to_the_worker(self):
+        job = get_job_object(
+            42, client.V1JobSpec(template=client.V1PodTemplateSpec())
+        )
+        self.assertIsNone(job.spec.ttl_seconds_after_finished)

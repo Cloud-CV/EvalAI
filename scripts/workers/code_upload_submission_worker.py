@@ -126,6 +126,11 @@ ON_DEMAND = "ON_DEMAND"
 # ON_DEMAND_JOB_NAME_SUFFIX in apps/jobs/code_upload_pending.py must match:
 # the autoscale Lambda scales the fallback nodegroup for those submissions.
 ON_DEMAND_JOB_NAME_SUFFIX = "-on-demand"
+# Kubernetes deletes an On-Demand Job this long after it ends. A worker
+# deletes it well before that once it is done with it; this removes one no
+# poll will come back for, as the held Job of a refused move whose
+# submission's message is gone: held until its deadline, it then fails.
+ON_DEMAND_JOB_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_SPOT_CAPACITY_WAIT_SECONDS = 30 * 60
 SPOT_CAPACITY_WAIT_SECONDS = _get_non_negative_int_env(
     "SPOT_CAPACITY_WAIT_SECONDS", DEFAULT_SPOT_CAPACITY_WAIT_SECONDS
@@ -600,6 +605,7 @@ def get_job_object(submission_pk, spec, capacity_type=None):
     name = "submission-{0}".format(submission_pk)
     if capacity_type == ON_DEMAND:
         name += ON_DEMAND_JOB_NAME_SUFFIX
+        spec.ttl_seconds_after_finished = ON_DEMAND_JOB_TTL_SECONDS
     job = client.V1Job(
         api_version="batch/v1",
         kind="Job",
@@ -1852,14 +1858,19 @@ def delete_job_of_refused_move(
     it. But the submission may already have ended and its message been
     acknowledged, leaving no poll to delete it. EvalAI records no move once
     a submission has ended, so the Job can go; only the Job this move made
-    or reused, by its UID.
+    or reused, by its UID. If the submission cannot be read again, or
+    Kubernetes refuses the delete, the Job stays held, and Kubernetes
+    deletes it once it has passed its deadline (see
+    ON_DEMAND_JOB_TTL_SECONDS).
     """
     try:
         submission = evalai.get_submission_by_pk(submission_pk) or {}
     except Exception as e:
         logger.error(
             "Could not read submission {} again: {}. Leaving On-Demand Job "
-            "{} held.".format(submission_pk, e, job_name)
+            "{} held, for Kubernetes to delete after its deadline.".format(
+                submission_pk, e, job_name
+            )
         )
         return
     jobs = submission.get("job_name") or [None]
