@@ -1592,10 +1592,12 @@ class RecentNames:
         self._names.clear()
 
 
-# The latest Jobs of submissions whose Job left by a move to On-Demand this
-# worker saw deleted, or found missing, so that it stops checking. Kept in
-# memory and bounded: a name forgotten, or lost in a restart, costs one
-# more check.
+# The On-Demand Jobs of moved submissions whose Spot Job this worker saw
+# deleted, or found missing, so that it stops deleting it: nothing makes a
+# Spot Job again once its submission has moved. Kept in memory and bounded:
+# a name forgotten, or lost in a restart, costs one more delete. Spot Jobs
+# are never kept here: another worker's move can put an On-Demand Job beside
+# one at any time.
 jobs_left_by_moves_deleted = RecentNames(10000)
 
 
@@ -1652,22 +1654,23 @@ def has_job(api_instance, job_name):
 
 
 def delete_jobs_left_by_moves(
-    api_instance, job_name, evalai=None, submission_pk=None, use_cache=True
+    api_instance, job_name, evalai=None, submission_pk=None
 ):
     """Delete the Job a move may have left beside a submission's latest Job.
 
     See get_job_left_by_moves. It is found by name alone, so this works
     after the worker restarts, and after the challenge stops moving
     submissions to On-Demand. Each poll of a submission tries until
-    Kubernetes takes the delete or finds no such Job; for a submission that
-    never moved, that is one check per worker run.
+    Kubernetes takes the delete or finds no such Job.
 
-    An On-Demand Job beside a Spot Job is looked for before it is deleted,
-    and, given evalai and submission_pk, the submission is read again: if
-    another worker's move has made it the submission's Job meanwhile, it
-    stays, and this poll ends. A finished, failed or cancelled submission's
-    poll passes use_cache=False: another worker may have made a Job after
-    this one cached that there was none.
+    Beside a Spot Job, the On-Demand Job is looked for on every poll, as
+    another worker's move can make one at any time. Given evalai and
+    submission_pk, the submission is then read again: if that move has made
+    the On-Demand Job the submission's Job since this poll read it, it
+    stays, and this poll ends. A move makes the On-Demand Job before EvalAI
+    records it, so while there is none, the Spot Job is still the
+    submission's. The Spot Job beside an On-Demand Job is remembered once
+    deleted (see jobs_left_by_moves_deleted).
 
     Returns:
         {bool} -- False if this poll must end without acting on the
@@ -1678,11 +1681,12 @@ def delete_jobs_left_by_moves(
         Exception: when the Kubernetes API cannot be reached
     """
     left_job_name = get_job_left_by_moves(job_name)
-    if left_job_name is None or (
-        use_cache and job_name in jobs_left_by_moves_deleted
-    ):
+    if left_job_name is None:
         return True
-    if not job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+    on_demand = job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX)
+    if on_demand and job_name in jobs_left_by_moves_deleted:
+        return True
+    if not on_demand:
         try:
             present = has_job(api_instance, left_job_name)
         except ApiException as e:
@@ -1691,7 +1695,6 @@ def delete_jobs_left_by_moves(
             )
             return False
         if not present:
-            jobs_left_by_moves_deleted.add(job_name)
             return True
         if evalai is not None and submission_pk is not None:
             jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
@@ -1713,7 +1716,8 @@ def delete_jobs_left_by_moves(
             )
         )
         return False
-    jobs_left_by_moves_deleted.add(job_name)
+    if on_demand:
+        jobs_left_by_moves_deleted.add(job_name)
     return True
 
 
@@ -1745,9 +1749,6 @@ def move_to_on_demand(
     challenge_pk = message_body["challenge_pk"]
     job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
     job_name = job.metadata.name
-    # From here an On-Demand Job may stand beside the Spot Job, so a check
-    # cached before no longer holds.
-    jobs_left_by_moves_deleted.discard(spot_job_name)
     try:
         create_job(api_instance, job)
     except ApiException as e:
@@ -1790,8 +1791,7 @@ def move_to_on_demand(
         # The submission may still be on its Spot Job, as when the
         # fallback was not ready. If this delete fails, each later poll of
         # it tries again (see delete_jobs_left_by_moves).
-        if delete_job_if_present(api_instance, job_name):
-            jobs_left_by_moves_deleted.add(spot_job_name)
+        delete_job_if_present(api_instance, job_name)
         return False
     # The move is recorded. If this delete fails, each later poll of the
     # submission, now on its On-Demand Job, tries it again.
@@ -1920,7 +1920,7 @@ def process_next_message(
                         # error until both deletes have an answer.
                         keep_message = True
                         keep_message = not delete_jobs_left_by_moves(
-                            api_instance, latest_job_name, use_cache=False
+                            api_instance, latest_job_name
                         )
                         delete_job(api_instance, latest_job_name)
                         jobs_left_by_moves_deleted.discard(latest_job_name)

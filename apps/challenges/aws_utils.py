@@ -3467,11 +3467,12 @@ def sync_on_demand_fallback_nodegroup_task(
         )
     except FallbackSyncBusy as e:
         logger.info("%s Trying again later.", e)
-        error = "{} It did not end in time.".format(e)
         try:
-            self.retry(countdown=FALLBACK_SYNC_RETRY_SECONDS)
+            raise self.retry(countdown=FALLBACK_SYNC_RETRY_SECONDS)
         except MaxRetriesExceededError:
-            pass
+            # Out of retries: the sync holding the claim never ended, so
+            # this one ends here and reports that.
+            error = "{} It did not end in time.".format(e)
     if error:
         message = (
             "Challenge {} has no ready On-Demand fallback nodegroup: {} Its "

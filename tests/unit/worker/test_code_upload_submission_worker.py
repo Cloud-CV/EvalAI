@@ -4428,18 +4428,8 @@ class TestMoveToOnDemand(unittest.TestCase):
         self.delete_job.assert_called_once_with(
             self.api_instance, "submission-42-on-demand"
         )
-        # Nothing is left beside the Spot Job.
-        self.assertEqual(self.deleted, {"submission-42"})
-
-    def test_a_move_forgets_the_cached_check_before_creating(self):
-        """Once the On-Demand Job exists, the check cached for the Spot Job
-        no longer holds, even if deleting it raises."""
-        with self.assertRaises(ConnectionError):
-            self._move(
-                report_error=self._http_error(409),
-                delete_error=ConnectionError("connection reset"),
-                deleted={"submission-42"},
-            )
+        # Nothing is remembered for a Spot Job: every poll of it looks for
+        # an On-Demand Job.
         self.assertEqual(self.deleted, set())
 
     def test_refused_move_whose_job_cannot_be_deleted(self):
@@ -4465,7 +4455,6 @@ class TestMoveToOnDemand(unittest.TestCase):
             moved = self._move(
                 report_error=self._http_error(409),
                 delete_error=ApiException(status=500),
-                deleted={"submission-42"},
             )
         self.assertFalse(moved)
         self.assertEqual(self.deleted, set())
@@ -4574,7 +4563,7 @@ class TestSupersededSpotJob(unittest.TestCase):
         self.assertTrue(self._delete("submission-42", present=False))
         self.has_job.assert_called_once_with("api", "submission-42-on-demand")
         self.delete_job.assert_not_called()
-        self.assertEqual(self.deleted, {"submission-42"})
+        self.assertEqual(self.deleted, set())
 
     def test_an_on_demand_job_a_move_has_since_recorded_stays(self):
         """Another worker's move committed after this poll read the
@@ -4631,15 +4620,19 @@ class TestSupersededSpotJob(unittest.TestCase):
         )
         self.delete_job.assert_not_called()
 
-    def test_a_spot_job_is_checked_for_a_refused_on_demand_job_once(self):
-        self.assertTrue(
-            self._delete("submission-42", delete_error=ApiException(404))
+    def test_a_spot_job_is_checked_for_an_on_demand_job_on_every_poll(self):
+        """Another worker's move can make one after this worker last
+        looked."""
+        self.assertTrue(self._delete("submission-42", present=False))
+        self.assertEqual(self.deleted, set())
+        evalai = MagicMock()
+        evalai.get_submission_by_pk.return_value = {
+            "job_name": ["submission-42", "submission-42-on-demand"]
+        }
+        self.assertFalse(
+            self._delete("submission-42", deleted=self.deleted, evalai=evalai)
         )
-        self.delete_job.assert_called_once_with(
-            "api", "submission-42-on-demand"
-        )
-        self.assertEqual(self.deleted, {"submission-42"})
-        self.assertTrue(self._delete("submission-42", deleted=self.deleted))
+        self.has_job.assert_called_once_with("api", "submission-42-on-demand")
         self.delete_job.assert_not_called()
 
     def test_no_job_is_left_alone(self):
@@ -4697,7 +4690,7 @@ class TestSupersededSpotJob(unittest.TestCase):
                 )
 
     def _process_once(
-        self, submission, delete_side_effect=None, challenge=None, deleted=None
+        self, submission, delete_side_effect=None, challenge=None
     ):
         evalai = MagicMock()
         evalai.get_message_from_sqs_queue.return_value = {
@@ -4719,8 +4712,7 @@ class TestSupersededSpotJob(unittest.TestCase):
         ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
             WORKER_MODULE + ".delete_job", side_effect=delete_side_effect
         ) as self.delete_job, patch(
-            WORKER_MODULE + ".jobs_left_by_moves_deleted",
-            set() if deleted is None else deleted,
+            WORKER_MODULE + ".jobs_left_by_moves_deleted", set()
         ), patch(
             WORKER_MODULE + ".update_failed_jobs_and_send_logs"
         ) as self.inspect, patch(
@@ -4813,18 +4805,69 @@ class TestSupersededSpotJob(unittest.TestCase):
         )
         evalai.delete_message_from_sqs_queue.assert_not_called()
 
-    def test_a_finished_submission_checks_past_the_cache(self):
-        """Another worker may have made an On-Demand Job after this one
-        cached that there was none."""
+    def test_a_finished_submission_looks_for_an_on_demand_job(self):
+        """Another worker's refused move may have left one."""
         evalai = self._process_once(
-            {"status": "cancelled", "job_name": ["submission-42"]},
-            deleted={"submission-42"},
+            {"status": "cancelled", "job_name": ["submission-42"]}
         )
         self.assertEqual(
             [call.args[1] for call in self.delete_job.call_args_list],
             ["submission-42-on-demand", "submission-42"],
         )
         evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
+
+    def test_a_stale_running_poll_ends_after_another_workers_move(self):
+        """An earlier poll found no On-Demand Job. This poll read the
+        submission on its Spot Job, and another worker then moved it and
+        deleted that Job. Inspecting the missing Spot Job would fail the
+        submission now running On-Demand."""
+        evalai = MagicMock()
+        evalai.get_message_from_sqs_queue.return_value = {
+            "body": {
+                "submission_pk": 42,
+                "challenge_pk": 1,
+                "phase_pk": 2,
+                "is_static_dataset_code_upload_submission": True,
+            },
+            "receipt_handle": "receipt",
+        }
+        evalai.get_challenge_phase_by_pk.return_value = {"disable_logs": False}
+        on_spot = {"status": "running", "job_name": ["submission-42"]}
+        moved = {
+            "status": "running",
+            "job_name": ["submission-42", "submission-42-on-demand"],
+        }
+        # The first poll reads the submission once; the second reads it,
+        # then reads it again on finding the On-Demand Job.
+        evalai.get_submission_by_pk.side_effect = [on_spot, on_spot, moved]
+        with patch(
+            WORKER_MODULE + ".get_api_object", return_value="api"
+        ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
+            WORKER_MODULE + ".delete_job"
+        ) as mock_delete_job, patch(
+            WORKER_MODULE + ".jobs_left_by_moves_deleted", RecentNames(100)
+        ), patch(
+            WORKER_MODULE + ".update_failed_jobs_and_send_logs"
+        ) as inspect, patch(
+            WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
+        ), patch(WORKER_MODULE + ".has_job", side_effect=[False, True]), patch(
+            WORKER_MODULE + ".logger"
+        ):
+            for _ in range(2):
+                process_next_message(
+                    evalai,
+                    dict(
+                        FALLBACK_CHALLENGE, is_static_dataset_code_upload=True
+                    ),
+                    "cluster",
+                    "https://endpoint",
+                    {"submission_time_limit": 3600},
+                    0,
+                )
+        # Only the first poll inspected the Spot Job.
+        self.assertEqual(inspect.call_count, 1)
+        mock_delete_job.assert_not_called()
+        evalai.update_submission_status.assert_not_called()
 
     def test_a_running_submission_is_not_inspected_until_it_is_deleted(
         self,
@@ -4870,8 +4913,8 @@ class TestRecentNames(unittest.TestCase):
 
 
 class TestRefusedMoveCleanupAcrossPolls(unittest.TestCase):
-    """The worker's own cache survives between polls: a refused move whose
-    cleanup raised must leave the next poll to delete the On-Demand Job."""
+    """A refused move whose cleanup raised leaves the next poll to delete
+    the On-Demand Job, whatever this worker remembers of the Spot Job."""
 
     def test_the_next_poll_deletes_it_before_acknowledging(self):
         cache = RecentNames(100)
@@ -4899,7 +4942,6 @@ class TestRefusedMoveCleanupAcrossPolls(unittest.TestCase):
                     "submission-42",
                     "a reason",
                 )
-        self.assertNotIn("submission-42", cache)
 
         evalai.get_message_from_sqs_queue.return_value = {
             "body": {
