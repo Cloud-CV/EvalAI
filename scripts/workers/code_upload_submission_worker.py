@@ -1707,6 +1707,15 @@ def find_job(api_instance, job_name):
     return json.loads(response.data)
 
 
+def has_ended(job):
+    """Return True if a Job, read as a dict, has failed or succeeded."""
+    status = job.get("status") or {}
+    return bool(status.get("succeeded")) or any(
+        condition.get("type") == "Failed" and condition.get("status") == "True"
+        for condition in status.get("conditions") or []
+    )
+
+
 def is_held_until_moved(job):
     """Return True if a Job, read as a dict, makes Pods held by MOVE_GATE."""
     template_spec = ((job.get("spec") or {}).get("template") or {}).get(
@@ -1811,7 +1820,8 @@ def move_to_on_demand(
     queued, which makes the autoscale Lambda add an On-Demand node, and only
     then releases it and deletes the Spot Job. If creating or reporting
     fails, it raises and the next poll repeats the move: an On-Demand Job
-    left by an earlier attempt is reused if it has not ended. EvalAI refuses
+    left by an earlier attempt is reused if it is held and has not ended,
+    and deleted otherwise. EvalAI refuses
     the move if the submission moved on since this poll read it, as when a
     host reran it, or when another worker has just moved it: the On-Demand
     Job then stays, held, and the Spot Job is left to the next poll.
@@ -1834,15 +1844,18 @@ def move_to_on_demand(
     except ApiException as e:
         if e.status != 409:
             raise
-        existing = read_job(api_instance, job_name)
+        existing = find_job(api_instance, job_name)
         if existing is None:
             raise
-        if get_job_failure_reason(existing) or (
-            existing.status and existing.status.succeeded
-        ):
+        # Reuse only a held Job that has not ended. One a worker from
+        # before MOVE_GATE made could run beside the Spot Job, so a Spot
+        # poll may delete it at any time (see delete_jobs_left_by_moves): a
+        # move recorded to it could lose its Job.
+        if has_ended(existing) or not is_held_until_moved(existing):
             logger.info(
                 "On-Demand Job {} of submission {} is left from an earlier "
-                "run. Deleting it before moving the submission.".format(
+                "run, or by a worker from before its Pods were held. "
+                "Deleting it before moving the submission.".format(
                     job_name, submission_pk
                 )
             )

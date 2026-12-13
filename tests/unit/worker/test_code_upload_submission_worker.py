@@ -74,6 +74,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_volume_list,
     get_volume_mount_list,
     get_volume_mount_object,
+    has_ended,
     has_started_pod,
     has_used_up_disruptions,
     install_gpu_drivers,
@@ -4347,7 +4348,7 @@ class TestMoveToOnDemand(unittest.TestCase):
         ) as mock_create_job, patch(
             WORKER_MODULE + ".delete_job", side_effect=delete_error
         ) as mock_delete_job, patch(
-            WORKER_MODULE + ".read_job", return_value=existing_job
+            WORKER_MODULE + ".find_job", return_value=existing_job
         ), patch(WORKER_MODULE + ".release_moved_job") as self.release, patch(
             WORKER_MODULE + ".jobs_left_by_moves_deleted",
             set() if deleted is None else deleted,
@@ -4399,7 +4400,7 @@ class TestMoveToOnDemand(unittest.TestCase):
     def test_reuses_an_on_demand_job_left_by_an_earlier_attempt(self):
         moved = self._move(
             create_error=ApiException(status=409),
-            existing_job=_fallback_job(active=1),
+            existing_job=dict(HELD_ON_DEMAND_JOB, status={"active": 1}),
         )
         self.assertTrue(moved)
         self.evalai.update_submission_status.assert_called_once()
@@ -4408,15 +4409,54 @@ class TestMoveToOnDemand(unittest.TestCase):
         )
 
     def test_deletes_a_finished_on_demand_job_in_the_way(self):
+        for status in (
+            {
+                "conditions": [
+                    {
+                        "type": "Failed",
+                        "status": "True",
+                        "reason": "DeadlineExceeded",
+                    }
+                ]
+            },
+            {"succeeded": 1},
+        ):
+            with self.subTest(status=status):
+                moved = self._move(
+                    create_error=ApiException(status=409),
+                    existing_job=dict(HELD_ON_DEMAND_JOB, status=status),
+                )
+                self.assertFalse(moved)
+                self.evalai.update_submission_status.assert_not_called()
+                self.delete_job.assert_called_once_with(
+                    self.api_instance, "submission-42-on-demand"
+                )
+
+    def test_never_records_a_move_to_an_unheld_job(self):
+        """A worker from before the hold made it, and a Spot poll that read
+        the submission on Spot deletes such a Job, which would leave a move
+        recorded to it with no Job. So the move deletes it, records
+        nothing, and the next poll makes a held one."""
         moved = self._move(
             create_error=ApiException(status=409),
-            existing_job=_fallback_job(failed_reason="DeadlineExceeded"),
+            existing_job={
+                "metadata": {"name": "submission-42-on-demand"},
+                "spec": {"template": {"spec": {"containers": []}}},
+                "status": {"active": 1},
+            },
         )
         self.assertFalse(moved)
         self.evalai.update_submission_status.assert_not_called()
+        self.release.assert_not_called()
         self.delete_job.assert_called_once_with(
             self.api_instance, "submission-42-on-demand"
         )
+
+    def test_a_job_gone_since_the_conflict_raises(self):
+        """The next poll moves the submission again."""
+        with self.assertRaises(ApiException):
+            self._move(create_error=ApiException(status=409))
+        self.evalai.update_submission_status.assert_not_called()
 
     def test_create_error_leaves_the_spot_job(self):
         with self.assertRaises(ApiException):
@@ -5360,3 +5400,28 @@ class TestFindJob(unittest.TestCase):
         for job in ({}, {"spec": {"template": {"spec": {}}}}):
             with self.subTest(job=job):
                 self.assertFalse(is_held_until_moved(job))
+
+
+class TestHasEnded(unittest.TestCase):
+    def test_has_ended(self):
+        self.assertTrue(has_ended({"status": {"succeeded": 1}}))
+        self.assertTrue(
+            has_ended(
+                {
+                    "status": {
+                        "conditions": [{"type": "Failed", "status": "True"}]
+                    }
+                }
+            )
+        )
+        for job in (
+            {},
+            {"status": {"active": 1}},
+            {
+                "status": {
+                    "conditions": [{"type": "Failed", "status": "False"}]
+                }
+            },
+        ):
+            with self.subTest(job=job):
+                self.assertFalse(has_ended(job))
