@@ -1,8 +1,17 @@
 import importlib
 import os
+import sys
 from unittest import mock
 
 from django.test import SimpleTestCase
+
+
+def _run_prod_settings():
+    """Run settings.prod once: import it, or reload it if it is imported."""
+    if "settings.prod" in sys.modules:
+        importlib.reload(sys.modules["settings.prod"])
+    else:
+        importlib.import_module("settings.prod")
 
 
 class TestSentrySettings(SimpleTestCase):
@@ -23,7 +32,7 @@ class TestSentrySettings(SimpleTestCase):
             import settings.common
 
             importlib.reload(settings.common)
-            importlib.reload(importlib.import_module("settings.prod"))
+            _run_prod_settings()
         init.assert_called_once()
         return init.call_args.kwargs
 
@@ -36,7 +45,7 @@ class TestSentrySettings(SimpleTestCase):
             {"SECRET_KEY": "a-unique-secret-key-used-only-by-tests"},
         ), mock.patch("sentry_sdk.init"):
             importlib.reload(settings.common)
-            importlib.reload(importlib.import_module("settings.prod"))
+            _run_prod_settings()
 
     def test_production_traces_a_tenth_of_requests(self):
         options = self._init_options(ENVIRONMENT="production")
