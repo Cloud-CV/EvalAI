@@ -2821,6 +2821,38 @@ class UpdateSubmissionTest(BaseAPITestClass):
         )
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_of_a_submission_that_moved_on_is_refused(
+        self, mock_autoscale
+    ):
+        """A host's rerun cancels the original after the worker decided to
+        move it: the move must not make it queued again."""
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.CANCELLED
+        )
+        mock_autoscale.reset_mock()
+
+        self.client.force_authenticate(user=self.challenge_host.user)
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_status": "queued",
+                "job_name": spot_job + "-on-demand",
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.CANCELLED)
+        self.assertEqual(self.submission.job_name, [spot_job])
+        mock_autoscale.assert_not_called()
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
     def test_reporting_queued_or_running_records_the_job_deadline(
         self, _mock_autoscale
     ):

@@ -2726,22 +2726,31 @@ def get_on_demand_fallback_nodegroup(challenge_obj):
     is_on_demand_fallback_enabled) and EvalAI has recorded creating it.
     Until then, as when creating it failed, or for a challenge that was on
     Spot before the fallback existed, its submissions stay on Spot. The
-    code-upload worker and the autoscale Lambda both read this, so the
-    worker moves submissions only to a nodegroup the Lambda scales.
+    autoscale Lambda scales every recorded fallback, so the worker moves
+    submissions only to a nodegroup the Lambda scales.
 
     Arguments:
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
     Returns:
         {str or None}
     """
-    from .models import ChallengeEvaluationCluster
-
     if not is_on_demand_fallback_enabled(challenge_obj):
         return None
+    return get_recorded_fallback_nodegroup_name(challenge_obj.pk)
+
+
+def get_recorded_fallback_nodegroup_name(challenge_pk):
+    """
+    Return the On-Demand fallback nodegroup recorded for a challenge, or None.
+
+    It is recorded once created and until EKS takes its deletion, whether
+    or not the challenge is still on Spot, so that the autoscale Lambda can
+    still scale it down.
+    """
+    from .models import ChallengeEvaluationCluster
+
     return (
-        ChallengeEvaluationCluster.objects.filter(
-            challenge_id=challenge_obj.pk
-        )
+        ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
         .values_list("fallback_nodegroup_name", flat=True)
         .first()
     )
@@ -2947,6 +2956,42 @@ def create_nodegroup_for_challenge(
     return response
 
 
+def _delete_fallback_nodegroup(client, cluster_name, fallback_name):
+    """
+    Delete an On-Demand fallback nodegroup and wait until it is gone.
+
+    Returns:
+        {tuple} -- whether EKS took the deletion, or found no such
+            nodegroup, and what went wrong, or None once it is gone
+    """
+    try:
+        client.delete_nodegroup(
+            clusterName=cluster_name, nodegroupName=fallback_name
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return True, None
+        logger.exception(e)
+        return False, "Could not delete nodegroup {}: {}".format(
+            fallback_name, e
+        )
+    except BotoCoreError as e:
+        logger.exception(e)
+        return False, "Could not delete nodegroup {}: {}".format(
+            fallback_name, e
+        )
+    try:
+        client.get_waiter("nodegroup_deleted").wait(
+            clusterName=cluster_name, nodegroupName=fallback_name
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
+        return True, "Nodegroup {} is still being deleted: {}".format(
+            fallback_name, e
+        )
+    return True, None
+
+
 def sync_on_demand_fallback_nodegroup(
     client, challenge_obj, cluster_name, nodegroup_name, instance_types=None
 ):
@@ -2962,9 +3007,11 @@ def sync_on_demand_fallback_nodegroup(
     running on it, as recreating the main nodegroup does.
 
     The fallback is recorded on the challenge's cluster once created, and
-    the record cleared before it is deleted: submissions move to On-Demand
-    only while it is recorded (see get_on_demand_fallback_nodegroup), so a
-    fallback that could not be created leaves them on Spot.
+    the record cleared once EKS takes its deletion, which also terminates
+    its nodes. Submissions move to On-Demand only while it is recorded (see
+    get_on_demand_fallback_nodegroup), so a fallback that could not be
+    created leaves them on Spot. The autoscale Lambda scales it while it is
+    recorded, so one that could not be deleted is still scaled down.
 
     Arguments:
         client -- boto3 EKS client authenticated for the challenge
@@ -2978,6 +3025,15 @@ def sync_on_demand_fallback_nodegroup(
     """
     fallback_name = get_on_demand_fallback_nodegroup_name(nodegroup_name)
     try:
+        recorded = get_recorded_fallback_nodegroup_name(challenge_obj.pk)
+    except DatabaseError as e:
+        logger.exception(e)
+        return (
+            "Could not read the fallback nodegroup of challenge {}: {}".format(
+                challenge_obj.pk, e
+            )
+        )
+    try:
         existing = client.list_nodegroups(clusterName=cluster_name).get(
             "nodegroups", []
         )
@@ -2985,35 +3041,34 @@ def sync_on_demand_fallback_nodegroup(
         logger.exception(e)
         return "Could not list nodegroups: {}".format(e)
 
-    # Cleared first, so that no submission moves to a nodegroup that is
-    # being deleted.
-    if not _record_fallback_nodegroup_name(challenge_obj.pk, None):
-        return "Could not record that challenge {} has no fallback.".format(
-            challenge_obj.pk
-        )
-
-    if fallback_name in existing:
-        try:
-            client.delete_nodegroup(
-                clusterName=cluster_name, nodegroupName=fallback_name
-            )
-            client.get_waiter("nodegroup_deleted").wait(
-                clusterName=cluster_name, nodegroupName=fallback_name
-            )
-        except ClientError as e:
-            if e.response["Error"]["Code"] != "ResourceNotFoundException":
-                logger.exception(e)
-                return "Could not delete nodegroup {}: {}".format(
-                    fallback_name, e
+    # The recorded fallback was named after the main nodegroup it was made
+    # with, which may since have been replaced under another name. The name
+    # for this main nodegroup is deleted too, in case one was made but not
+    # recorded.
+    for name in dict.fromkeys((recorded, fallback_name)):
+        if not name or name not in existing:
+            continue
+        taken, error = _delete_fallback_nodegroup(client, cluster_name, name)
+        if taken and name == recorded:
+            if not _record_fallback_nodegroup_name(challenge_obj.pk, None):
+                return (
+                    "Deleting nodegroup {}, but could not record it.".format(
+                        name
+                    )
                 )
-        except BotoCoreError as e:
-            logger.exception(e)
-            return "Could not delete nodegroup {}: {}".format(fallback_name, e)
+            recorded = None
+        if error:
+            return error
         logger.info(
             "Deleted On-Demand fallback nodegroup %s of challenge %s.",
-            fallback_name,
+            name,
             challenge_obj.pk,
         )
+    if recorded and not _record_fallback_nodegroup_name(
+        challenge_obj.pk, None
+    ):
+        # Recorded, but no longer on the cluster.
+        return "Could not record that nodegroup {} is gone.".format(recorded)
 
     if not is_on_demand_fallback_enabled(challenge_obj):
         return None

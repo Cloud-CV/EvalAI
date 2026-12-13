@@ -68,6 +68,8 @@ from apps.accounts.authentication import ExpiringTokenAuthentication
 
 from .aws_utils import generate_aws_eks_bearer_token
 from .code_upload_pending import (
+    ON_DEMAND_JOB_NAME_SUFFIX,
+    can_move_to_on_demand,
     get_code_upload_job_timing,
     is_move_to_on_demand,
 )
@@ -1662,25 +1664,58 @@ def update_submission(request, challenge_pk):
             return Response(serializer.data, status=status.HTTP_200_OK)
         submission_status = request.data.get("submission_status", "").lower()
         job_name = request.data.get("job_name", "").lower()
-        jobs = submission.job_name
-        previous_submission_status = submission.status
-        previous_job_name = jobs[-1] if jobs else None
-        if job_name:
-            jobs.append(job_name)
         if submission_status not in [Submission.QUEUED, Submission.RUNNING]:
             response_data = {"error": "Sorry, submission status is invalid"}
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-        now = timezone.now()
-        data = {
-            "status": submission_status,
-            "started_at": str(now),
-            "job_name": jobs,
-        }
-        serializer = SubmissionSerializer(
-            submission, data=data, partial=True, context={"request": request}
-        )
-        if serializer.is_valid():
+        with transaction.atomic():
+            if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+                # Read the row under a lock: a rerun or cancellation saved
+                # meanwhile is seen here, and one arriving now waits for
+                # this report.
+                submission = Submission.objects.select_for_update().get(
+                    pk=submission.pk
+                )
+            jobs = submission.job_name
+            previous_submission_status = submission.status
+            moved_to_on_demand = is_move_to_on_demand(
+                job_name, jobs[-1] if jobs else None
+            )
+            if moved_to_on_demand and not can_move_to_on_demand(
+                submission, job_name
+            ):
+                logger.info(
+                    "Submission %s is %s on Job %s; refusing to move it to "
+                    "On-Demand Job %s.",
+                    submission.pk,
+                    submission.status,
+                    jobs[-1] if jobs else None,
+                    job_name,
+                )
+                response_data = {
+                    "error": "The submission is no longer queued or running "
+                    "on the Job this move replaces"
+                }
+                return Response(response_data, status=status.HTTP_409_CONFLICT)
+            if job_name:
+                jobs.append(job_name)
+
+            now = timezone.now()
+            data = {
+                "status": submission_status,
+                "started_at": str(now),
+                "job_name": jobs,
+            }
+            serializer = SubmissionSerializer(
+                submission,
+                data=data,
+                partial=True,
+                context={"request": request},
+            )
+            if not serializer.is_valid():
+                return Response(
+                    serializer.errors, status=status.HTTP_400_BAD_REQUEST
+                )
             job_time_limit, job_deadline_at = get_code_upload_job_timing(
                 submission_status,
                 now,
@@ -1692,19 +1727,18 @@ def update_submission(request, challenge_pk):
             serializer.save(
                 job_time_limit=job_time_limit, job_deadline_at=job_deadline_at
             )
-            trigger_eks_node_autoscale(
-                challenge_pk,
-                trigger_source=(
-                    "submission_moved_to_on_demand"
-                    if is_move_to_on_demand(job_name, previous_job_name)
-                    else "submission_status_changed"
-                ),
-                submission_pk=submission.id,
-                submission_status=submission_status,
-                previous_submission_status=previous_submission_status,
-            )
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        trigger_eks_node_autoscale(
+            challenge_pk,
+            trigger_source=(
+                "submission_moved_to_on_demand"
+                if moved_to_on_demand
+                else "submission_status_changed"
+            ),
+            submission_pk=submission.id,
+            submission_status=submission_status,
+            previous_submission_status=previous_submission_status,
+        )
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 @extend_schema(

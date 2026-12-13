@@ -9115,14 +9115,20 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
         data = self._get("meta", "SPOT")
         self.assertEqual(data["fallback_nodegroup_name"], "test-ng-on-demand")
 
-    def test_meta_has_no_fallback_nodegroup_otherwise(self):
+    def test_meta_names_a_fallback_until_it_is_deleted(self):
+        """A challenge that left Spot keeps its fallback nodegroup until EKS
+        takes its deletion, and the Lambda must still scale it down."""
         for capacity_type, lambda_name in (
             ("ON_DEMAND", "autoscale-lambda"),
             ("SPOT", ""),
         ):
             with self.subTest(capacity_type=capacity_type):
                 data = self._get("meta", capacity_type, lambda_name)
-                self.assertIsNone(data["fallback_nodegroup_name"])
+                self.assertEqual(
+                    data["fallback_nodegroup_name"], "test-ng-on-demand"
+                )
+                data = self._get("queue", capacity_type, lambda_name)
+                self.assertIs(data["on_demand_fallback"], False)
 
     def test_worker_learns_whether_it_falls_back_to_on_demand(self):
         for capacity_type, expected in (("SPOT", True), ("ON_DEMAND", False)):

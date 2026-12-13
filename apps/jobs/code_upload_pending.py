@@ -74,6 +74,29 @@ def is_move_to_on_demand(job_name, previous_job_name):
     )
 
 
+def can_move_to_on_demand(submission, job_name):
+    """Return True if a submission can still move to a new On-Demand Job.
+
+    The worker decides on a move from a submission it read earlier, and the
+    submission can move on in between: a host's rerun or an admin cancels
+    it, the stale-submission task fails it, or a static run hands its
+    predictions over for scoring. It moves only while it is still queued or
+    running on the Spot Job that the On-Demand Job replaces.
+    """
+    spot_job_name = job_name[: -len(ON_DEMAND_JOB_NAME_SUFFIX)]
+    jobs = submission.job_name or []
+    handed_over = bool(
+        submission.challenge_phase.challenge.is_static_dataset_code_upload
+        and submission.submission_input_file
+    )
+    return (
+        submission.status in (Submission.QUEUED, Submission.RUNNING)
+        and bool(jobs)
+        and jobs[-1] == spot_job_name
+        and not handed_over
+    )
+
+
 @ArrayField.register_lookup
 class LastElement(Transform):
     """

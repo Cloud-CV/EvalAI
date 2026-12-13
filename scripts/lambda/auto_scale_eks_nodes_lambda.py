@@ -258,7 +258,8 @@ def _scale_challenge(challenge_pk):
     # A Spot challenge's submissions that the worker moved to On-Demand run
     # only on its fallback nodegroup, so they are scaled for there and not on
     # the main nodegroup. A challenge without one (an On-Demand challenge, or
-    # one switched back from Spot) runs them on its main nodegroup.
+    # one whose fallback was deleted when it left Spot) runs them on its main
+    # nodegroup.
     fallback_nodegroup_name = challenge_meta.get("fallback_nodegroup_name")
     on_demand_pending = 0
     if fallback_nodegroup_name:

@@ -5762,12 +5762,16 @@ def get_challenge_autoscale_meta(request, challenge_pk):
 
     cluster_name = None
     nodegroup_name = None
+    fallback_nodegroup_name = None
     try:
         challenge_evaluation_cluster = ChallengeEvaluationCluster.objects.get(
             challenge=challenge
         )
         cluster_name = challenge_evaluation_cluster.name
         nodegroup_name = challenge_evaluation_cluster.nodegroup_name
+        fallback_nodegroup_name = (
+            challenge_evaluation_cluster.fallback_nodegroup_name
+        )
     except ChallengeEvaluationCluster.DoesNotExist:
         # Some challenges might not have cluster setup yet.
         pass
@@ -5782,10 +5786,13 @@ def get_challenge_autoscale_meta(request, challenge_pk):
         ),
         "cluster_name": cluster_name,
         "nodegroup_name": nodegroup_name,
-        # Set only while the challenge has an On-Demand fallback nodegroup to
-        # scale, for the submissions in pending_on_demand_submissions. The
-        # worker moves submissions there under the same condition.
-        "fallback_nodegroup_name": get_on_demand_fallback_nodegroup(challenge),
+        # Set while the challenge has an On-Demand fallback nodegroup to
+        # scale, for the submissions in pending_on_demand_submissions. It
+        # stays set until the fallback is deleted, even once the challenge
+        # left Spot, so that it is still scaled down. The worker moves
+        # submissions there only while the challenge is on Spot (see
+        # get_on_demand_fallback_nodegroup).
+        "fallback_nodegroup_name": fallback_nodegroup_name,
         "is_disabled": challenge.is_disabled,
         "queue": challenge.queue,
         "aws_region": challenge.aws_region

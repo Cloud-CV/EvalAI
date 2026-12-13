@@ -15,6 +15,7 @@ from hosts.models import ChallengeHostTeam
 from jobs.code_upload_pending import (
     STALE_GRACE,
     UNKNOWN_TIME_LIMIT_MARGIN,
+    can_move_to_on_demand,
     get_code_upload_job_timing,
     get_code_upload_pending_breakdown,
     get_stale_pending_submissions,
@@ -602,6 +603,62 @@ class IsMoveToOnDemandTest(SimpleTestCase):
         )
         self.assertFalse(is_move_to_on_demand("submission-1", None))
         self.assertFalse(is_move_to_on_demand("", "submission-1"))
+
+    @staticmethod
+    def _submission(status, jobs, static=False, predictions=""):
+        submission = mock.MagicMock()
+        submission.status = status
+        submission.job_name = jobs
+        submission.challenge_phase.challenge.is_static_dataset_code_upload = (
+            static
+        )
+        submission.submission_input_file = predictions
+        return submission
+
+    def test_moves_only_from_the_spot_job_of_a_pending_submission(self):
+        job = "submission-1-on-demand"
+        for status in (Submission.QUEUED, Submission.RUNNING):
+            self.assertTrue(
+                can_move_to_on_demand(
+                    self._submission(status, ["submission-1"]), job
+                )
+            )
+        # A host's rerun or an admin cancelled it, or it ended meanwhile.
+        for status in (
+            Submission.CANCELLED,
+            Submission.FAILED,
+            Submission.FINISHED,
+            Submission.SUBMITTED,
+        ):
+            self.assertFalse(
+                can_move_to_on_demand(
+                    self._submission(status, ["submission-1"]), job
+                )
+            )
+        # Its latest Job is no longer the Spot Job the move replaces.
+        self.assertFalse(
+            can_move_to_on_demand(
+                self._submission(Submission.RUNNING, ["submission-2"]), job
+            )
+        )
+        self.assertFalse(
+            can_move_to_on_demand(
+                self._submission(Submission.RUNNING, []), job
+            )
+        )
+
+    def test_a_static_run_that_handed_its_predictions_over_stays(self):
+        self.assertFalse(
+            can_move_to_on_demand(
+                self._submission(
+                    Submission.RUNNING,
+                    ["submission-1"],
+                    static=True,
+                    predictions="predictions.json",
+                ),
+                "submission-1-on-demand",
+            )
+        )
 
 
 class OnDemandPendingTest(CodeUploadPendingTestCase):

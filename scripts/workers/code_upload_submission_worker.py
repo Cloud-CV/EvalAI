@@ -11,6 +11,7 @@ from kubernetes import client
 
 # TODO: Add exception in all the commands
 from kubernetes.client.rest import ApiException
+from requests.exceptions import HTTPError
 
 from .worker_utils import EvalAI_Interface
 
@@ -1596,12 +1597,14 @@ def move_to_on_demand(
     the autoscale Lambda add an On-Demand node, and only then deletes the
     Spot Job. If creating or reporting fails, it raises and the next poll
     repeats the move: an On-Demand Job left by an earlier attempt is reused
-    if it has not ended.
+    if it has not ended. EvalAI refuses the move if the submission moved on
+    since this poll read it, as when a host reran it: the On-Demand Job is
+    then deleted, and the Spot Job left to the next poll.
 
     Returns:
-        {bool} -- True if the submission moved, False if a finished
-            On-Demand Job from before was in the way and was deleted, so
-            the next poll can move it
+        {bool} -- True if the submission moved; False if it did not: a
+            finished On-Demand Job from before was in the way and was
+            deleted, so the next poll can move it, or EvalAI refused
     """
     submission_pk = message_body["submission_pk"]
     challenge_pk = message_body["challenge_pk"]
@@ -1626,17 +1629,35 @@ def move_to_on_demand(
             )
             delete_job(api_instance, job_name)
             return False
-    evalai.update_submission_status(
-        get_job_status_update(
-            submission_pk,
-            "queued",
-            job_name,
-            (message_body.get("submission_meta") or {}).get(
-                "submission_time_limit"
+    try:
+        evalai.update_submission_status(
+            get_job_status_update(
+                submission_pk,
+                "queued",
+                job_name,
+                (message_body.get("submission_meta") or {}).get(
+                    "submission_time_limit"
+                ),
             ),
-        ),
-        challenge_pk,
-    )
+            challenge_pk,
+        )
+    except HTTPError as e:
+        if e.response is None or e.response.status_code != 409:
+            raise
+        logger.info(
+            "EvalAI refused to move submission {} to On-Demand Job {}: it "
+            "is no longer queued or running on Spot Job {}. Deleting the "
+            "On-Demand Job.".format(submission_pk, job_name, spot_job_name)
+        )
+        try:
+            delete_job(api_instance, job_name)
+        except ApiException as delete_error:
+            if delete_error.status != 404:
+                logger.error(
+                    "On-Demand Job {} of submission {} could not be "
+                    "deleted: {}".format(job_name, submission_pk, delete_error)
+                )
+        return False
     # The move is recorded. If this delete fails, each later poll of the
     # submission, now on its On-Demand Job, tries it again.
     superseded_spot_jobs_deleted.discard(job_name)

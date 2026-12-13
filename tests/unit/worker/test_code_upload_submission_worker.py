@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, mock_open, patch
 import yaml
 from kubernetes import client
 from kubernetes.client.rest import ApiException
+from requests import Response
+from requests.exceptions import HTTPError
 
 from scripts.workers.code_upload_submission_worker import (
     CAPACITY_TYPE_LABEL,
@@ -4342,6 +4344,34 @@ class TestMoveToOnDemand(unittest.TestCase):
     def test_report_error_leaves_the_spot_job(self):
         with self.assertRaises(RuntimeError):
             self._move(report_error=RuntimeError("EvalAI down"))
+        self.delete_job.assert_not_called()
+
+    @staticmethod
+    def _http_error(status_code):
+        response = Response()
+        response.status_code = status_code
+        return HTTPError(response=response)
+
+    def test_refused_move_deletes_the_on_demand_job(self):
+        """The submission moved on, as when a host reran it: the On-Demand
+        Job is nobody's, and the Spot Job is left to the next poll."""
+        self.assertFalse(self._move(report_error=self._http_error(409)))
+        self.delete_job.assert_called_once_with(
+            self.api_instance, "submission-42-on-demand"
+        )
+        self.assertEqual(self.deleted, set())
+
+    def test_refused_move_with_its_job_already_gone(self):
+        self.assertFalse(
+            self._move(
+                report_error=self._http_error(409),
+                delete_error=ApiException(status=404),
+            )
+        )
+
+    def test_other_report_errors_are_retried(self):
+        with self.assertRaises(HTTPError):
+            self._move(report_error=self._http_error(500))
         self.delete_job.assert_not_called()
 
 
