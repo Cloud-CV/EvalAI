@@ -1211,10 +1211,18 @@ def cleanup_submission(
                 )
             )
             return
+        # EvalAI has recorded the failure, or found that the submission had
+        # ended, and checks moves under the same row lock: no move can be
+        # recorded any more, so a Job a move left beside this one can go.
+        # Until Kubernetes takes its delete, the message stays for the next
+        # poll.
+        left_deleted = delete_jobs_left_by_moves(api_instance, job_name)
         try:
             delete_job(api_instance, job_name)
         except Exception as e:
             logger.exception("Failed to delete submission job: {}".format(e))
+        if not left_deleted:
+            return
         message_receipt_handle = message.get("receipt_handle")
         if message_receipt_handle:
             evalai.delete_message_from_sqs_queue(message_receipt_handle)
@@ -1679,19 +1687,35 @@ def delete_job_if_present(api_instance, job_name):
     return True
 
 
-def has_job(api_instance, job_name):
-    """Return True if a Job exists.
+def find_job(api_instance, job_name):
+    """Return a Job as a dict, or None if there is no such Job.
+
+    Read raw: the pinned kubernetes client has no model for schedulingGates
+    and would drop the template's.
 
     Raises:
         ApiException: for an error other than the Job not being found
     """
     try:
-        api_instance.read_namespaced_job(job_name, "default")
+        response = api_instance.read_namespaced_job(
+            job_name, "default", _preload_content=False
+        )
     except ApiException as e:
         if e.status == 404:
-            return False
+            return None
         raise
-    return True
+    return json.loads(response.data)
+
+
+def is_held_until_moved(job):
+    """Return True if a Job, read as a dict, makes Pods held by MOVE_GATE."""
+    template_spec = ((job.get("spec") or {}).get("template") or {}).get(
+        "spec"
+    ) or {}
+    return any(
+        gate.get("name") == MOVE_GATE
+        for gate in template_spec.get("schedulingGates") or []
+    )
 
 
 def delete_jobs_left_by_moves(
@@ -1706,15 +1730,16 @@ def delete_jobs_left_by_moves(
     On-Demand Job is remembered once deleted (see
     jobs_left_by_moves_deleted).
 
-    The On-Demand Job beside a Spot Job is deleted only once the submission
-    has ended, when evalai is not given. Until then it may be a move another
+    The On-Demand Job beside a Spot Job is deleted once the submission has
+    ended, when evalai is not given. Until then it may be a move another
     worker is still recording, and it is held (see MOVE_GATE). A poll, given
     evalai and submission_pk, looks for it instead, as another worker's move
     can make one at any time, and when it finds one reads the submission
     again: if that move has made it the submission's Job since this poll
     read it, this poll ends. A move makes the On-Demand Job before EvalAI
     records it, so while there is none, the Spot Job is still the
-    submission's.
+    submission's. One that is not held was made by a worker from before
+    MOVE_GATE and could run beside the Spot Job, so the poll deletes it.
 
     Returns:
         {bool} -- False if this poll must end without acting on the
@@ -1732,13 +1757,13 @@ def delete_jobs_left_by_moves(
         return True
     if not on_demand and evalai is not None and submission_pk is not None:
         try:
-            present = has_job(api_instance, left_job_name)
+            left_job = find_job(api_instance, left_job_name)
         except ApiException as e:
             logger.error(
                 "Could not look for Job {}: {}".format(left_job_name, e)
             )
             return False
-        if not present:
+        if left_job is None:
             return True
         jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
             "job_name"
@@ -1749,7 +1774,14 @@ def delete_jobs_left_by_moves(
                 "Leaving it to the next poll.".format(submission_pk, jobs[-1])
             )
             return False
-        return True
+        if is_held_until_moved(left_job):
+            return True
+        # Made by a worker from before MOVE_GATE: it can run beside the
+        # Spot Job, so it goes, as it did then.
+        logger.info(
+            "On-Demand Job {} beside Spot Job {} is not held. Deleting "
+            "it.".format(left_job_name, job_name)
+        )
     if not delete_job_if_present(api_instance, left_job_name):
         logger.error(
             "Job {}, left beside Job {} by a move to On-Demand, is still "

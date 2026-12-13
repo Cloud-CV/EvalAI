@@ -79,6 +79,7 @@ from scripts.workers.code_upload_submission_worker import (
     install_gpu_drivers,
     is_awaiting_scoring,
     is_disrupted_pod,
+    is_held_until_moved,
     is_ready_for_jobs,
     is_spot_job,
     is_waiting_for_node,
@@ -93,6 +94,9 @@ from scripts.workers.code_upload_submission_worker import (
     sidecar_decides_outcome,
     sidecar_has_handed_off,
     update_failed_jobs_and_send_logs,
+)
+from scripts.workers.code_upload_submission_worker import (
+    find_job as find_job_unpatched,
 )
 
 
@@ -1655,7 +1659,9 @@ class TestCleanupSubmissionDeleteJobException(unittest.TestCase):
         mock_api_instance = MagicMock()
         mock_evalai = MagicMock()
 
-        MockDeleteJob.side_effect = Exception("Delete job failed")
+        # The On-Demand Job a move may have left is gone; deleting the
+        # submission's own Job then fails.
+        MockDeleteJob.side_effect = [None, Exception("Delete job failed")]
         job_name = "job-1"
         submission_pk = 1
         challenge_pk = 2
@@ -3038,8 +3044,8 @@ class TestMainQueuedSubmissionWithoutPods(unittest.TestCase):
             module + ".logger"
         ) as mock_logger, patch(
             # No On-Demand Job of a refused move stands beside job-123.
-            module + ".has_job",
-            return_value=False,
+            module + ".find_job",
+            return_value=None,
         ):
             read_namespaced_job = (
                 mock_get_api_object.return_value.read_namespaced_job
@@ -3900,8 +3906,22 @@ def forget_jobs_left_by_moves():
     jobs_left_by_moves_deleted.clear()
 
 
+@pytest.fixture(autouse=True)
+def no_on_demand_job_beside_by_default():
+    """Tests that a Spot poll finds an On-Demand Job beside its Job patch
+    find_job themselves; the rest pass mocked API clients that cannot be
+    read as JSON."""
+    with patch(WORKER_MODULE + ".find_job", return_value=None):
+        yield
+
+
 FALLBACK_NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 FALLBACK_CHALLENGE = {"id": 1, "on_demand_fallback": True}
+# An On-Demand Job as find_job returns it: its Pods held until the move.
+HELD_ON_DEMAND_JOB = {
+    "metadata": {"name": "submission-42-on-demand"},
+    "spec": {"template": {"spec": {"schedulingGates": [{"name": MOVE_GATE}]}}},
+}
 FALLBACK_MESSAGE = {
     "submission_pk": 42,
     "challenge_pk": 1,
@@ -4543,7 +4563,8 @@ class TestSupersededSpotJob(unittest.TestCase):
         ) as self.delete_job, patch(
             WORKER_MODULE + ".jobs_left_by_moves_deleted", self.deleted
         ), patch(
-            WORKER_MODULE + ".has_job", return_value=present
+            WORKER_MODULE + ".find_job",
+            return_value=HELD_ON_DEMAND_JOB if present else None,
         ) as self.has_job, patch(WORKER_MODULE + ".logger"):
             return delete_jobs_left_by_moves(
                 "api", job_name, evalai, 42 if evalai else None
@@ -4717,9 +4738,9 @@ class TestSupersededSpotJob(unittest.TestCase):
             WORKER_MODULE + ".update_failed_jobs_and_send_logs"
         ) as self.inspect, patch(
             WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
-        ), patch(WORKER_MODULE + ".has_job", return_value=True), patch(
-            WORKER_MODULE + ".logger"
-        ):
+        ), patch(
+            WORKER_MODULE + ".find_job", return_value=HELD_ON_DEMAND_JOB
+        ), patch(WORKER_MODULE + ".logger"):
             process_next_message(
                 evalai,
                 challenge,
@@ -4850,9 +4871,9 @@ class TestSupersededSpotJob(unittest.TestCase):
             WORKER_MODULE + ".update_failed_jobs_and_send_logs"
         ) as inspect, patch(
             WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
-        ), patch(WORKER_MODULE + ".has_job", side_effect=[False, True]), patch(
-            WORKER_MODULE + ".logger"
-        ):
+        ), patch(
+            WORKER_MODULE + ".find_job", side_effect=[None, HELD_ON_DEMAND_JOB]
+        ), patch(WORKER_MODULE + ".logger"):
             for _ in range(2):
                 process_next_message(
                     evalai,
@@ -4965,7 +4986,7 @@ class TestRefusedMoveCleanupAcrossPolls(unittest.TestCase):
         ), patch(
             WORKER_MODULE + ".get_api_object", return_value=api_instance
         ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
-            WORKER_MODULE + ".has_job", return_value=True
+            WORKER_MODULE + ".find_job", return_value=HELD_ON_DEMAND_JOB
         ), patch(WORKER_MODULE + ".delete_job") as mock_delete_job, patch(
             WORKER_MODULE + ".logger"
         ):
@@ -5016,14 +5037,14 @@ class TestStaleFailureReport(unittest.TestCase):
     """EvalAI refuses the failure of a Job the submission no longer runs
     as: its message and Jobs then stay for the next poll."""
 
-    def _cleanup(self, report_error=None):
+    def _cleanup(self, report_error=None, delete_error=None):
         api_instance = MagicMock()
         evalai = MagicMock()
         if report_error is not None:
             evalai.update_submission_data.side_effect = report_error
-        with patch(WORKER_MODULE + ".delete_job") as mock_delete_job, patch(
-            WORKER_MODULE + ".logger"
-        ):
+        with patch(
+            WORKER_MODULE + ".delete_job", side_effect=delete_error
+        ) as mock_delete_job, patch(WORKER_MODULE + ".logger"):
             cleanup_submission(
                 api_instance,
                 evalai,
@@ -5051,8 +5072,17 @@ class TestStaleFailureReport(unittest.TestCase):
         data = evalai.update_submission_data.call_args.args[0]
         self.assertEqual(data["job_name"], "submission-42")
         self.assertEqual(data["job_failure"], "true")
-        self.delete_job.assert_called_once()
+        # The On-Demand Job a refused move left goes too: no move can be
+        # recorded once the failure is.
+        self.assertEqual(
+            [call.args[1] for call in self.delete_job.call_args_list],
+            ["submission-42-on-demand", "submission-42"],
+        )
         evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
+
+    def test_the_message_stays_until_the_left_job_is_deleted(self):
+        evalai = self._cleanup(delete_error=[ApiException(status=500), None])
+        evalai.delete_message_from_sqs_queue.assert_not_called()
 
     def test_a_refused_report_keeps_the_message_and_the_job(self):
         evalai = self._cleanup(report_error=self._http_error(409))
@@ -5088,7 +5118,7 @@ class TestMoveRacingAPoll(unittest.TestCase):
         ), patch(
             WORKER_MODULE + ".get_core_v1_api_object", return_value="core"
         ), patch(
-            WORKER_MODULE + ".has_job", side_effect=has_job_results
+            WORKER_MODULE + ".find_job", side_effect=has_job_results
         ), patch(WORKER_MODULE + ".delete_job") as delete_job, patch(
             WORKER_MODULE + ".create_job"
         ) as create_job, patch(
@@ -5113,7 +5143,8 @@ class TestMoveRacingAPoll(unittest.TestCase):
     def test_the_moves_job_is_left_then_released(self):
         # A's poll: the submission still reads as running on Spot.
         delete_job, create_job, release, inspect = self._poll(
-            {"status": "running", "job_name": ["submission-42"]}, [True]
+            {"status": "running", "job_name": ["submission-42"]},
+            [HELD_ON_DEMAND_JOB],
         )
         delete_job.assert_not_called()
         release.assert_not_called()
@@ -5265,3 +5296,67 @@ class TestHeldJobBody(unittest.TestCase):
         ]
         self.assertEqual(held["schedulingGates"], [{"name": MOVE_GATE}])
         self.assertNotIn("schedulingGates", unheld)
+
+
+class TestJobsFromOlderWorkers(unittest.TestCase):
+    """An On-Demand Job made before MOVE_GATE can run beside the Spot Job,
+    so a Spot poll deletes it, as it did then."""
+
+    def _poll(self, left_job):
+        evalai = MagicMock()
+        evalai.get_submission_by_pk.return_value = {
+            "job_name": ["submission-42"]
+        }
+        with patch(WORKER_MODULE + ".find_job", return_value=left_job), patch(
+            WORKER_MODULE + ".delete_job"
+        ) as delete_job, patch(
+            WORKER_MODULE + ".jobs_left_by_moves_deleted", set()
+        ), patch(WORKER_MODULE + ".logger"):
+            result = delete_jobs_left_by_moves(
+                "api", "submission-42", evalai, 42
+            )
+        return result, delete_job
+
+    def test_an_unheld_on_demand_job_is_deleted(self):
+        result, delete_job = self._poll(
+            {"spec": {"template": {"spec": {"containers": []}}}}
+        )
+        self.assertTrue(result)
+        delete_job.assert_called_once_with("api", "submission-42-on-demand")
+
+    def test_a_held_one_is_left(self):
+        result, delete_job = self._poll(HELD_ON_DEMAND_JOB)
+        self.assertTrue(result)
+        delete_job.assert_not_called()
+
+
+class TestFindJob(unittest.TestCase):
+    def test_reads_the_job_raw(self):
+        api_instance = MagicMock()
+        api_instance.read_namespaced_job.return_value.data = json.dumps(
+            HELD_ON_DEMAND_JOB
+        ).encode("utf-8")
+        self.assertEqual(
+            find_job_unpatched(api_instance, "submission-42-on-demand"),
+            HELD_ON_DEMAND_JOB,
+        )
+        api_instance.read_namespaced_job.assert_called_once_with(
+            "submission-42-on-demand", "default", _preload_content=False
+        )
+
+    def test_no_such_job(self):
+        api_instance = MagicMock()
+        api_instance.read_namespaced_job.side_effect = ApiException(status=404)
+        self.assertIsNone(find_job_unpatched(api_instance, "x"))
+
+    def test_other_errors_raise(self):
+        api_instance = MagicMock()
+        api_instance.read_namespaced_job.side_effect = ApiException(status=500)
+        with self.assertRaises(ApiException):
+            find_job_unpatched(api_instance, "x")
+
+    def test_held_until_moved(self):
+        self.assertTrue(is_held_until_moved(HELD_ON_DEMAND_JOB))
+        for job in ({}, {"spec": {"template": {"spec": {}}}}):
+            with self.subTest(job=job):
+                self.assertFalse(is_held_until_moved(job))
