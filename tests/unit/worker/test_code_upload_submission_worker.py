@@ -19,6 +19,7 @@ from scripts.workers.code_upload_submission_worker import (
     DEFAULT_ACTIVE_DEADLINE_BUFFER_SECONDS,
     DEFAULT_MAX_QUEUE_WAIT_SECONDS,
     EVALAI_API_SERVER,
+    JOB_BETWEEN_PODS_GRACE_SECONDS,
     LEGACY_SIDECAR_POLL_SECONDS,
     MAX_POD_DISRUPTIONS,
     NODEGROUP_LABEL,
@@ -35,6 +36,7 @@ from scripts.workers.code_upload_submission_worker import (
     SIDECAR_UPLOAD_TIMEOUT_SECONDS,
     SUBMISSION_ORDER_CLIENT_SECONDS,
     SUBMISSION_ORDER_GATE,
+    SUBMISSION_ORDER_REQUEST_TIMEOUT,
     SUBMISSION_RELEASED_AT_ANNOTATION,
     SUBMISSIONS_IN_ORDER,
     GracefulKiller,
@@ -4989,10 +4991,12 @@ def _order_pod(
     annotations=None,
     created="2026-12-13T02:00:00Z",
     gates=None,
+    deadline=None,
 ):
     """A submission Pod as the raw pod list returns it."""
     metadata = {
         "name": job_name + "-abcde",
+        "resourceVersion": "7",
         "creationTimestamp": created,
         "labels": {"app": "evaluation", "job-name": job_name},
         "ownerReferences": [{"kind": "Job", "name": job_name}],
@@ -5012,15 +5016,38 @@ def _order_pod(
         spec["schedulingGates"] = [{"name": SUBMISSION_ORDER_GATE}]
     if node_name:
         spec["nodeName"] = node_name
+    if deadline is not None:
+        spec["activeDeadlineSeconds"] = deadline
     return {"metadata": metadata, "spec": spec, "status": {"phase": phase}}
+
+
+def _order_job(job_name, ended=None, deleting=False):
+    """A submission Job as the raw Job list returns it."""
+    metadata = {"name": job_name, "labels": {"app": "evaluation"}}
+    if deleting:
+        metadata["deletionTimestamp"] = "2026-12-13T08:59:00Z"
+    status = {}
+    if ended:
+        status["conditions"] = [{"type": ended, "status": "True"}]
+    return {"metadata": metadata, "status": status}
+
+
+def _listing(items):
+    response = MagicMock()
+    response.data = json.dumps({"items": items}).encode("utf-8")
+    return response
 
 
 def _core_listing(pods):
     core = MagicMock()
-    core.list_namespaced_pod.return_value.data = json.dumps(
-        {"items": pods}
-    ).encode("utf-8")
+    core.list_namespaced_pod.return_value = _listing(pods)
     return core
+
+
+def _batch_listing(jobs):
+    batch = MagicMock()
+    batch.list_namespaced_job.return_value = _listing(jobs)
+    return batch
 
 
 class TestSubmissionOrderHolds(unittest.TestCase):
@@ -5031,10 +5058,15 @@ class TestSubmissionOrderHolds(unittest.TestCase):
             dict(FALLBACK_MESSAGE, submission_pk=42), "env:image", {}, None
         )
 
-    def test_a_held_job_carries_the_order_gate(self):
+    def _created_body(self, **kwargs):
         api_instance = MagicMock()
         api_instance.api_client = client.ApiClient()
-        body = get_job_body(api_instance, self._job(), hold=True)
+        with patch(WORKER_MODULE + ".logger"):
+            create_job(api_instance, self._job(), **kwargs)
+        return api_instance.create_namespaced_job.call_args.kwargs["body"]
+
+    def test_a_held_job_carries_the_order_gate(self):
+        body = self._created_body(hold=True)
         self.assertEqual(
             body["spec"]["template"]["spec"]["schedulingGates"],
             [{"name": SUBMISSION_ORDER_GATE}],
@@ -5042,9 +5074,7 @@ class TestSubmissionOrderHolds(unittest.TestCase):
         self.assertEqual(body["spec"]["podFailurePolicy"], POD_FAILURE_POLICY)
 
     def test_a_job_is_not_held_by_default(self):
-        api_instance = MagicMock()
-        api_instance.api_client = client.ApiClient()
-        body = get_job_body(api_instance, self._job())
+        body = self._created_body()
         self.assertNotIn("schedulingGates", body["spec"]["template"]["spec"])
 
     def _callback(self, holds):
@@ -5090,13 +5120,30 @@ class TestReleaseHeldPods(unittest.TestCase):
     """The earliest held submission is released once no released one waits
     for a node."""
 
-    def _release(self, pods, in_order=True, patch_error=None):
+    def _release(
+        self,
+        pods,
+        in_order=True,
+        patch_error=None,
+        jobs=None,
+        between_pods_since=None,
+        now=ORDER_NOW,
+    ):
         self.core = _core_listing(pods)
         if patch_error is not None:
             self.core.patch_namespaced_pod.side_effect = patch_error
+        self.batch = _batch_listing(jobs or [])
+        self.between_pods_since = (
+            {} if between_pods_since is None else between_pods_since
+        )
         with patch(WORKER_MODULE + ".logger") as self.logger:
             return release_held_pods(
-                self.core, ORDER_STALL_SECONDS, in_order, ORDER_NOW
+                self.core,
+                self.batch,
+                ORDER_STALL_SECONDS,
+                in_order,
+                now,
+                self.between_pods_since,
             )
 
     def _patch_ops(self, index=0):
@@ -5124,8 +5171,8 @@ class TestReleaseHeldPods(unittest.TestCase):
             [
                 {
                     "op": "test",
-                    "path": "/spec/schedulingGates",
-                    "value": [{"name": SUBMISSION_ORDER_GATE}],
+                    "path": "/metadata/resourceVersion",
+                    "value": "7",
                 },
                 {"op": "remove", "path": "/spec/schedulingGates"},
                 {
@@ -5139,12 +5186,24 @@ class TestReleaseHeldPods(unittest.TestCase):
                 },
             ],
         )
-        self.core.list_namespaced_pod.assert_called_once_with(
-            namespace="default",
-            label_selector="app=evaluation",
-            timeout_seconds=10,
-            _preload_content=False,
-        )
+
+    def test_every_call_is_bounded(self):
+        self._release([_order_pod("submission-592013", held=True)])
+        for call in (
+            self.core.list_namespaced_pod.call_args,
+            self.batch.list_namespaced_job.call_args,
+            self.core.patch_namespaced_pod.call_args,
+        ):
+            self.assertEqual(
+                call.kwargs["_request_timeout"],
+                SUBMISSION_ORDER_REQUEST_TIMEOUT,
+            )
+            self.assertFalse(call.kwargs["_preload_content"])
+        for call in (
+            self.core.list_namespaced_pod.call_args,
+            self.batch.list_namespaced_job.call_args,
+        ):
+            self.assertEqual(call.kwargs["label_selector"], "app=evaluation")
 
     def test_nothing_is_released_while_a_released_pod_waits(self):
         released = self._release(
@@ -5158,6 +5217,8 @@ class TestReleaseHeldPods(unittest.TestCase):
         )
         self.assertEqual(released, [])
         self.core.patch_namespaced_pod.assert_not_called()
+        # The Jobs are listed only to release a Pod.
+        self.batch.list_namespaced_job.assert_not_called()
 
     def test_a_pod_from_before_the_holds_waits_ahead_of_them(self):
         released = self._release(
@@ -5183,6 +5244,31 @@ class TestReleaseHeldPods(unittest.TestCase):
         )
         self.assertEqual(released, ["submission-592013-abcde"])
         self.assertIn("may never fit", self.logger.warning.call_args[0][0])
+
+    def test_a_released_pod_waits_as_long_as_its_own_deadline_allows(self):
+        """Its Pod deadline comes from the time limit it was created with,
+        which may differ from the one this worker started with."""
+        deadline = ORDER_STALL_SECONDS * 2
+        waited = timedelta(seconds=ORDER_STALL_SECONDS + 1)
+        pods = [
+            _order_pod(
+                "submission-592040",
+                released_at=ORDER_NOW - waited,
+                deadline=deadline,
+            ),
+            _order_pod("submission-592013", held=True),
+        ]
+        self.assertEqual(self._release(pods), [])
+        self.assertEqual(
+            self._release(
+                pods,
+                now=ORDER_NOW
+                + timedelta(seconds=deadline + 20 * 60)
+                - waited
+                + timedelta(seconds=1),
+            ),
+            ["submission-592013-abcde"],
+        )
 
     def test_pods_not_waiting_in_line_are_ignored(self):
         released = self._release(
@@ -5251,7 +5337,8 @@ class TestReleaseHeldPods(unittest.TestCase):
         )
 
     def test_a_pod_that_changed_is_left_to_the_next_check(self):
-        """As when another worker released it first."""
+        """As when another worker released it first, or another controller
+        annotated it: the next check reads it again."""
         for status in (404, 409, 422):
             with self.subTest(status=status):
                 released = self._release(
@@ -5282,26 +5369,115 @@ class TestReleaseHeldPods(unittest.TestCase):
         self.assertEqual(released, ["submission-592013-abcde"])
 
 
-class TestReleaseHeldPodsWithTheClient(unittest.TestCase):
-    """The pinned kubernetes client predates scheduling gates: Pods are read
-    raw, and the release goes out as a JSON patch."""
+class TestJobsBetweenPods(unittest.TestCase):
+    """An earlier submission's Job whose Pod Kubernetes is replacing keeps
+    its place: its new Pod comes held, and goes next."""
 
-    def _core(self, response_data=b'{"items": []}'):
+    def _release(self, jobs, now=ORDER_NOW, between_pods_since=None):
+        self.between_pods_since = (
+            {} if between_pods_since is None else between_pods_since
+        )
+        pods = [
+            _order_pod("submission-592042", held=True),
+            _order_pod("submission-592050", node_name="node-1"),
+        ]
+        core = _core_listing(pods)
+        with patch(WORKER_MODULE + ".logger"):
+            return release_held_pods(
+                core,
+                _batch_listing(jobs),
+                ORDER_STALL_SECONDS,
+                True,
+                now,
+                self.between_pods_since,
+            )
+
+    def test_an_earlier_job_between_pods_goes_first(self):
+        released = self._release(
+            [
+                _order_job("submission-592041"),
+                _order_job("submission-592042"),
+                _order_job("submission-592050"),
+            ]
+        )
+        self.assertEqual(released, [])
+        self.assertEqual(
+            self.between_pods_since, {"submission-592041": ORDER_NOW}
+        )
+
+    def test_it_keeps_its_place_only_for_a_while(self):
+        """A Job that never gets a Pod does not hold the line for good."""
+        since = {"submission-592041": ORDER_NOW}
+        grace = timedelta(seconds=JOB_BETWEEN_PODS_GRACE_SECONDS)
+        self.assertEqual(
+            self._release(
+                [_order_job("submission-592041")],
+                now=ORDER_NOW + grace,
+                between_pods_since=since,
+            ),
+            [],
+        )
+        self.assertEqual(
+            self._release(
+                [_order_job("submission-592041")],
+                now=ORDER_NOW + grace + timedelta(seconds=1),
+                between_pods_since=since,
+            ),
+            ["submission-592042-abcde"],
+        )
+
+    def test_later_ended_and_deleted_jobs_do_not_count(self):
+        released = self._release(
+            [
+                _order_job("submission-592030", ended="Complete"),
+                _order_job("submission-592031", ended="Failed"),
+                _order_job("submission-592032", ended="FailureTarget"),
+                _order_job("submission-592033", deleting=True),
+                _order_job("submission-592040-on-demand"),
+                _order_job("submission-592060"),
+            ]
+        )
+        self.assertEqual(released, ["submission-592042-abcde"])
+        # Only the later Job is between Pods.
+        self.assertEqual(list(self.between_pods_since), ["submission-592060"])
+
+    def test_a_job_that_has_its_pod_again_is_forgotten(self):
+        since = {
+            "submission-592041": ORDER_NOW,
+            "submission-592050": ORDER_NOW,
+        }
+        self._release(
+            [_order_job("submission-592050")], between_pods_since=since
+        )
+        self.assertEqual(since, {})
+
+
+class TestReleaseHeldPodsWithTheClient(unittest.TestCase):
+    """The pinned kubernetes client predates scheduling gates: Pods and
+    Jobs are read raw, and the release goes out as a JSON patch."""
+
+    def test_reads_raw_and_patches_with_a_json_patch(self):
         api_client = client.ApiClient()
         api_client.call_api = MagicMock(
-            return_value=MagicMock(data=response_data)
+            side_effect=[
+                _listing([_order_pod("submission-592013", held=True)]),
+                _listing([]),
+                MagicMock(),
+            ]
         )
-        return client.CoreV1Api(api_client), api_client.call_api
-
-    def test_pods_are_read_raw(self):
-        core, call_api = self._core(
-            json.dumps(
-                {"items": [_order_pod("submission-592013", held=True)]}
-            ).encode("utf-8")
+        release_held_pods(
+            client.CoreV1Api(api_client),
+            client.BatchV1Api(api_client),
+            ORDER_STALL_SECONDS,
+            True,
+            ORDER_NOW,
+            {},
         )
-        release_held_pods(core, ORDER_STALL_SECONDS, True, ORDER_NOW)
-        list_call, patch_call = call_api.call_args_list
-        self.assertFalse(list_call.kwargs["_preload_content"])
+        pods_call, jobs_call, patch_call = api_client.call_api.call_args_list
+        self.assertIn("/pods", pods_call.args[0])
+        self.assertIn("/jobs", jobs_call.args[0])
+        for call in (pods_call, jobs_call):
+            self.assertFalse(call.kwargs["_preload_content"])
         self.assertEqual(patch_call.args[1], "PATCH")
         # call_api(path, method, path_params, query_params, header_params)
         self.assertEqual(
@@ -5309,28 +5485,31 @@ class TestReleaseHeldPodsWithTheClient(unittest.TestCase):
             "application/json-patch+json",
         )
         self.assertEqual(patch_call.kwargs["body"][0]["op"], "test")
+        self.assertEqual(
+            patch_call.kwargs["_request_timeout"],
+            SUBMISSION_ORDER_REQUEST_TIMEOUT,
+        )
 
 
 class TestMayPatchPods(unittest.TestCase):
     def _review(self, allowed):
         with patch(WORKER_MODULE + ".client.AuthorizationV1Api") as api:
-            api.return_value.create_self_subject_access_review.return_value = (
-                client.V1SelfSubjectAccessReview(
-                    spec=client.V1SelfSubjectAccessReviewSpec(),
-                    status=client.V1SubjectAccessReviewStatus(allowed=allowed),
-                )
+            create = api.return_value.create_self_subject_access_review
+            create.return_value = client.V1SelfSubjectAccessReview(
+                spec=client.V1SelfSubjectAccessReviewSpec(),
+                status=client.V1SubjectAccessReviewStatus(allowed=allowed),
             )
             result = may_patch_pods("api client")
         api.assert_called_once_with("api client")
-        review = (
-            api.return_value.create_self_subject_access_review.call_args.args[
-                0
-            ]
-        )
+        review = create.call_args.args[0]
         attributes = review.spec.resource_attributes
         self.assertEqual(
             (attributes.namespace, attributes.verb, attributes.resource),
             ("default", "patch", "pods"),
+        )
+        self.assertEqual(
+            create.call_args.kwargs["_request_timeout"],
+            SUBMISSION_ORDER_REQUEST_TIMEOUT,
         )
         return result
 
@@ -5342,22 +5521,24 @@ class TestMayPatchPods(unittest.TestCase):
 
 
 class TestSubmissionOrder(unittest.TestCase):
-    def _order(self, in_order=True, allowed=True):
+    def _order(self, in_order=True):
         order = SubmissionOrder(in_order)
         self.make_api_client = MagicMock()
         order.connect(self.make_api_client, 3600)
-        self.may_patch = patch(
-            WORKER_MODULE + ".may_patch_pods", return_value=allowed
-        )
-        self.release = patch(WORKER_MODULE + ".release_held_pods")
         return order
 
-    def _check(self, order, **kwargs):
-        with self.may_patch as may_patch, self.release as release, patch(
-            WORKER_MODULE + ".logger"
-        ) as self.logger:
-            order.check(ORDER_NOW, **kwargs)
-        self.may_patch_calls = may_patch.call_count
+    def _check(self, order, allowed=(True,), release_error=None, clock=None):
+        """Run order.check() once per entry of clock (default once)."""
+        clock = clock or [0]
+        with patch(
+            WORKER_MODULE + ".may_patch_pods", side_effect=list(allowed)
+        ) as self.may_patch, patch(
+            WORKER_MODULE + ".release_held_pods", side_effect=release_error
+        ) as release, patch(
+            WORKER_MODULE + ".time.monotonic", side_effect=clock
+        ), patch(WORKER_MODULE + ".logger") as self.logger:
+            for _ in clock:
+                order.check(ORDER_NOW)
         return release
 
     def test_nothing_happens_before_main_connects_it(self):
@@ -5372,18 +5553,21 @@ class TestSubmissionOrder(unittest.TestCase):
         self.assertFalse(order.holds_new_jobs())
         release = self._check(order)
         self.assertTrue(order.holds_new_jobs())
-        core, stall_seconds, in_order, now = release.call_args.args
+        core, batch, stall_seconds, in_order, now, between = (
+            release.call_args.args
+        )
         self.assertIsInstance(core, client.CoreV1Api)
+        self.assertIsInstance(batch, client.BatchV1Api)
         self.assertEqual(
-            stall_seconds,
-            get_active_deadline_seconds(3600) + 20 * 60,
+            stall_seconds, get_active_deadline_seconds(3600) + 20 * 60
         )
         self.assertTrue(in_order)
         self.assertEqual(now, ORDER_NOW)
+        self.assertIs(between, order.between_pods_since)
 
     def test_without_permission_nothing_is_held(self):
-        order = self._order(allowed=False)
-        release = self._check(order)
+        order = self._order()
+        release = self._check(order, allowed=(False,))
         release.assert_not_called()
         self.assertFalse(order.holds_new_jobs())
         self.assertIn(
@@ -5391,56 +5575,57 @@ class TestSubmissionOrder(unittest.TestCase):
             self.logger.error.call_args[0][0],
         )
 
-    def test_permission_is_checked_once(self):
+    def test_permission_is_asked_again_with_each_new_client(self):
+        """Including after a denial: it may be granted later."""
         order = self._order()
-        self._check(order)
-        self._check(order)
-        self.assertEqual(self.may_patch_calls, 0)
-        self.assertTrue(order.allowed)
+        release = self._check(
+            order,
+            allowed=(False, True),
+            clock=[0, 10, SUBMISSION_ORDER_CLIENT_SECONDS],
+        )
+        self.assertEqual(self.may_patch.call_count, 2)
+        self.assertEqual(self.make_api_client.call_count, 2)
+        self.assertEqual(release.call_count, 1)
+        self.assertTrue(order.holds_new_jobs())
+
+    def test_a_refused_call_stops_holding_until_permission_is_confirmed(self):
+        for status_code in (401, 403):
+            with self.subTest(status=status_code):
+                order = self._order()
+                self._check(
+                    order,
+                    allowed=(True,),
+                    release_error=ApiException(status=status_code),
+                )
+                self.assertFalse(order.holds_new_jobs())
+                self.assertIsNone(order.allowed)
 
     def test_turned_off_it_holds_nothing_and_releases_every_held_pod(self):
         order = self._order(in_order=False)
         release = self._check(order)
         self.assertFalse(order.holds_new_jobs())
-        self.assertFalse(release.call_args.args[2])
+        self.assertFalse(release.call_args.args[3])
 
     def test_errors_are_logged_and_a_new_client_made(self):
         order = self._order()
-        with patch(
-            WORKER_MODULE + ".may_patch_pods", return_value=True
-        ), patch(
-            WORKER_MODULE + ".release_held_pods",
-            side_effect=[ApiException(status=401), []],
-        ), patch(WORKER_MODULE + ".logger") as mock_logger:
-            order.check(ORDER_NOW)
-            order.check(ORDER_NOW)
+        self._check(
+            order,
+            # The new client asks for permission again.
+            allowed=(True, True),
+            release_error=[ApiException(status=500), []],
+            clock=[0, 10],
+        )
         self.assertEqual(self.make_api_client.call_count, 2)
-        mock_logger.exception.assert_called_once()
+        self.logger.exception.assert_called_once()
+        # A server error says nothing about permission.
+        self.assertTrue(order.holds_new_jobs())
 
     def test_a_failed_permission_check_is_tried_again(self):
         order = self._order()
-        with patch(
-            WORKER_MODULE + ".may_patch_pods",
-            side_effect=[ApiException(status=500), True],
-        ), patch(WORKER_MODULE + ".release_held_pods"), patch(
-            WORKER_MODULE + ".logger"
-        ):
-            order.check(ORDER_NOW)
-            self.assertIsNone(order.allowed)
-            order.check(ORDER_NOW)
+        self._check(
+            order, allowed=(ApiException(status=500), True), clock=[0, 10]
+        )
         self.assertTrue(order.allowed)
-
-    def test_the_client_is_made_again_before_its_token_expires(self):
-        order = self._order()
-        with patch(
-            WORKER_MODULE + ".may_patch_pods", return_value=True
-        ), patch(WORKER_MODULE + ".release_held_pods"), patch(
-            WORKER_MODULE + ".time.monotonic",
-            side_effect=[0, 10, SUBMISSION_ORDER_CLIENT_SECONDS],
-        ):
-            for _ in range(3):
-                order.check(ORDER_NOW)
-        self.assertEqual(self.make_api_client.call_count, 2)
 
 
 class TestMainStartsSubmissionsInOrder(unittest.TestCase):
@@ -5449,7 +5634,7 @@ class TestMainStartsSubmissionsInOrder(unittest.TestCase):
             WORKER_MODULE + ".GracefulKiller"
         ) as killer, patch(WORKER_MODULE + ".get_api_client"), patch(
             WORKER_MODULE + ".get_core_v1_api_object"
-        ), patch(WORKER_MODULE + ".time.sleep"), patch(
+        ), patch(WORKER_MODULE + ".time.sleep") as sleep, patch(
             WORKER_MODULE + ".process_next_message"
         ) as process, patch.object(
             submission_order, "check"
@@ -5472,16 +5657,23 @@ class TestMainStartsSubmissionsInOrder(unittest.TestCase):
             steps = MagicMock()
             steps.attach_mock(check, "check")
             steps.attach_mock(process, "process")
-
-            def stop(*args):
-                killer.return_value.kill_now = True
-
             killer.return_value.kill_now = False
-            process.side_effect = stop
+            loops = {"count": 0}
+
+            def count_loops(*args):
+                # Ends the test even if nothing else in the loop runs.
+                loops["count"] += 1
+                if loops["count"] >= 2:
+                    killer.return_value.kill_now = True
+                if loops["count"] > 5:
+                    raise AssertionError("main() did not stop")
+
+            sleep.side_effect = count_loops
             main()
         self.assertEqual(connect.call_args.args[1], 100)
         self.assertEqual(
-            [name for name, _, _ in steps.mock_calls], ["check", "process"]
+            [name for name, _, _ in steps.mock_calls],
+            ["check", "process", "check", "process"],
         )
 
 

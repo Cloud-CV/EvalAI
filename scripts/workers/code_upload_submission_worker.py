@@ -261,7 +261,11 @@ def _get_bool_env(name, default):
 # Pod is created held by this scheduling gate, which the scheduler ignores
 # until it is removed, and the worker removes it in turn (see
 # SubmissionOrder). SUBMISSIONS_IN_ORDER=false creates Pods without it and
-# releases any Pod still held, as before this change.
+# releases any Pod still held, as before this change. The gate is in the
+# Job's template, so a Job made with it makes held Pods until it ends, as
+# when its Pod loses a node: before running a worker that does not know the
+# gate, keep one that does running with SUBMISSIONS_IN_ORDER=false until
+# every Job made with the gate has ended.
 SUBMISSION_ORDER_GATE = "eval.ai/submission-order"
 SUBMISSION_RELEASED_AT_ANNOTATION = "eval.ai/released-at"
 SUBMISSIONS_IN_ORDER = _get_bool_env("SUBMISSIONS_IN_ORDER", True)
@@ -1872,17 +1876,31 @@ def move_to_on_demand_if_needed(
     return True
 
 
-# How long a released Pod may wait for a node before the next submission is
-# released beside it, beyond its Pod deadline. A node is busy for at most
-# the Pod deadline of the submission on it, and the grace period of its
-# termination (600 seconds for a static code-upload Pod), so a released Pod
-# that has waited longer than that may never fit, as when it asks for more
-# than the challenge's nodes have: it no longer holds up everyone behind it.
+# How long a released Pod may wait for a node, beyond its own
+# activeDeadlineSeconds, before the next submission is released beside it.
+# A node is busy for at most the Pod deadline of the submission on it, and
+# the grace period of its termination (600 seconds for a static code-upload
+# Pod), so a released Pod that has waited longer than that may never fit, as
+# when it asks for more than the challenge's nodes have: it no longer holds
+# up everyone behind it.
 RELEASED_POD_STALL_MARGIN_SECONDS = 20 * 60
+# How long a Job may be without a Pod and keep its place in line. The Job
+# controller replaces a failed Pod after a back-off of at most six minutes,
+# so a Job without one for longer may never get one.
+JOB_BETWEEN_PODS_GRACE_SECONDS = 10 * 60
 # A new client, with a new EKS token, every so often: a token lasts 15
-# minutes.
+# minutes. Kubernetes is then asked again whether this worker may patch
+# Pods.
 SUBMISSION_ORDER_CLIENT_SECONDS = 5 * 60
+# (connect, read) seconds for the Kubernetes calls made before each message.
+SUBMISSION_ORDER_REQUEST_TIMEOUT = (10, 30)
 SUBMISSION_JOB_NAME = re.compile(r"submission-(\d+)")
+JOB_ENDING_CONDITIONS = (
+    "Complete",
+    "Failed",
+    "FailureTarget",
+    "SuccessCriteriaMet",
+)
 
 
 def get_submission_pk_of_job(job_name):
@@ -1911,6 +1929,24 @@ def is_held(pod):
     )
 
 
+def is_live(pod):
+    """Return True if a Pod, read as a dict, has not ended and is not being
+    deleted."""
+    return not (
+        (pod.get("metadata") or {}).get("deletionTimestamp")
+        or (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed")
+    )
+
+
+def has_ended(job):
+    """Return True if a Job, read as a dict, has ended or is ending."""
+    return bool((job.get("metadata") or {}).get("deletionTimestamp")) or any(
+        condition.get("type") in JOB_ENDING_CONDITIONS
+        and condition.get("status") == "True"
+        for condition in (job.get("status") or {}).get("conditions") or []
+    )
+
+
 def get_released_at(pod):
     """Return when the worker released a Pod, read as a dict, or None."""
     annotations = (pod.get("metadata") or {}).get("annotations") or {}
@@ -1923,6 +1959,16 @@ def get_released_at(pod):
     if released_at.tzinfo is None:
         released_at = released_at.replace(tzinfo=timezone.utc)
     return released_at
+
+
+def get_stall_seconds(pod, default):
+    """Return how long a released Pod may wait before it stops holding the
+    line: its own deadline, from the limit it was created with, plus the
+    margin, or default for a Pod without one."""
+    deadline = (pod.get("spec") or {}).get("activeDeadlineSeconds")
+    if isinstance(deadline, int) and deadline > 0:
+        return deadline + RELEASED_POD_STALL_MARGIN_SECONDS
+    return default
 
 
 def get_turn_order(pod):
@@ -1946,6 +1992,22 @@ def list_submission_pods(core_v1_api_instance):
         namespace="default",
         label_selector="app=evaluation",
         timeout_seconds=10,
+        _request_timeout=SUBMISSION_ORDER_REQUEST_TIMEOUT,
+        _preload_content=False,
+    )
+    return json.loads(response.data).get("items") or []
+
+
+def list_submission_jobs(batch_v1_api_instance):
+    """Return the challenge's submission Jobs as dicts.
+
+    Read raw, as the Pods are: the Jobs' templates carry schedulingGates.
+    """
+    response = batch_v1_api_instance.list_namespaced_job(
+        namespace="default",
+        label_selector="app=evaluation",
+        timeout_seconds=10,
+        _request_timeout=SUBMISSION_ORDER_REQUEST_TIMEOUT,
         _preload_content=False,
     )
     return json.loads(response.data).get("items") or []
@@ -1954,8 +2016,10 @@ def list_submission_pods(core_v1_api_instance):
 def release_pod(core_v1_api_instance, pod, now):
     """Remove a Pod's order gate, and record when.
 
-    The patch tests that the gates are as read, so that two workers cannot
-    both release Pods for one free node.
+    The patch first tests that the Pod is the version that was read, so
+    that two workers cannot both release Pods for one free node, and a
+    change made since, such as an annotation another controller added, is
+    not overwritten.
 
     Returns:
         {bool} -- True if the Pod was released; False if it changed or went
@@ -1969,7 +2033,13 @@ def release_pod(core_v1_api_instance, pod, now):
     other_gates = [
         gate for gate in gates if gate["name"] != SUBMISSION_ORDER_GATE
     ]
-    patch = [{"op": "test", "path": "/spec/schedulingGates", "value": gates}]
+    patch = [
+        {
+            "op": "test",
+            "path": "/metadata/resourceVersion",
+            "value": metadata.get("resourceVersion"),
+        }
+    ]
     if other_gates:
         patch.append(
             {
@@ -2003,7 +2073,11 @@ def release_pod(core_v1_api_instance, pod, now):
     name = metadata.get("name")
     try:
         core_v1_api_instance.patch_namespaced_pod(
-            name, "default", patch, _preload_content=False
+            name,
+            "default",
+            patch,
+            _request_timeout=SUBMISSION_ORDER_REQUEST_TIMEOUT,
+            _preload_content=False,
         )
     except ApiException as e:
         if e.status in (404, 409, 422):
@@ -2021,36 +2095,88 @@ def release_pod(core_v1_api_instance, pod, now):
     return True
 
 
-def release_held_pods(core_v1_api_instance, stall_seconds, in_order, now):
+def get_earlier_job_between_pods(
+    batch_v1_api_instance, pods, first_pk, now, between_pods_since
+):
+    """Return an earlier submission's Job that is between Pods, or None.
+
+    Such a Job, as one whose Pod lost its node and that the Job controller
+    has yet to replace, keeps its place: its next Pod comes held by the
+    template's gate and goes next. It keeps it for
+    JOB_BETWEEN_PODS_GRACE_SECONDS from when this worker first saw it
+    without a Pod, which between_pods_since remembers across checks.
+    """
+    live_jobs = {get_pod_job_name(pod) for pod in pods if is_live(pod)}
+    earlier = None
+    without_pods = set()
+    for job in list_submission_jobs(batch_v1_api_instance):
+        job_name = (job.get("metadata") or {}).get("name")
+        pk = get_submission_pk_of_job(job_name)
+        if pk is None or has_ended(job) or job_name in live_jobs:
+            continue
+        without_pods.add(job_name)
+        if job_name not in between_pods_since:
+            between_pods_since[job_name] = now
+            logger.info(
+                "Job {} has no Pod. It keeps its place in line for up to "
+                "{} minutes.".format(
+                    job_name, JOB_BETWEEN_PODS_GRACE_SECONDS // 60
+                )
+            )
+        waited = (now - between_pods_since[job_name]).total_seconds()
+        if (
+            pk < first_pk
+            and waited <= JOB_BETWEEN_PODS_GRACE_SECONDS
+            and (earlier is None or pk < get_submission_pk_of_job(earlier))
+        ):
+            earlier = job_name
+    for job_name in set(between_pods_since) - without_pods:
+        del between_pods_since[job_name]
+    return earlier
+
+
+def release_held_pods(
+    core_v1_api_instance,
+    batch_v1_api_instance,
+    default_stall_seconds,
+    in_order,
+    now,
+    between_pods_since,
+):
     """Release the held Pods whose turn it is.
 
     In order, that is the earliest submission's held Pod, and only while no
-    released Pod waits for a node: the next node to free up then goes to
-    it. Pods on nodes, Pods that have ended or are being deleted, and the
-    On-Demand Jobs of moved submissions, which wait for their own
-    nodegroup, are not waiting in this line. A Pod created before the
-    worker held Pods waits ahead of every held one. Out of order, it is
-    every held Pod.
+    released Pod waits for a node, so the next node to free up goes to it,
+    and no earlier submission's Job is between Pods (see
+    get_earlier_job_between_pods). Pods on nodes, Pods that have ended or
+    are being deleted, and the On-Demand Jobs of moved submissions, which
+    wait for their own nodegroup, are not waiting in this line. A Pod
+    created before the worker held Pods waits ahead of every held one. Out
+    of order, it is every held Pod.
+
+    Arguments:
+        default_stall_seconds -- how long a released Pod without its own
+            deadline may wait before it stops holding the line
+        between_pods_since -- see get_earlier_job_between_pods
 
     Returns:
         {list} -- the names of the Pods released
     """
+    pods = [
+        pod
+        for pod in list_submission_pods(core_v1_api_instance)
+        if get_submission_pk_of_job(get_pod_job_name(pod)) is not None
+    ]
     held = []
     waiting = 0
-    for pod in list_submission_pods(core_v1_api_instance):
-        metadata = pod.get("metadata") or {}
-        if (
-            metadata.get("deletionTimestamp")
-            or (pod.get("status") or {}).get("phase")
-            in ("Succeeded", "Failed")
-            or (pod.get("spec") or {}).get("nodeName")
-            or get_submission_pk_of_job(get_pod_job_name(pod)) is None
-        ):
+    for pod in pods:
+        if not is_live(pod) or (pod.get("spec") or {}).get("nodeName"):
             continue
         if is_held(pod):
             held.append(pod)
             continue
         released_at = get_released_at(pod)
+        stall_seconds = get_stall_seconds(pod, default_stall_seconds)
         if (
             released_at is not None
             and (now - released_at).total_seconds() > stall_seconds
@@ -2059,7 +2185,7 @@ def release_held_pods(core_v1_api_instance, stall_seconds, in_order, now):
                 "Pod {} has waited for a node for {} minutes since its "
                 "turn, and may never fit. Letting the next submission start "
                 "too.".format(
-                    metadata.get("name"),
+                    (pod.get("metadata") or {}).get("name"),
                     int((now - released_at).total_seconds() // 60),
                 )
             )
@@ -2068,7 +2194,16 @@ def release_held_pods(core_v1_api_instance, stall_seconds, in_order, now):
     if in_order:
         if waiting or not held:
             return []
-        held = [min(held, key=get_turn_order)]
+        first = min(held, key=get_turn_order)
+        if get_earlier_job_between_pods(
+            batch_v1_api_instance,
+            pods,
+            get_submission_pk_of_job(get_pod_job_name(first)),
+            now,
+            between_pods_since,
+        ):
+            return []
+        held = [first]
     released = []
     for pod in held:
         if not release_pod(core_v1_api_instance, pod, now):
@@ -2088,7 +2223,8 @@ def may_patch_pods(api_client):
                     namespace="default", verb="patch", resource="pods"
                 )
             )
-        )
+        ),
+        _request_timeout=SUBMISSION_ORDER_REQUEST_TIMEOUT,
     )
     return bool(review.status and review.status.allowed is True)
 
@@ -2096,8 +2232,9 @@ def may_patch_pods(api_client):
 class SubmissionOrder:
     """Start the challenge's submissions in the order they were made.
 
-    New Jobs are held (see SUBMISSION_ORDER_GATE) only once Kubernetes has
-    confirmed that this worker can release them. check() then releases the
+    New Jobs are held (see SUBMISSION_ORDER_GATE) only while Kubernetes has
+    confirmed that this worker can release them. It asks again with each new
+    client, and after Kubernetes refuses a call. check() releases the
     earliest held submission whenever no released one waits for a node.
     """
 
@@ -2106,6 +2243,7 @@ class SubmissionOrder:
         self.make_api_client = None
         self.stall_seconds = None
         self.allowed = None
+        self.between_pods_since = {}
         self._api_client = None
         self._api_client_made_at = None
 
@@ -2115,7 +2253,8 @@ class SubmissionOrder:
         Arguments:
             make_api_client -- returns a kubernetes ApiClient for the
                 challenge's cluster
-            submission_time_limit -- the challenge's time limit in seconds
+            submission_time_limit -- the challenge's time limit in seconds,
+                for released Pods that carry no deadline of their own
         """
         self.make_api_client = make_api_client
         self.stall_seconds = (
@@ -2123,6 +2262,7 @@ class SubmissionOrder:
             + RELEASED_POD_STALL_MARGIN_SECONDS
         )
         self.allowed = None
+        self.between_pods_since = {}
         self._api_client = None
 
     def holds_new_jobs(self):
@@ -2137,6 +2277,8 @@ class SubmissionOrder:
         ):
             self._api_client = self.make_api_client()
             self._api_client_made_at = now
+            # Permission can change, either way.
+            self.allowed = None
         return self._api_client
 
     def check(self, now=None):
@@ -2157,13 +2299,19 @@ class SubmissionOrder:
                 return
             release_held_pods(
                 client.CoreV1Api(api_client),
+                client.BatchV1Api(api_client),
                 self.stall_seconds,
                 self.in_order,
                 now or datetime.now(timezone.utc),
+                self.between_pods_since,
             )
         except Exception as e:
-            # A new client, with a new token, next time.
+            # A new client, with a new token, next time. Until Kubernetes
+            # confirms again that this worker may patch Pods, new Jobs are
+            # not held.
             self._api_client = None
+            if isinstance(e, ApiException) and e.status in (401, 403):
+                self.allowed = None
             logger.exception(
                 "Could not start the next submission in order: {}".format(e)
             )
