@@ -3222,7 +3222,14 @@ def _release_fallback_sync(challenge_pk, sync_id):
 
 
 def sync_on_demand_fallback_nodegroup(
-    client, challenge_obj, cluster_name, nodegroup_name, instance_types=None
+    client,
+    challenge_obj,
+    cluster_name,
+    nodegroup_name,
+    instance_types=None,
+    configured_instance_types=None,
+    ec2_client=None,
+    deadline=None,
 ):
     """
     Give a challenge an On-Demand fallback nodegroup if, and only if, it
@@ -3257,23 +3264,44 @@ def sync_on_demand_fallback_nodegroup(
         cluster_name {str} -- name of eks cluster
         nodegroup_name {str} -- name of the challenge's main nodegroup
         instance_types {list} -- the instance types to use, if not all of the
-            challenge's
+            challenge's (see _choose_fallback_instance_types)
+        configured_instance_types {list} -- the challenge's instance types
+            that instance_types was chosen from
+        ec2_client -- boto3 EC2 client authenticated for the challenge, to
+            choose instance_types again from the challenge's current types
+        deadline {float} -- the time.monotonic() by which its calls end;
+            by default, its task's soft time limit from now
     Returns:
         {str or None} -- what went wrong, or None on success
     Raises:
         FallbackSyncBusy: when another sync of the challenge's fallback is
             running, so that this one is to be tried again later
     """
-    deadline = get_fallback_sync_deadline()
+    if deadline is None:
+        deadline = get_fallback_sync_deadline()
+    challenge_pk = challenge_obj.pk
     # One sync of a challenge's fallback at a time: one that started
     # earlier would otherwise delete, or mark ready, the fallback that this
     # one replaces.
     sync_id = uuid.uuid4()
-    if not _claim_fallback_sync(challenge_obj.pk, sync_id):
+    if not _claim_fallback_sync(challenge_pk, sync_id):
         return "Could not stop moves to the fallback of challenge {}.".format(
-            challenge_obj.pk
+            challenge_pk
         )
     try:
+        # Read the challenge, and choose the instance types, only now: the
+        # sync that held the claim before may have followed a change made
+        # after this one was queued, or after it last read the challenge.
+        challenge_obj = _read_challenge_for_fallback_sync(challenge_pk)
+        if challenge_obj is None:
+            return "Could not read challenge {}.".format(challenge_pk)
+        instance_types = _choose_fallback_instance_types(
+            challenge_obj,
+            instance_types,
+            configured_instance_types,
+            ec2_client,
+            deadline,
+        )
         return _replace_fallback_nodegroup(
             client,
             challenge_obj,
@@ -3284,7 +3312,53 @@ def sync_on_demand_fallback_nodegroup(
             deadline,
         )
     finally:
-        _release_fallback_sync(challenge_obj.pk, sync_id)
+        _release_fallback_sync(challenge_pk, sync_id)
+
+
+def _read_challenge_for_fallback_sync(challenge_pk):
+    """Return the challenge as it is now, or None if it cannot be read."""
+    from .models import Challenge
+
+    try:
+        return Challenge.objects.get(pk=challenge_pk)
+    except (Challenge.DoesNotExist, DatabaseError) as e:
+        logger.exception(e)
+        return None
+
+
+def _choose_fallback_instance_types(
+    challenge_obj,
+    instance_types,
+    configured_instance_types,
+    ec2_client,
+    deadline,
+):
+    """
+    Return the instance types a fallback sync uses, or None for all of the
+    challenge's.
+
+    The challenge's setup chooses the usable ones among its types, and
+    queues the sync with them. Those stay while the challenge's types are
+    the ones they were chosen from. If the host has changed them since, or
+    the sync was queued without saying what they were chosen from, they are
+    chosen again from the current ones, as the setup does, so that a sync
+    queued before a change cannot bring back the old hardware.
+    """
+    if instance_types is None:
+        return None
+    if configured_instance_types is not None and get_worker_instance_types(
+        challenge_obj
+    ) == list(configured_instance_types):
+        return instance_types
+    logger.info(
+        "Choosing the On-Demand fallback's instance types of challenge %s "
+        "again from its current ones: they may have changed since its sync "
+        "was queued.",
+        challenge_obj.pk,
+    )
+    return get_usable_worker_instance_types(
+        challenge_obj, ec2_client, deadline=deadline
+    )
 
 
 def _replace_fallback_nodegroup(
@@ -3446,6 +3520,8 @@ def sync_on_demand_fallback_nodegroup_task(
     """
     from .utils import get_aws_credentials_for_challenge
 
+    # One deadline for everything the task does, from its start.
+    deadline = get_fallback_sync_deadline()
     challenge, cluster = _get_challenge_cluster(challenge_pk)
     if challenge is None:
         return {
@@ -3463,25 +3539,13 @@ def sync_on_demand_fallback_nodegroup_task(
         )
         logger.error(message)
         return {"error": message}
-    if (
-        instance_types is not None
-        and configured_instance_types is not None
-        and get_worker_instance_types(challenge)
-        != list(configured_instance_types)
-    ):
-        # The challenge's instance types changed after instance_types was
-        # chosen from them, as while this sync waited for another to end.
-        # Each try reads the challenge again, so choose again from its
-        # current types, as its setup does: a sync queued before the change
-        # must not bring back the old hardware.
-        logger.info(
-            "The worker instance types of challenge %s changed since its "
-            "On-Demand fallback sync was queued. Using the current ones.",
-            challenge_pk,
-        )
-        instance_types = get_usable_worker_instance_types(
-            challenge, get_boto3_client("ec2", credentials)
-        )
+    # For choosing instance_types again, if the challenge's have changed
+    # (see _choose_fallback_instance_types), with the EKS client's bounds.
+    ec2_client = (
+        get_boto3_client("ec2", credentials, config=FALLBACK_EKS_CLIENT_CONFIG)
+        if instance_types is not None
+        else None
+    )
     try:
         error = sync_on_demand_fallback_nodegroup(
             client,
@@ -3489,6 +3553,9 @@ def sync_on_demand_fallback_nodegroup_task(
             cluster.name,
             nodegroup_name,
             instance_types=instance_types,
+            configured_instance_types=configured_instance_types,
+            ec2_client=ec2_client,
+            deadline=deadline,
         )
     except FallbackSyncBusy as e:
         logger.info("%s Trying again later.", e)
@@ -3708,7 +3775,7 @@ def _instance_type_offering_error(ec2_client, instance_type):
     return None
 
 
-def get_usable_worker_instance_types(challenge_obj, ec2_client):
+def get_usable_worker_instance_types(challenge_obj, ec2_client, deadline=None):
     """
     Return the challenge's instance types, leaving out unusable extra types.
 
@@ -3724,6 +3791,9 @@ def get_usable_worker_instance_types(challenge_obj, ec2_client):
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
         ec2_client -- boto3 EC2 client authenticated for the challenge, or
             None if get_boto3_client could not create one
+        deadline {float} -- for a fallback sync, the time.monotonic() by
+            which its calls end: a type that there is no time left to check
+            is left out, as one that could not be checked
     Returns:
         {list} -- worker_instance_type, then the usable extra types
     """
@@ -3738,6 +3808,19 @@ def get_usable_worker_instance_types(challenge_obj, ec2_client):
         )
         return usable
     for instance_type in instance_types[1:]:
+        # Each type takes two EC2 requests.
+        if (
+            deadline is not None
+            and deadline - time.monotonic()
+            < 2 * FALLBACK_EKS_REQUEST_MAX_SECONDS
+        ):
+            logger.error(
+                "Leaving instance type %s out of the new nodegroup of "
+                "challenge %s: no time was left to check it.",
+                instance_type,
+                challenge_obj.pk,
+            )
+            continue
         problems = [
             error
             for error in [

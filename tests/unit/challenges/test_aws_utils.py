@@ -9815,6 +9815,13 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             return_value=None,
         )
         self.recorded_name = self.recorded_patcher.start()
+        # The challenge as the sync reads it again once it holds the claim.
+        self.read_patcher = patch(
+            "challenges.aws_utils._read_challenge_for_fallback_sync",
+            side_effect=lambda pk: self.challenge,
+        )
+        self.read_challenge = self.read_patcher.start()
+        self.addCleanup(self.read_patcher.stop)
         # A fake EKS on a fake clock: each request takes a second, and a
         # deleted nodegroup is gone the next time it is described, unless
         # statuses says otherwise.
@@ -9967,9 +9974,16 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_creates_the_fallback_for_a_spot_challenge(self, mock_create):
         mock_create.return_value = {"nodegroup": "created"}
+        self.challenge.worker_instance_type = "g4dn.xlarge"
+        self.challenge.worker_extra_instance_types = "g4dn.2xlarge"
 
         error = sync_on_demand_fallback_nodegroup(
-            self.client, self.challenge, "cluster", "ng", ["g4dn.xlarge"]
+            self.client,
+            self.challenge,
+            "cluster",
+            "ng",
+            ["g4dn.xlarge"],
+            configured_instance_types=["g4dn.xlarge", "g4dn.2xlarge"],
         )
 
         self.assertIsNone(error)
@@ -10668,6 +10682,9 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
                 "cluster",
                 "ng",
                 instance_types=["g4dn.xlarge"],
+                configured_instance_types=None,
+                ec2_client=self.client,
+                deadline=mock_sync.call_args.kwargs["deadline"],
             )
 
             mock_sync.return_value = "Nodegroup ng-on-demand is CREATING."
@@ -10748,69 +10765,178 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             [call(1, "ng", ["a"], None), call(1, "ng", ["a"], ["a", "b"])],
         )
 
-    @patch("challenges.aws_utils.get_usable_worker_instance_types")
     @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
+    def test_the_sync_task_passes_one_deadline_from_its_start(
+        self, mock_credentials, mock_get_boto3_client, mock_sync
+    ):
+        """And an EC2 client, with the EKS client's bounds, to choose a
+        list of instance types again with."""
+        cluster = MagicMock()
+        cluster.name = "cluster"
+        mock_get_boto3_client.return_value = self.client
+        mock_sync.return_value = None
+        start = self.clock[0]
+
+        def read(challenge_pk):
+            self.clock[0] += 30
+            return self.challenge, cluster
+
+        with patch("challenges.aws_utils._get_challenge_cluster", read):
+            sync_on_demand_fallback_nodegroup_task(
+                1, "ng", ["g4dn.xlarge"], ["g4dn.xlarge", "g5.xlarge"]
+            )
+            kwargs = mock_sync.call_args.kwargs
+            self.assertEqual(
+                kwargs["deadline"],
+                start
+                + aws_utils._get_fallback_sync_soft_time_limit()
+                - aws_utils.FALLBACK_SYNC_MARGIN_SECONDS,
+            )
+            self.assertEqual(
+                kwargs["configured_instance_types"],
+                ["g4dn.xlarge", "g5.xlarge"],
+            )
+            mock_get_boto3_client.assert_any_call(
+                "ec2",
+                mock_credentials.return_value,
+                config=aws_utils.FALLBACK_EKS_CLIENT_CONFIG,
+            )
+
+            mock_get_boto3_client.reset_mock()
+            sync_on_demand_fallback_nodegroup_task(1, "ng")
+            self.assertIsNone(mock_sync.call_args.kwargs["ec2_client"])
+            self.assertEqual(
+                [c.args[0] for c in mock_get_boto3_client.call_args_list],
+                ["eks"],
+            )
+
+    @patch("challenges.aws_utils._replace_fallback_nodegroup")
+    def test_the_sync_reads_the_challenge_once_it_holds_the_claim(
+        self, mock_replace
+    ):
+        """The sync that held the claim before may have followed a change
+        made after this one read the challenge."""
+        mock_replace.return_value = None
+        fresh = MagicMock(pk=1)
+        self.read_challenge.side_effect = lambda pk: fresh
+        order = MagicMock()
+        order.attach_mock(self.claim, "claim")
+        order.attach_mock(self.read_challenge, "read")
+        order.attach_mock(mock_replace, "replace")
+
+        self.assertIsNone(
+            sync_on_demand_fallback_nodegroup(
+                self.client, self.challenge, "cluster", "ng", deadline=5000.0
+            )
+        )
+
+        self.assertEqual(
+            [name for name, _, _ in order.mock_calls],
+            ["claim", "read", "replace"],
+        )
+        self.read_challenge.assert_called_once_with(1)
+        args = mock_replace.call_args.args
+        self.assertIs(args[1], fresh)
+        self.assertIsNone(args[4])
+        self.assertEqual(args[6], 5000.0)
+
+    @patch("challenges.aws_utils._replace_fallback_nodegroup")
+    def test_a_challenge_that_cannot_be_read_ends_the_sync(self, mock_replace):
+        self.read_challenge.side_effect = lambda pk: None
+        error = sync_on_demand_fallback_nodegroup(
+            self.client, self.challenge, "cluster", "ng"
+        )
+        self.assertIn("Could not read challenge 1", error)
+        mock_replace.assert_not_called()
+        self.release.assert_called_once()
+
+    @patch("challenges.aws_utils.get_usable_worker_instance_types")
+    def test_a_sync_keeps_its_types_while_the_challenges_are_unchanged(
+        self, mock_usable
+    ):
+        self.challenge.worker_instance_type = "g4dn.xlarge"
+        self.challenge.worker_extra_instance_types = "g4dn.2xlarge"
+        self.assertEqual(
+            aws_utils._choose_fallback_instance_types(
+                self.challenge,
+                ["g4dn.xlarge"],
+                ["g4dn.xlarge", "g4dn.2xlarge"],
+                "ec2",
+                5000.0,
+            ),
+            ["g4dn.xlarge"],
+        )
+        self.assertIsNone(
+            aws_utils._choose_fallback_instance_types(
+                self.challenge, None, None, "ec2", 5000.0
+            )
+        )
+        mock_usable.assert_not_called()
+
+    @patch("challenges.aws_utils.get_usable_worker_instance_types")
     def test_a_sync_queued_before_the_types_changed_chooses_again(
-        self, mock_credentials, mock_get_boto3_client, mock_sync, mock_usable
+        self, mock_usable
     ):
         """A sync from the challenge's setup waited for another, and the
         host changed the instance types meanwhile: it must not bring back
-        the old ones."""
-        cluster = MagicMock()
-        cluster.name = "cluster"
-        mock_get_boto3_client.return_value = self.client
-        mock_sync.return_value = None
+        the old ones. One queued without saying what its types were chosen
+        from cannot tell, and chooses again too."""
         mock_usable.return_value = ["g5.xlarge"]
         self.challenge.worker_instance_type = "g5.xlarge"
         self.challenge.worker_extra_instance_types = ""
-        with patch(
-            "challenges.aws_utils._get_challenge_cluster",
-            return_value=(self.challenge, cluster),
-        ), patch("challenges.aws_utils.logger"):
-            sync_on_demand_fallback_nodegroup_task(
-                1,
-                "ng",
-                ["g4dn.xlarge"],
-                ["g4dn.xlarge", "g4dn.2xlarge"],
-            )
-        mock_usable.assert_called_once_with(self.challenge, self.client)
-        mock_get_boto3_client.assert_any_call(
-            "ec2", mock_credentials.return_value
-        )
-        self.assertEqual(
-            mock_sync.call_args.kwargs["instance_types"], ["g5.xlarge"]
-        )
-
-    @patch("challenges.aws_utils.get_usable_worker_instance_types")
-    @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
-    @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.utils.get_aws_credentials_for_challenge")
-    def test_a_sync_keeps_its_types_while_the_challenges_are_unchanged(
-        self, mock_credentials, mock_get_boto3_client, mock_sync, mock_usable
-    ):
-        """The subset chosen at setup stays, as do the types of a sync
-        queued before configured_instance_types was passed."""
-        cluster = MagicMock()
-        cluster.name = "cluster"
-        mock_get_boto3_client.return_value = self.client
-        mock_sync.return_value = None
-        self.challenge.worker_instance_type = "g4dn.xlarge"
-        self.challenge.worker_extra_instance_types = "g4dn.2xlarge"
         for configured in (["g4dn.xlarge", "g4dn.2xlarge"], None):
             with self.subTest(configured=configured), patch(
-                "challenges.aws_utils._get_challenge_cluster",
-                return_value=(self.challenge, cluster),
+                "challenges.aws_utils.logger"
             ):
-                sync_on_demand_fallback_nodegroup_task(
-                    1, "ng", ["g4dn.xlarge"], configured
-                )
+                mock_usable.reset_mock()
                 self.assertEqual(
-                    mock_sync.call_args.kwargs["instance_types"],
-                    ["g4dn.xlarge"],
+                    aws_utils._choose_fallback_instance_types(
+                        self.challenge,
+                        ["g4dn.xlarge"],
+                        configured,
+                        "ec2",
+                        5000.0,
+                    ),
+                    ["g5.xlarge"],
                 )
-        mock_usable.assert_not_called()
+                mock_usable.assert_called_once_with(
+                    self.challenge, "ec2", deadline=5000.0
+                )
+
+    def test_types_there_is_no_time_to_check_are_left_out(self):
+        """Choosing again stays within the sync's deadline: each extra type
+        takes two EC2 requests."""
+        self.challenge.worker_instance_type = "g4dn.xlarge"
+        self.challenge.worker_extra_instance_types = "g4dn.2xlarge,g5.xlarge"
+        request_seconds = aws_utils.FALLBACK_EKS_REQUEST_MAX_SECONDS
+        checked = []
+
+        def offering_error(ec2_client, instance_type):
+            checked.append(instance_type)
+            self.clock[0] += request_seconds
+            return None
+
+        deadline = self.clock[0] + 3 * request_seconds
+
+        def validation_errors(challenge_obj, ec2_client, instance_types):
+            self.clock[0] += request_seconds
+            return []
+
+        with patch(
+            "challenges.aws_utils._instance_type_offering_error",
+            side_effect=offering_error,
+        ), patch(
+            "challenges.aws_utils._validate_extra_instance_types",
+            side_effect=validation_errors,
+        ), patch("challenges.aws_utils.logger") as mock_logger:
+            usable = aws_utils.get_usable_worker_instance_types(
+                self.challenge, MagicMock(), deadline=deadline
+            )
+        self.assertEqual(usable, ["g4dn.xlarge", "g4dn.2xlarge"])
+        self.assertEqual(checked, ["g4dn.2xlarge"])
+        self.assertIn("no time was left", mock_logger.error.call_args[0][0])
 
     @patch("challenges.models.ChallengeEvaluationCluster")
     def test_recorded_fallback_is_read_from_the_cluster(self, mock_cluster):
