@@ -10,7 +10,7 @@ from challenges.models import ChallengePhaseSplit, LeaderboardData
 from challenges.utils import get_challenge_phase_model
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db.models import ExpressionWrapper, F, FloatField, Q, fields
+from django.db.models import ExpressionWrapper, F, Q, TextField, fields
 from django.db.models.expressions import RawSQL
 from django.utils import timezone
 from hosts.utils import is_user_a_staff_or_host
@@ -353,6 +353,28 @@ def handle_submission_resume(submission, updated_status):
     return message
 
 
+def leaderboard_number(value):
+    """
+    Return a score read from a submission's results as a float, or None.
+
+    The score is whatever JSON the host's evaluation script wrote, read as
+    text: usually a number, sometimes a number written as a string, and
+    sometimes an object, a list, true or other text, which are not scores.
+
+    Arguments:
+        value {[str]} -- The score as text, or None if there is none
+
+    Returns:
+        [float] -- The score, or None if it is missing or not a number
+    """
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def calculate_distinct_sorted_leaderboard_data(
     user, challenge_obj, challenge_phase_split, only_public_entries, order_by
 ):
@@ -473,12 +495,12 @@ def calculate_distinct_sorted_leaderboard_data(
         )
         leaderboard_data = leaderboard_data.annotate(
             filtering_score=RawSQL(
-                "result->>%s", (default_order_by,), output_field=FloatField()
+                "result->>%s", (default_order_by,), output_field=TextField()
             ),
             filtering_error=RawSQL(
                 "error->>%s",
                 ("error_{0}".format(default_order_by),),
-                output_field=FloatField(),
+                output_field=TextField(),
             ),
             submission__execution_time=time_diff_expression,
         ).values(
@@ -504,12 +526,12 @@ def calculate_distinct_sorted_leaderboard_data(
     else:
         leaderboard_data = leaderboard_data.annotate(
             filtering_score=RawSQL(
-                "result->>%s", (default_order_by,), output_field=FloatField()
+                "result->>%s", (default_order_by,), output_field=TextField()
             ),
             filtering_error=RawSQL(
                 "error->>%s",
                 ("error_{0}".format(default_order_by),),
-                output_field=FloatField(),
+                output_field=TextField(),
             ),
         ).values(
             "id",
@@ -566,10 +588,10 @@ def calculate_distinct_sorted_leaderboard_data(
             if participant_email in all_banned_email_ids_set:
                 all_banned_participant_team.add(participant_team_id)
                 break
-        if leaderboard_item["error"] is None:
-            leaderboard_item.update(filtering_error=0)
-        if leaderboard_item["filtering_score"] is None:
-            leaderboard_item.update(filtering_score=0)
+        # A missing score, or one that is not a number, counts as 0.
+        for key in ("filtering_score", "filtering_error"):
+            number = leaderboard_number(leaderboard_item.get(key))
+            leaderboard_item[key] = 0 if number is None else number
     if challenge_phase_split.show_leaderboard_by_latest_submission:
         sorted_leaderboard_data = leaderboard_data
     else:

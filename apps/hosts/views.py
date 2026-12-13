@@ -25,6 +25,7 @@ from .serializers import (
     ChallengeHostTeamSerializer,
     HostTeamDetailSerializer,
     InviteHostToTeamSerializer,
+    with_members,
 )
 from .utils import is_user_part_of_host_team
 
@@ -45,8 +46,8 @@ def challenge_host_team_list(request):
         challenge_host_team_ids = ChallengeHost.objects.filter(
             user=request.user
         ).values_list("team_name", flat=True)
-        challenge_host_teams = ChallengeHostTeam.objects.filter(
-            id__in=challenge_host_team_ids
+        challenge_host_teams = with_members(
+            ChallengeHostTeam.objects.filter(id__in=challenge_host_team_ids)
         ).order_by("-id")
         filtered_teams = HostTeamsFilter(
             request.GET, queryset=challenge_host_teams
@@ -75,7 +76,9 @@ def challenge_host_team_list(request):
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def challenge_host_team_detail(request, pk):
     try:
-        challenge_host_team = ChallengeHostTeam.objects.get(pk=pk)
+        challenge_host_team = with_members(ChallengeHostTeam.objects).get(
+            pk=pk
+        )
     except ChallengeHostTeam.DoesNotExist:
         response_data = {"error": "ChallengeHostTeam does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
