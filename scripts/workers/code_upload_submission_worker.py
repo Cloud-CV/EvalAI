@@ -494,6 +494,25 @@ def get_pod_time_limit(pod):
     return None
 
 
+def get_job_time_limit(job):
+    """Return the time limit a Job, read as a dict, was created with, or
+    None. As get_pod_time_limit, from its Pod template."""
+    template_spec = ((job.get("spec") or {}).get("template") or {}).get(
+        "spec"
+    ) or {}
+    containers = list(template_spec.get("containers") or []) + list(
+        template_spec.get("initContainers") or []
+    )
+    for container in containers:
+        for env in container.get("env") or []:
+            if env.get("name") == "SUBMISSION_TIME_LIMIT":
+                try:
+                    return int(env.get("value"))
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
 def get_volume_mount_object(mount_path, name, read_only=False):
     volume_mount = client.V1VolumeMount(
         mount_path=mount_path, name=name, read_only=read_only
@@ -1287,11 +1306,12 @@ def cleanup_submission(
                 )
             )
             return
-        # EvalAI has recorded the failure, or found that the submission had
-        # ended, and checks moves under the same row lock: no move can be
-        # recorded any more, so a Job a move left beside this one can go.
-        # Until Kubernetes takes its delete, the message stays for the next
-        # poll.
+        # EvalAI has recorded the failure, or found that the submission's
+        # outcome no longer depends on this Job, which is still its latest:
+        # it refuses a report about any other Job first (409, above). It
+        # checks moves under the same row lock, so no move can be recorded
+        # any more, and a Job a move left beside this one can go. Until
+        # Kubernetes takes its delete, the message stays for the next poll.
         left_deleted = delete_jobs_left_by_moves(api_instance, job_name)
         try:
             delete_job(api_instance, job_name)
@@ -1974,6 +1994,9 @@ def move_to_on_demand(
     challenge_pk = message_body["challenge_pk"]
     job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
     job_name = job.metadata.name
+    time_limit = (message_body.get("submission_meta") or {}).get(
+        "submission_time_limit"
+    )
     try:
         created = create_job(api_instance, job, gates=[MOVE_GATE])
         job_uid = getattr(getattr(created, "metadata", None), "uid", None)
@@ -2007,15 +2030,16 @@ def move_to_on_demand(
                 if e.status not in (404, 409):
                     raise
             return False
+        # The Job reused was made by an earlier attempt, maybe by a worker
+        # started with another limit: EvalAI records its deadline from the
+        # limit the Job itself has.
+        existing_time_limit = get_job_time_limit(existing)
+        if existing_time_limit is not None:
+            time_limit = existing_time_limit
     try:
         evalai.update_submission_status(
             get_job_status_update(
-                submission_pk,
-                "queued",
-                job_name,
-                (message_body.get("submission_meta") or {}).get(
-                    "submission_time_limit"
-                ),
+                submission_pk, "queued", job_name, time_limit
             ),
             challenge_pk,
         )

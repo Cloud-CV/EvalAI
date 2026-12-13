@@ -70,6 +70,7 @@ from scripts.workers.code_upload_submission_worker import (
     get_job_failure_reason,
     get_job_object,
     get_job_status_update,
+    get_job_time_limit,
     get_max_queue_wait_seconds,
     get_node_wait_start,
     get_on_demand_move_reason,
@@ -4422,9 +4423,43 @@ class TestMoveToOnDemand(unittest.TestCase):
         )
         self.assertTrue(moved)
         self.evalai.update_submission_status.assert_called_once()
+        # Its own limit cannot be read: this worker's is reported.
+        report = self.evalai.update_submission_status.call_args.args[0]
+        self.assertEqual(report["submission_time_limit"], 3600)
         self.delete_job.assert_called_once_with(
             self.api_instance, "submission-42"
         )
+
+    def test_a_reused_job_reports_the_limit_it_was_made_with(self):
+        """An earlier attempt, by a worker started with another limit, made
+        it: EvalAI records the deadline from the Job's own limit."""
+        job = {
+            "metadata": HELD_ON_DEMAND_JOB["metadata"],
+            "spec": {
+                "template": {
+                    "spec": {
+                        "schedulingGates": [{"name": MOVE_GATE}],
+                        "containers": [
+                            {
+                                "name": "submission",
+                                "env": [
+                                    {
+                                        "name": "SUBMISSION_TIME_LIMIT",
+                                        "value": "7200",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                }
+            },
+            "status": {"active": 1},
+        }
+        self.assertTrue(
+            self._move(create_error=ApiException(status=409), existing_job=job)
+        )
+        report = self.evalai.update_submission_status.call_args.args[0]
+        self.assertEqual(report["submission_time_limit"], 7200)
 
     def test_deletes_a_finished_on_demand_job_in_the_way(self):
         for status in (
@@ -4743,7 +4778,11 @@ class TestSupersededSpotJob(unittest.TestCase):
     def test_a_spot_job_is_checked_for_an_on_demand_job_on_every_poll(self):
         """Another worker's move can make one after this worker last
         looked."""
-        self.assertTrue(self._delete("submission-42", present=False))
+        self.assertTrue(
+            self._delete("submission-42", present=False, evalai=MagicMock())
+        )
+        self.has_job.assert_called_once_with("api", "submission-42-on-demand")
+        self.delete_job.assert_not_called()
         self.assertEqual(self.deleted, set())
         evalai = MagicMock()
         evalai.get_submission_by_pk.return_value = {
@@ -5471,6 +5510,40 @@ class TestFindJob(unittest.TestCase):
         for job in ({}, {"spec": {"template": {"spec": {}}}}):
             with self.subTest(job=job):
                 self.assertFalse(is_held_until_moved(job))
+
+
+class TestGetJobTimeLimit(unittest.TestCase):
+    def _job(self, containers=None, init_containers=None):
+        spec = {}
+        if containers is not None:
+            spec["containers"] = containers
+        if init_containers is not None:
+            spec["initContainers"] = init_containers
+        return {"spec": {"template": {"spec": spec}}}
+
+    def test_reads_the_limit_from_the_pod_template(self):
+        env = [{"name": "SUBMISSION_TIME_LIMIT", "value": "5400"}]
+        for job in (
+            self._job(containers=[{"name": "a"}, {"name": "b", "env": env}]),
+            self._job(
+                containers=[{"name": "a"}], init_containers=[{"env": env}]
+            ),
+        ):
+            with self.subTest(job=job):
+                self.assertEqual(get_job_time_limit(job), 5400)
+
+    def test_none_when_it_cannot_be_read(self):
+        for job in (
+            {},
+            self._job(containers=[{"name": "a", "env": [{"name": "OTHER"}]}]),
+            self._job(
+                containers=[
+                    {"env": [{"name": "SUBMISSION_TIME_LIMIT", "value": "x"}]}
+                ]
+            ),
+        ):
+            with self.subTest(job=job):
+                self.assertIsNone(get_job_time_limit(job))
 
 
 class TestHasEnded(unittest.TestCase):
