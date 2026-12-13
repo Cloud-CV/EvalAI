@@ -8,7 +8,7 @@
         "EnvironmentConfig": {
             "API": "https://staging.eval.ai/api/",
             "ENVIRONMENT": "staging",
-            "SENTRY_DSN": "",
+            "SENTRY_DSN": "https://1472f42fe08190c6aff97bcf04fefcf1@o60401.ingest.us.sentry.io/4512595816153088",
             "SENTRY_TRACES_SAMPLE_RATE": 1.0
         }
     },
@@ -16,7 +16,7 @@
         "EnvironmentConfig": {
             "API": "https://eval.ai/api/",
             "ENVIRONMENT": "production",
-            "SENTRY_DSN": "",
+            "SENTRY_DSN": "https://1472f42fe08190c6aff97bcf04fefcf1@o60401.ingest.us.sentry.io/4512595816153088",
             "SENTRY_TRACES_SAMPLE_RATE": 0.1
         }
     }
