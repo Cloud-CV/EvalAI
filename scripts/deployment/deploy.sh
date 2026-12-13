@@ -193,6 +193,15 @@ export ECR_REGISTRY_REGION="${ecr_registry_region}"
 export TARGET_ENVIRONMENT="${target_environment}"
 export DRY_RUN_DEPLOYMENT="${dry_run_deployment}"
 
+# The deploy moves this copy of the repository to the commit being deployed
+# (see below). Refuse before changing anything on the server, including the
+# image prune, if tracked files have local edits, so they are not discarded.
+if [[ -n "\$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "ERROR: tracked files in ~/Projects/EvalAI on the server have local edits. Commit or discard them, then deploy again:" >&2
+    git status --short --untracked-files=no >&2
+    exit 1
+fi
+
 # Each deploy pulls images tagged with a new commit ID, and nothing removed the
 # old ones, so they piled up until the root disk was full and docker login could
 # not even save its credentials file. Prune before anything below writes to disk.
@@ -210,14 +219,9 @@ df -h /
 # from this server's copy of the repository, and nothing else updates that
 # copy, so a merged and deployed change to a compose file never took effect.
 # Move the copy to the commit being deployed, also when that is an older commit
-# on the branch (a rollback). Stop instead of discarding local edits to tracked
-# files, or overwriting ignored files that an older commit still tracked (the
-# env files were tracked before #5131). Other untracked files are left alone.
-if [[ -n "\$(git status --porcelain --untracked-files=no)" ]]; then
-    echo "ERROR: tracked files in ~/Projects/EvalAI on the server have local edits. Commit or discard them, then deploy again:" >&2
-    git status --short --untracked-files=no >&2
-    exit 1
-fi
+# on the branch (a rollback). Local edits to tracked files were refused above.
+# Stop instead of overwriting ignored files that an older commit still tracked
+# (the env files were tracked before #5131). Other untracked files are left alone.
 git fetch --quiet origin "\${TARGET_ENVIRONMENT}"
 deploy_branch_tip="\$(git rev-parse FETCH_HEAD)"
 deploy_checkout_target="\${COMMIT_ID}"
