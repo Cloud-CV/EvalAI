@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -236,14 +237,53 @@ def is_disrupted_pod(pod):
     )
 
 
-def get_job_body(api_instance, job):
+def _get_bool_env(name, default):
+    """Read a true/false setting, falling back to its default."""
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        return default
+    value = raw_value.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    logger.warning(
+        "Invalid %s=%r; falling back to %s", name, raw_value, default
+    )
+    return default
+
+
+# Submissions start in the order they were made. Kubernetes' scheduler does
+# not keep that order for Pods that wait for a node: each time a Pod does not
+# fit, it goes back in line with a new timestamp, and the waiting Pods are
+# tried again every five minutes. A Pod that has waited for hours can then
+# lose a freed node to one created a minute before. So each new submission's
+# Pod is created held by this scheduling gate, which the scheduler ignores
+# until it is removed, and the worker removes it in turn (see
+# SubmissionOrder). SUBMISSIONS_IN_ORDER=false creates Pods without it and
+# releases any Pod still held, as before this change.
+SUBMISSION_ORDER_GATE = "eval.ai/submission-order"
+SUBMISSION_RELEASED_AT_ANNOTATION = "eval.ai/released-at"
+SUBMISSIONS_IN_ORDER = _get_bool_env("SUBMISSIONS_IN_ORDER", True)
+
+
+def get_job_body(api_instance, job, hold=False):
     """Return a Job as the request body, with its pod failure policy.
 
-    The pinned kubernetes client has no model for podFailurePolicy, so the
-    Job is serialised to a dict and the policy added to that.
+    The pinned kubernetes client has no model for podFailurePolicy or
+    schedulingGates, so the Job is serialised to a dict and they are added
+    to that.
+
+    Arguments:
+        hold {[bool]} -- True to create the Job's Pods held until their
+            submission's turn (see SubmissionOrder)
     """
     body = api_instance.api_client.sanitize_for_serialization(job)
     body["spec"]["podFailurePolicy"] = POD_FAILURE_POLICY
+    if hold:
+        body["spec"]["template"]["spec"]["schedulingGates"] = [
+            {"name": SUBMISSION_ORDER_GATE}
+        ]
     return body
 
 
@@ -937,19 +977,23 @@ def create_static_code_upload_submission_job_object(
     return job
 
 
-def create_job(api_instance, job):
+def create_job(api_instance, job, hold=False):
     """Function to create a job on AWS EKS cluster
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for creating job
         job {[AWS EKS job object]} -- Job object returned after running create_job_object fucntion
+        hold {[bool]} -- True to hold the Job's Pods until their
+            submission's turn (see SubmissionOrder)
 
     Returns:
         [V1Job object] -- [AWS EKS V1Job]
         For reference: https://github.com/kubernetes-client/python/blob/master/kubernetes/docs/V1Job.md
     """
     api_response = api_instance.create_namespaced_job(
-        body=get_job_body(api_instance, job), namespace="default", pretty=True
+        body=get_job_body(api_instance, job, hold=hold),
+        namespace="default",
+        pretty=True,
     )
     logger.info("Job created with status='%s'" % str(api_response.status))
     return api_response
@@ -1006,7 +1050,9 @@ def process_submission_callback(
         logger.info("[x] Received submission message %s" % body)
         # A new Job is never pinned to a capacity type (see get_affinity).
         job = build_job_object(body, challenge_phase, challenge, None)
-        response = create_job(api_instance, job)
+        response = create_job(
+            api_instance, job, hold=submission_order.holds_new_jobs()
+        )
         # This worker just created the Job, from its own time limit.
         submission_data = get_job_status_update(
             body["submission_pk"],
@@ -1826,6 +1872,306 @@ def move_to_on_demand_if_needed(
     return True
 
 
+# How long a released Pod may wait for a node before the next submission is
+# released beside it, beyond its Pod deadline. A node is busy for at most
+# the Pod deadline of the submission on it, and the grace period of its
+# termination (600 seconds for a static code-upload Pod), so a released Pod
+# that has waited longer than that may never fit, as when it asks for more
+# than the challenge's nodes have: it no longer holds up everyone behind it.
+RELEASED_POD_STALL_MARGIN_SECONDS = 20 * 60
+# A new client, with a new EKS token, every so often: a token lasts 15
+# minutes.
+SUBMISSION_ORDER_CLIENT_SECONDS = 5 * 60
+SUBMISSION_JOB_NAME = re.compile(r"submission-(\d+)")
+
+
+def get_submission_pk_of_job(job_name):
+    """Return the submission pk in a Job name like submission-42, or None.
+
+    An On-Demand Job of a moved submission has its own name, and None.
+    """
+    match = SUBMISSION_JOB_NAME.fullmatch(job_name or "")
+    return int(match.group(1)) if match else None
+
+
+def get_pod_job_name(pod):
+    """Return the name of the Job that owns a Pod, read as a dict, or None."""
+    metadata = pod.get("metadata") or {}
+    for owner in metadata.get("ownerReferences") or []:
+        if owner.get("kind") == "Job":
+            return owner.get("name")
+    return (metadata.get("labels") or {}).get("job-name")
+
+
+def is_held(pod):
+    """Return True if a Pod, read as a dict, waits for its turn."""
+    return any(
+        gate.get("name") == SUBMISSION_ORDER_GATE
+        for gate in (pod.get("spec") or {}).get("schedulingGates") or []
+    )
+
+
+def get_released_at(pod):
+    """Return when the worker released a Pod, read as a dict, or None."""
+    annotations = (pod.get("metadata") or {}).get("annotations") or {}
+    try:
+        released_at = datetime.fromisoformat(
+            annotations[SUBMISSION_RELEASED_AT_ANNOTATION]
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if released_at.tzinfo is None:
+        released_at = released_at.replace(tzinfo=timezone.utc)
+    return released_at
+
+
+def get_turn_order(pod):
+    """Sort key putting the earliest submission's Pod first.
+
+    Submission pks follow the order submissions were made. A Pod a node
+    lost keeps its submission's place.
+    """
+    pk = get_submission_pk_of_job(get_pod_job_name(pod))
+    created = (pod.get("metadata") or {}).get("creationTimestamp") or ""
+    return (pk is None, pk or 0, created)
+
+
+def list_submission_pods(core_v1_api_instance):
+    """Return the challenge's submission Pods as dicts.
+
+    Read raw: the pinned kubernetes client has no model for
+    schedulingGates and would drop them.
+    """
+    response = core_v1_api_instance.list_namespaced_pod(
+        namespace="default",
+        label_selector="app=evaluation",
+        timeout_seconds=10,
+        _preload_content=False,
+    )
+    return json.loads(response.data).get("items") or []
+
+
+def release_pod(core_v1_api_instance, pod, now):
+    """Remove a Pod's order gate, and record when.
+
+    The patch tests that the gates are as read, so that two workers cannot
+    both release Pods for one free node.
+
+    Returns:
+        {bool} -- True if the Pod was released; False if it changed or went
+            away since it was read
+    """
+    metadata = pod.get("metadata") or {}
+    gates = [
+        {"name": gate.get("name")}
+        for gate in (pod.get("spec") or {}).get("schedulingGates") or []
+    ]
+    other_gates = [
+        gate for gate in gates if gate["name"] != SUBMISSION_ORDER_GATE
+    ]
+    patch = [{"op": "test", "path": "/spec/schedulingGates", "value": gates}]
+    if other_gates:
+        patch.append(
+            {
+                "op": "replace",
+                "path": "/spec/schedulingGates",
+                "value": other_gates,
+            }
+        )
+    else:
+        patch.append({"op": "remove", "path": "/spec/schedulingGates"})
+    released_at = now.isoformat()
+    if metadata.get("annotations"):
+        patch.append(
+            {
+                "op": "add",
+                "path": "/metadata/annotations/"
+                + SUBMISSION_RELEASED_AT_ANNOTATION.replace("~", "~0").replace(
+                    "/", "~1"
+                ),
+                "value": released_at,
+            }
+        )
+    else:
+        patch.append(
+            {
+                "op": "add",
+                "path": "/metadata/annotations",
+                "value": {SUBMISSION_RELEASED_AT_ANNOTATION: released_at},
+            }
+        )
+    name = metadata.get("name")
+    try:
+        core_v1_api_instance.patch_namespaced_pod(
+            name, "default", patch, _preload_content=False
+        )
+    except ApiException as e:
+        if e.status in (404, 409, 422):
+            logger.info(
+                "Pod {} changed before its turn could start. Trying again "
+                "on the next check.".format(name)
+            )
+            return False
+        raise
+    logger.info(
+        "Released Pod {} of Job {}: its submission is next.".format(
+            name, get_pod_job_name(pod)
+        )
+    )
+    return True
+
+
+def release_held_pods(core_v1_api_instance, stall_seconds, in_order, now):
+    """Release the held Pods whose turn it is.
+
+    In order, that is the earliest submission's held Pod, and only while no
+    released Pod waits for a node: the next node to free up then goes to
+    it. Pods on nodes, Pods that have ended or are being deleted, and the
+    On-Demand Jobs of moved submissions, which wait for their own
+    nodegroup, are not waiting in this line. A Pod created before the
+    worker held Pods waits ahead of every held one. Out of order, it is
+    every held Pod.
+
+    Returns:
+        {list} -- the names of the Pods released
+    """
+    held = []
+    waiting = 0
+    for pod in list_submission_pods(core_v1_api_instance):
+        metadata = pod.get("metadata") or {}
+        if (
+            metadata.get("deletionTimestamp")
+            or (pod.get("status") or {}).get("phase")
+            in ("Succeeded", "Failed")
+            or (pod.get("spec") or {}).get("nodeName")
+            or get_submission_pk_of_job(get_pod_job_name(pod)) is None
+        ):
+            continue
+        if is_held(pod):
+            held.append(pod)
+            continue
+        released_at = get_released_at(pod)
+        if (
+            released_at is not None
+            and (now - released_at).total_seconds() > stall_seconds
+        ):
+            logger.warning(
+                "Pod {} has waited for a node for {} minutes since its "
+                "turn, and may never fit. Letting the next submission start "
+                "too.".format(
+                    metadata.get("name"),
+                    int((now - released_at).total_seconds() // 60),
+                )
+            )
+            continue
+        waiting += 1
+    if in_order:
+        if waiting or not held:
+            return []
+        held = [min(held, key=get_turn_order)]
+    released = []
+    for pod in held:
+        if not release_pod(core_v1_api_instance, pod, now):
+            break
+        released.append((pod.get("metadata") or {}).get("name"))
+    return released
+
+
+def may_patch_pods(api_client):
+    """Return True if Kubernetes lets this worker update Pods."""
+    review = client.AuthorizationV1Api(
+        api_client
+    ).create_self_subject_access_review(
+        client.V1SelfSubjectAccessReview(
+            spec=client.V1SelfSubjectAccessReviewSpec(
+                resource_attributes=client.V1ResourceAttributes(
+                    namespace="default", verb="patch", resource="pods"
+                )
+            )
+        )
+    )
+    return bool(review.status and review.status.allowed is True)
+
+
+class SubmissionOrder:
+    """Start the challenge's submissions in the order they were made.
+
+    New Jobs are held (see SUBMISSION_ORDER_GATE) only once Kubernetes has
+    confirmed that this worker can release them. check() then releases the
+    earliest held submission whenever no released one waits for a node.
+    """
+
+    def __init__(self, in_order):
+        self.in_order = in_order
+        self.make_api_client = None
+        self.stall_seconds = None
+        self.allowed = None
+        self._api_client = None
+        self._api_client_made_at = None
+
+    def connect(self, make_api_client, submission_time_limit):
+        """Set how to reach the cluster, and start over.
+
+        Arguments:
+            make_api_client -- returns a kubernetes ApiClient for the
+                challenge's cluster
+            submission_time_limit -- the challenge's time limit in seconds
+        """
+        self.make_api_client = make_api_client
+        self.stall_seconds = (
+            get_active_deadline_seconds(submission_time_limit or 0)
+            + RELEASED_POD_STALL_MARGIN_SECONDS
+        )
+        self.allowed = None
+        self._api_client = None
+
+    def holds_new_jobs(self):
+        return self.in_order and self.allowed is True
+
+    def _get_api_client(self):
+        now = time.monotonic()
+        if (
+            self._api_client is None
+            or now - self._api_client_made_at
+            >= SUBMISSION_ORDER_CLIENT_SECONDS
+        ):
+            self._api_client = self.make_api_client()
+            self._api_client_made_at = now
+        return self._api_client
+
+    def check(self, now=None):
+        """Release the submissions whose turn it is. Never raises."""
+        if self.make_api_client is None:
+            return
+        try:
+            api_client = self._get_api_client()
+            if self.allowed is None:
+                self.allowed = may_patch_pods(api_client)
+                if not self.allowed:
+                    logger.error(
+                        "Kubernetes does not let this worker update Pods, "
+                        "so it cannot start submissions in order. Creating "
+                        "their Jobs without holding them."
+                    )
+            if not self.allowed:
+                return
+            release_held_pods(
+                client.CoreV1Api(api_client),
+                self.stall_seconds,
+                self.in_order,
+                now or datetime.now(timezone.utc),
+            )
+        except Exception as e:
+            # A new client, with a new token, next time.
+            self._api_client = None
+            logger.exception(
+                "Could not start the next submission in order: {}".format(e)
+            )
+
+
+submission_order = SubmissionOrder(SUBMISSIONS_IN_ORDER)
+
+
 def install_gpu_drivers(api_instance):
     """Function to get the status of a running job on AWS EKS cluster
     Arguments:
@@ -2146,7 +2492,8 @@ def main():
     submissions are promoted to running once their pod reports container
     statuses, or failed if their Job fails before that; running submissions
     are inspected for completion; anything else is a new submission and gets a
-    job created for it.
+    job created for it. Before each message, the next submission in line is
+    started if it is its turn (see SubmissionOrder).
     """
     killer = GracefulKiller()
     evalai = EvalAI_Interface(
@@ -2182,11 +2529,18 @@ def main():
         "submission_time_limit"
     )
     challenge_read_at = time.monotonic()
+    submission_order.connect(
+        lambda: get_api_client(
+            cluster_name, cluster_endpoint, challenge, evalai
+        ),
+        submission_meta["submission_time_limit"],
+    )
     while True:
         time.sleep(2)
         if time.monotonic() - challenge_read_at >= CHALLENGE_REFRESH_SECONDS:
             challenge = refresh_challenge(evalai, challenge)
             challenge_read_at = time.monotonic()
+        submission_order.check()
         try:
             process_next_message(
                 evalai,
