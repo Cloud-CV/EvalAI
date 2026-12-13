@@ -4578,12 +4578,13 @@ class TestSupersededSpotJob(unittest.TestCase):
 
     def test_an_on_demand_job_a_move_has_since_recorded_stays(self):
         """Another worker's move committed after this poll read the
-        submission: the On-Demand Job now runs it."""
+        submission: the On-Demand Job now runs it, and this poll, which
+        still sees the Spot Job, ends without acting."""
         evalai = MagicMock()
         evalai.get_submission_by_pk.return_value = {
             "job_name": ["submission-42", "submission-42-on-demand"]
         }
-        self.assertTrue(self._delete("submission-42", evalai=evalai))
+        self.assertFalse(self._delete("submission-42", evalai=evalai))
         evalai.get_submission_by_pk.assert_called_once_with(42)
         self.delete_job.assert_not_called()
         self.assertEqual(self.deleted, set())
@@ -4696,7 +4697,7 @@ class TestSupersededSpotJob(unittest.TestCase):
                 )
 
     def _process_once(
-        self, submission, delete_side_effect=None, challenge=None
+        self, submission, delete_side_effect=None, challenge=None, deleted=None
     ):
         evalai = MagicMock()
         evalai.get_message_from_sqs_queue.return_value = {
@@ -4718,7 +4719,8 @@ class TestSupersededSpotJob(unittest.TestCase):
         ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
             WORKER_MODULE + ".delete_job", side_effect=delete_side_effect
         ) as self.delete_job, patch(
-            WORKER_MODULE + ".jobs_left_by_moves_deleted", set()
+            WORKER_MODULE + ".jobs_left_by_moves_deleted",
+            set() if deleted is None else deleted,
         ), patch(
             WORKER_MODULE + ".update_failed_jobs_and_send_logs"
         ) as self.inspect, patch(
@@ -4810,6 +4812,19 @@ class TestSupersededSpotJob(unittest.TestCase):
             delete_side_effect=ConnectionError("connection reset"),
         )
         evalai.delete_message_from_sqs_queue.assert_not_called()
+
+    def test_a_finished_submission_checks_past_the_cache(self):
+        """Another worker may have made an On-Demand Job after this one
+        cached that there was none."""
+        evalai = self._process_once(
+            {"status": "cancelled", "job_name": ["submission-42"]},
+            deleted={"submission-42"},
+        )
+        self.assertEqual(
+            [call.args[1] for call in self.delete_job.call_args_list],
+            ["submission-42-on-demand", "submission-42"],
+        )
+        evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
 
     def test_a_running_submission_is_not_inspected_until_it_is_deleted(
         self,

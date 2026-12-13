@@ -8,6 +8,7 @@ import re
 import string
 import time
 import uuid
+from datetime import timedelta
 from http import HTTPStatus
 
 import botocore
@@ -22,6 +23,7 @@ from django.conf import settings
 from django.core import serializers
 from django.core.files.temp import NamedTemporaryFile
 from django.db import DatabaseError
+from django.db.models import Q
 
 from evalai.celery import app
 
@@ -2699,10 +2701,27 @@ FALLBACK_EKS_CLIENT_CONFIG = Config(
 FALLBACK_EKS_REQUEST_MAX_SECONDS = 3 * 60
 
 
+# A fallback sync that finds another one running for the same challenge
+# tries again this often, for longer than one can hold it.
+FALLBACK_SYNC_RETRY_SECONDS = 60
+FALLBACK_SYNC_MAX_RETRIES = 60
+
+
+class FallbackSyncBusy(Exception):
+    """Another fallback sync of the same challenge is running."""
+
+
+def _get_fallback_sync_soft_time_limit():
+    """Return a fallback sync task's soft time limit, in seconds."""
+    soft_time_limit = getattr(settings, "CELERY_TASK_SOFT_TIME_LIMIT", None)
+    return soft_time_limit or 25 * 60
+
+
 def get_fallback_sync_deadline():
     """Return the time.monotonic() by which a fallback sync's calls end."""
-    soft_time_limit = getattr(settings, "CELERY_TASK_SOFT_TIME_LIMIT", None)
-    budget = (soft_time_limit or 25 * 60) - FALLBACK_SYNC_MARGIN_SECONDS
+    budget = (
+        _get_fallback_sync_soft_time_limit() - FALLBACK_SYNC_MARGIN_SECONDS
+    )
     return time.monotonic() + max(budget, 0)
 
 
@@ -2877,12 +2896,12 @@ def _record_fallback_nodegroup(challenge_pk, only_for_sync=None, **fields):
     fallback_nodegroup_ready, for a challenge's On-Demand fallback nodegroup.
 
     Arguments:
-        only_for_sync {uuid.UUID} -- record only if this sync is still the
-            latest to have started (see sync_on_demand_fallback_nodegroup)
+        only_for_sync {uuid.UUID} -- record only if this sync still holds
+            the challenge's fallback (see _claim_fallback_sync)
     Returns:
         {bool} -- False if the database could not be updated, the challenge
-            has no evaluation cluster to record it on, or a later sync
-            started
+            has no evaluation cluster to record it on, or the sync no longer
+            holds its fallback
     """
     from .models import ChallengeEvaluationCluster
 
@@ -2899,7 +2918,7 @@ def _record_fallback_nodegroup(challenge_pk, only_for_sync=None, **fields):
             "Challenge %s has no evaluation cluster to record %s on%s.",
             challenge_pk,
             fields,
-            ", or a later sync of its fallback started"
+            ", or the sync no longer holds its fallback"
             if only_for_sync
             else "",
         )
@@ -3144,6 +3163,64 @@ def _delete_fallback_nodegroup(client, cluster_name, fallback_name, deadline):
     return True, None
 
 
+def _claim_fallback_sync(challenge_pk, sync_id):
+    """
+    Make sync_id the one fallback sync running for a challenge, and stop
+    moves to its fallback.
+
+    The claim lasts until the sync releases it, or for the task's soft time
+    limit, by which a sync that was stopped has certainly ended.
+
+    Returns:
+        {bool} -- False if the challenge has no evaluation cluster, or the
+            database could not be updated
+    Raises:
+        FallbackSyncBusy: when another sync holds the claim
+    """
+    from django.utils import timezone
+
+    from .models import ChallengeEvaluationCluster
+
+    now = timezone.now()
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+    try:
+        claimed = rows.filter(
+            Q(fallback_sync_expires_at__isnull=True)
+            | Q(fallback_sync_expires_at__lte=now)
+        ).update(
+            fallback_sync_id=sync_id,
+            fallback_sync_expires_at=now
+            + timedelta(seconds=_get_fallback_sync_soft_time_limit()),
+            fallback_nodegroup_ready=False,
+        )
+        if claimed:
+            return True
+        exists = rows.exists()
+    except DatabaseError as e:
+        logger.exception(e)
+        return False
+    if exists:
+        raise FallbackSyncBusy(
+            "Another sync of challenge {}'s fallback is running.".format(
+                challenge_pk
+            )
+        )
+    logger.error("Challenge %s has no evaluation cluster.", challenge_pk)
+    return False
+
+
+def _release_fallback_sync(challenge_pk, sync_id):
+    """End sync_id's claim on a challenge's fallback, if it still holds it."""
+    from .models import ChallengeEvaluationCluster
+
+    try:
+        ChallengeEvaluationCluster.objects.filter(
+            challenge_id=challenge_pk, fallback_sync_id=sync_id
+        ).update(fallback_sync_expires_at=None)
+    except DatabaseError as e:
+        logger.exception(e)
+
+
 def sync_on_demand_fallback_nodegroup(
     client, challenge_obj, cluster_name, nodegroup_name, instance_types=None
 ):
@@ -3183,8 +3260,49 @@ def sync_on_demand_fallback_nodegroup(
             challenge's
     Returns:
         {str or None} -- what went wrong, or None on success
+    Raises:
+        FallbackSyncBusy: when another sync of the challenge's fallback is
+            running, so that this one is to be tried again later
     """
     deadline = get_fallback_sync_deadline()
+    # One sync of a challenge's fallback at a time: one that started
+    # earlier would otherwise delete, or mark ready, the fallback that this
+    # one replaces.
+    sync_id = uuid.uuid4()
+    if not _claim_fallback_sync(challenge_obj.pk, sync_id):
+        return "Could not stop moves to the fallback of challenge {}.".format(
+            challenge_obj.pk
+        )
+    try:
+        return _replace_fallback_nodegroup(
+            client,
+            challenge_obj,
+            cluster_name,
+            nodegroup_name,
+            instance_types,
+            sync_id,
+            deadline,
+        )
+    finally:
+        _release_fallback_sync(challenge_obj.pk, sync_id)
+
+
+def _replace_fallback_nodegroup(
+    client,
+    challenge_obj,
+    cluster_name,
+    nodegroup_name,
+    instance_types,
+    sync_id,
+    deadline,
+):
+    """
+    The body of sync_on_demand_fallback_nodegroup, run while sync_id holds
+    the challenge's fallback. Every write is conditional on that claim.
+
+    Returns:
+        {str or None} -- what went wrong, or None on success
+    """
     fallback_name = get_on_demand_fallback_nodegroup_name(nodegroup_name)
     try:
         recorded = get_recorded_fallback_nodegroup_name(challenge_obj.pk)
@@ -3194,18 +3312,6 @@ def sync_on_demand_fallback_nodegroup(
             "Could not read the fallback nodegroup of challenge {}: {}".format(
                 challenge_obj.pk, e
             )
-        )
-    # Marks this sync as the latest. A sync that started earlier and is
-    # still waiting for its fallback to become ACTIVE then cannot mark it
-    # ready while this one replaces it.
-    sync_id = uuid.uuid4()
-    if not _record_fallback_nodegroup(
-        challenge_obj.pk,
-        fallback_nodegroup_ready=False,
-        fallback_sync_id=sync_id,
-    ):
-        return "Could not stop moves to the fallback of challenge {}.".format(
-            challenge_obj.pk
         )
     if not _has_time_for_request(deadline):
         return "No time was left to list the nodegroups of cluster {}.".format(
@@ -3233,7 +3339,9 @@ def sync_on_demand_fallback_nodegroup(
         )
         if gone and name == recorded:
             if not _record_fallback_nodegroup(
-                challenge_obj.pk, fallback_nodegroup_name=None
+                challenge_obj.pk,
+                only_for_sync=sync_id,
+                fallback_nodegroup_name=None,
             ):
                 return (
                     "Deleting nodegroup {}, but could not record it.".format(
@@ -3249,7 +3357,7 @@ def sync_on_demand_fallback_nodegroup(
             challenge_obj.pk,
         )
     if recorded and not _record_fallback_nodegroup(
-        challenge_obj.pk, fallback_nodegroup_name=None
+        challenge_obj.pk, only_for_sync=sync_id, fallback_nodegroup_name=None
     ):
         # Recorded, but no longer on the cluster, or the main nodegroup.
         return "Could not record that nodegroup {} is gone.".format(recorded)
@@ -3281,7 +3389,9 @@ def sync_on_demand_fallback_nodegroup(
     # submission moves to it until EKS reports it ACTIVE: one that failed
     # to be created (CREATE_FAILED) could never run them.
     if not _record_fallback_nodegroup(
-        challenge_obj.pk, fallback_nodegroup_name=fallback_name
+        challenge_obj.pk,
+        only_for_sync=sync_id,
+        fallback_nodegroup_name=fallback_name,
     ):
         return "Created nodegroup {}, but could not record it.".format(
             fallback_name
@@ -3296,9 +3406,8 @@ def sync_on_demand_fallback_nodegroup(
     if not _record_fallback_nodegroup(
         challenge_obj.pk, only_for_sync=sync_id, fallback_nodegroup_ready=True
     ):
-        return (
-            "Could not record that nodegroup {} is ready, or a later sync "
-            "of it started.".format(fallback_name)
+        return "Could not record that nodegroup {} is ready.".format(
+            fallback_name
         )
     logger.info(
         "Created On-Demand fallback nodegroup %s for challenge %s.",
@@ -3308,16 +3417,17 @@ def sync_on_demand_fallback_nodegroup(
     return None
 
 
-@app.task
+@app.task(bind=True, max_retries=FALLBACK_SYNC_MAX_RETRIES)
 def sync_on_demand_fallback_nodegroup_task(
-    challenge_pk, nodegroup_name, instance_types=None
+    self, challenge_pk, nodegroup_name, instance_types=None
 ):
     """
     Run sync_on_demand_fallback_nodegroup for a challenge in its own task.
 
     The main nodegroup's setup and recreation queue it once the main
     nodegroup is there, so that neither waits for the fallback, and each has
-    its own task time limit.
+    its own task time limit. While another sync of the challenge's fallback
+    runs, it tries again every FALLBACK_SYNC_RETRY_SECONDS.
 
     Arguments:
         challenge_pk {int} -- challenge primary key
@@ -3347,13 +3457,21 @@ def sync_on_demand_fallback_nodegroup_task(
         )
         logger.error(message)
         return {"error": message}
-    error = sync_on_demand_fallback_nodegroup(
-        client,
-        challenge,
-        cluster.name,
-        nodegroup_name,
-        instance_types=instance_types,
-    )
+    try:
+        error = sync_on_demand_fallback_nodegroup(
+            client,
+            challenge,
+            cluster.name,
+            nodegroup_name,
+            instance_types=instance_types,
+        )
+    except FallbackSyncBusy as e:
+        logger.info("%s Trying again later.", e)
+        error = "{} It did not end in time.".format(e)
+        try:
+            self.retry(countdown=FALLBACK_SYNC_RETRY_SECONDS)
+        except MaxRetriesExceededError:
+            pass
     if error:
         message = (
             "Challenge {} has no ready On-Demand fallback nodegroup: {} Its "

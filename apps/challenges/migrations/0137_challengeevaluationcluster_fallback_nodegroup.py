@@ -27,4 +27,9 @@ class Migration(migrations.Migration):
             name="fallback_sync_id",
             field=models.UUIDField(blank=True, null=True),
         ),
+        migrations.AddField(
+            model_name="challengeevaluationcluster",
+            name="fallback_sync_expires_at",
+            field=models.DateTimeField(blank=True, null=True),
+        ),
     ]
