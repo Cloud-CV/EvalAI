@@ -14,7 +14,7 @@ from botocore.exceptions import (
     NoCredentialsError,
     WaiterError,
 )
-from celery.exceptions import MaxRetriesExceededError
+from celery.exceptions import MaxRetriesExceededError, Retry
 from challenges import aws_utils, task_definitions
 from challenges.aws_utils import (
     _file_content_changed,
@@ -9797,6 +9797,19 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             return_value=True,
         )
         self.record = self.record_patcher.start()
+        # The claim that lets one sync run at a time, in the same call log
+        # as the records, so _recorded() sees their order.
+        self.claim_patcher = patch(
+            "challenges.aws_utils._claim_fallback_sync", return_value=True
+        )
+        self.claim = self.claim_patcher.start()
+        self.release_patcher = patch(
+            "challenges.aws_utils._release_fallback_sync"
+        )
+        self.release = self.release_patcher.start()
+        self.writes = MagicMock()
+        self.writes.attach_mock(self.claim, "claim")
+        self.writes.attach_mock(self.record, "record")
         self.recorded_patcher = patch(
             "challenges.aws_utils.get_recorded_fallback_nodegroup_name",
             return_value=None,
@@ -9845,34 +9858,37 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
     def tearDown(self):
         self.lambda_patcher.stop()
         self.record_patcher.stop()
+        self.claim_patcher.stop()
+        self.release_patcher.stop()
         self.recorded_patcher.stop()
 
     def _recorded(self):
-        """What sync recorded, in order: "not ready" when moves stopped,
-        "ready" when they resumed, and the name recorded, or None when it
-        was cleared."""
+        """What sync recorded, in order: "not ready" when it claimed the
+        fallback and stopped moves, "ready" when they resumed, and the name
+        recorded, or None when it was cleared. Every record is made under
+        the sync's claim, which it releases at the end."""
         recorded = []
-        sync_ids = set()
-        for call in self.record.call_args_list:
-            self.assertEqual(call.args, (1,))
-            kwargs = dict(call.kwargs)
-            if "fallback_sync_id" in kwargs:
-                # Moves stop and this sync becomes the latest in one write.
-                sync_ids.add(kwargs.pop("fallback_sync_id"))
-                self.assertEqual(kwargs, {"fallback_nodegroup_ready": False})
-            if kwargs.get("fallback_nodegroup_ready"):
-                # Only the latest sync may mark its fallback ready.
-                self.assertIn(kwargs.pop("only_for_sync"), sync_ids)
-            call = mock.call(*call.args, **kwargs)
-            self.assertEqual(len(call.kwargs), 1)
-            if "fallback_nodegroup_ready" in call.kwargs:
+        sync_id = None
+        for name, args, kwargs in self.writes.mock_calls:
+            if name == "claim":
+                self.assertEqual(args[0], 1)
+                sync_id = args[1]
+                recorded.append("not ready")
+                continue
+            self.assertEqual(args, (1,))
+            kwargs = dict(kwargs)
+            self.assertEqual(kwargs.pop("only_for_sync"), sync_id)
+            self.assertEqual(len(kwargs), 1)
+            if "fallback_nodegroup_ready" in kwargs:
                 recorded.append(
                     "ready"
-                    if call.kwargs["fallback_nodegroup_ready"]
+                    if kwargs["fallback_nodegroup_ready"]
                     else "not ready"
                 )
             else:
-                recorded.append(call.kwargs["fallback_nodegroup_name"])
+                recorded.append(kwargs["fallback_nodegroup_name"])
+        if sync_id is not None:
+            self.release.assert_called_once_with(1, sync_id)
         return recorded
 
     def test_name_is_the_main_name_plus_a_suffix(self):
@@ -10067,7 +10083,8 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             ("DELETING", "it was still DELETING when time ran out"),
         ):
             with self.subTest(status=status):
-                self.record.reset_mock()
+                self.writes.reset_mock()
+                self.release.reset_mock()
                 self.statuses["ng-on-demand"] = status
 
                 error = sync_on_demand_fallback_nodegroup(
@@ -10095,7 +10112,8 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             ("CREATING", "it was still CREATING when time ran out"),
         ):
             with self.subTest(status=status):
-                self.record.reset_mock()
+                self.writes.reset_mock()
+                self.release.reset_mock()
                 self.statuses["ng-on-demand"] = status
 
                 error = sync_on_demand_fallback_nodegroup(
@@ -10265,21 +10283,84 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         self.client.get_waiter.assert_not_called()
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
-    def test_a_stale_sync_does_not_mark_the_fallback_ready(self, mock_create):
-        """A later sync started while this one waited for ACTIVE: only the
-        later one may mark the fallback ready."""
+    def test_a_sync_that_lost_its_claim_records_nothing_more(
+        self, mock_create
+    ):
+        """Its claim expired and another sync holds the fallback now."""
         mock_create.return_value = {"nodegroup": "created"}
-        self.record.side_effect = (
-            lambda challenge_pk, only_for_sync=None, **kw: (
-                only_for_sync is None
-            )
-        )
+        self.record.return_value = False
 
         error = sync_on_demand_fallback_nodegroup(
             self.client, self.challenge, "cluster", "ng"
         )
 
-        self.assertIn("or a later sync of it started", error)
+        self.assertIn("could not record it", error)
+        self.release.assert_called_once()
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_a_busy_fallback_is_left_to_the_sync_running(self, mock_create):
+        self.claim.side_effect = aws_utils.FallbackSyncBusy("busy")
+
+        with self.assertRaises(aws_utils.FallbackSyncBusy):
+            sync_on_demand_fallback_nodegroup(
+                self.client, self.challenge, "cluster", "ng"
+            )
+
+        self.client.list_nodegroups.assert_not_called()
+        mock_create.assert_not_called()
+        self.release.assert_not_called()
+
+    @patch("challenges.aws_utils.create_nodegroup_for_challenge")
+    def test_the_claim_is_released_whatever_happens(self, mock_create):
+        mock_create.side_effect = RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            sync_on_demand_fallback_nodegroup(
+                self.client, self.challenge, "cluster", "ng"
+            )
+
+        self.release.assert_called_once_with(1, self.claim.call_args.args[1])
+
+    @patch("challenges.models.ChallengeEvaluationCluster")
+    def test_a_claim_is_taken_only_when_free(self, mock_cluster):
+        self.claim_patcher.stop()
+        try:
+            rows = mock_cluster.objects.filter.return_value
+            free = rows.filter.return_value
+            sync_id = uuid.uuid4()
+
+            free.update.return_value = 1
+            self.assertTrue(aws_utils._claim_fallback_sync(1, sync_id))
+            kwargs = free.update.call_args.kwargs
+            self.assertEqual(kwargs["fallback_sync_id"], sync_id)
+            self.assertIs(kwargs["fallback_nodegroup_ready"], False)
+            self.assertIsNotNone(kwargs["fallback_sync_expires_at"])
+
+            free.update.return_value = 0
+            rows.exists.return_value = True
+            with self.assertRaises(aws_utils.FallbackSyncBusy):
+                aws_utils._claim_fallback_sync(1, sync_id)
+
+            rows.exists.return_value = False
+            with patch("challenges.aws_utils.logger"):
+                self.assertFalse(aws_utils._claim_fallback_sync(1, sync_id))
+        finally:
+            self.claim = self.claim_patcher.start()
+
+    @patch("challenges.models.ChallengeEvaluationCluster")
+    def test_a_release_ends_only_its_own_claim(self, mock_cluster):
+        self.release_patcher.stop()
+        try:
+            sync_id = uuid.uuid4()
+            aws_utils._release_fallback_sync(1, sync_id)
+            mock_cluster.objects.filter.assert_called_once_with(
+                challenge_id=1, fallback_sync_id=sync_id
+            )
+            mock_cluster.objects.filter.return_value.update.assert_called_once_with(
+                fallback_sync_expires_at=None
+            )
+        finally:
+            self.release = self.release_patcher.start()
 
     @patch("challenges.models.ChallengeEvaluationCluster")
     def test_a_ready_write_is_conditional_on_the_sync(self, mock_cluster):
@@ -10304,24 +10385,39 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
     def test_the_create_request_is_checked_against_the_deadline(
         self, mock_meta
     ):
-        """Loading the setup metadata may have used up the time left."""
-        mock_meta.return_value = {
+        """Loading the setup metadata may use up the time left."""
+        meta = {
             "SUBNET_1": "subnet-123",
             "SUBNET_2": "subnet-456",
             "EKS_NODEGROUP_ROLE_ARN": "arn:aws:iam::123456789012:role/ng",
         }
-        self.assertIsNone(
-            create_nodegroup_for_challenge(
-                self.client,
-                self.challenge,
-                "cluster",
-                "ng-on-demand",
-                on_demand_fallback=True,
-                wait=False,
-                deadline=self.clock[0] + 1,
-            )
-        )
-        self.client.create_nodegroup.assert_not_called()
+        self.client.create_nodegroup.return_value = {"nodegroup": "created"}
+        for lookup_seconds, created in ((2, False), (0, True)):
+            with self.subTest(lookup_seconds=lookup_seconds):
+                self.client.create_nodegroup.reset_mock()
+                deadline = (
+                    self.clock[0]
+                    + aws_utils.FALLBACK_EKS_REQUEST_MAX_SECONDS
+                    + 1
+                )
+
+                def lookup(challenge_pk, seconds=lookup_seconds):
+                    self.clock[0] += seconds
+                    return meta
+
+                mock_meta.side_effect = lookup
+                response = create_nodegroup_for_challenge(
+                    self.client,
+                    self.challenge,
+                    "cluster",
+                    "ng-on-demand",
+                    on_demand_fallback=True,
+                    wait=False,
+                    deadline=deadline,
+                )
+
+                self.assertEqual(self.client.create_nodegroup.called, created)
+                self.assertEqual(response is not None, created)
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_never_deletes_the_main_nodegroup(self, mock_create):
@@ -10427,7 +10523,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_reports_a_fallback_it_could_not_record(self, mock_create):
         mock_create.return_value = {"nodegroup": "created"}
-        self.record.side_effect = [True, False]
+        self.record.return_value = False
 
         error = sync_on_demand_fallback_nodegroup(
             self.client, self.challenge, "cluster", "ng"
@@ -10443,7 +10539,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             "nodegroups": ["ng", "ng-on-demand"]
         }
         self.recorded_name.return_value = "ng-on-demand"
-        self.record.side_effect = [True, False]
+        self.record.return_value = False
 
         error = sync_on_demand_fallback_nodegroup(
             self.client, self.challenge, "cluster", "ng"
@@ -10454,7 +10550,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
 
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     def test_sync_does_nothing_until_moves_have_stopped(self, mock_create):
-        self.record.return_value = False
+        self.claim.return_value = False
 
         error = sync_on_demand_fallback_nodegroup(
             self.client, self.challenge, "cluster", "ng"
@@ -10603,6 +10699,34 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             self.assertIn(
                 "error", sync_on_demand_fallback_nodegroup_task(1, "ng")
             )
+
+    @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
+    def test_the_sync_task_waits_for_one_already_running(
+        self, mock_credentials, mock_get_boto3_client, mock_sync
+    ):
+        cluster = MagicMock()
+        cluster.name = "cluster"
+        mock_get_boto3_client.return_value = self.client
+        mock_sync.side_effect = aws_utils.FallbackSyncBusy("busy.")
+        with patch(
+            "challenges.aws_utils._get_challenge_cluster",
+            return_value=(self.challenge, cluster),
+        ), patch.object(
+            sync_on_demand_fallback_nodegroup_task,
+            "retry",
+            side_effect=Retry(),
+        ) as mock_retry:
+            with self.assertRaises(Retry):
+                sync_on_demand_fallback_nodegroup_task(1, "ng")
+            mock_retry.assert_called_once_with(
+                countdown=aws_utils.FALLBACK_SYNC_RETRY_SECONDS
+            )
+
+            mock_retry.side_effect = MaxRetriesExceededError()
+            result = sync_on_demand_fallback_nodegroup_task(1, "ng")
+        self.assertIn("did not end in time", result["error"])
 
     def test_a_sync_that_cannot_be_queued_is_reported(self):
         with patch.object(

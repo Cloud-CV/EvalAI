@@ -1652,7 +1652,7 @@ def has_job(api_instance, job_name):
 
 
 def delete_jobs_left_by_moves(
-    api_instance, job_name, evalai=None, submission_pk=None
+    api_instance, job_name, evalai=None, submission_pk=None, use_cache=True
 ):
     """Delete the Job a move may have left beside a submission's latest Job.
 
@@ -1665,17 +1665,22 @@ def delete_jobs_left_by_moves(
     An On-Demand Job beside a Spot Job is looked for before it is deleted,
     and, given evalai and submission_pk, the submission is read again: if
     another worker's move has made it the submission's Job meanwhile, it
-    stays.
+    stays, and this poll ends. A finished, failed or cancelled submission's
+    poll passes use_cache=False: another worker may have made a Job after
+    this one cached that there was none.
 
     Returns:
-        {bool} -- False if Kubernetes refused the delete, so the next poll
-            must try again, and nothing may finish with the submission's
-            message meanwhile
+        {bool} -- False if this poll must end without acting on the
+            submission: Kubernetes refused the delete, so the next poll
+            tries again, or the submission has moved to another Job since
+            this poll read it
     Raises:
         Exception: when the Kubernetes API cannot be reached
     """
     left_job_name = get_job_left_by_moves(job_name)
-    if left_job_name is None or job_name in jobs_left_by_moves_deleted:
+    if left_job_name is None or (
+        use_cache and job_name in jobs_left_by_moves_deleted
+    ):
         return True
     if not job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
         try:
@@ -1692,8 +1697,14 @@ def delete_jobs_left_by_moves(
             jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
                 "job_name"
             ) or [None]
-            if jobs[-1] == left_job_name:
-                return True
+            if jobs[-1] != job_name:
+                logger.info(
+                    "Submission {} moved to Job {} since this poll read "
+                    "it. Leaving it to the next poll.".format(
+                        submission_pk, jobs[-1]
+                    )
+                )
+                return False
     if not delete_job_if_present(api_instance, left_job_name):
         logger.error(
             "Job {}, left beside Job {} by a move to On-Demand, is still "
@@ -1909,7 +1920,7 @@ def process_next_message(
                         # error until both deletes have an answer.
                         keep_message = True
                         keep_message = not delete_jobs_left_by_moves(
-                            api_instance, latest_job_name
+                            api_instance, latest_job_name, use_cache=False
                         )
                         delete_job(api_instance, latest_job_name)
                         jobs_left_by_moves_deleted.discard(latest_job_name)
