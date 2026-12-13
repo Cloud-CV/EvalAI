@@ -28,11 +28,13 @@ class EvalAI_Interface:
         headers = {"Authorization": "Bearer {}".format(self.AUTH_TOKEN)}
         return headers
 
-    def make_request(self, url, method, data=None):
+    def make_request(self, url, method, data=None, timeout=None):
         headers = self.get_request_headers()
+        # Without a timeout, requests waits for as long as the server does.
+        options = {} if timeout is None else {"timeout": timeout}
         try:
             response = requests.request(
-                method=method, url=url, headers=headers, data=data
+                method=method, url=url, headers=headers, data=data, **options
             )
             response.raise_for_status()
         except requests.exceptions.RequestException:
@@ -100,10 +102,10 @@ class EvalAI_Interface:
         response = self.make_request(url, "PATCH", data=data)
         return response
 
-    def get_aws_eks_bearer_token(self, challenge_pk):
+    def get_aws_eks_bearer_token(self, challenge_pk, timeout=None):
         url = URLS.get("get_aws_eks_bearer_token").format(challenge_pk)
         url = self.return_url_per_environment(url)
-        response = self.make_request(url, "GET")
+        response = self.make_request(url, "GET", timeout=timeout)
         return response
 
     def get_aws_eks_cluster_details(self, challenge_pk):

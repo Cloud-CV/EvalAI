@@ -41,6 +41,18 @@ class TestEvalAIInterface(unittest.TestCase):
         )
 
     @patch("scripts.workers.worker_utils.requests.request")
+    def test_make_request_passes_a_timeout_when_given(self, mock_request):
+        mock_request.return_value.json.return_value = {}
+        self.api.make_request("http://example.com", "GET", timeout=(1, 2))
+        self.assertEqual(mock_request.call_args.kwargs["timeout"], (1, 2))
+
+    @patch("scripts.workers.worker_utils.requests.request")
+    def test_eks_token_request_passes_a_timeout_when_given(self, mock_request):
+        mock_request.return_value.json.return_value = {}
+        self.api.get_aws_eks_bearer_token(1, timeout=(1, 2))
+        self.assertEqual(mock_request.call_args.kwargs["timeout"], (1, 2))
+
+    @patch("scripts.workers.worker_utils.requests.request")
     def test_make_request_failure(self, mock_request):
         mock_request.side_effect = requests.exceptions.RequestException
 
