@@ -236,14 +236,33 @@ def is_disrupted_pod(pod):
     )
 
 
-def get_job_body(api_instance, job):
+# A moved submission's On-Demand Job is created with its Pods held by this
+# scheduling gate, which the scheduler ignores until it is removed, and the
+# hold is removed only once EvalAI has recorded the move (see
+# release_moved_job). A move that is refused, or never recorded, then
+# leaves a Job that cannot run the submission a second time, and no worker
+# needs to delete an On-Demand Job that another may still be recording.
+MOVE_GATE = "eval.ai/on-demand-move"
+# (connect, read) seconds for the calls that release a moved Job.
+MOVE_REQUEST_TIMEOUT = (10, 30)
+
+
+def get_job_body(api_instance, job, gates=()):
     """Return a Job as the request body, with its pod failure policy.
 
-    The pinned kubernetes client has no model for podFailurePolicy, so the
-    Job is serialised to a dict and the policy added to that.
+    The pinned kubernetes client has no model for podFailurePolicy or
+    schedulingGates, so the Job is serialised to a dict and they are added
+    to that.
+
+    Arguments:
+        gates -- names of scheduling gates to hold the Job's Pods with
     """
     body = api_instance.api_client.sanitize_for_serialization(job)
     body["spec"]["podFailurePolicy"] = POD_FAILURE_POLICY
+    if gates:
+        body["spec"]["template"]["spec"]["schedulingGates"] = [
+            {"name": gate} for gate in gates
+        ]
     return body
 
 
@@ -937,19 +956,22 @@ def create_static_code_upload_submission_job_object(
     return job
 
 
-def create_job(api_instance, job):
+def create_job(api_instance, job, gates=()):
     """Function to create a job on AWS EKS cluster
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for creating job
         job {[AWS EKS job object]} -- Job object returned after running create_job_object fucntion
+        gates -- names of scheduling gates to hold the Job's Pods with
 
     Returns:
         [V1Job object] -- [AWS EKS V1Job]
         For reference: https://github.com/kubernetes-client/python/blob/master/kubernetes/docs/V1Job.md
     """
     api_response = api_instance.create_namespaced_job(
-        body=get_job_body(api_instance, job), namespace="default", pretty=True
+        body=get_job_body(api_instance, job, gates),
+        namespace="default",
+        pretty=True,
     )
     logger.info("Job created with status='%s'" % str(api_response.status))
     return api_response
@@ -1625,9 +1647,10 @@ def get_job_left_by_moves(job_name):
 
     For an On-Demand Job, the Spot Job it replaced: move_to_on_demand
     deletes it once EvalAI records the move, but that delete can fail, and
-    never runs if EvalAI saved the move but its response was lost. For any
-    other Job, the On-Demand Job of a move EvalAI refused, if deleting it
-    failed then. Either can run the submission a second time.
+    never runs if EvalAI saved the move but its response was lost. It can
+    run the submission a second time. For any other Job, the On-Demand Job
+    of a move that EvalAI refused or never recorded: held by MOVE_GATE, it
+    cannot run, and goes once the submission has ended.
     """
     if not job_name:
         return None
@@ -1679,16 +1702,19 @@ def delete_jobs_left_by_moves(
     See get_job_left_by_moves. It is found by name alone, so this works
     after the worker restarts, and after the challenge stops moving
     submissions to On-Demand. Each poll of a submission tries until
-    Kubernetes takes the delete or finds no such Job.
+    Kubernetes takes the delete or finds no such Job. The Spot Job beside an
+    On-Demand Job is remembered once deleted (see
+    jobs_left_by_moves_deleted).
 
-    Beside a Spot Job, the On-Demand Job is looked for on every poll, as
-    another worker's move can make one at any time. Given evalai and
-    submission_pk, the submission is then read again: if that move has made
-    the On-Demand Job the submission's Job since this poll read it, it
-    stays, and this poll ends. A move makes the On-Demand Job before EvalAI
+    The On-Demand Job beside a Spot Job is deleted only once the submission
+    has ended, when evalai is not given. Until then it may be a move another
+    worker is still recording, and it is held (see MOVE_GATE). A poll, given
+    evalai and submission_pk, looks for it instead, as another worker's move
+    can make one at any time, and when it finds one reads the submission
+    again: if that move has made it the submission's Job since this poll
+    read it, this poll ends. A move makes the On-Demand Job before EvalAI
     records it, so while there is none, the Spot Job is still the
-    submission's. The Spot Job beside an On-Demand Job is remembered once
-    deleted (see jobs_left_by_moves_deleted).
+    submission's.
 
     Returns:
         {bool} -- False if this poll must end without acting on the
@@ -1704,7 +1730,7 @@ def delete_jobs_left_by_moves(
     on_demand = job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX)
     if on_demand and job_name in jobs_left_by_moves_deleted:
         return True
-    if not on_demand:
+    if not on_demand and evalai is not None and submission_pk is not None:
         try:
             present = has_job(api_instance, left_job_name)
         except ApiException as e:
@@ -1714,18 +1740,16 @@ def delete_jobs_left_by_moves(
             return False
         if not present:
             return True
-        if evalai is not None and submission_pk is not None:
-            jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
-                "job_name"
-            ) or [None]
-            if jobs[-1] != job_name:
-                logger.info(
-                    "Submission {} moved to Job {} since this poll read "
-                    "it. Leaving it to the next poll.".format(
-                        submission_pk, jobs[-1]
-                    )
-                )
-                return False
+        jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
+            "job_name"
+        ) or [None]
+        if jobs[-1] != job_name:
+            logger.info(
+                "Submission {} moved to Job {} since this poll read it. "
+                "Leaving it to the next poll.".format(submission_pk, jobs[-1])
+            )
+            return False
+        return True
     if not delete_job_if_present(api_instance, left_job_name):
         logger.error(
             "Job {}, left beside Job {} by a move to On-Demand, is still "
@@ -1747,16 +1771,22 @@ def move_to_on_demand(
     message_body,
     spot_job_name,
     reason,
+    core_v1_api_instance=None,
 ):
     """Run a submission again on the challenge's On-Demand fallback nodegroup.
 
-    Creates the On-Demand Job, reports it to EvalAI as queued, which makes
-    the autoscale Lambda add an On-Demand node, and only then deletes the
-    Spot Job. If creating or reporting fails, it raises and the next poll
-    repeats the move: an On-Demand Job left by an earlier attempt is reused
-    if it has not ended. EvalAI refuses the move if the submission moved on
-    since this poll read it, as when a host reran it: the On-Demand Job is
-    then deleted, and the Spot Job left to the next poll.
+    Creates the On-Demand Job, held (see MOVE_GATE), reports it to EvalAI as
+    queued, which makes the autoscale Lambda add an On-Demand node, and only
+    then releases it and deletes the Spot Job. If creating or reporting
+    fails, it raises and the next poll repeats the move: an On-Demand Job
+    left by an earlier attempt is reused if it has not ended. EvalAI refuses
+    the move if the submission moved on since this poll read it, as when a
+    host reran it, or when another worker has just moved it: the On-Demand
+    Job then stays, held, and the Spot Job is left to the next poll.
+
+    Arguments:
+        core_v1_api_instance -- to release the On-Demand Job once the move
+            is recorded; without it, the next poll of the submission does
 
     Returns:
         {bool} -- True if the submission moved; False if it did not: a
@@ -1768,7 +1798,7 @@ def move_to_on_demand(
     job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
     job_name = job.metadata.name
     try:
-        create_job(api_instance, job)
+        create_job(api_instance, job, gates=[MOVE_GATE])
     except ApiException as e:
         if e.status != 409:
             raise
@@ -1803,16 +1833,21 @@ def move_to_on_demand(
             raise
         logger.info(
             "EvalAI refused to move submission {} to On-Demand Job {}: it "
-            "is no longer queued or running on Spot Job {}. Deleting the "
-            "On-Demand Job.".format(submission_pk, job_name, spot_job_name)
+            "is no longer queued or running on Spot Job {}. Leaving the "
+            "On-Demand Job held.".format(
+                submission_pk, job_name, spot_job_name
+            )
         )
-        # The submission may still be on its Spot Job, as when the
-        # fallback was not ready. If this delete fails, each later poll of
-        # it tries again (see delete_jobs_left_by_moves).
-        delete_job_if_present(api_instance, job_name)
+        # Another worker may have just moved the submission to this very
+        # Job, so it stays. If not, held, it cannot run, and it goes once
+        # the submission has ended (see delete_jobs_left_by_moves), or a
+        # later move reuses it.
         return False
-    # The move is recorded. If this delete fails, each later poll of the
-    # submission, now on its On-Demand Job, tries it again.
+    # The move is recorded. If releasing the Job or deleting the Spot Job
+    # fails, each later poll of the submission, now on its On-Demand Job,
+    # tries it again.
+    if core_v1_api_instance is not None:
+        release_moved_job(core_v1_api_instance, job_name)
     jobs_left_by_moves_deleted.discard(job_name)
     delete_jobs_left_by_moves(api_instance, job_name)
     logger.info(
@@ -1823,40 +1858,90 @@ def move_to_on_demand(
     return True
 
 
-def recreate_lost_on_demand_job(
-    api_instance, challenge, challenge_phase, message_body, job_name
-):
-    """Create a queued submission's On-Demand Job again if it is gone.
+def release_moved_job(core_v1_api_instance, job_name):
+    """Let a moved submission's On-Demand Job run: remove MOVE_GATE from its
+    Pods.
 
-    A worker that read the submission before another worker's move was
-    recorded can take the move's On-Demand Job for one left by a refused
-    move and delete it (see delete_jobs_left_by_moves), and the move is then
-    recorded all the same. Otherwise a queued submission's Job is deleted
-    only once it has ended, so a missing one never ran.
+    Only for a Job EvalAI has recorded as the submission's. Every poll of a
+    submission on an On-Demand Job does it, as the worker that moved it may
+    have stopped before it could, and a Pod that replaces one that lost its
+    node comes held by the Job's template. Removing a gate cannot bring
+    back a Job that has been deleted, so a poll that read the submission
+    before it ended does no harm. Pods are read raw: the pinned kubernetes
+    client has no model for schedulingGates.
 
     Returns:
-        {bool} -- True if the Job was gone and has been created again, so
-            this poll must not otherwise act on it
-    Raises:
-        ApiException: when the Job cannot be read or created
+        {bool} -- False if a Pod could not be read or released; the next
+            poll tries again
     """
-    if not (job_name or "").endswith(ON_DEMAND_JOB_NAME_SUFFIX) or has_job(
-        api_instance, job_name
-    ):
-        return False
-    submission_pk = message_body["submission_pk"]
-    logger.warning(
-        "On-Demand Job {} of queued submission {} is gone. Creating it "
-        "again.".format(job_name, submission_pk)
-    )
-    job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
     try:
-        create_job(api_instance, job)
-    except ApiException as e:
-        # Another worker created it first.
-        if e.status != 409:
-            raise
-    return True
+        response = core_v1_api_instance.list_namespaced_pod(
+            namespace="default",
+            label_selector="job-name={}".format(job_name),
+            timeout_seconds=10,
+            _request_timeout=MOVE_REQUEST_TIMEOUT,
+            _preload_content=False,
+        )
+        pods = json.loads(response.data).get("items") or []
+    except Exception as e:
+        # As a timeout: the next poll tries again.
+        logger.error(
+            "Could not read the Pods of Job {}: {}".format(job_name, e)
+        )
+        return False
+    released = True
+    for pod in pods:
+        metadata = pod.get("metadata") or {}
+        gates = (pod.get("spec") or {}).get("schedulingGates") or []
+        if not any(gate.get("name") == MOVE_GATE for gate in gates):
+            continue
+        other_gates = [
+            {"name": gate.get("name")}
+            for gate in gates
+            if gate.get("name") != MOVE_GATE
+        ]
+        patch = [
+            {
+                "op": "test",
+                "path": "/metadata/resourceVersion",
+                "value": metadata.get("resourceVersion"),
+            },
+            (
+                {
+                    "op": "replace",
+                    "path": "/spec/schedulingGates",
+                    "value": other_gates,
+                }
+                if other_gates
+                else {"op": "remove", "path": "/spec/schedulingGates"}
+            ),
+        ]
+        try:
+            core_v1_api_instance.patch_namespaced_pod(
+                metadata.get("name"),
+                "default",
+                patch,
+                _request_timeout=MOVE_REQUEST_TIMEOUT,
+                _preload_content=False,
+            )
+        except Exception as e:
+            # 404: gone; 409 or 422: changed since it was read. The next
+            # poll reads it again, as after any other error.
+            if not (
+                isinstance(e, ApiException) and e.status in (404, 409, 422)
+            ):
+                logger.error(
+                    "Could not release Pod {} of Job {}: {}".format(
+                        metadata.get("name"), job_name, e
+                    )
+                )
+            released = False
+            continue
+        logger.info(
+            "Released Pod {} of On-Demand Job {}: its move is "
+            "recorded.".format(metadata.get("name"), job_name)
+        )
+    return released
 
 
 def move_to_on_demand_if_needed(
@@ -1887,6 +1972,7 @@ def move_to_on_demand_if_needed(
         message_body,
         job_name,
         reason,
+        core_v1_api_instance,
     )
     return True
 
@@ -2021,14 +2107,8 @@ def process_next_message(
                         job_name,
                     ):
                         return
-                    if recreate_lost_on_demand_job(
-                        api_instance,
-                        challenge,
-                        challenge_phase,
-                        message_body,
-                        job_name,
-                    ):
-                        return
+                    if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+                        release_moved_job(core_v1_api_instance, job_name)
                     pods_list = get_pods_from_job(
                         api_instance, core_v1_api_instance, job_name
                     )
@@ -2157,6 +2237,10 @@ def process_next_message(
                     moving = True
                 if moving:
                     return
+                if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+                    # A Pod that replaces one that lost its node comes
+                    # held by the Job's template.
+                    release_moved_job(core_v1_api_instance, job_name)
                 update_failed_jobs_and_send_logs(
                     api_instance,
                     core_v1_api_instance,

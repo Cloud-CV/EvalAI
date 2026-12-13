@@ -1,3 +1,4 @@
+import json
 import os
 import shlex
 import signal
@@ -20,6 +21,8 @@ from scripts.workers.code_upload_submission_worker import (
     EVALAI_API_SERVER,
     LEGACY_SIDECAR_POLL_SECONDS,
     MAX_POD_DISRUPTIONS,
+    MOVE_GATE,
+    MOVE_REQUEST_TIMEOUT,
     NODEGROUP_LABEL,
     POD_FAILURE_POLICY,
     QUEUE_NAME,
@@ -85,8 +88,8 @@ from scripts.workers.code_upload_submission_worker import (
     process_next_message,
     process_submission_callback,
     read_job,
-    recreate_lost_on_demand_job,
     refresh_challenge,
+    release_moved_job,
     sidecar_decides_outcome,
     sidecar_has_handed_off,
     update_failed_jobs_and_send_logs,
@@ -4312,6 +4315,7 @@ class TestMoveToOnDemand(unittest.TestCase):
         report_error=None,
         delete_error=None,
         deleted=None,
+        core_v1_api_instance=None,
     ):
         api_instance = MagicMock()
         evalai = MagicMock()
@@ -4324,16 +4328,18 @@ class TestMoveToOnDemand(unittest.TestCase):
             WORKER_MODULE + ".delete_job", side_effect=delete_error
         ) as mock_delete_job, patch(
             WORKER_MODULE + ".read_job", return_value=existing_job
-        ), patch(
+        ), patch(WORKER_MODULE + ".release_moved_job") as self.release, patch(
             WORKER_MODULE + ".jobs_left_by_moves_deleted",
             set() if deleted is None else deleted,
         ) as self.deleted:
             steps.attach_mock(mock_create_job, "create_job")
             steps.attach_mock(mock_delete_job, "delete_job")
             steps.attach_mock(evalai.update_submission_status, "report")
+            steps.attach_mock(self.release, "release")
             self.api_instance = api_instance
             self.steps = steps
             self.evalai = evalai
+            self.create_job = mock_create_job
             self.delete_job = mock_delete_job
             return move_to_on_demand(
                 api_instance,
@@ -4343,6 +4349,7 @@ class TestMoveToOnDemand(unittest.TestCase):
                 dict(FALLBACK_MESSAGE),
                 "submission-42",
                 "a reason",
+                core_v1_api_instance,
             )
 
     def test_creates_reports_then_deletes_the_spot_job(self):
@@ -4422,51 +4429,33 @@ class TestMoveToOnDemand(unittest.TestCase):
         response.status_code = status_code
         return HTTPError(response=response)
 
-    def test_refused_move_deletes_the_on_demand_job(self):
-        """The submission moved on, as when a host reran it: the On-Demand
-        Job is nobody's, and the Spot Job is left to the next poll."""
+    def test_a_refused_move_leaves_its_job_held(self):
+        """The submission moved on, as when a host reran it, or another
+        worker has just moved it to this very Job. Held, the Job cannot run
+        unless that move is recorded, and goes once the submission ends."""
         self.assertFalse(self._move(report_error=self._http_error(409)))
-        self.delete_job.assert_called_once_with(
-            self.api_instance, "submission-42-on-demand"
-        )
-        # Nothing is remembered for a Spot Job: every poll of it looks for
-        # an On-Demand Job.
+        self.delete_job.assert_not_called()
         self.assertEqual(self.deleted, set())
 
-    def test_refused_move_whose_job_cannot_be_deleted(self):
-        """Deleted again once the submission has ended, by
-        delete_jobs_left_by_moves."""
-        with patch(WORKER_MODULE + ".logger") as mock_logger:
-            self.assertFalse(
-                self._move(
-                    report_error=self._http_error(409),
-                    delete_error=ApiException(status=500),
-                )
-            )
-        self.assertIn(
-            "submission-42-on-demand could not be deleted",
-            mock_logger.error.call_args[0][0],
-        )
+    def test_the_on_demand_job_is_created_held(self):
+        self._move()
+        ((_, job), kwargs) = self.create_job.call_args
+        self.assertEqual(job.metadata.name, "submission-42-on-demand")
+        self.assertEqual(kwargs["gates"], [MOVE_GATE])
 
-    def test_refused_move_whose_job_survives_is_retried_on_spot_polls(self):
-        """EvalAI can refuse a move while the submission still runs on its
-        Spot Job, as when the fallback is not ready: the next poll of that
-        Spot Job deletes the On-Demand Job again."""
-        with patch(WORKER_MODULE + ".logger"):
-            moved = self._move(
-                report_error=self._http_error(409),
-                delete_error=ApiException(status=500),
-            )
-        self.assertFalse(moved)
-        self.assertEqual(self.deleted, set())
-
-    def test_refused_move_with_its_job_already_gone(self):
-        self.assertFalse(
-            self._move(
-                report_error=self._http_error(409),
-                delete_error=ApiException(status=404),
-            )
+    def test_a_recorded_move_releases_its_job_then_deletes_the_spot_job(self):
+        self.assertTrue(self._move(core_v1_api_instance="core"))
+        self.assertEqual(
+            [name for name, _, _ in self.steps.mock_calls],
+            ["create_job", "report", "release", "delete_job"],
         )
+        self.release.assert_called_once_with("core", "submission-42-on-demand")
+
+    def test_a_refused_move_releases_nothing(self):
+        self._move(
+            report_error=self._http_error(409), core_v1_api_instance="core"
+        )
+        self.release.assert_not_called()
 
     def test_other_report_errors_are_retried(self):
         with self.assertRaises(HTTPError):
@@ -4560,8 +4549,10 @@ class TestSupersededSpotJob(unittest.TestCase):
                 "api", job_name, evalai, 42 if evalai else None
             )
 
-    def test_a_missing_on_demand_job_is_not_deleted(self):
-        self.assertTrue(self._delete("submission-42", present=False))
+    def test_a_poll_finding_no_on_demand_job_goes_on(self):
+        self.assertTrue(
+            self._delete("submission-42", present=False, evalai=MagicMock())
+        )
         self.has_job.assert_called_once_with("api", "submission-42-on-demand")
         self.delete_job.assert_not_called()
         self.assertEqual(self.deleted, set())
@@ -4579,12 +4570,20 @@ class TestSupersededSpotJob(unittest.TestCase):
         self.delete_job.assert_not_called()
         self.assertEqual(self.deleted, set())
 
-    def test_a_refused_on_demand_job_is_deleted_after_the_re_read(self):
+    def test_a_poll_leaves_an_unrecorded_on_demand_job_held(self):
+        """It may be a move another worker is still recording. Held, it
+        cannot run the submission a second time."""
         evalai = MagicMock()
         evalai.get_submission_by_pk.return_value = {
             "job_name": ["submission-42"]
         }
         self.assertTrue(self._delete("submission-42", evalai=evalai))
+        self.delete_job.assert_not_called()
+
+    def test_an_ended_submission_deletes_its_on_demand_job(self):
+        """Its poll passes no evalai: nothing can record a move any more."""
+        self.assertTrue(self._delete("submission-42"))
+        self.has_job.assert_not_called()
         self.delete_job.assert_called_once_with(
             "api", "submission-42-on-demand"
         )
@@ -4914,10 +4913,11 @@ class TestRecentNames(unittest.TestCase):
 
 
 class TestRefusedMoveCleanupAcrossPolls(unittest.TestCase):
-    """A refused move whose cleanup raised leaves the next poll to delete
-    the On-Demand Job, whatever this worker remembers of the Spot Job."""
+    """A refused move leaves its On-Demand Job held, whatever this worker
+    remembers of the Spot Job. Once the submission has ended, its poll
+    deletes that Job before acknowledging the message."""
 
-    def test_the_next_poll_deletes_it_before_acknowledging(self):
+    def test_the_ended_submissions_poll_deletes_it_before_acknowledging(self):
         cache = RecentNames(100)
         cache.add("submission-42")
         api_instance = MagicMock()
@@ -4930,10 +4930,9 @@ class TestRefusedMoveCleanupAcrossPolls(unittest.TestCase):
         with patch(
             WORKER_MODULE + ".jobs_left_by_moves_deleted", cache
         ), patch(WORKER_MODULE + ".create_job"), patch(
-            WORKER_MODULE + ".delete_job",
-            side_effect=ConnectionError("connection reset"),
-        ), patch(WORKER_MODULE + ".logger"):
-            with self.assertRaises(ConnectionError):
+            WORKER_MODULE + ".delete_job"
+        ) as mock_delete_job, patch(WORKER_MODULE + ".logger"):
+            self.assertFalse(
                 move_to_on_demand(
                     api_instance,
                     evalai,
@@ -4943,6 +4942,8 @@ class TestRefusedMoveCleanupAcrossPolls(unittest.TestCase):
                     "submission-42",
                     "a reason",
                 )
+            )
+        mock_delete_job.assert_not_called()
 
         evalai.get_message_from_sqs_queue.return_value = {
             "body": {
@@ -5064,66 +5065,12 @@ class TestStaleFailureReport(unittest.TestCase):
         evalai.delete_message_from_sqs_queue.assert_not_called()
 
 
-class TestRecreateLostOnDemandJob(unittest.TestCase):
-    def _recreate(self, job_name, present=True, create_error=None):
-        with patch(
-            WORKER_MODULE + ".has_job", return_value=present
-        ) as self.has_job, patch(
-            WORKER_MODULE + ".create_job", side_effect=create_error
-        ) as self.create_job, patch(WORKER_MODULE + ".logger"):
-            return recreate_lost_on_demand_job(
-                "api",
-                FALLBACK_CHALLENGE,
-                {"environment_image": None},
-                dict(FALLBACK_MESSAGE),
-                job_name,
-            )
-
-    def test_a_spot_job_is_left_to_the_usual_checks(self):
-        self.assertFalse(self._recreate("submission-42", present=False))
-        self.has_job.assert_not_called()
-        self.create_job.assert_not_called()
-
-    def test_an_on_demand_job_that_is_there_is_left_alone(self):
-        self.assertFalse(self._recreate("submission-42-on-demand"))
-        self.create_job.assert_not_called()
-
-    def test_a_lost_on_demand_job_is_created_again(self):
-        self.assertTrue(
-            self._recreate("submission-42-on-demand", present=False)
-        )
-        ((api_instance, job), _) = self.create_job.call_args
-        self.assertEqual(api_instance, "api")
-        self.assertEqual(job.metadata.name, "submission-42-on-demand")
-        self.assertEqual(
-            job.spec.template.spec.node_selector,
-            {CAPACITY_TYPE_LABEL: "ON_DEMAND"},
-        )
-
-    def test_one_another_worker_created_first_is_fine(self):
-        self.assertTrue(
-            self._recreate(
-                "submission-42-on-demand",
-                present=False,
-                create_error=ApiException(status=409),
-            )
-        )
-
-    def test_other_create_errors_raise(self):
-        with self.assertRaises(ApiException):
-            self._recreate(
-                "submission-42-on-demand",
-                present=False,
-                create_error=ApiException(status=500),
-            )
-
-
-class TestMoveRacingACleanup(unittest.TestCase):
-    """Worker B creates the On-Demand Job of a move and has not yet
-    recorded it. Worker A polls the Spot Job, finds that Job, reads the
-    submission still on Spot, and deletes it as a refused move's. B then
-    records the move and deletes the Spot Job. The next poll of the queued
-    submission creates the On-Demand Job again."""
+class TestMoveRacingAPoll(unittest.TestCase):
+    """Worker B creates the On-Demand Job of a move, held, and has not yet
+    recorded it. Worker A polls the Spot Job, finds that Job, and reads the
+    submission still on Spot: it leaves the Job. B then records the move.
+    The next poll of the moved submission releases the Job; nothing is
+    created again."""
 
     def _poll(self, submission, has_job_results):
         evalai = MagicMock()
@@ -5138,15 +5085,21 @@ class TestMoveRacingACleanup(unittest.TestCase):
         evalai.get_submission_by_pk.return_value = submission
         with patch(
             WORKER_MODULE + ".get_api_object", return_value="api"
-        ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
+        ), patch(
+            WORKER_MODULE + ".get_core_v1_api_object", return_value="core"
+        ), patch(
             WORKER_MODULE + ".has_job", side_effect=has_job_results
         ), patch(WORKER_MODULE + ".delete_job") as delete_job, patch(
             WORKER_MODULE + ".create_job"
         ) as create_job, patch(
             WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
-        ), patch(WORKER_MODULE + ".update_failed_jobs_and_send_logs"), patch(
-            WORKER_MODULE + ".get_pods_from_job"
-        ) as get_pods, patch(WORKER_MODULE + ".logger"):
+        ), patch(WORKER_MODULE + ".release_moved_job") as release, patch(
+            WORKER_MODULE + ".update_failed_jobs_and_send_logs"
+        ) as inspect, patch(
+            WORKER_MODULE + ".get_pods_from_job", return_value=[]
+        ), patch(WORKER_MODULE + ".read_job", return_value=None), patch(
+            WORKER_MODULE + ".logger"
+        ):
             process_next_message(
                 evalai,
                 dict(FALLBACK_CHALLENGE, is_static_dataset_code_upload=True),
@@ -5155,26 +5108,160 @@ class TestMoveRacingACleanup(unittest.TestCase):
                 {"submission_time_limit": 3600},
                 0,
             )
-        return evalai, delete_job, create_job, get_pods
+        return delete_job, create_job, release, inspect
 
-    def test_the_next_poll_restores_the_moves_job(self):
+    def test_the_moves_job_is_left_then_released(self):
         # A's poll: the submission still reads as running on Spot.
-        _, delete_job, _, _ = self._poll(
+        delete_job, create_job, release, inspect = self._poll(
             {"status": "running", "job_name": ["submission-42"]}, [True]
         )
-        delete_job.assert_called_once_with("api", "submission-42-on-demand")
+        delete_job.assert_not_called()
+        release.assert_not_called()
+        inspect.assert_called_once()
 
-        # B recorded the move and deleted the Spot Job: the submission is
-        # queued on an On-Demand Job that A deleted.
-        evalai, delete_job, create_job, get_pods = self._poll(
+        # B has recorded the move: the submission is queued on its
+        # On-Demand Job, which the next poll releases.
+        delete_job, create_job, release, inspect = self._poll(
             {
                 "status": "queued",
                 "job_name": ["submission-42", "submission-42-on-demand"],
             },
-            [False],
+            [],
         )
-        ((_, job), _) = create_job.call_args
-        self.assertEqual(job.metadata.name, "submission-42-on-demand")
-        get_pods.assert_not_called()
-        evalai.update_submission_status.assert_not_called()
-        evalai.delete_message_from_sqs_queue.assert_not_called()
+        release.assert_called_once_with("core", "submission-42-on-demand")
+        create_job.assert_not_called()
+
+    def test_a_running_moved_submission_releases_a_replacement_pod(self):
+        """A Pod that replaces one that lost its node comes held."""
+        _, create_job, release, inspect = self._poll(
+            {
+                "status": "running",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+            },
+            [],
+        )
+        release.assert_called_once_with("core", "submission-42-on-demand")
+        inspect.assert_called_once()
+        create_job.assert_not_called()
+
+
+def _moved_pod(gates, name="submission-42-on-demand-abcde"):
+    spec = {"containers": []}
+    if gates is not None:
+        spec["schedulingGates"] = [{"name": gate} for gate in gates]
+    return {
+        "metadata": {"name": name, "resourceVersion": "9"},
+        "spec": spec,
+    }
+
+
+class TestReleaseMovedJob(unittest.TestCase):
+    def _release(self, pods, patch_error=None, list_error=None):
+        self.core = MagicMock()
+        if list_error is not None:
+            self.core.list_namespaced_pod.side_effect = list_error
+        else:
+            self.core.list_namespaced_pod.return_value.data = json.dumps(
+                {"items": pods}
+            ).encode("utf-8")
+        if patch_error is not None:
+            self.core.patch_namespaced_pod.side_effect = patch_error
+        with patch(WORKER_MODULE + ".logger") as self.logger:
+            return release_moved_job(self.core, "submission-42-on-demand")
+
+    def test_held_pods_of_the_job_are_released(self):
+        self.assertTrue(
+            self._release(
+                [
+                    _moved_pod([MOVE_GATE]),
+                    _moved_pod(None, name="submission-42-on-demand-fghij"),
+                ]
+            )
+        )
+        list_call = self.core.list_namespaced_pod.call_args
+        self.assertEqual(
+            list_call.kwargs["label_selector"],
+            "job-name=submission-42-on-demand",
+        )
+        self.assertEqual(
+            list_call.kwargs["_request_timeout"], MOVE_REQUEST_TIMEOUT
+        )
+        self.assertFalse(list_call.kwargs["_preload_content"])
+        self.core.patch_namespaced_pod.assert_called_once()
+        patch_call = self.core.patch_namespaced_pod.call_args
+        self.assertEqual(
+            patch_call.args,
+            (
+                "submission-42-on-demand-abcde",
+                "default",
+                [
+                    {
+                        "op": "test",
+                        "path": "/metadata/resourceVersion",
+                        "value": "9",
+                    },
+                    {"op": "remove", "path": "/spec/schedulingGates"},
+                ],
+            ),
+        )
+        self.assertEqual(
+            patch_call.kwargs["_request_timeout"], MOVE_REQUEST_TIMEOUT
+        )
+
+    def test_other_gates_are_kept(self):
+        self._release([_moved_pod([MOVE_GATE, "example.com/other"])])
+        ops = self.core.patch_namespaced_pod.call_args.args[2]
+        self.assertEqual(
+            ops[1],
+            {
+                "op": "replace",
+                "path": "/spec/schedulingGates",
+                "value": [{"name": "example.com/other"}],
+            },
+        )
+
+    def test_pods_held_by_other_gates_only_are_left(self):
+        self.assertTrue(self._release([_moved_pod(["example.com/other"])]))
+        self.core.patch_namespaced_pod.assert_not_called()
+
+    def test_a_pod_that_changed_or_went_is_left_to_the_next_poll(self):
+        for status_code in (404, 409, 422):
+            with self.subTest(status=status_code):
+                self.assertFalse(
+                    self._release(
+                        [_moved_pod([MOVE_GATE])],
+                        patch_error=ApiException(status=status_code),
+                    )
+                )
+                self.logger.error.assert_not_called()
+
+    def test_errors_are_logged_and_left_to_the_next_poll(self):
+        self.assertFalse(
+            self._release(
+                [_moved_pod([MOVE_GATE])],
+                patch_error=ApiException(status=500),
+            )
+        )
+        self.logger.error.assert_called_once()
+        self.assertFalse(
+            self._release([], list_error=ConnectionError("timed out"))
+        )
+        self.logger.error.assert_called_once()
+
+
+class TestHeldJobBody(unittest.TestCase):
+    def test_gates_hold_the_jobs_pods(self):
+        api_instance = MagicMock()
+        api_instance.api_client = client.ApiClient()
+        job = create_job_object(
+            dict(FALLBACK_MESSAGE, submission_pk=42), "env:image", {}, None
+        )
+        with patch(WORKER_MODULE + ".logger"):
+            create_job(api_instance, job, gates=[MOVE_GATE])
+            create_job(api_instance, job)
+        held, unheld = [
+            call.kwargs["body"]["spec"]["template"]["spec"]
+            for call in api_instance.create_namespaced_job.call_args_list
+        ]
+        self.assertEqual(held["schedulingGates"], [{"name": MOVE_GATE}])
+        self.assertNotIn("schedulingGates", unheld)
