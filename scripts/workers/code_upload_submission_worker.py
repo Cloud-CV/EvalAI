@@ -2133,6 +2133,21 @@ def release_moved_job(core_v1_api_instance, job_name):
     return released
 
 
+def may_release_moved_jobs(core_v1_api_instance):
+    """Return True if Kubernetes confirms that this worker may release a
+    moved submission's On-Demand Job (see MOVE_GATE), which takes updating
+    its Pods. Never raises: an error is a no, and the next poll asks again.
+    """
+    try:
+        return may_patch_pods(core_v1_api_instance.api_client)
+    except Exception as e:
+        logger.error(
+            "Could not ask Kubernetes whether this worker may update Pods: "
+            "{}".format(e)
+        )
+        return False
+
+
 def move_to_on_demand_if_needed(
     api_instance,
     core_v1_api_instance,
@@ -2142,7 +2157,13 @@ def move_to_on_demand_if_needed(
     message_body,
     job_name,
 ):
-    """Move a submission to On-Demand if its Spot Job needs it.
+    """Move a submission to On-Demand if its Spot Job needs it, and this
+    worker can release the On-Demand Job once the move is recorded.
+
+    A move creates the On-Demand Job held (see MOVE_GATE). A worker that
+    could not release it would leave the submission on a Job that never
+    runs, so it leaves the submission on its Spot Job instead, which is
+    then handled as on a challenge without the fallback.
 
     Returns:
         {bool} -- True if the submission is being moved, so this poll must
@@ -2152,6 +2173,15 @@ def move_to_on_demand_if_needed(
         api_instance, core_v1_api_instance, challenge, job_name
     )
     if reason is None:
+        return False
+    if not may_release_moved_jobs(core_v1_api_instance):
+        logger.error(
+            "Not moving submission {} to On-Demand, though {}: Kubernetes "
+            "has not confirmed that this worker may update Pods, which it "
+            "needs to start the On-Demand Job.".format(
+                message_body.get("submission_pk"), reason
+            )
+        )
         return False
     move_to_on_demand(
         api_instance,

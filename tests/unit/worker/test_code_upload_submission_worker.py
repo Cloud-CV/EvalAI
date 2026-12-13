@@ -97,6 +97,7 @@ from scripts.workers.code_upload_submission_worker import (
     jobs_left_by_moves_deleted,
     main,
     may_patch_pods,
+    may_release_moved_jobs,
     move_to_on_demand,
     process_next_message,
     process_submission_callback,
@@ -4541,7 +4542,7 @@ class TestMoveToOnDemand(unittest.TestCase):
 
 
 class TestProcessNextMessageMovesToOnDemand(unittest.TestCase):
-    def _process(self, status, reason=None, move_error=None):
+    def _process(self, status, reason=None, move_error=None, may_move=True):
         evalai = MagicMock()
         evalai.get_message_from_sqs_queue.return_value = {
             "body": {"submission_pk": 42, "challenge_pk": 1, "phase_pk": 2},
@@ -4557,6 +4558,8 @@ class TestProcessNextMessageMovesToOnDemand(unittest.TestCase):
         ), patch(
             WORKER_MODULE + ".get_on_demand_move_reason", return_value=reason
         ), patch(
+            WORKER_MODULE + ".may_release_moved_jobs", return_value=may_move
+        ) as self.may_move, patch(
             WORKER_MODULE + ".move_to_on_demand", side_effect=move_error
         ) as self.move, patch(
             WORKER_MODULE + ".update_failed_jobs_and_send_logs"
@@ -4598,6 +4601,45 @@ class TestProcessNextMessageMovesToOnDemand(unittest.TestCase):
         self.move.assert_called_once()
         self.get_pods.assert_not_called()
         evalai.update_submission_status.assert_not_called()
+
+    def test_no_move_without_leave_to_release_the_on_demand_job(self):
+        """Its On-Demand Job would stay held and never run: the Spot Job is
+        handled as on a challenge without the fallback."""
+        for status, handled in (
+            ("running", lambda: self.inspect),
+            ("queued", lambda: self.get_pods),
+        ):
+            with self.subTest(status=status):
+                self._process(status, reason="a reason", may_move=False)
+                self.move.assert_not_called()
+                handled().assert_called()
+                self.assertIn(
+                    "Not moving submission 42 to On-Demand, though a reason",
+                    self.logger.error.call_args[0][0],
+                )
+
+    def test_leave_is_asked_only_for_a_move(self):
+        self._process("running")
+        self.may_move.assert_not_called()
+
+
+class TestMayReleaseMovedJobs(unittest.TestCase):
+    def test_asks_with_the_clusters_client(self):
+        core = MagicMock()
+        for allowed in (True, False):
+            with self.subTest(allowed=allowed), patch(
+                WORKER_MODULE + ".may_patch_pods", return_value=allowed
+            ) as may_patch:
+                self.assertIs(may_release_moved_jobs(core), allowed)
+                may_patch.assert_called_once_with(core.api_client)
+
+    def test_an_error_is_a_no(self):
+        with patch(
+            WORKER_MODULE + ".may_patch_pods",
+            side_effect=ApiException(status=403),
+        ), patch(WORKER_MODULE + ".logger") as logger:
+            self.assertFalse(may_release_moved_jobs(MagicMock()))
+        logger.error.assert_called_once()
 
 
 class TestSupersededSpotJob(unittest.TestCase):
