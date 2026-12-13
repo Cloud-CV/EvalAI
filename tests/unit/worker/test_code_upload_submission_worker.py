@@ -4535,37 +4535,97 @@ class TestSupersededSpotJob(unittest.TestCase):
                     self._process(status), ["submission-42", "submission-42"]
                 )
 
-    def test_a_finished_submission_deletes_it_too(self):
+    def _process_once(self, submission, delete_side_effect=None):
         evalai = MagicMock()
         evalai.get_message_from_sqs_queue.return_value = {
-            "body": {"submission_pk": 42, "challenge_pk": 1, "phase_pk": 2},
+            "body": {
+                "submission_pk": 42,
+                "challenge_pk": 1,
+                "phase_pk": 2,
+                "is_static_dataset_code_upload_submission": True,
+            },
             "receipt_handle": "receipt",
         }
         evalai.get_challenge_phase_by_pk.return_value = {"disable_logs": False}
-        evalai.get_submission_by_pk.return_value = {
-            "status": "finished",
-            "job_name": ["submission-42", "submission-42-on-demand"],
-        }
+        evalai.get_submission_by_pk.return_value = submission
+        challenge = dict(
+            FALLBACK_CHALLENGE, is_static_dataset_code_upload=True
+        )
         with patch(
             WORKER_MODULE + ".get_api_object", return_value="api"
         ), patch(WORKER_MODULE + ".get_core_v1_api_object"), patch(
-            WORKER_MODULE + ".delete_job"
-        ) as delete_job, patch(
+            WORKER_MODULE + ".delete_job", side_effect=delete_side_effect
+        ) as self.delete_job, patch(
             WORKER_MODULE + ".superseded_spot_jobs_deleted", set()
+        ), patch(
+            WORKER_MODULE + ".update_failed_jobs_and_send_logs"
+        ) as self.inspect, patch(
+            WORKER_MODULE + ".get_on_demand_move_reason", return_value=None
         ), patch(WORKER_MODULE + ".logger"):
             process_next_message(
                 evalai,
-                FALLBACK_CHALLENGE,
+                challenge,
                 "cluster",
                 "https://endpoint",
                 {"submission_time_limit": 3600},
                 0,
             )
+        return evalai
+
+    def test_a_finished_submission_deletes_it_too(self):
+        evalai = self._process_once(
+            {
+                "status": "finished",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+            }
+        )
         self.assertEqual(
-            [call.args[1] for call in delete_job.call_args_list],
+            [call.args[1] for call in self.delete_job.call_args_list],
             ["submission-42", "submission-42-on-demand"],
         )
         evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
+
+    def test_a_finished_submission_keeps_its_message_until_it_is_deleted(
+        self,
+    ):
+        evalai = self._process_once(
+            {
+                "status": "cancelled",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+            },
+            delete_side_effect=[ApiException(500), None],
+        )
+        # The On-Demand Job is still deleted.
+        self.assertEqual(
+            [call.args[1] for call in self.delete_job.call_args_list],
+            ["submission-42", "submission-42-on-demand"],
+        )
+        evalai.delete_message_from_sqs_queue.assert_not_called()
+
+    def test_a_running_submission_is_not_inspected_until_it_is_deleted(
+        self,
+    ):
+        """Inspecting the Job could finish with the submission's message."""
+        evalai = self._process_once(
+            {
+                "status": "running",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+            },
+            delete_side_effect=ApiException(500),
+        )
+        self.inspect.assert_not_called()
+        evalai.delete_message_from_sqs_queue.assert_not_called()
+
+    def test_a_submission_awaiting_scoring_deletes_it_too(self):
+        self._process_once(
+            {
+                "status": "running",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+                "submission_input_file": "predictions.json",
+            }
+        )
+        self.delete_job.assert_called_once_with("api", "submission-42")
+        self.inspect.assert_not_called()
 
 
 class TestRefreshChallenge(unittest.TestCase):

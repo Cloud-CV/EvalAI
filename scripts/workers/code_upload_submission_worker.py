@@ -1772,14 +1772,15 @@ def process_next_message(
                 or submission.get("status") == "failed"
                 or submission.get("status") == "cancelled"
             ):
+                message_receipt_handle = message.get("receipt_handle")
+                spot_job_gone = True
                 try:
                     # Fetch the last job name from the list as it is the
                     # latest running job
                     job_name = submission.get("job_name")
-                    message_receipt_handle = message.get("receipt_handle")
                     if job_name:
                         latest_job_name = job_name[-1]
-                        delete_superseded_spot_job(
+                        spot_job_gone = delete_superseded_spot_job(
                             api_instance, latest_job_name
                         )
                         delete_job(api_instance, latest_job_name)
@@ -1790,22 +1791,29 @@ def process_next_message(
                                 submission_pk, submission.get("status")
                             )
                         )
-                    evalai.delete_message_from_sqs_queue(
-                        message_receipt_handle
-                    )
                 except Exception as e:
                     logger.exception(
                         "Failed to delete submission job: {}".format(e)
                     )
+                if spot_job_gone:
                     # Delete message from sqs queue to avoid re-triggering
                     # job delete
                     evalai.delete_message_from_sqs_queue(
                         message_receipt_handle
                     )
+                else:
+                    logger.info(
+                        "Keeping the message of submission {} to delete its "
+                        "Spot Job again.".format(submission_pk)
+                    )
             elif submission.get("status") == "queued":
                 try:
                     job_name = submission.get("job_name")[-1]
-                    delete_superseded_spot_job(api_instance, job_name)
+                    # Until the Spot Job is gone, nothing here may finish
+                    # with the submission's message, so it stays for the
+                    # next poll.
+                    if not delete_superseded_spot_job(api_instance, job_name):
+                        return
                     if move_to_on_demand_if_needed(
                         api_instance,
                         core_v1_api_instance,
@@ -1904,13 +1912,19 @@ def process_next_message(
             elif submission.get("status") == "running" and (
                 is_awaiting_scoring(challenge, submission)
             ):
+                delete_superseded_spot_job(
+                    api_instance, (submission.get("job_name") or [None])[-1]
+                )
                 logger.info(
                     "Submission {} handed its predictions over for scoring. "
                     "Leaving it to the scoring worker.".format(submission_pk)
                 )
             elif submission.get("status") == "running":
                 job_name = submission.get("job_name")[-1]
-                delete_superseded_spot_job(api_instance, job_name)
+                # Until the Spot Job is gone, the submission's message must
+                # stay, and inspecting the Job could finish with it.
+                if not delete_superseded_spot_job(api_instance, job_name):
+                    return
                 try:
                     moving = move_to_on_demand_if_needed(
                         api_instance,
