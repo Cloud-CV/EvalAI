@@ -993,7 +993,9 @@ class TestConfigFunctions(unittest.TestCase):
             "Job deleted with status='%s'" % str(mock_api_response.status)
         )
         MockV1DeleteOptions.assert_called_once_with(
-            propagation_policy="Foreground", grace_period_seconds=5
+            propagation_policy="Foreground",
+            grace_period_seconds=5,
+            preconditions=None,
         )
 
     @patch("scripts.workers.code_upload_submission_worker.create_job")
@@ -5425,3 +5427,87 @@ class TestHasEnded(unittest.TestCase):
         ):
             with self.subTest(job=job):
                 self.assertFalse(has_ended(job))
+
+
+class TestDeletesBoundToTheJobRead(unittest.TestCase):
+    """A Job read and found unheld is deleted only if it is still that Job:
+    another worker may have deleted it and made a held one under the same
+    name, and recorded a move to it, before the delete arrives."""
+
+    UNHELD = {
+        "metadata": {"name": "submission-42-on-demand", "uid": "uid-old"},
+        "spec": {"template": {"spec": {"containers": []}}},
+        "status": {"active": 1},
+    }
+
+    def test_delete_job_can_be_bound_to_a_uid(self):
+        api_instance = MagicMock()
+        with patch(WORKER_MODULE + ".logger"):
+            delete_job(api_instance, "submission-42-on-demand", uid="uid-old")
+        body = api_instance.delete_namespaced_job.call_args.kwargs["body"]
+        self.assertEqual(
+            body.preconditions, client.V1Preconditions(uid="uid-old")
+        )
+
+    def _spot_poll(self, delete_error=None):
+        evalai = MagicMock()
+        evalai.get_submission_by_pk.return_value = {
+            "job_name": ["submission-42"]
+        }
+        with patch(
+            WORKER_MODULE + ".find_job", return_value=self.UNHELD
+        ), patch(
+            WORKER_MODULE + ".delete_job", side_effect=delete_error
+        ) as self.delete_job, patch(
+            WORKER_MODULE + ".jobs_left_by_moves_deleted", set()
+        ), patch(WORKER_MODULE + ".logger"):
+            return delete_jobs_left_by_moves(
+                "api", "submission-42", evalai, 42
+            )
+
+    def test_a_spot_poll_deletes_only_the_unheld_job_it_read(self):
+        self.assertTrue(self._spot_poll())
+        self.delete_job.assert_called_once_with(
+            "api", "submission-42-on-demand", uid="uid-old"
+        )
+
+    def test_a_spot_poll_leaves_a_job_made_since(self):
+        """Kubernetes refuses the delete: the Job by that name is a new one,
+        held, and its move may have been recorded."""
+        self.assertTrue(self._spot_poll(delete_error=ApiException(status=409)))
+
+    def _move(self, delete_error=None):
+        evalai = MagicMock()
+        with patch(
+            WORKER_MODULE + ".create_job", side_effect=ApiException(status=409)
+        ), patch(WORKER_MODULE + ".find_job", return_value=self.UNHELD), patch(
+            WORKER_MODULE + ".delete_job", side_effect=delete_error
+        ) as self.delete_job, patch(WORKER_MODULE + ".logger"):
+            moved = move_to_on_demand(
+                "api",
+                evalai,
+                FALLBACK_CHALLENGE,
+                {"environment_image": None},
+                dict(FALLBACK_MESSAGE),
+                "submission-42",
+                "a reason",
+            )
+        evalai.update_submission_status.assert_not_called()
+        return moved
+
+    def test_a_move_deletes_only_the_unheld_job_it_read(self):
+        self.assertFalse(self._move())
+        self.delete_job.assert_called_once_with(
+            "api", "submission-42-on-demand", uid="uid-old"
+        )
+
+    def test_a_move_leaves_a_job_made_since(self):
+        for status_code in (404, 409):
+            with self.subTest(status=status_code):
+                self.assertFalse(
+                    self._move(delete_error=ApiException(status=status_code))
+                )
+
+    def test_other_delete_errors_raise(self):
+        with self.assertRaises(ApiException):
+            self._move(delete_error=ApiException(status=500))

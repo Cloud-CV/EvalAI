@@ -977,18 +977,27 @@ def create_job(api_instance, job, gates=()):
     return api_response
 
 
-def delete_job(api_instance, job_name):
+def delete_job(api_instance, job_name, uid=None):
     """Function to delete a job on AWS EKS cluster
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for deleting job
         job_name {[string]} -- Name of the job to be terminated
+        uid -- given, delete only the Job with this UID: Kubernetes answers
+            409 if the Job by that name is another one, made since
+
+    Raises:
+        ApiException: as from Kubernetes
     """
     api_response = api_instance.delete_namespaced_job(
         name=job_name,
         namespace="default",
         body=client.V1DeleteOptions(
-            propagation_policy="Foreground", grace_period_seconds=5
+            propagation_policy="Foreground",
+            grace_period_seconds=5,
+            preconditions=(
+                client.V1Preconditions(uid=uid) if uid is not None else None
+            ),
         ),
     )
     logger.info("Job deleted with status='%s'" % str(api_response.status))
@@ -1667,17 +1676,29 @@ def get_job_left_by_moves(job_name):
     return job_name + ON_DEMAND_JOB_NAME_SUFFIX
 
 
-def delete_job_if_present(api_instance, job_name):
+def delete_job_if_present(api_instance, job_name, uid=None):
     """Delete a Job, if it is there.
+
+    Arguments:
+        uid -- given, delete only the Job with this UID, one that was read:
+            a Job made since under the same name stays
 
     Returns:
         {bool} -- False if Kubernetes refused the delete, True once it took
-            it or found no such Job
+            it or found no such Job, or, given uid, only another one
     """
     try:
-        delete_job(api_instance, job_name)
+        if uid is None:
+            delete_job(api_instance, job_name)
+        else:
+            delete_job(api_instance, job_name, uid=uid)
     except ApiException as e:
-        if e.status != 404:
+        if e.status == 409 and uid is not None:
+            logger.info(
+                "Job {} was made again since it was read. Leaving the new "
+                "one.".format(job_name)
+            )
+        elif e.status != 404:
             logger.error(
                 "Job {} could not be deleted and may still run: {}".format(
                     job_name, e
@@ -1764,6 +1785,7 @@ def delete_jobs_left_by_moves(
     on_demand = job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX)
     if on_demand and job_name in jobs_left_by_moves_deleted:
         return True
+    left_job_uid = None
     if not on_demand and evalai is not None and submission_pk is not None:
         try:
             left_job = find_job(api_instance, left_job_name)
@@ -1786,12 +1808,16 @@ def delete_jobs_left_by_moves(
         if is_held_until_moved(left_job):
             return True
         # Made by a worker from before MOVE_GATE: it can run beside the
-        # Spot Job, so it goes, as it did then.
+        # Spot Job, so it goes, as it did then. Only that Job: a held one
+        # made since under its name may be a move that has been recorded.
         logger.info(
             "On-Demand Job {} beside Spot Job {} is not held. Deleting "
             "it.".format(left_job_name, job_name)
         )
-    if not delete_job_if_present(api_instance, left_job_name):
+        left_job_uid = (left_job.get("metadata") or {}).get("uid")
+    if not delete_job_if_present(
+        api_instance, left_job_name, uid=left_job_uid
+    ):
         logger.error(
             "Job {}, left beside Job {} by a move to On-Demand, is still "
             "there. Trying to delete it again on the next poll.".format(
@@ -1859,7 +1885,17 @@ def move_to_on_demand(
                     job_name, submission_pk
                 )
             )
-            delete_job(api_instance, job_name)
+            # Only the Job read: another worker's move may have made one
+            # under the same name since.
+            uid = (existing.get("metadata") or {}).get("uid")
+            try:
+                if uid is None:
+                    delete_job(api_instance, job_name)
+                else:
+                    delete_job(api_instance, job_name, uid=uid)
+            except ApiException as e:
+                if e.status not in (404, 409):
+                    raise
             return False
     try:
         evalai.update_submission_status(
