@@ -3390,7 +3390,9 @@ class TestMainJobDeleteBlock(unittest.TestCase):
         mock_killer_instance = mock_killer.return_value
         mock_killer_instance.kill_now = True
 
-        mock_delete_job.side_effect = Exception("Delete job failed")
+        # The first delete, of an On-Demand Job a refused move may have
+        # left, finds none; deleting the submission's own Job fails.
+        mock_delete_job.side_effect = [None, Exception("Delete job failed")]
 
         main()
 
@@ -4658,16 +4660,15 @@ class TestSupersededSpotJob(unittest.TestCase):
         )
         evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
 
-    def test_a_submission_that_never_moved_drops_its_message_on_errors(
-        self,
-    ):
-        """Only a refusal from Kubernetes keeps it: an error reaching
-        Kubernetes drops it, as before moves existed."""
+    def test_a_refused_move_keeps_its_message_when_kubernetes_errs(self):
+        """The latest Job does not tell whether a refused move left a Job,
+        so an error that leaves the delete's outcome unknown keeps the
+        message."""
         evalai = self._process_once(
             {"status": "cancelled", "job_name": ["submission-42"]},
             delete_side_effect=ConnectionError("connection reset"),
         )
-        evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
+        evalai.delete_message_from_sqs_queue.assert_not_called()
 
     def test_a_running_submission_is_not_inspected_until_it_is_deleted(
         self,

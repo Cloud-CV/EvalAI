@@ -15,6 +15,7 @@ from base.utils import (
 )
 from challenges.aws_utils import (
     ensure_workers_for_submission,
+    get_on_demand_fallback_nodegroup,
     trigger_eks_node_autoscale,
 )
 from challenges.models import (
@@ -1681,8 +1682,14 @@ def update_submission(request, challenge_pk):
             moved_to_on_demand = is_move_to_on_demand(
                 job_name, jobs[-1] if jobs else None
             )
-            if moved_to_on_demand and not can_move_to_on_demand(
-                submission, job_name
+            # The worker's copy of the challenge can be minutes old, so the
+            # fallback must still be ready now: checked under a lock that
+            # orders this move with a sync that stops moves.
+            if moved_to_on_demand and not (
+                can_move_to_on_demand(submission, job_name)
+                and get_on_demand_fallback_nodegroup(
+                    submission.challenge_phase.challenge, lock=True
+                )
             ):
                 logger.info(
                     "Submission %s is %s on Job %s; refusing to move it to "
@@ -1694,7 +1701,8 @@ def update_submission(request, challenge_pk):
                 )
                 response_data = {
                     "error": "The submission is no longer queued or running "
-                    "on the Job this move replaces"
+                    "on the Job this move replaces, or its challenge has no "
+                    "ready On-Demand fallback nodegroup"
                 }
                 return Response(response_data, status=status.HTTP_409_CONFLICT)
             if job_name:
