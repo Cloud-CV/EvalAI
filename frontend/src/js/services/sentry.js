@@ -104,6 +104,9 @@
                     started.pageLoadSpan.updateName(toState.name);
                     started.pageLoadSpan.setAttributes(source);
                 }
+                // Errors are tagged with the scope's name, which the page
+                // load set to the URL.
+                started.Sentry.getCurrentScope().setTransactionName(toState.name);
                 return;
             }
             started.Sentry.startBrowserTracingNavigationSpan(started.client, {

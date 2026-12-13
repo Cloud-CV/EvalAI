@@ -3,7 +3,7 @@
 describe('Unit tests for Sentry reporting', function () {
     beforeEach(angular.mock.module('evalai'));
 
-    var sentryReporting, $rootScope, Sentry, client, pageLoadSpan, $provide, config;
+    var sentryReporting, $rootScope, Sentry, client, pageLoadSpan, scope, $provide, config;
 
     beforeEach(inject(function (_sentryReporting_, _$rootScope_) {
         sentryReporting = _sentryReporting_;
@@ -17,8 +17,11 @@ describe('Unit tests for Sentry reporting', function () {
             'replayIntegration',
             'startBrowserTracingPageLoadSpan',
             'startBrowserTracingNavigationSpan',
-            'captureException'
+            'captureException',
+            'getCurrentScope'
         ]);
+        scope = jasmine.createSpyObj('scope', ['setTransactionName']);
+        Sentry.getCurrentScope.and.returnValue(scope);
         Sentry.init.and.returnValue(client);
         Sentry.browserTracingIntegration.and.returnValue('tracing');
         Sentry.replayIntegration.and.returnValue('replay');
@@ -115,6 +118,7 @@ describe('Unit tests for Sentry reporting', function () {
 
             expect(pageLoadSpan.updateName).toHaveBeenCalledWith('web.challenge-main.challenge-page.overview');
             expect(pageLoadSpan.setAttributes).toHaveBeenCalledWith({ 'sentry.segment.name.source': 'route' });
+            expect(scope.setTransactionName).toHaveBeenCalledWith('web.challenge-main.challenge-page.overview');
             expect(Sentry.startBrowserTracingNavigationSpan).not.toHaveBeenCalled();
         });
 
@@ -131,11 +135,11 @@ describe('Unit tests for Sentry reporting', function () {
         });
 
         it('does nothing while Sentry is off', function () {
-            var scope = jasmine.createSpyObj('$rootScope', ['$on']);
+            var rootScope = jasmine.createSpyObj('$rootScope', ['$on']);
 
-            sentryReporting.nameSpansByState(null, scope);
+            sentryReporting.nameSpansByState(null, rootScope);
 
-            expect(scope.$on).not.toHaveBeenCalled();
+            expect(rootScope.$on).not.toHaveBeenCalled();
         });
     });
 });
