@@ -1830,6 +1830,52 @@ def delete_jobs_left_by_moves(
     return True
 
 
+# Statuses after which EvalAI records no move: it moves a submission only
+# while it is queued or running.
+ENDED_SUBMISSION_STATUSES = (
+    "finished",
+    "failed",
+    "cancelled",
+    "partially_evaluated",
+)
+
+
+def delete_job_of_refused_move(
+    api_instance, evalai, submission_pk, job_name, job_uid
+):
+    """Delete the On-Demand Job of a refused move once its submission ended.
+
+    Another worker may have just moved the submission to this very Job, and
+    then it stays, as it does while the submission is still queued or
+    running on its Spot Job: held, it cannot run, and it goes once the
+    submission ends (see delete_jobs_left_by_moves), or a later move reuses
+    it. But the submission may already have ended and its message been
+    acknowledged, leaving no poll to delete it. EvalAI records no move once
+    a submission has ended, so the Job can go; only the Job this move made
+    or reused, by its UID.
+    """
+    try:
+        submission = evalai.get_submission_by_pk(submission_pk) or {}
+    except Exception as e:
+        logger.error(
+            "Could not read submission {} again: {}. Leaving On-Demand Job "
+            "{} held.".format(submission_pk, e, job_name)
+        )
+        return
+    jobs = submission.get("job_name") or [None]
+    if (
+        job_uid is None
+        or jobs[-1] == job_name
+        or submission.get("status") not in ENDED_SUBMISSION_STATUSES
+    ):
+        return
+    logger.info(
+        "Submission {} has ended. Deleting On-Demand Job {} of its refused "
+        "move.".format(submission_pk, job_name)
+    )
+    delete_job_if_present(api_instance, job_name, uid=job_uid)
+
+
 def move_to_on_demand(
     api_instance,
     evalai,
@@ -1866,13 +1912,15 @@ def move_to_on_demand(
     job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
     job_name = job.metadata.name
     try:
-        create_job(api_instance, job, gates=[MOVE_GATE])
+        created = create_job(api_instance, job, gates=[MOVE_GATE])
+        job_uid = getattr(getattr(created, "metadata", None), "uid", None)
     except ApiException as e:
         if e.status != 409:
             raise
         existing = find_job(api_instance, job_name)
         if existing is None:
             raise
+        job_uid = (existing.get("metadata") or {}).get("uid")
         # Reuse only a held Job that has not ended. One a worker from
         # before MOVE_GATE made could run beside the Spot Job, so a Spot
         # poll may delete it at any time (see delete_jobs_left_by_moves): a
@@ -1887,12 +1935,11 @@ def move_to_on_demand(
             )
             # Only the Job read: another worker's move may have made one
             # under the same name since.
-            uid = (existing.get("metadata") or {}).get("uid")
             try:
-                if uid is None:
+                if job_uid is None:
                     delete_job(api_instance, job_name)
                 else:
-                    delete_job(api_instance, job_name, uid=uid)
+                    delete_job(api_instance, job_name, uid=job_uid)
             except ApiException as e:
                 if e.status not in (404, 409):
                     raise
@@ -1914,15 +1961,13 @@ def move_to_on_demand(
             raise
         logger.info(
             "EvalAI refused to move submission {} to On-Demand Job {}: it "
-            "is no longer queued or running on Spot Job {}. Leaving the "
-            "On-Demand Job held.".format(
+            "is no longer queued or running on Spot Job {}.".format(
                 submission_pk, job_name, spot_job_name
             )
         )
-        # Another worker may have just moved the submission to this very
-        # Job, so it stays. If not, held, it cannot run, and it goes once
-        # the submission has ended (see delete_jobs_left_by_moves), or a
-        # later move reuses it.
+        delete_job_of_refused_move(
+            api_instance, evalai, submission_pk, job_name, job_uid
+        )
         return False
     # The move is recorded. If releasing the Job or deleting the Spot Job
     # fails, each later poll of the submission, now on its On-Demand Job,

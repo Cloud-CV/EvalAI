@@ -5511,3 +5511,110 @@ class TestDeletesBoundToTheJobRead(unittest.TestCase):
     def test_other_delete_errors_raise(self):
         with self.assertRaises(ApiException):
             self._move(delete_error=ApiException(status=500))
+
+
+class TestRefusedMoveOfAnEndedSubmission(unittest.TestCase):
+    """A move refused because the submission ended, its message perhaps
+    already acknowledged by another worker, deletes the Job it made. A Job
+    another worker's recorded move uses stays, as does one beside a
+    submission still on its Spot Job."""
+
+    def _refused_move(self, reread, created_uid="uid-new"):
+        evalai = MagicMock()
+        response = Response()
+        response.status_code = 409
+        evalai.update_submission_status.side_effect = HTTPError(
+            response=response
+        )
+        if isinstance(reread, Exception):
+            evalai.get_submission_by_pk.side_effect = reread
+        else:
+            evalai.get_submission_by_pk.return_value = reread
+        created = MagicMock()
+        created.metadata.uid = created_uid
+        with patch(WORKER_MODULE + ".create_job", return_value=created), patch(
+            WORKER_MODULE + ".delete_job"
+        ) as self.delete_job, patch(WORKER_MODULE + ".logger"):
+            moved = move_to_on_demand(
+                "api",
+                evalai,
+                FALLBACK_CHALLENGE,
+                {"environment_image": None},
+                dict(FALLBACK_MESSAGE),
+                "submission-42",
+                "a reason",
+            )
+        self.assertFalse(moved)
+        evalai.get_submission_by_pk.assert_called_once_with(42)
+
+    def test_an_ended_submissions_job_is_deleted(self):
+        for status in (
+            "cancelled",
+            "finished",
+            "failed",
+            "partially_evaluated",
+        ):
+            with self.subTest(status=status):
+                self._refused_move(
+                    {"status": status, "job_name": ["submission-42"]}
+                )
+                self.delete_job.assert_called_once_with(
+                    "api", "submission-42-on-demand", uid="uid-new"
+                )
+
+    def test_a_job_another_worker_moved_the_submission_to_stays(self):
+        self._refused_move(
+            {
+                "status": "queued",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+            }
+        )
+        self.delete_job.assert_not_called()
+
+    def test_a_job_beside_a_submission_still_on_spot_stays_held(self):
+        """As when the fallback was not ready: a later move reuses it."""
+        self._refused_move(
+            {"status": "running", "job_name": ["submission-42"]}
+        )
+        self.delete_job.assert_not_called()
+
+    def test_without_the_jobs_uid_or_a_reread_it_stays(self):
+        self._refused_move(
+            {"status": "cancelled", "job_name": ["submission-42"]},
+            created_uid=None,
+        )
+        self.delete_job.assert_not_called()
+        self._refused_move(ConnectionError("EvalAI down"))
+        self.delete_job.assert_not_called()
+
+    def test_a_job_made_since_under_its_name_stays(self):
+        """The delete carries the UID of the Job this move made."""
+        evalai = MagicMock()
+        response = Response()
+        response.status_code = 409
+        evalai.update_submission_status.side_effect = HTTPError(
+            response=response
+        )
+        evalai.get_submission_by_pk.return_value = {
+            "status": "cancelled",
+            "job_name": ["submission-42"],
+        }
+        created = MagicMock()
+        created.metadata.uid = "uid-new"
+        with patch(WORKER_MODULE + ".create_job", return_value=created), patch(
+            WORKER_MODULE + ".delete_job", side_effect=ApiException(status=409)
+        ) as delete_job, patch(WORKER_MODULE + ".logger"):
+            self.assertFalse(
+                move_to_on_demand(
+                    "api",
+                    evalai,
+                    FALLBACK_CHALLENGE,
+                    {"environment_image": None},
+                    dict(FALLBACK_MESSAGE),
+                    "submission-42",
+                    "a reason",
+                )
+            )
+        delete_job.assert_called_once_with(
+            "api", "submission-42-on-demand", uid="uid-new"
+        )
