@@ -5259,14 +5259,11 @@ class TestReleaseHeldPods(unittest.TestCase):
             _order_pod("submission-592013", held=True),
         ]
         self.assertEqual(self._release(pods), [])
+        at_stall = ORDER_NOW + timedelta(seconds=deadline + 20 * 60) - waited
+        # Its own deadline plus the margin, not the deadline alone.
+        self.assertEqual(self._release(pods, now=at_stall), [])
         self.assertEqual(
-            self._release(
-                pods,
-                now=ORDER_NOW
-                + timedelta(seconds=deadline + 20 * 60)
-                - waited
-                + timedelta(seconds=1),
-            ),
+            self._release(pods, now=at_stall + timedelta(seconds=1)),
             ["submission-592013-abcde"],
         )
 
@@ -5441,6 +5438,56 @@ class TestJobsBetweenPods(unittest.TestCase):
         # Only the later Job is between Pods.
         self.assertEqual(list(self.between_pods_since), ["submission-592060"])
 
+    def test_a_pod_gone_between_the_reads_still_keeps_its_jobs_place(self):
+        """Pod 41 was on a node when the Pods were first read, and gone by
+        the time the Jobs were: the Pods are read again before deciding."""
+        core = MagicMock()
+        core.list_namespaced_pod.side_effect = [
+            _listing(
+                [
+                    _order_pod("submission-592041", node_name="node-1"),
+                    _order_pod("submission-592042", held=True),
+                ]
+            ),
+            _listing([_order_pod("submission-592042", held=True)]),
+        ]
+        with patch(WORKER_MODULE + ".logger"):
+            released = release_held_pods(
+                core,
+                _batch_listing([_order_job("submission-592041")]),
+                ORDER_STALL_SECONDS,
+                True,
+                ORDER_NOW,
+                {},
+            )
+        self.assertEqual(released, [])
+        core.patch_namespaced_pod.assert_not_called()
+
+    def test_a_pod_back_resets_the_grace_even_when_nothing_is_released(
+        self,
+    ):
+        """A released Pod waits, so the Jobs are not read; Job 41 has its
+        Pod again, and a later gap gets a grace period of its own."""
+        since = {
+            "submission-592041": ORDER_NOW - timedelta(hours=1),
+            "submission-592030": ORDER_NOW - timedelta(hours=1),
+        }
+        core = _core_listing(
+            [
+                _order_pod("submission-592041", node_name="node-1"),
+                _order_pod("submission-592040", released_at=ORDER_NOW),
+                _order_pod("submission-592042", held=True),
+            ]
+        )
+        batch = _batch_listing([])
+        with patch(WORKER_MODULE + ".logger"):
+            released = release_held_pods(
+                core, batch, ORDER_STALL_SECONDS, True, ORDER_NOW, since
+            )
+        self.assertEqual(released, [])
+        batch.list_namespaced_job.assert_not_called()
+        self.assertEqual(list(since), ["submission-592030"])
+
     def test_a_job_that_has_its_pod_again_is_forgotten(self):
         since = {
             "submission-592041": ORDER_NOW,
@@ -5462,6 +5509,7 @@ class TestReleaseHeldPodsWithTheClient(unittest.TestCase):
             side_effect=[
                 _listing([_order_pod("submission-592013", held=True)]),
                 _listing([]),
+                _listing([_order_pod("submission-592013", held=True)]),
                 MagicMock(),
             ]
         )
@@ -5473,10 +5521,13 @@ class TestReleaseHeldPodsWithTheClient(unittest.TestCase):
             ORDER_NOW,
             {},
         )
-        pods_call, jobs_call, patch_call = api_client.call_api.call_args_list
+        pods_call, jobs_call, pods_again_call, patch_call = (
+            api_client.call_api.call_args_list
+        )
         self.assertIn("/pods", pods_call.args[0])
         self.assertIn("/jobs", jobs_call.args[0])
-        for call in (pods_call, jobs_call):
+        self.assertIn("/pods", pods_again_call.args[0])
+        for call in (pods_call, jobs_call, pods_again_call):
             self.assertFalse(call.kwargs["_preload_content"])
         self.assertEqual(patch_call.args[1], "PATCH")
         # call_api(path, method, path_params, query_params, header_params)
@@ -5620,6 +5671,15 @@ class TestSubmissionOrder(unittest.TestCase):
         # A server error says nothing about permission.
         self.assertTrue(order.holds_new_jobs())
 
+    def test_a_failed_renewal_stops_holding_new_jobs(self):
+        """The EKS token request fails: until Kubernetes confirms again that
+        this worker may patch Pods, new Jobs are not held."""
+        order = self._order()
+        self.make_api_client.side_effect = [MagicMock(), RuntimeError("down")]
+        self._check(order, clock=[0, SUBMISSION_ORDER_CLIENT_SECONDS])
+        self.assertFalse(order.holds_new_jobs())
+        self.assertIsNone(order.allowed)
+
     def test_a_failed_permission_check_is_tried_again(self):
         order = self._order()
         self._check(
@@ -5675,6 +5735,13 @@ class TestMainStartsSubmissionsInOrder(unittest.TestCase):
             [name for name, _, _ in steps.mock_calls],
             ["check", "process", "check", "process"],
         )
+        # The factory's EKS token request is bounded.
+        with patch(WORKER_MODULE + ".get_api_client") as get_api_client:
+            connect.call_args.args[0]()
+        self.assertEqual(
+            get_api_client.call_args.kwargs["timeout"],
+            SUBMISSION_ORDER_REQUEST_TIMEOUT,
+        )
 
 
 class TestSubmissionOrderSettings(unittest.TestCase):
@@ -5706,3 +5773,18 @@ class TestSubmissionOrderSettings(unittest.TestCase):
         for name in ("submission-42-on-demand", "other", "", None):
             with self.subTest(name=name):
                 self.assertIsNone(get_submission_pk_of_job(name))
+
+
+class TestApiClientTokenTimeout(unittest.TestCase):
+    def test_the_token_request_gets_the_timeout_when_given(self):
+        evalai = MagicMock()
+        evalai.get_aws_eks_bearer_token.return_value = {
+            "aws_eks_bearer_token": "token"
+        }
+        get_api_client("c", "https://e", {"id": 1}, evalai, timeout=(1, 2))
+        evalai.get_aws_eks_bearer_token.assert_called_once_with(
+            1, timeout=(1, 2)
+        )
+        evalai.reset_mock()
+        get_api_client("c", "https://e", {"id": 1}, evalai)
+        evalai.get_aws_eks_bearer_token.assert_called_once_with(1)

@@ -253,14 +253,18 @@ def _get_bool_env(name, default):
     return default
 
 
-# Submissions start in the order they were made. Kubernetes' scheduler does
+# Submissions start in the order they were made, among those whose Jobs
+# exist. Kubernetes' scheduler does
 # not keep that order for Pods that wait for a node: each time a Pod does not
 # fit, it goes back in line with a new timestamp, and the waiting Pods are
 # tried again every five minutes. A Pod that has waited for hours can then
 # lose a freed node to one created a minute before. So each new submission's
 # Pod is created held by this scheduling gate, which the scheduler ignores
 # until it is removed, and the worker removes it in turn (see
-# SubmissionOrder). SUBMISSIONS_IN_ORDER=false creates Pods without it and
+# SubmissionOrder). The worker creates a Job when SQS delivers its
+# submission's message, and a standard queue delivers roughly, not
+# strictly, in order: a submission whose message comes late can start one
+# place late. SUBMISSIONS_IN_ORDER=false creates Pods without it and
 # releases any Pod still held, as before this change. The gate is in the
 # Job's template, so a Job made with it makes held Pods until it ends, as
 # when its Pod loses a node: before running a worker that does not know the
@@ -1087,9 +1091,22 @@ def get_api_object(cluster_name, cluster_endpoint, challenge, evalai):
     return api_instance
 
 
-def get_api_client(cluster_name, cluster_endpoint, challenge, evalai):
+def get_api_client(
+    cluster_name, cluster_endpoint, challenge, evalai, timeout=None
+):
+    """Return a kubernetes ApiClient for the challenge's cluster.
+
+    Arguments:
+        timeout -- (connect, read) seconds for the EKS token request to
+            EvalAI, or None to wait as long as it takes
+    """
     configuration = client.Configuration()
-    aws_eks_api = evalai.get_aws_eks_bearer_token(challenge.get("id"))
+    if timeout is None:
+        aws_eks_api = evalai.get_aws_eks_bearer_token(challenge.get("id"))
+    else:
+        aws_eks_api = evalai.get_aws_eks_bearer_token(
+            challenge.get("id"), timeout=timeout
+        )
     configuration.host = cluster_endpoint
     configuration.verify_ssl = True
     configuration.ssl_ca_cert = "/code/scripts/workers/certificate.crt"
@@ -2095,8 +2112,16 @@ def release_pod(core_v1_api_instance, pod, now):
     return True
 
 
+def forget_jobs_with_pods(pods, between_pods_since):
+    """Drop the Jobs that have a live Pod again, so that a later gap
+    between Pods gets a grace period of its own."""
+    for pod in pods:
+        if is_live(pod):
+            between_pods_since.pop(get_pod_job_name(pod), None)
+
+
 def get_earlier_job_between_pods(
-    batch_v1_api_instance, pods, first_pk, now, between_pods_since
+    jobs, pods, first_pk, now, between_pods_since
 ):
     """Return an earlier submission's Job that is between Pods, or None.
 
@@ -2109,7 +2134,7 @@ def get_earlier_job_between_pods(
     live_jobs = {get_pod_job_name(pod) for pod in pods if is_live(pod)}
     earlier = None
     without_pods = set()
-    for job in list_submission_jobs(batch_v1_api_instance):
+    for job in jobs:
         job_name = (job.get("metadata") or {}).get("name")
         pk = get_submission_pk_of_job(job_name)
         if pk is None or has_ended(job) or job_name in live_jobs:
@@ -2133,6 +2158,49 @@ def get_earlier_job_between_pods(
     for job_name in set(between_pods_since) - without_pods:
         del between_pods_since[job_name]
     return earlier
+
+
+def list_line_pods(core_v1_api_instance):
+    """Return the Pods of the challenge's submission Jobs, as dicts."""
+    return [
+        pod
+        for pod in list_submission_pods(core_v1_api_instance)
+        if get_submission_pk_of_job(get_pod_job_name(pod)) is not None
+    ]
+
+
+def get_line(pods, default_stall_seconds, now, log_stalls=True):
+    """Return the held Pods, and how many released Pods wait for a node.
+
+    A released Pod that has waited past its stall time (see
+    get_stall_seconds) may never fit, and does not count.
+    """
+    held = []
+    waiting = 0
+    for pod in pods:
+        if not is_live(pod) or (pod.get("spec") or {}).get("nodeName"):
+            continue
+        if is_held(pod):
+            held.append(pod)
+            continue
+        released_at = get_released_at(pod)
+        stall_seconds = get_stall_seconds(pod, default_stall_seconds)
+        if (
+            released_at is not None
+            and (now - released_at).total_seconds() > stall_seconds
+        ):
+            if log_stalls:
+                logger.warning(
+                    "Pod {} has waited for a node for {} minutes since its "
+                    "turn, and may never fit. Letting the next submission "
+                    "start too.".format(
+                        (pod.get("metadata") or {}).get("name"),
+                        int((now - released_at).total_seconds() // 60),
+                    )
+                )
+            continue
+        waiting += 1
+    return held, waiting
 
 
 def release_held_pods(
@@ -2162,41 +2230,25 @@ def release_held_pods(
     Returns:
         {list} -- the names of the Pods released
     """
-    pods = [
-        pod
-        for pod in list_submission_pods(core_v1_api_instance)
-        if get_submission_pk_of_job(get_pod_job_name(pod)) is not None
-    ]
-    held = []
-    waiting = 0
-    for pod in pods:
-        if not is_live(pod) or (pod.get("spec") or {}).get("nodeName"):
-            continue
-        if is_held(pod):
-            held.append(pod)
-            continue
-        released_at = get_released_at(pod)
-        stall_seconds = get_stall_seconds(pod, default_stall_seconds)
-        if (
-            released_at is not None
-            and (now - released_at).total_seconds() > stall_seconds
-        ):
-            logger.warning(
-                "Pod {} has waited for a node for {} minutes since its "
-                "turn, and may never fit. Letting the next submission start "
-                "too.".format(
-                    (pod.get("metadata") or {}).get("name"),
-                    int((now - released_at).total_seconds() // 60),
-                )
-            )
-            continue
-        waiting += 1
+    pods = list_line_pods(core_v1_api_instance)
+    forget_jobs_with_pods(pods, between_pods_since)
+    held, waiting = get_line(pods, default_stall_seconds, now)
     if in_order:
+        if waiting or not held:
+            return []
+        # Read the Jobs, then the Pods again: a Pod that went between the
+        # first read and the Jobs' would hide that its Job is between Pods.
+        jobs = list_submission_jobs(batch_v1_api_instance)
+        pods = list_line_pods(core_v1_api_instance)
+        forget_jobs_with_pods(pods, between_pods_since)
+        held, waiting = get_line(
+            pods, default_stall_seconds, now, log_stalls=False
+        )
         if waiting or not held:
             return []
         first = min(held, key=get_turn_order)
         if get_earlier_job_between_pods(
-            batch_v1_api_instance,
+            jobs,
             pods,
             get_submission_pk_of_job(get_pod_job_name(first)),
             now,
@@ -2230,7 +2282,8 @@ def may_patch_pods(api_client):
 
 
 class SubmissionOrder:
-    """Start the challenge's submissions in the order they were made.
+    """Start the challenge's submissions in the order they were made, among
+    those whose Jobs exist (see SUBMISSION_ORDER_GATE).
 
     New Jobs are held (see SUBMISSION_ORDER_GATE) only while Kubernetes has
     confirmed that this worker can release them. It asks again with each new
@@ -2275,10 +2328,11 @@ class SubmissionOrder:
             or now - self._api_client_made_at
             >= SUBMISSION_ORDER_CLIENT_SECONDS
         ):
+            # Permission can change, either way. Reset first, so that new
+            # Jobs are not held if the renewal fails.
+            self.allowed = None
             self._api_client = self.make_api_client()
             self._api_client_made_at = now
-            # Permission can change, either way.
-            self.allowed = None
         return self._api_client
 
     def check(self, now=None):
@@ -2679,7 +2733,11 @@ def main():
     challenge_read_at = time.monotonic()
     submission_order.connect(
         lambda: get_api_client(
-            cluster_name, cluster_endpoint, challenge, evalai
+            cluster_name,
+            cluster_endpoint,
+            challenge,
+            evalai,
+            timeout=SUBMISSION_ORDER_REQUEST_TIMEOUT,
         ),
         submission_meta["submission_time_limit"],
     )
