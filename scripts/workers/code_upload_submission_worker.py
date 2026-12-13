@@ -1552,6 +1552,26 @@ def get_superseded_spot_job_name(job_name):
     return job_name[: -len(ON_DEMAND_JOB_NAME_SUFFIX)]
 
 
+def delete_job_if_present(api_instance, job_name):
+    """Delete a Job, if it is there.
+
+    Returns:
+        {bool} -- False if Kubernetes refused the delete, True once it took
+            it or found no such Job
+    """
+    try:
+        delete_job(api_instance, job_name)
+    except ApiException as e:
+        if e.status != 404:
+            logger.error(
+                "Job {} could not be deleted and may still run: {}".format(
+                    job_name, e
+                )
+            )
+            return False
+    return True
+
+
 def delete_superseded_spot_job(api_instance, job_name):
     """Delete the Spot Job that a submission's On-Demand Job replaced.
 
@@ -1568,17 +1588,35 @@ def delete_superseded_spot_job(api_instance, job_name):
     spot_job_name = get_superseded_spot_job_name(job_name)
     if spot_job_name is None or job_name in superseded_spot_jobs_deleted:
         return True
-    try:
-        delete_job(api_instance, spot_job_name)
-    except ApiException as e:
-        if e.status != 404:
-            logger.error(
-                "Spot Job {}, which On-Demand Job {} replaced, could not be "
-                "deleted and may still run. Trying again on the next poll: "
-                "{}".format(spot_job_name, job_name, e)
-            )
-            return False
+    if not delete_job_if_present(api_instance, spot_job_name):
+        logger.error(
+            "Spot Job {} was replaced by On-Demand Job {}. Trying to delete "
+            "it again on the next poll.".format(spot_job_name, job_name)
+        )
+        return False
     superseded_spot_jobs_deleted.add(job_name)
+    return True
+
+
+def delete_jobs_left_by_moves(api_instance, challenge, job_name):
+    """Delete the Jobs a move to On-Demand may have left behind.
+
+    For a finished, failed or cancelled submission whose latest Job is
+    job_name: the Spot Job that an On-Demand Job replaced (see
+    delete_superseded_spot_job), or an On-Demand Job that EvalAI refused
+    to record, if move_to_on_demand could not delete it then. Both are
+    found by name, so this also works after the worker restarts.
+
+    Returns:
+        {bool} -- False if a delete failed, so the submission's message
+            must stay for another try
+    """
+    if get_superseded_spot_job_name(job_name):
+        return delete_superseded_spot_job(api_instance, job_name)
+    if is_spot_job(challenge, job_name):
+        return delete_job_if_present(
+            api_instance, job_name + ON_DEMAND_JOB_NAME_SUFFIX
+        )
     return True
 
 
@@ -1649,14 +1687,9 @@ def move_to_on_demand(
             "is no longer queued or running on Spot Job {}. Deleting the "
             "On-Demand Job.".format(submission_pk, job_name, spot_job_name)
         )
-        try:
-            delete_job(api_instance, job_name)
-        except ApiException as delete_error:
-            if delete_error.status != 404:
-                logger.error(
-                    "On-Demand Job {} of submission {} could not be "
-                    "deleted: {}".format(job_name, submission_pk, delete_error)
-                )
+        # If this fails, delete_jobs_left_by_moves tries again once the
+        # submission has ended.
+        delete_job_if_present(api_instance, job_name)
         return False
     # The move is recorded. If this delete fails, each later poll of the
     # submission, now on its On-Demand Job, tries it again.
@@ -1773,15 +1806,19 @@ def process_next_message(
                 or submission.get("status") == "cancelled"
             ):
                 message_receipt_handle = message.get("receipt_handle")
-                spot_job_gone = True
+                # Set until the Jobs a move may have left behind are known
+                # to be gone, so that any failure keeps the message for
+                # another try.
+                keep_message = False
                 try:
                     # Fetch the last job name from the list as it is the
                     # latest running job
                     job_name = submission.get("job_name")
                     if job_name:
                         latest_job_name = job_name[-1]
-                        spot_job_gone = delete_superseded_spot_job(
-                            api_instance, latest_job_name
+                        keep_message = True
+                        keep_message = not delete_jobs_left_by_moves(
+                            api_instance, challenge, latest_job_name
                         )
                         delete_job(api_instance, latest_job_name)
                     else:
@@ -1795,16 +1832,17 @@ def process_next_message(
                     logger.exception(
                         "Failed to delete submission job: {}".format(e)
                     )
-                if spot_job_gone:
+                if keep_message:
+                    logger.info(
+                        "Keeping the message of submission {} to delete the "
+                        "Jobs its move to On-Demand left behind "
+                        "again.".format(submission_pk)
+                    )
+                else:
                     # Delete message from sqs queue to avoid re-triggering
                     # job delete
                     evalai.delete_message_from_sqs_queue(
                         message_receipt_handle
-                    )
-                else:
-                    logger.info(
-                        "Keeping the message of submission {} to delete its "
-                        "Spot Job again.".format(submission_pk)
                     )
             elif submission.get("status") == "queued":
                 try:

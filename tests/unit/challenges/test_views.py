@@ -9081,6 +9081,7 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
             name="fallback-cluster",
             nodegroup_name="test-ng",
             fallback_nodegroup_name="test-ng-on-demand",
+            fallback_nodegroup_ready=True,
         )
 
     def _get(self, url, capacity_type, lambda_name="autoscale-lambda"):
@@ -9145,6 +9146,17 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
             fallback_nodegroup_name=None
         )
         self.assertIsNone(self._get("meta", "SPOT")["fallback_nodegroup_name"])
+        self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
+
+    def test_fallback_being_replaced_is_scaled_but_takes_no_moves(self):
+        """A fallback whose deletion EKS may or may not have taken."""
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).update(
+            fallback_nodegroup_ready=False
+        )
+        self.assertEqual(
+            self._get("meta", "SPOT")["fallback_nodegroup_name"],
+            "test-ng-on-demand",
+        )
         self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
 
     def test_challenge_without_a_cluster_has_no_fallback(self):

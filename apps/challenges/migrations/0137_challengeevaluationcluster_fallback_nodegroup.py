@@ -17,4 +17,9 @@ class Migration(migrations.Migration):
             name="fallback_nodegroup_name",
             field=models.CharField(blank=True, max_length=512, null=True),
         ),
+        migrations.AddField(
+            model_name="challengeevaluationcluster",
+            name="fallback_nodegroup_ready",
+            field=models.BooleanField(default=False),
+        ),
     ]

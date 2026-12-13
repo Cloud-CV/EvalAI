@@ -4331,10 +4331,9 @@ class TestMoveToOnDemand(unittest.TestCase):
         and the next poll deletes the Spot Job again."""
         with patch(WORKER_MODULE + ".logger") as mock_logger:
             self.assertTrue(self._move(delete_error=ApiException(status=500)))
-        self.assertIn(
-            "could not be deleted and may still run",
-            mock_logger.error.call_args[0][0],
-        )
+        errors = [call.args[0] for call in mock_logger.error.call_args_list]
+        self.assertIn("could not be deleted and may still run", errors[0])
+        self.assertIn("Trying to delete it again", errors[1])
         self.assertEqual(self.deleted, set())
 
     def test_deleted_spot_job_is_not_deleted_again(self):
@@ -4360,6 +4359,21 @@ class TestMoveToOnDemand(unittest.TestCase):
             self.api_instance, "submission-42-on-demand"
         )
         self.assertEqual(self.deleted, set())
+
+    def test_refused_move_whose_job_cannot_be_deleted(self):
+        """Deleted again once the submission has ended, by
+        delete_jobs_left_by_moves."""
+        with patch(WORKER_MODULE + ".logger") as mock_logger:
+            self.assertFalse(
+                self._move(
+                    report_error=self._http_error(409),
+                    delete_error=ApiException(status=500),
+                )
+            )
+        self.assertIn(
+            "submission-42-on-demand could not be deleted",
+            mock_logger.error.call_args[0][0],
+        )
 
     def test_refused_move_with_its_job_already_gone(self):
         self.assertFalse(
@@ -4601,6 +4615,34 @@ class TestSupersededSpotJob(unittest.TestCase):
             ["submission-42", "submission-42-on-demand"],
         )
         evalai.delete_message_from_sqs_queue.assert_not_called()
+
+    def test_a_finished_submission_keeps_its_message_on_any_error(self):
+        evalai = self._process_once(
+            {
+                "status": "failed",
+                "job_name": ["submission-42", "submission-42-on-demand"],
+            },
+            delete_side_effect=ConnectionError("connection reset"),
+        )
+        evalai.delete_message_from_sqs_queue.assert_not_called()
+
+    def test_a_finished_submission_deletes_a_refused_on_demand_job(self):
+        """EvalAI refused to record it, and deleting it failed then."""
+        evalai = self._process_once(
+            {"status": "cancelled", "job_name": ["submission-42"]},
+            delete_side_effect=[ApiException(500), None, None, None],
+        )
+        self.assertEqual(
+            [call.args[1] for call in self.delete_job.call_args_list],
+            ["submission-42-on-demand", "submission-42"],
+        )
+        evalai.delete_message_from_sqs_queue.assert_not_called()
+
+        evalai = self._process_once(
+            {"status": "cancelled", "job_name": ["submission-42"]},
+            delete_side_effect=[ApiException(404), None],
+        )
+        evalai.delete_message_from_sqs_queue.assert_called_once_with("receipt")
 
     def test_a_running_submission_is_not_inspected_until_it_is_deleted(
         self,

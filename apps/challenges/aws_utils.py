@@ -2723,20 +2723,30 @@ def get_on_demand_fallback_nodegroup(challenge_obj):
     submissions can move to, or None.
 
     A challenge has one only while it should (see
-    is_on_demand_fallback_enabled) and EvalAI has recorded creating it.
-    Until then, as when creating it failed, or for a challenge that was on
-    Spot before the fallback existed, its submissions stay on Spot. The
-    autoscale Lambda scales every recorded fallback, so the worker moves
-    submissions only to a nodegroup the Lambda scales.
+    is_on_demand_fallback_enabled) and EvalAI has created it and marked it
+    ready. Until then, as when creating it failed, or for a challenge that
+    was on Spot before the fallback existed, its submissions stay on Spot.
+    It stops being ready as soon as it is to be replaced or deleted, even if
+    that then fails. The autoscale Lambda scales every recorded fallback, so
+    the worker moves submissions only to a nodegroup the Lambda scales.
 
     Arguments:
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
     Returns:
         {str or None}
     """
+    from .models import ChallengeEvaluationCluster
+
     if not is_on_demand_fallback_enabled(challenge_obj):
         return None
-    return get_recorded_fallback_nodegroup_name(challenge_obj.pk)
+    name, ready = (
+        ChallengeEvaluationCluster.objects.filter(
+            challenge_id=challenge_obj.pk
+        )
+        .values_list("fallback_nodegroup_name", "fallback_nodegroup_ready")
+        .first()
+    ) or (None, False)
+    return name if ready else None
 
 
 def get_recorded_fallback_nodegroup_name(challenge_pk):
@@ -2744,8 +2754,8 @@ def get_recorded_fallback_nodegroup_name(challenge_pk):
     Return the On-Demand fallback nodegroup recorded for a challenge, or None.
 
     It is recorded once created and until EKS takes its deletion, whether
-    or not the challenge is still on Spot, so that the autoscale Lambda can
-    still scale it down.
+    or not the challenge is still on Spot or the fallback is ready, so that
+    the autoscale Lambda can still scale it down.
     """
     from .models import ChallengeEvaluationCluster
 
@@ -2756,8 +2766,9 @@ def get_recorded_fallback_nodegroup_name(challenge_pk):
     )
 
 
-def _record_fallback_nodegroup_name(challenge_pk, fallback_name):
-    """Record a challenge's On-Demand fallback nodegroup, or None for none.
+def _record_fallback_nodegroup(challenge_pk, **fields):
+    """Record fallback_nodegroup_name or fallback_nodegroup_ready for a
+    challenge's On-Demand fallback nodegroup.
 
     Returns:
         {bool} -- False if the database could not be updated
@@ -2767,7 +2778,7 @@ def _record_fallback_nodegroup_name(challenge_pk, fallback_name):
     try:
         ChallengeEvaluationCluster.objects.filter(
             challenge_id=challenge_pk
-        ).update(fallback_nodegroup_name=fallback_name)
+        ).update(**fields)
     except DatabaseError as e:
         logger.exception(e)
         return False
@@ -3006,12 +3017,14 @@ def sync_on_demand_fallback_nodegroup(
     is_on_demand_fallback_enabled). Deleting it terminates any submission
     running on it, as recreating the main nodegroup does.
 
-    The fallback is recorded on the challenge's cluster once created, and
-    the record cleared once EKS takes its deletion, which also terminates
-    its nodes. Submissions move to On-Demand only while it is recorded (see
-    get_on_demand_fallback_nodegroup), so a fallback that could not be
-    created leaves them on Spot. The autoscale Lambda scales it while it is
-    recorded, so one that could not be deleted is still scaled down.
+    The fallback's name is recorded on the challenge's cluster once created,
+    and cleared once EKS takes its deletion, which also terminates its
+    nodes. The autoscale Lambda scales it while it is recorded, so one that
+    could not be deleted is still scaled down. Submissions move to it only
+    while it is also ready (see get_on_demand_fallback_nodegroup): from its
+    creation until the next sync starts, so that none moves to a fallback
+    that is being deleted, or may be, and a fallback that could not be
+    created leaves them on Spot.
 
     Arguments:
         client -- boto3 EKS client authenticated for the challenge
@@ -3033,6 +3046,12 @@ def sync_on_demand_fallback_nodegroup(
                 challenge_obj.pk, e
             )
         )
+    if not _record_fallback_nodegroup(
+        challenge_obj.pk, fallback_nodegroup_ready=False
+    ):
+        return "Could not stop moves to the fallback of challenge {}.".format(
+            challenge_obj.pk
+        )
     try:
         existing = client.list_nodegroups(clusterName=cluster_name).get(
             "nodegroups", []
@@ -3050,7 +3069,9 @@ def sync_on_demand_fallback_nodegroup(
             continue
         taken, error = _delete_fallback_nodegroup(client, cluster_name, name)
         if taken and name == recorded:
-            if not _record_fallback_nodegroup_name(challenge_obj.pk, None):
+            if not _record_fallback_nodegroup(
+                challenge_obj.pk, fallback_nodegroup_name=None
+            ):
                 return (
                     "Deleting nodegroup {}, but could not record it.".format(
                         name
@@ -3064,8 +3085,8 @@ def sync_on_demand_fallback_nodegroup(
             name,
             challenge_obj.pk,
         )
-    if recorded and not _record_fallback_nodegroup_name(
-        challenge_obj.pk, None
+    if recorded and not _record_fallback_nodegroup(
+        challenge_obj.pk, fallback_nodegroup_name=None
     ):
         # Recorded, but no longer on the cluster.
         return "Could not record that nodegroup {} is gone.".format(recorded)
@@ -3089,7 +3110,11 @@ def sync_on_demand_fallback_nodegroup(
         return "Could not create nodegroup {}: {}".format(fallback_name, e)
     if response is None:
         return "Could not create nodegroup {}.".format(fallback_name)
-    if not _record_fallback_nodegroup_name(challenge_obj.pk, fallback_name):
+    if not _record_fallback_nodegroup(
+        challenge_obj.pk,
+        fallback_nodegroup_name=fallback_name,
+        fallback_nodegroup_ready=True,
+    ):
         return "Created nodegroup {}, but could not record it.".format(
             fallback_name
         )
