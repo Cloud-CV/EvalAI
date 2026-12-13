@@ -6,6 +6,7 @@ import os
 import random
 import re
 import string
+import time
 import uuid
 from http import HTTPStatus
 
@@ -13,6 +14,7 @@ import botocore
 import yaml
 from accounts.models import JwtToken
 from base.utils import get_boto3_client
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from botocore.model import OperationNotFoundError
 from celery.exceptions import MaxRetriesExceededError
@@ -1056,6 +1058,10 @@ def trigger_eks_node_autoscale(
     # but the GPU run is over and the submission no longer counts towards the
     # nodegroup's size, so it is not debounced: reconciling now lets the
     # nodegroup scale down without waiting for the next sweep.
+    # "submission_moved_to_on_demand" fires when the worker moves a Spot
+    # submission to an On-Demand Job. It stays pending, so a status change
+    # would be debounced, but it now needs a node in the On-Demand fallback
+    # nodegroup, which has none until the Lambda adds one.
 
     # Debounce status updates: invoke autoscale only when a submission crosses
     # pending/non-pending boundary or reaches terminal states.
@@ -2671,6 +2677,236 @@ def get_nodegroup_name_for_challenge(challenge_obj):
     )
 
 
+# A Spot challenge also gets an On-Demand nodegroup, held at zero nodes, for
+# the submissions Spot cannot run: the worker moves a submission there when
+# its Job has used up its Spot disruptions, or has waited too long with no
+# Spot node up. The autoscale Lambda scales it like the main nodegroup.
+ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX = "-on-demand"
+EKS_NODEGROUP_NAME_MAX_LENGTH = 63
+# A fallback sync's calls to EKS, including its waits to delete the old
+# fallback (under up to two names) and for the new one to become ACTIVE,
+# end by one deadline: its task's soft time limit, less a margin for its
+# calls to the database. Its EKS client gives up on a request, retries
+# included, within FALLBACK_EKS_REQUEST_MAX_SECONDS, and no request starts
+# with less time than that left.
+FALLBACK_SYNC_MARGIN_SECONDS = 5 * 60
+FALLBACK_NODEGROUP_POLL_SECONDS = 30
+FALLBACK_EKS_CLIENT_CONFIG = Config(
+    connect_timeout=10,
+    read_timeout=30,
+    retries={"total_max_attempts": 3, "mode": "standard"},
+)
+FALLBACK_EKS_REQUEST_MAX_SECONDS = 3 * 60
+
+
+def get_fallback_sync_deadline():
+    """Return the time.monotonic() by which a fallback sync's calls end."""
+    soft_time_limit = getattr(settings, "CELERY_TASK_SOFT_TIME_LIMIT", None)
+    budget = (soft_time_limit or 25 * 60) - FALLBACK_SYNC_MARGIN_SECONDS
+    return time.monotonic() + max(budget, 0)
+
+
+def _has_time_for_request(deadline):
+    """Return True if an EKS request started now ends by deadline."""
+    return deadline - time.monotonic() >= FALLBACK_EKS_REQUEST_MAX_SECONDS
+
+
+def _get_nodegroup_status(client, cluster_name, nodegroup_name):
+    """
+    Return a nodegroup's status, such as ACTIVE, or None if it is gone.
+
+    Raises:
+        ClientError, BotoCoreError: when EKS cannot be asked
+    """
+    try:
+        return client.describe_nodegroup(
+            clusterName=cluster_name, nodegroupName=nodegroup_name
+        )["nodegroup"]["status"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return None
+        raise
+
+
+def _wait_for_nodegroup(
+    client, cluster_name, nodegroup_name, wanted, deadline
+):
+    """
+    Poll a nodegroup until its status is wanted, or it is gone if wanted is
+    None, ending by deadline.
+
+    Returns:
+        {str or None} -- None once it is as wanted, or why not: a status it
+            does not leave by itself, such as CREATE_FAILED or
+            DELETE_FAILED, an error from EKS, or running out of time
+    """
+    while True:
+        if not _has_time_for_request(deadline):
+            return "no time was left to check it"
+        try:
+            status = _get_nodegroup_status(
+                client, cluster_name, nodegroup_name
+            )
+        except (ClientError, BotoCoreError, KeyError) as e:
+            logger.exception(e)
+            return "could not check it: {}".format(e)
+        if status == wanted:
+            return None
+        if status is None:
+            return "it no longer exists"
+        if status.endswith("_FAILED") or status == "DEGRADED":
+            return "it is {}".format(status)
+        remaining = deadline - time.monotonic()
+        if remaining < (
+            FALLBACK_NODEGROUP_POLL_SECONDS + FALLBACK_EKS_REQUEST_MAX_SECONDS
+        ):
+            return "it was still {} when time ran out".format(status)
+        time.sleep(FALLBACK_NODEGROUP_POLL_SECONDS)
+
+
+def get_on_demand_fallback_nodegroup_name(nodegroup_name):
+    """
+    Return the name of the On-Demand fallback nodegroup for a nodegroup.
+
+    Arguments:
+        nodegroup_name {str} -- name of the challenge's main nodegroup
+    Returns:
+        {str} -- the main name, shortened if needed, plus the suffix. It is
+            never the main name itself.
+    """
+    suffix = ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX
+    keep = EKS_NODEGROUP_NAME_MAX_LENGTH - len(suffix)
+    fallback_name = nodegroup_name[:keep] + suffix
+    if fallback_name == nodegroup_name:
+        # A main name of the full length that already ends in the suffix:
+        # change the character before the suffix instead.
+        other = "1" if nodegroup_name[keep - 1] == "0" else "0"
+        fallback_name = nodegroup_name[: keep - 1] + other + suffix
+    return fallback_name
+
+
+def is_on_demand_fallback_enabled(challenge_obj):
+    """
+    Return True if a challenge should have an On-Demand fallback nodegroup.
+
+    That is a challenge on Spot. The fallback nodegroup starts with no
+    nodes, and only the node autoscale Lambda adds them, so without the
+    Lambda a submission moved there would never run: the fallback is then
+    off and Spot works as before.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        {bool}
+    """
+    return challenge_obj.worker_capacity_type == "SPOT" and bool(
+        _resolve_eks_node_autoscale_lambda_function_name()
+    )
+
+
+def get_on_demand_fallback_nodegroup(challenge_obj, lock=False):
+    """
+    Return the name of the On-Demand fallback nodegroup a challenge's
+    submissions can move to, or None.
+
+    A challenge has one only while it should (see
+    is_on_demand_fallback_enabled) and EvalAI has created it and marked it
+    ready. Until then, as when creating it failed, or for a challenge that
+    was on Spot before the fallback existed, its submissions stay on Spot.
+    It stops being ready as soon as it is to be replaced or deleted, even if
+    that then fails. The autoscale Lambda scales every recorded fallback, so
+    the worker moves submissions only to a nodegroup the Lambda scales.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        lock {bool} -- lock the challenge's cluster row, in the transaction
+            that records a move: a sync stops moves by updating that row,
+            so it waits for the move to commit, and a move after it sees
+            that the fallback is not ready
+    Returns:
+        {str or None}
+    """
+    if not is_on_demand_fallback_enabled(challenge_obj):
+        return None
+    name, ready = get_fallback_nodegroup_state(challenge_obj.pk, lock=lock)
+    return name if ready else None
+
+
+def get_fallback_nodegroup_state(challenge_pk, lock=False):
+    """
+    Return a challenge's recorded On-Demand fallback nodegroup and whether
+    it is ready, from one read of its cluster row.
+
+    Arguments:
+        challenge_pk {int} -- challenge primary key
+        lock {bool} -- see get_on_demand_fallback_nodegroup
+    Returns:
+        {tuple} -- (name or None, ready)
+    """
+    from .models import ChallengeEvaluationCluster
+
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+    if lock:
+        rows = rows.select_for_update()
+    return (
+        rows.values_list(
+            "fallback_nodegroup_name", "fallback_nodegroup_ready"
+        ).first()
+    ) or (None, False)
+
+
+def get_recorded_fallback_nodegroup_name(challenge_pk):
+    """
+    Return the On-Demand fallback nodegroup recorded for a challenge, or None.
+
+    It is recorded once created and until EKS takes its deletion, whether
+    or not the challenge is still on Spot or the fallback is ready, so that
+    the autoscale Lambda can still scale it down.
+    """
+    from .models import ChallengeEvaluationCluster
+
+    return (
+        ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+        .values_list("fallback_nodegroup_name", flat=True)
+        .first()
+    )
+
+
+def _record_fallback_nodegroup(challenge_pk, only_for_sync=None, **fields):
+    """Record fallback fields, such as fallback_nodegroup_name or
+    fallback_nodegroup_ready, for a challenge's On-Demand fallback nodegroup.
+
+    Arguments:
+        only_for_sync {uuid.UUID} -- record only if this sync is still the
+            latest to have started (see sync_on_demand_fallback_nodegroup)
+    Returns:
+        {bool} -- False if the database could not be updated, the challenge
+            has no evaluation cluster to record it on, or a later sync
+            started
+    """
+    from .models import ChallengeEvaluationCluster
+
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+    if only_for_sync is not None:
+        rows = rows.filter(fallback_sync_id=only_for_sync)
+    try:
+        updated = rows.update(**fields)
+    except DatabaseError as e:
+        logger.exception(e)
+        return False
+    if updated == 0:
+        logger.error(
+            "Challenge %s has no evaluation cluster to record %s on%s.",
+            challenge_pk,
+            fields,
+            ", or a later sync of its fallback started"
+            if only_for_sync
+            else "",
+        )
+        return False
+    return True
+
+
 def get_worker_instance_types(challenge_obj):
     """
     Return the instance types for a challenge's EKS nodegroup.
@@ -2750,7 +2986,14 @@ def _client_accepts_parameter(client, operation_name, parameter):
 
 
 def create_nodegroup_for_challenge(
-    client, challenge_obj, cluster_name, nodegroup_name, instance_types=None
+    client,
+    challenge_obj,
+    cluster_name,
+    nodegroup_name,
+    instance_types=None,
+    on_demand_fallback=False,
+    wait=True,
+    deadline=None,
 ):
     """
     Issue the create_nodegroup call for a challenge and record the name.
@@ -2765,6 +3008,13 @@ def create_nodegroup_for_challenge(
         nodegroup_name {str} -- name of the nodegroup to create
         instance_types {list} -- the instance types to use, if not all of the
             challenge's (see get_usable_worker_instance_types)
+        on_demand_fallback {bool} -- create the challenge's On-Demand
+            fallback nodegroup instead: On-Demand capacity, and no nodes
+            until the autoscale Lambda adds them. Its name is recorded by
+            sync_on_demand_fallback_nodegroup, not here
+        wait {bool} -- wait for it to become ACTIVE before returning
+        deadline {float} -- a time.monotonic() by which the create request
+            must end, if any (see get_fallback_sync_deadline)
     Returns:
         {dict or None} -- the create_nodegroup response, or None when the
             nodegroup was not created. A nodegroup that was created but did
@@ -2786,6 +3036,13 @@ def create_nodegroup_for_challenge(
         "nodeRole": cluster_meta["EKS_NODEGROUP_ROLE_ARN"],
         "capacityType": challenge_obj.worker_capacity_type or "ON_DEMAND",
     }
+    if on_demand_fallback:
+        create_kwargs["capacityType"] = "ON_DEMAND"
+        create_kwargs["scalingConfig"] = {
+            "minSize": 0,
+            "maxSize": max(1, challenge_obj.max_worker_instance or 1),
+            "desiredSize": 0,
+        }
     if settings.EKS_NODEGROUP_CILIUM_NOT_READY_TAINT:
         create_kwargs["taints"] = [CILIUM_NOT_READY_TAINT]
     if settings.EKS_NODEGROUP_NODE_REPAIR:
@@ -2802,6 +3059,13 @@ def create_nodegroup_for_challenge(
                 nodegroup_name,
                 challenge_obj.pk,
             )
+    if deadline is not None and not _has_time_for_request(deadline):
+        logger.error(
+            "No time was left to create nodegroup %s for challenge %s.",
+            nodegroup_name,
+            challenge_obj.pk,
+        )
+        return None
     try:
         response = client.create_nodegroup(**create_kwargs)
         logger.info("Nodegroup create: {}".format(response))
@@ -2810,12 +3074,16 @@ def create_nodegroup_for_challenge(
         return None
 
     # Record the name so autoscaling targets this nodegroup explicitly.
-    try:
-        ChallengeEvaluationCluster.objects.filter(
-            challenge_id=challenge_obj.pk
-        ).update(nodegroup_name=nodegroup_name)
-    except DatabaseError as e:
-        logger.exception(e)
+    if not on_demand_fallback:
+        try:
+            ChallengeEvaluationCluster.objects.filter(
+                challenge_id=challenge_obj.pk
+            ).update(nodegroup_name=nodegroup_name)
+        except DatabaseError as e:
+            logger.exception(e)
+
+    if not wait:
+        return response
 
     try:
         waiter = client.get_waiter("nodegroup_active")
@@ -2834,6 +3102,294 @@ def create_nodegroup_for_challenge(
         )
 
     return response
+
+
+def _delete_fallback_nodegroup(client, cluster_name, fallback_name, deadline):
+    """
+    Delete an On-Demand fallback nodegroup and wait until it is gone.
+
+    Returns:
+        {tuple} -- whether it is known to be gone, and what went wrong, or
+            None once it is gone. A deletion that EKS took but that has not
+            finished, or that failed (DELETE_FAILED), is not gone.
+    """
+    if not _has_time_for_request(deadline):
+        return False, "No time was left to delete nodegroup {}.".format(
+            fallback_name
+        )
+    try:
+        client.delete_nodegroup(
+            clusterName=cluster_name, nodegroupName=fallback_name
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return True, None
+        logger.exception(e)
+        return False, "Could not delete nodegroup {}: {}".format(
+            fallback_name, e
+        )
+    except BotoCoreError as e:
+        logger.exception(e)
+        return False, "Could not delete nodegroup {}: {}".format(
+            fallback_name, e
+        )
+    error = _wait_for_nodegroup(
+        client, cluster_name, fallback_name, None, deadline
+    )
+    if error:
+        return False, (
+            "Nodegroup {} was not deleted in time, or its deletion "
+            "failed: {}".format(fallback_name, error)
+        )
+    return True, None
+
+
+def sync_on_demand_fallback_nodegroup(
+    client, challenge_obj, cluster_name, nodegroup_name, instance_types=None
+):
+    """
+    Give a challenge an On-Demand fallback nodegroup if, and only if, it
+    needs one.
+
+    Called after the main nodegroup is created or recreated. An existing
+    fallback nodegroup is deleted first: it was built from the challenge's
+    old instance types, AMI and disk size, which cannot be changed in place.
+    A new one is created when the challenge runs on Spot (see
+    is_on_demand_fallback_enabled). Deleting it terminates any submission
+    running on it, as recreating the main nodegroup does.
+
+    The fallback's name is recorded on the challenge's cluster once created,
+    and cleared once EKS takes its deletion, which also terminates its
+    nodes. The autoscale Lambda scales it while it is recorded, so one that
+    could not be deleted is still scaled down. Submissions move to it only
+    while it is also ready (see get_on_demand_fallback_nodegroup): from its
+    creation, once EKS reports it ACTIVE, until the next sync starts, so
+    that none moves to a fallback that is being deleted, or may be, and a
+    fallback that could not be created leaves them on Spot.
+
+    Its calls to EKS, waits included, end by one deadline within its task's
+    soft time limit (see get_fallback_sync_deadline), given a client built
+    with FALLBACK_EKS_CLIENT_CONFIG. The new fallback is recorded as soon
+    as EKS takes its creation, before waiting for it. Run it with
+    sync_on_demand_fallback_nodegroup_task, so that it does not hold up the
+    main nodegroup's setup or recreation.
+
+    Arguments:
+        client -- boto3 EKS client authenticated for the challenge
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        cluster_name {str} -- name of eks cluster
+        nodegroup_name {str} -- name of the challenge's main nodegroup
+        instance_types {list} -- the instance types to use, if not all of the
+            challenge's
+    Returns:
+        {str or None} -- what went wrong, or None on success
+    """
+    deadline = get_fallback_sync_deadline()
+    fallback_name = get_on_demand_fallback_nodegroup_name(nodegroup_name)
+    try:
+        recorded = get_recorded_fallback_nodegroup_name(challenge_obj.pk)
+    except DatabaseError as e:
+        logger.exception(e)
+        return (
+            "Could not read the fallback nodegroup of challenge {}: {}".format(
+                challenge_obj.pk, e
+            )
+        )
+    # Marks this sync as the latest. A sync that started earlier and is
+    # still waiting for its fallback to become ACTIVE then cannot mark it
+    # ready while this one replaces it.
+    sync_id = uuid.uuid4()
+    if not _record_fallback_nodegroup(
+        challenge_obj.pk,
+        fallback_nodegroup_ready=False,
+        fallback_sync_id=sync_id,
+    ):
+        return "Could not stop moves to the fallback of challenge {}.".format(
+            challenge_obj.pk
+        )
+    if not _has_time_for_request(deadline):
+        return "No time was left to list the nodegroups of cluster {}.".format(
+            cluster_name
+        )
+    try:
+        existing = client.list_nodegroups(clusterName=cluster_name).get(
+            "nodegroups", []
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
+        return "Could not list nodegroups: {}".format(e)
+
+    # The recorded fallback was named after the main nodegroup it was made
+    # with, which may since have been replaced under another name. The name
+    # for this main nodegroup is deleted too, in case one was made but not
+    # recorded.
+    for name in dict.fromkeys((recorded, fallback_name)):
+        # Never the main nodegroup, even if a fallback was recorded under
+        # its name.
+        if not name or name not in existing or name == nodegroup_name:
+            continue
+        gone, error = _delete_fallback_nodegroup(
+            client, cluster_name, name, deadline
+        )
+        if gone and name == recorded:
+            if not _record_fallback_nodegroup(
+                challenge_obj.pk, fallback_nodegroup_name=None
+            ):
+                return (
+                    "Deleting nodegroup {}, but could not record it.".format(
+                        name
+                    )
+                )
+            recorded = None
+        if error:
+            return error
+        logger.info(
+            "Deleted On-Demand fallback nodegroup %s of challenge %s.",
+            name,
+            challenge_obj.pk,
+        )
+    if recorded and not _record_fallback_nodegroup(
+        challenge_obj.pk, fallback_nodegroup_name=None
+    ):
+        # Recorded, but no longer on the cluster, or the main nodegroup.
+        return "Could not record that nodegroup {} is gone.".format(recorded)
+
+    if not is_on_demand_fallback_enabled(challenge_obj):
+        return None
+
+    if not _has_time_for_request(deadline):
+        return "No time was left to create nodegroup {}.".format(fallback_name)
+    try:
+        response = create_nodegroup_for_challenge(
+            client,
+            challenge_obj,
+            cluster_name,
+            fallback_name,
+            instance_types=instance_types,
+            on_demand_fallback=True,
+            wait=False,
+            deadline=deadline,
+        )
+    except BotoCoreError as e:
+        # The request did not reach EKS, or its answer was lost. If EKS did
+        # create the nodegroup, recreating deletes it before trying again.
+        logger.exception(e)
+        return "Could not create nodegroup {}: {}".format(fallback_name, e)
+    if response is None:
+        return "Could not create nodegroup {}.".format(fallback_name)
+    # It exists, so the autoscale Lambda scales it from now on, but no
+    # submission moves to it until EKS reports it ACTIVE: one that failed
+    # to be created (CREATE_FAILED) could never run them.
+    if not _record_fallback_nodegroup(
+        challenge_obj.pk, fallback_nodegroup_name=fallback_name
+    ):
+        return "Created nodegroup {}, but could not record it.".format(
+            fallback_name
+        )
+    wait_error = _wait_for_nodegroup(
+        client, cluster_name, fallback_name, "ACTIVE", deadline
+    )
+    if wait_error:
+        return "Nodegroup {} is not ACTIVE: {}.".format(
+            fallback_name, wait_error
+        )
+    if not _record_fallback_nodegroup(
+        challenge_obj.pk, only_for_sync=sync_id, fallback_nodegroup_ready=True
+    ):
+        return (
+            "Could not record that nodegroup {} is ready, or a later sync "
+            "of it started.".format(fallback_name)
+        )
+    logger.info(
+        "Created On-Demand fallback nodegroup %s for challenge %s.",
+        fallback_name,
+        challenge_obj.pk,
+    )
+    return None
+
+
+@app.task
+def sync_on_demand_fallback_nodegroup_task(
+    challenge_pk, nodegroup_name, instance_types=None
+):
+    """
+    Run sync_on_demand_fallback_nodegroup for a challenge in its own task.
+
+    The main nodegroup's setup and recreation queue it once the main
+    nodegroup is there, so that neither waits for the fallback, and each has
+    its own task time limit.
+
+    Arguments:
+        challenge_pk {int} -- challenge primary key
+        nodegroup_name {str} -- name of the challenge's main nodegroup
+        instance_types {list} -- the instance types to use, if not all of the
+            challenge's
+    Returns:
+        {dict} -- {"message": ...} on success, {"error": ...} otherwise
+    """
+    from .utils import get_aws_credentials_for_challenge
+
+    challenge, cluster = _get_challenge_cluster(challenge_pk)
+    if challenge is None:
+        return {
+            "error": "Challenge {} has no evaluation cluster.".format(
+                challenge_pk
+            )
+        }
+    client = get_boto3_client(
+        "eks",
+        get_aws_credentials_for_challenge(challenge_pk),
+        config=FALLBACK_EKS_CLIENT_CONFIG,
+    )
+    if client is None:
+        message = "Could not build an EKS client for challenge {}.".format(
+            challenge_pk
+        )
+        logger.error(message)
+        return {"error": message}
+    error = sync_on_demand_fallback_nodegroup(
+        client,
+        challenge,
+        cluster.name,
+        nodegroup_name,
+        instance_types=instance_types,
+    )
+    if error:
+        message = (
+            "Challenge {} has no ready On-Demand fallback nodegroup: {} Its "
+            "Spot submissions cannot move to On-Demand until the 'Recreate "
+            "EKS nodegroup' admin action succeeds.".format(challenge_pk, error)
+        )
+        logger.error(message)
+        return {"error": message}
+    message = (
+        "Synced the On-Demand fallback nodegroup of challenge {}.".format(
+            challenge_pk
+        )
+    )
+    logger.info(message)
+    return {"message": message}
+
+
+def start_on_demand_fallback_sync(
+    challenge_pk, nodegroup_name, instance_types=None
+):
+    """
+    Queue sync_on_demand_fallback_nodegroup_task.
+
+    Returns:
+        {str or None} -- what went wrong, or None once it is queued
+    """
+    try:
+        sync_on_demand_fallback_nodegroup_task.delay(
+            challenge_pk, nodegroup_name, instance_types
+        )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        # Whatever the broker raises: the main nodegroup is in place, and
+        # only the fallback is missing.
+        logger.exception(e)
+        return "Could not queue the On-Demand fallback sync: {}".format(e)
+    return None
 
 
 @app.task
@@ -2877,6 +3433,20 @@ def create_eks_nodegroup(challenge, cluster_name):
     )
     if response is None:
         return
+
+    # The main nodegroup works, so setup carries on whatever happens to
+    # the fallback: Spot submissions still run, and none moves to On-Demand
+    # until the fallback is ready.
+    fallback_error = start_on_demand_fallback_sync(
+        challenge_obj.pk, nodegroup_name, instance_types=instance_types
+    )
+    if fallback_error:
+        logger.error(
+            "Challenge %s has no On-Demand fallback nodegroup: %s Use the "
+            "'Recreate EKS nodegroup' admin action to retry.",
+            challenge_obj.pk,
+            fallback_error,
+        )
 
     construct_and_send_eks_cluster_creation_mail(challenge_obj)
     # starting the code-upload-worker
@@ -3250,6 +3820,13 @@ def _resolve_nodegroup_name(client, challenge_pk, cluster):
     except (ClientError, BotoCoreError) as e:
         logger.exception(e)
         return None
+    # A Spot challenge's On-Demand fallback nodegroup is never the main one.
+    if cluster.fallback_nodegroup_name:
+        nodegroups = [
+            name
+            for name in nodegroups
+            if name != cluster.fallback_nodegroup_name
+        ]
 
     if not nodegroups:
         # Also the state during initial cluster setup, before
@@ -3396,8 +3973,23 @@ def recreate_eks_nodegroup(self, challenge_pk):
         logger.error(message)
         return {"error": message}
 
-    message = "Recreated nodegroup {} for challenge {}.".format(
-        nodegroup_name, challenge_pk
+    fallback_error = start_on_demand_fallback_sync(
+        challenge_pk, nodegroup_name
+    )
+    if fallback_error:
+        message = (
+            "Recreated nodegroup {} for challenge {}, but not its On-Demand "
+            "fallback nodegroup: {} Spot submissions cannot move to "
+            "On-Demand until the nodegroup is recreated again.".format(
+                nodegroup_name, challenge_pk, fallback_error
+            )
+        )
+        logger.error(message)
+        return {"error": message}
+
+    message = (
+        "Recreated nodegroup {} for challenge {}. Its On-Demand fallback "
+        "nodegroup is synced separately.".format(nodegroup_name, challenge_pk)
     )
     logger.info(message)
     return {"message": message}

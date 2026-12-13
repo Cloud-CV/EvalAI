@@ -1340,6 +1340,18 @@ class ChallengeEvaluationCluster(TimeStampedModel):
     # Recorded at nodegroup creation so autoscaling targets an explicit
     # nodegroup instead of guessing the first entry from list_nodegroups.
     nodegroup_name = models.CharField(max_length=512, null=True, blank=True)
+    # A Spot challenge's On-Demand fallback nodegroup: its name is recorded
+    # once it is created and until EKS takes its deletion, and the autoscale
+    # Lambda scales it meanwhile. Submissions move to it only while it is
+    # also ready, from its creation until it is next replaced or deleted
+    # (see sync_on_demand_fallback_nodegroup).
+    fallback_nodegroup_name = models.CharField(
+        max_length=512, null=True, blank=True
+    )
+    fallback_nodegroup_ready = models.BooleanField(default=False)
+    # The latest sync of the fallback to start: only it may mark the
+    # fallback ready.
+    fallback_sync_id = models.UUIDField(null=True, blank=True)
     ecr_all_access_policy_arn = models.CharField(
         max_length=512, null=True, blank=True
     )

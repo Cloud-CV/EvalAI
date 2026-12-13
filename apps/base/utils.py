@@ -327,13 +327,15 @@ def get_url_from_hostname(hostname):
     return url
 
 
-def get_boto3_client(resource, aws_keys):
+def get_boto3_client(resource, aws_keys, config=None):
     """
     Returns the boto3 client for a resource in AWS
     Arguments:
         resource {str} -- Name of the resource for which
             client is to be created
         aws_keys {dict} -- AWS keys which are to be used
+        config {botocore.config.Config} -- timeouts and retries, if not
+            the defaults
     Returns:
         Boto3 client object for the resource
     """
@@ -343,6 +345,7 @@ def get_boto3_client(resource, aws_keys):
             region_name=aws_keys["AWS_REGION"],
             aws_access_key_id=aws_keys["AWS_ACCESS_KEY_ID"],
             aws_secret_access_key=aws_keys["AWS_SECRET_ACCESS_KEY"],
+            config=config,
         )
         return client
     except Exception as e:  # pylint: disable=broad-exception-caught
