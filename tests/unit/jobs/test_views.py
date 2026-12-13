@@ -3463,17 +3463,92 @@ class UpdateSubmissionTest(BaseAPITestClass):
 
         self.assertEqual(self.submission.status, Submission.FAILED)
 
-    def test_an_outcome_wins_over_a_stale_jobs_failure(self):
-        """The submission has finished: the failure is ignored, not refused,
-        so the worker can let go of the message."""
+    def test_a_stale_jobs_failure_is_refused_whatever_the_outcome(self):
+        """The submission's On-Demand Job decided its outcome, or is
+        deciding it, as by handing predictions over for scoring. A report
+        about its old Spot Job is refused, not ignored: the worker would
+        otherwise clean up as if the Spot Job were the latest, and delete
+        the On-Demand Job beside it. It leaves both to the next poll."""
+        self.make_static()
+        for status_, predictions in (
+            (Submission.FINISHED, None),
+            (Submission.RUNNING, "predictions.json"),
+        ):
+            with self.subTest(status=status_):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=status_,
+                    submission_input_file=predictions,
+                    job_name=["submission-1", "submission-1-on-demand"],
+                    stderr_file="",
+                )
+
+                self.report_job_failure(
+                    expected_status=status.HTTP_409_CONFLICT,
+                    job_failure="true",
+                    job_name="submission-1",
+                )
+
+                self.assertEqual(self.submission.status, status_)
+                self.assertFalse(self.submission.stderr_file)
+
+    def test_an_outcome_wins_over_its_latest_jobs_failure(self):
+        """The failure is ignored, not refused, so the worker can let go of
+        the message."""
         Submission.objects.filter(pk=self.submission.pk).update(
             status=Submission.FINISHED,
             job_name=["submission-1", "submission-1-on-demand"],
         )
 
-        self.report_job_failure(job_failure="true", job_name="submission-1")
+        self.report_job_failure(
+            job_failure="true", job_name="submission-1-on-demand"
+        )
 
         self.assertEqual(self.submission.status, Submission.FINISHED)
+
+    def test_a_failure_report_for_another_challenge_is_refused(self):
+        """The host is authorized for the URL's challenge only: it must not
+        change another challenge's submission, or learn its Jobs."""
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+        other_challenge = Challenge.objects.create(
+            title="Other Challenge",
+            description="Description for other challenge",
+            terms_and_conditions="Terms and conditions",
+            submission_guidelines="Submission guidelines",
+            creator=self.challenge_host_team,
+            start_date=timezone.now() - timedelta(days=2),
+            end_date=timezone.now() + timedelta(days=1),
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        for job_name in ("submission-1", "submission-1-on-demand"):
+            with self.subTest(job_name=job_name):
+                response = self.client.put(
+                    reverse_lazy(
+                        "jobs:update_submission",
+                        kwargs={"challenge_pk": other_challenge.pk},
+                    ),
+                    {
+                        "challenge_phase": self.challenge_phase.pk,
+                        "submission": self.submission.pk,
+                        "stdout": "",
+                        "stderr": "Submission Job Failed.",
+                        "environment_log": "",
+                        "submission_status": "FAILED",
+                        "result": "[]",
+                        "metadata": "",
+                        "job_failure": "true",
+                        "job_name": job_name,
+                    },
+                )
+
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                self.assertNotIn("on-demand", str(response.data))
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, Submission.RUNNING)
 
     def test_other_failure_reports_are_applied_as_before(self):
         """The scoring worker fails a submission whose predictions it was

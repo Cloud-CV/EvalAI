@@ -1364,6 +1364,13 @@ def update_submission(request, challenge_pk):
         submission_result = request.data.get("result", "")
         metadata = request.data.get("metadata", "")
         submission = get_submission_model(submission_pk)
+        # As for PATCH: the host is authorized for the URL's challenge only,
+        # and must not change, or learn the Jobs of, another's submission.
+        if submission.challenge_phase.challenge_id != int(challenge_pk):
+            response_data = {
+                "error": "Sorry, you are not authorized to make this request!"
+            }
+            return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
         previous_submission_status = submission.status
 
         public_results = []
@@ -1515,22 +1522,10 @@ def update_submission(request, challenge_pk):
                 submission = Submission.objects.select_for_update().get(
                     pk=submission.pk
                 )
-                if is_job_failure_superseded(submission):
-                    logger.info(
-                        "Submission %s is %s%s; ignoring its Job's failure.",
-                        submission.pk,
-                        submission.status,
-                        (
-                            " with its predictions handed over for scoring"
-                            if submission.submission_input_file
-                            else ""
-                        ),
-                    )
-                    response_data = {
-                        "success": "The submission's outcome no longer "
-                        "depends on its Job; the failure was ignored"
-                    }
-                    return Response(response_data, status=status.HTTP_200_OK)
+                # A Job the submission no longer runs as is refused first,
+                # whatever the submission's state: the worker then leaves
+                # the submission's latest Job, and its message, to the next
+                # poll, which reads the submission as it is now.
                 failed_job_name = request.data.get("job_name")
                 latest_job_name = get_job_that_superseded(
                     submission, failed_job_name
@@ -1552,6 +1547,22 @@ def update_submission(request, challenge_pk):
                     return Response(
                         response_data, status=status.HTTP_409_CONFLICT
                     )
+                if is_job_failure_superseded(submission):
+                    logger.info(
+                        "Submission %s is %s%s; ignoring its Job's failure.",
+                        submission.pk,
+                        submission.status,
+                        (
+                            " with its predictions handed over for scoring"
+                            if submission.submission_input_file
+                            else ""
+                        ),
+                    )
+                    response_data = {
+                        "success": "The submission's outcome no longer "
+                        "depends on its Job; the failure was ignored"
+                    }
+                    return Response(response_data, status=status.HTTP_200_OK)
             log_submission_artifact_upload_context(
                 submission,
                 "jobs.views.update_submission.put",
