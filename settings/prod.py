@@ -133,18 +133,40 @@ CACHES["default"]["LOCATION"] = _memcached_location  # noqa: F405
 # sending an X-Forwarded-For header of its own.
 REST_FRAMEWORK = {**REST_FRAMEWORK, "NUM_PROXIES": 2}  # noqa: F405
 
+
+def _sentry_release():
+    """Return the commit being run, so each Sentry event names its deploy.
+
+    SENTRY_RELEASE wins if set. Otherwise use the commit every image is
+    built with (EVALAI_GIT_REVISION, see the Dockerfiles), which the SDK
+    does not read by itself.
+    """
+    for name in ("SENTRY_RELEASE", "EVALAI_GIT_REVISION"):
+        value = os.environ.get(name, "").strip()
+        if value and value != "unknown":
+            return value
+    return None
+
+
+# Trace a tenth of requests and Celery tasks everywhere but staging, which
+# has little traffic and is where a change is checked first. Production
+# traced every request, sending Sentry one near-identical trace per request;
+# a tenth still shows the slow endpoints and their N+1 queries.
+SENTRY_TRACES_SAMPLE_RATE = (
+    1.0 if os.environ.get("ENVIRONMENT") == "staging" else 0.1
+)
+
 # Initialize Sentry SDK
 sentry_sdk.init(
     dsn=os.environ.get("SENTRY_URL"),
     integrations=[DjangoIntegration()],
     before_send=_sentry_before_send,
-    # Set traces_sample_rate to 1.0 to capture 100% of transactions for
-    # performance monitoring.
-    traces_sample_rate=1.0,
-    # Set profiles_sample_rate to 1.0 to profile 100% of sampled transactions.
+    traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE,
+    # Relative to traces_sample_rate: profile every traced request.
     profiles_sample_rate=1.0,
     send_default_pii=True,
     environment=os.environ.get("ENVIRONMENT"),
+    release=_sentry_release(),
 )
 
 # https://docs.djangoproject.com/en/1.10/ref/settings/#secure-proxy-ssl-header
