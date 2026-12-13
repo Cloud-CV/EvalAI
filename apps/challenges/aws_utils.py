@@ -3419,7 +3419,11 @@ def _replace_fallback_nodegroup(
 
 @app.task(bind=True, max_retries=FALLBACK_SYNC_MAX_RETRIES)
 def sync_on_demand_fallback_nodegroup_task(
-    self, challenge_pk, nodegroup_name, instance_types=None
+    self,
+    challenge_pk,
+    nodegroup_name,
+    instance_types=None,
+    configured_instance_types=None,
 ):
     """
     Run sync_on_demand_fallback_nodegroup for a challenge in its own task.
@@ -3434,6 +3438,9 @@ def sync_on_demand_fallback_nodegroup_task(
         nodegroup_name {str} -- name of the challenge's main nodegroup
         instance_types {list} -- the instance types to use, if not all of the
             challenge's
+        configured_instance_types {list} -- the challenge's instance types
+            (see get_worker_instance_types) that instance_types was chosen
+            from
     Returns:
         {dict} -- {"message": ...} on success, {"error": ...} otherwise
     """
@@ -3446,10 +3453,9 @@ def sync_on_demand_fallback_nodegroup_task(
                 challenge_pk
             )
         }
+    credentials = get_aws_credentials_for_challenge(challenge_pk)
     client = get_boto3_client(
-        "eks",
-        get_aws_credentials_for_challenge(challenge_pk),
-        config=FALLBACK_EKS_CLIENT_CONFIG,
+        "eks", credentials, config=FALLBACK_EKS_CLIENT_CONFIG
     )
     if client is None:
         message = "Could not build an EKS client for challenge {}.".format(
@@ -3457,6 +3463,25 @@ def sync_on_demand_fallback_nodegroup_task(
         )
         logger.error(message)
         return {"error": message}
+    if (
+        instance_types is not None
+        and configured_instance_types is not None
+        and get_worker_instance_types(challenge)
+        != list(configured_instance_types)
+    ):
+        # The challenge's instance types changed after instance_types was
+        # chosen from them, as while this sync waited for another to end.
+        # Each try reads the challenge again, so choose again from its
+        # current types, as its setup does: a sync queued before the change
+        # must not bring back the old hardware.
+        logger.info(
+            "The worker instance types of challenge %s changed since its "
+            "On-Demand fallback sync was queued. Using the current ones.",
+            challenge_pk,
+        )
+        instance_types = get_usable_worker_instance_types(
+            challenge, get_boto3_client("ec2", credentials)
+        )
     try:
         error = sync_on_demand_fallback_nodegroup(
             client,
@@ -3491,7 +3516,10 @@ def sync_on_demand_fallback_nodegroup_task(
 
 
 def start_on_demand_fallback_sync(
-    challenge_pk, nodegroup_name, instance_types=None
+    challenge_pk,
+    nodegroup_name,
+    instance_types=None,
+    configured_instance_types=None,
 ):
     """
     Queue sync_on_demand_fallback_nodegroup_task.
@@ -3501,7 +3529,10 @@ def start_on_demand_fallback_sync(
     """
     try:
         sync_on_demand_fallback_nodegroup_task.delay(
-            challenge_pk, nodegroup_name, instance_types
+            challenge_pk,
+            nodegroup_name,
+            instance_types,
+            configured_instance_types,
         )
     except Exception as e:  # pylint: disable=broad-exception-caught
         # Whatever the broker raises: the main nodegroup is in place, and
@@ -3538,7 +3569,8 @@ def create_eks_nodegroup(challenge, cluster_name):
     nodegroup_name = get_nodegroup_name_for_challenge(challenge_obj)
     challenge_aws_keys = get_aws_credentials_for_challenge(challenge_obj.pk)
     client = get_boto3_client("eks", challenge_aws_keys)
-    instance_types = get_worker_instance_types(challenge_obj)
+    configured_instance_types = get_worker_instance_types(challenge_obj)
+    instance_types = configured_instance_types
     if len(instance_types) > 1:
         instance_types = get_usable_worker_instance_types(
             challenge_obj, get_boto3_client("ec2", challenge_aws_keys)
@@ -3557,7 +3589,10 @@ def create_eks_nodegroup(challenge, cluster_name):
     # the fallback: Spot submissions still run, and none moves to On-Demand
     # until the fallback is ready.
     fallback_error = start_on_demand_fallback_sync(
-        challenge_obj.pk, nodegroup_name, instance_types=instance_types
+        challenge_obj.pk,
+        nodegroup_name,
+        instance_types=instance_types,
+        configured_instance_types=configured_instance_types,
     )
     if fallback_error:
         logger.error(

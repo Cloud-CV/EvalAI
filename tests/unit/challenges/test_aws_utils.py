@@ -5,7 +5,7 @@ import unittest
 import uuid
 from http import HTTPStatus
 from unittest import TestCase, mock
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import MagicMock, call, mock_open, patch
 
 import pytest
 from botocore.exceptions import (
@@ -10740,7 +10740,77 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
             sync_on_demand_fallback_nodegroup_task, "delay"
         ) as mock_delay:
             self.assertIsNone(start_on_demand_fallback_sync(1, "ng", ["a"]))
-        mock_delay.assert_called_once_with(1, "ng", ["a"])
+            self.assertIsNone(
+                start_on_demand_fallback_sync(1, "ng", ["a"], ["a", "b"])
+            )
+        self.assertEqual(
+            mock_delay.call_args_list,
+            [call(1, "ng", ["a"], None), call(1, "ng", ["a"], ["a", "b"])],
+        )
+
+    @patch("challenges.aws_utils.get_usable_worker_instance_types")
+    @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
+    def test_a_sync_queued_before_the_types_changed_chooses_again(
+        self, mock_credentials, mock_get_boto3_client, mock_sync, mock_usable
+    ):
+        """A sync from the challenge's setup waited for another, and the
+        host changed the instance types meanwhile: it must not bring back
+        the old ones."""
+        cluster = MagicMock()
+        cluster.name = "cluster"
+        mock_get_boto3_client.return_value = self.client
+        mock_sync.return_value = None
+        mock_usable.return_value = ["g5.xlarge"]
+        self.challenge.worker_instance_type = "g5.xlarge"
+        self.challenge.worker_extra_instance_types = ""
+        with patch(
+            "challenges.aws_utils._get_challenge_cluster",
+            return_value=(self.challenge, cluster),
+        ), patch("challenges.aws_utils.logger"):
+            sync_on_demand_fallback_nodegroup_task(
+                1,
+                "ng",
+                ["g4dn.xlarge"],
+                ["g4dn.xlarge", "g4dn.2xlarge"],
+            )
+        mock_usable.assert_called_once_with(self.challenge, self.client)
+        mock_get_boto3_client.assert_any_call(
+            "ec2", mock_credentials.return_value
+        )
+        self.assertEqual(
+            mock_sync.call_args.kwargs["instance_types"], ["g5.xlarge"]
+        )
+
+    @patch("challenges.aws_utils.get_usable_worker_instance_types")
+    @patch("challenges.aws_utils.sync_on_demand_fallback_nodegroup")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
+    def test_a_sync_keeps_its_types_while_the_challenges_are_unchanged(
+        self, mock_credentials, mock_get_boto3_client, mock_sync, mock_usable
+    ):
+        """The subset chosen at setup stays, as do the types of a sync
+        queued before configured_instance_types was passed."""
+        cluster = MagicMock()
+        cluster.name = "cluster"
+        mock_get_boto3_client.return_value = self.client
+        mock_sync.return_value = None
+        self.challenge.worker_instance_type = "g4dn.xlarge"
+        self.challenge.worker_extra_instance_types = "g4dn.2xlarge"
+        for configured in (["g4dn.xlarge", "g4dn.2xlarge"], None):
+            with self.subTest(configured=configured), patch(
+                "challenges.aws_utils._get_challenge_cluster",
+                return_value=(self.challenge, cluster),
+            ):
+                sync_on_demand_fallback_nodegroup_task(
+                    1, "ng", ["g4dn.xlarge"], configured
+                )
+                self.assertEqual(
+                    mock_sync.call_args.kwargs["instance_types"],
+                    ["g4dn.xlarge"],
+                )
+        mock_usable.assert_not_called()
 
     @patch("challenges.models.ChallengeEvaluationCluster")
     def test_recorded_fallback_is_read_from_the_cluster(self, mock_cluster):
@@ -10867,5 +10937,6 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         args, kwargs = mock_sync.call_args
         self.assertEqual(args, (1, mock_create.call_args.args[3]))
         self.assertEqual(kwargs["instance_types"], ["g4dn.xlarge"])
+        self.assertEqual(kwargs["configured_instance_types"], ["g4dn.xlarge"])
         # Spot submissions still run without the fallback.
         mock_service.assert_called_once()
