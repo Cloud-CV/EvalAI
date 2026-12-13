@@ -94,6 +94,7 @@ from .serializers import (
 from .tasks import download_file_and_publish_submission_message
 from .utils import (
     calculate_distinct_sorted_leaderboard_data,
+    get_job_that_superseded,
     get_leaderboard_data_model,
     get_submission_model,
     handle_submission_rerun,
@@ -1363,6 +1364,13 @@ def update_submission(request, challenge_pk):
         submission_result = request.data.get("result", "")
         metadata = request.data.get("metadata", "")
         submission = get_submission_model(submission_pk)
+        # As for PATCH: the host is authorized for the URL's challenge only,
+        # and must not change, or learn the Jobs of, another's submission.
+        if submission.challenge_phase.challenge_id != int(challenge_pk):
+            response_data = {
+                "error": "Sorry, you are not authorized to make this request!"
+            }
+            return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
         previous_submission_status = submission.status
 
         public_results = []
@@ -1514,6 +1522,31 @@ def update_submission(request, challenge_pk):
                 submission = Submission.objects.select_for_update().get(
                     pk=submission.pk
                 )
+                # A Job the submission no longer runs as is refused first,
+                # whatever the submission's state: the worker then leaves
+                # the submission's latest Job, and its message, to the next
+                # poll, which reads the submission as it is now.
+                failed_job_name = request.data.get("job_name")
+                latest_job_name = get_job_that_superseded(
+                    submission, failed_job_name
+                )
+                if latest_job_name:
+                    logger.info(
+                        "Submission %s now runs as Job %s; ignoring the "
+                        "failure of Job %s.",
+                        submission.pk,
+                        latest_job_name,
+                        failed_job_name,
+                    )
+                    response_data = {
+                        "error": "Submission {} now runs as Job {}; the "
+                        "failure of Job {} was not applied".format(
+                            submission.pk, latest_job_name, failed_job_name
+                        )
+                    }
+                    return Response(
+                        response_data, status=status.HTTP_409_CONFLICT
+                    )
                 if is_job_failure_superseded(submission):
                     logger.info(
                         "Submission %s is %s%s; ignoring its Job's failure.",

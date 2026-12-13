@@ -127,6 +127,11 @@ ON_DEMAND = "ON_DEMAND"
 # ON_DEMAND_JOB_NAME_SUFFIX in apps/jobs/code_upload_pending.py must match:
 # the autoscale Lambda scales the fallback nodegroup for those submissions.
 ON_DEMAND_JOB_NAME_SUFFIX = "-on-demand"
+# Kubernetes deletes an On-Demand Job this long after it ends. A worker
+# deletes it well before that once it is done with it; this removes one no
+# poll will come back for, as the held Job of a refused move whose
+# submission's message is gone: held until its deadline, it then fails.
+ON_DEMAND_JOB_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_SPOT_CAPACITY_WAIT_SECONDS = 30 * 60
 SPOT_CAPACITY_WAIT_SECONDS = _get_non_negative_int_env(
     "SPOT_CAPACITY_WAIT_SECONDS", DEFAULT_SPOT_CAPACITY_WAIT_SECONDS
@@ -237,6 +242,17 @@ def is_disrupted_pod(pod):
     )
 
 
+# A moved submission's On-Demand Job is created with its Pods held by this
+# scheduling gate, which the scheduler ignores until it is removed, and the
+# hold is removed only once EvalAI has recorded the move (see
+# release_moved_job). A move that is refused, or never recorded, then
+# leaves a Job that cannot run the submission a second time, and no worker
+# needs to delete an On-Demand Job that another may still be recording.
+MOVE_GATE = "eval.ai/on-demand-move"
+# (connect, read) seconds for the calls that release a moved Job.
+MOVE_REQUEST_TIMEOUT = (10, 30)
+
+
 def _get_bool_env(name, default):
     """Read a true/false setting, falling back to its default."""
     raw_value = os.environ.get(name)
@@ -275,7 +291,7 @@ SUBMISSION_RELEASED_AT_ANNOTATION = "eval.ai/released-at"
 SUBMISSIONS_IN_ORDER = _get_bool_env("SUBMISSIONS_IN_ORDER", True)
 
 
-def get_job_body(api_instance, job, hold=False):
+def get_job_body(api_instance, job, hold=False, gates=()):
     """Return a Job as the request body, with its pod failure policy.
 
     The pinned kubernetes client has no model for podFailurePolicy or
@@ -285,12 +301,16 @@ def get_job_body(api_instance, job, hold=False):
     Arguments:
         hold {[bool]} -- True to create the Job's Pods held until their
             submission's turn (see SubmissionOrder)
+        gates -- names of other scheduling gates to hold the Job's Pods with
     """
     body = api_instance.api_client.sanitize_for_serialization(job)
     body["spec"]["podFailurePolicy"] = POD_FAILURE_POLICY
+    gates = list(gates)
     if hold:
+        gates.append(SUBMISSION_ORDER_GATE)
+    if gates:
         body["spec"]["template"]["spec"]["schedulingGates"] = [
-            {"name": SUBMISSION_ORDER_GATE}
+            {"name": gate} for gate in gates
         ]
     return body
 
@@ -474,6 +494,25 @@ def get_pod_time_limit(pod):
     return None
 
 
+def get_job_time_limit(job):
+    """Return the time limit a Job, read as a dict, was created with, or
+    None. As get_pod_time_limit, from its Pod template."""
+    template_spec = ((job.get("spec") or {}).get("template") or {}).get(
+        "spec"
+    ) or {}
+    containers = list(template_spec.get("containers") or []) + list(
+        template_spec.get("initContainers") or []
+    )
+    for container in containers:
+        for env in container.get("env") or []:
+            if env.get("name") == "SUBMISSION_TIME_LIMIT":
+                try:
+                    return int(env.get("value"))
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
 def get_volume_mount_object(mount_path, name, read_only=False):
     volume_mount = client.V1VolumeMount(
         mount_path=mount_path, name=name, read_only=read_only
@@ -629,6 +668,7 @@ def get_job_object(submission_pk, spec, capacity_type=None):
     name = "submission-{0}".format(submission_pk)
     if capacity_type == ON_DEMAND:
         name += ON_DEMAND_JOB_NAME_SUFFIX
+        spec.ttl_seconds_after_finished = ON_DEMAND_JOB_TTL_SECONDS
     job = client.V1Job(
         api_version="batch/v1",
         kind="Job",
@@ -985,7 +1025,7 @@ def create_static_code_upload_submission_job_object(
     return job
 
 
-def create_job(api_instance, job, hold=False):
+def create_job(api_instance, job, hold=False, gates=()):
     """Function to create a job on AWS EKS cluster
 
     Arguments:
@@ -993,13 +1033,14 @@ def create_job(api_instance, job, hold=False):
         job {[AWS EKS job object]} -- Job object returned after running create_job_object fucntion
         hold {[bool]} -- True to hold the Job's Pods until their
             submission's turn (see SubmissionOrder)
+        gates -- names of other scheduling gates to hold the Job's Pods with
 
     Returns:
         [V1Job object] -- [AWS EKS V1Job]
         For reference: https://github.com/kubernetes-client/python/blob/master/kubernetes/docs/V1Job.md
     """
     api_response = api_instance.create_namespaced_job(
-        body=get_job_body(api_instance, job, hold=hold),
+        body=get_job_body(api_instance, job, hold=hold, gates=gates),
         namespace="default",
         pretty=True,
     )
@@ -1007,18 +1048,27 @@ def create_job(api_instance, job, hold=False):
     return api_response
 
 
-def delete_job(api_instance, job_name):
+def delete_job(api_instance, job_name, uid=None):
     """Function to delete a job on AWS EKS cluster
 
     Arguments:
         api_instance {[AWS EKS API object]} -- API object for deleting job
         job_name {[string]} -- Name of the job to be terminated
+        uid -- given, delete only the Job with this UID: Kubernetes answers
+            409 if the Job by that name is another one, made since
+
+    Raises:
+        ApiException: as from Kubernetes
     """
     api_response = api_instance.delete_namespaced_job(
         name=job_name,
         namespace="default",
         body=client.V1DeleteOptions(
-            propagation_policy="Foreground", grace_period_seconds=5
+            propagation_policy="Foreground",
+            grace_period_seconds=5,
+            preconditions=(
+                client.V1Preconditions(uid=uid) if uid is not None else None
+            ),
         ),
     )
     logger.info("Job deleted with status='%s'" % str(api_response.status))
@@ -1236,12 +1286,39 @@ def cleanup_submission(
             # meanwhile: handed its predictions over for scoring, finished
             # or been cancelled.
             "job_failure": "true",
+            # And refuses it if the submission now runs as another Job, as
+            # when another worker moved it to On-Demand after this poll
+            # read it.
+            "job_name": job_name,
         }
-        evalai.update_submission_data(submission_data, challenge_pk, phase_pk)
+        try:
+            evalai.update_submission_data(
+                submission_data, challenge_pk, phase_pk
+            )
+        except HTTPError as e:
+            if e.response is None or e.response.status_code != 409:
+                raise
+            # The submission and its message belong to its new Job.
+            logger.info(
+                "Submission {} has moved on from Job {} since this poll "
+                "read it. Leaving it to the next poll.".format(
+                    submission_pk, job_name
+                )
+            )
+            return
+        # EvalAI has recorded the failure, or found that the submission's
+        # outcome no longer depends on this Job, which is still its latest:
+        # it refuses a report about any other Job first (409, above). It
+        # checks moves under the same row lock, so no move can be recorded
+        # any more, and a Job a move left beside this one can go. Until
+        # Kubernetes takes its delete, the message stays for the next poll.
+        left_deleted = delete_jobs_left_by_moves(api_instance, job_name)
         try:
             delete_job(api_instance, job_name)
         except Exception as e:
             logger.exception("Failed to delete submission job: {}".format(e))
+        if not left_deleted:
+            return
         message_receipt_handle = message.get("receipt_handle")
         if message_receipt_handle:
             evalai.delete_message_from_sqs_queue(message_receipt_handle)
@@ -1659,10 +1736,12 @@ class RecentNames:
         self._names.clear()
 
 
-# The latest Jobs of submissions whose Job left by a move to On-Demand this
-# worker saw deleted, or found missing, so that it stops checking. Kept in
-# memory and bounded: a name forgotten, or lost in a restart, costs one
-# more check.
+# The On-Demand Jobs of moved submissions whose Spot Job this worker saw
+# deleted, or found missing, so that it stops deleting it: nothing makes a
+# Spot Job again once its submission has moved. Kept in memory and bounded:
+# a name forgotten, or lost in a restart, costs one more delete. Spot Jobs
+# are never kept here: another worker's move can put an On-Demand Job beside
+# one at any time.
 jobs_left_by_moves_deleted = RecentNames(10000)
 
 
@@ -1672,9 +1751,10 @@ def get_job_left_by_moves(job_name):
 
     For an On-Demand Job, the Spot Job it replaced: move_to_on_demand
     deletes it once EvalAI records the move, but that delete can fail, and
-    never runs if EvalAI saved the move but its response was lost. For any
-    other Job, the On-Demand Job of a move EvalAI refused, if deleting it
-    failed then. Either can run the submission a second time.
+    never runs if EvalAI saved the move but its response was lost. It can
+    run the submission a second time. For any other Job, the On-Demand Job
+    of a move that EvalAI refused or never recorded: held by MOVE_GATE, it
+    cannot run, and goes once the submission has ended.
     """
     if not job_name:
         return None
@@ -1683,17 +1763,29 @@ def get_job_left_by_moves(job_name):
     return job_name + ON_DEMAND_JOB_NAME_SUFFIX
 
 
-def delete_job_if_present(api_instance, job_name):
+def delete_job_if_present(api_instance, job_name, uid=None):
     """Delete a Job, if it is there.
+
+    Arguments:
+        uid -- given, delete only the Job with this UID, one that was read:
+            a Job made since under the same name stays
 
     Returns:
         {bool} -- False if Kubernetes refused the delete, True once it took
-            it or found no such Job
+            it or found no such Job, or, given uid, only another one
     """
     try:
-        delete_job(api_instance, job_name)
+        if uid is None:
+            delete_job(api_instance, job_name)
+        else:
+            delete_job(api_instance, job_name, uid=uid)
     except ApiException as e:
-        if e.status != 404:
+        if e.status == 409 and uid is not None:
+            logger.info(
+                "Job {} was made again since it was read. Leaving the new "
+                "one.".format(job_name)
+            )
+        elif e.status != 404:
             logger.error(
                 "Job {} could not be deleted and may still run: {}".format(
                     job_name, e
@@ -1703,19 +1795,35 @@ def delete_job_if_present(api_instance, job_name):
     return True
 
 
-def has_job(api_instance, job_name):
-    """Return True if a Job exists.
+def find_job(api_instance, job_name):
+    """Return a Job as a dict, or None if there is no such Job.
+
+    Read raw: the pinned kubernetes client has no model for schedulingGates
+    and would drop the template's.
 
     Raises:
         ApiException: for an error other than the Job not being found
     """
     try:
-        api_instance.read_namespaced_job(job_name, "default")
+        response = api_instance.read_namespaced_job(
+            job_name, "default", _preload_content=False
+        )
     except ApiException as e:
         if e.status == 404:
-            return False
+            return None
         raise
-    return True
+    return json.loads(response.data)
+
+
+def is_held_until_moved(job):
+    """Return True if a Job, read as a dict, makes Pods held by MOVE_GATE."""
+    template_spec = ((job.get("spec") or {}).get("template") or {}).get(
+        "spec"
+    ) or {}
+    return any(
+        gate.get("name") == MOVE_GATE
+        for gate in template_spec.get("schedulingGates") or []
+    )
 
 
 def delete_jobs_left_by_moves(
@@ -1726,42 +1834,68 @@ def delete_jobs_left_by_moves(
     See get_job_left_by_moves. It is found by name alone, so this works
     after the worker restarts, and after the challenge stops moving
     submissions to On-Demand. Each poll of a submission tries until
-    Kubernetes takes the delete or finds no such Job; for a submission that
-    never moved, that is one check per worker run.
+    Kubernetes takes the delete or finds no such Job. The Spot Job beside an
+    On-Demand Job is remembered once deleted (see
+    jobs_left_by_moves_deleted).
 
-    An On-Demand Job beside a Spot Job is looked for before it is deleted,
-    and, given evalai and submission_pk, the submission is read again: if
-    another worker's move has made it the submission's Job meanwhile, it
-    stays.
+    The On-Demand Job beside a Spot Job is deleted once the submission has
+    ended, when evalai is not given. Until then it may be a move another
+    worker is still recording, and it is held (see MOVE_GATE). A poll, given
+    evalai and submission_pk, looks for it instead, as another worker's move
+    can make one at any time, and when it finds one reads the submission
+    again: if that move has made it the submission's Job since this poll
+    read it, this poll ends. A move makes the On-Demand Job before EvalAI
+    records it, so while there is none, the Spot Job is still the
+    submission's. One that is not held was made by a worker from before
+    MOVE_GATE and could run beside the Spot Job, so the poll deletes it.
 
     Returns:
-        {bool} -- False if Kubernetes refused the delete, so the next poll
-            must try again, and nothing may finish with the submission's
-            message meanwhile
+        {bool} -- False if this poll must end without acting on the
+            submission: Kubernetes refused the delete, so the next poll
+            tries again, or the submission has moved to another Job since
+            this poll read it
     Raises:
         Exception: when the Kubernetes API cannot be reached
     """
     left_job_name = get_job_left_by_moves(job_name)
-    if left_job_name is None or job_name in jobs_left_by_moves_deleted:
+    if left_job_name is None:
         return True
-    if not job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+    on_demand = job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX)
+    if on_demand and job_name in jobs_left_by_moves_deleted:
+        return True
+    left_job_uid = None
+    if not on_demand and evalai is not None and submission_pk is not None:
         try:
-            present = has_job(api_instance, left_job_name)
+            left_job = find_job(api_instance, left_job_name)
         except ApiException as e:
             logger.error(
                 "Could not look for Job {}: {}".format(left_job_name, e)
             )
             return False
-        if not present:
-            jobs_left_by_moves_deleted.add(job_name)
+        if left_job is None:
             return True
-        if evalai is not None and submission_pk is not None:
-            jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
-                "job_name"
-            ) or [None]
-            if jobs[-1] == left_job_name:
-                return True
-    if not delete_job_if_present(api_instance, left_job_name):
+        jobs = (evalai.get_submission_by_pk(submission_pk) or {}).get(
+            "job_name"
+        ) or [None]
+        if jobs[-1] != job_name:
+            logger.info(
+                "Submission {} moved to Job {} since this poll read it. "
+                "Leaving it to the next poll.".format(submission_pk, jobs[-1])
+            )
+            return False
+        if is_held_until_moved(left_job):
+            return True
+        # Made by a worker from before MOVE_GATE: it can run beside the
+        # Spot Job, so it goes, as it did then. Only that Job: a held one
+        # made since under its name may be a move that has been recorded.
+        logger.info(
+            "On-Demand Job {} beside Spot Job {} is not held. Deleting "
+            "it.".format(left_job_name, job_name)
+        )
+        left_job_uid = (left_job.get("metadata") or {}).get("uid")
+    if not delete_job_if_present(
+        api_instance, left_job_name, uid=left_job_uid
+    ):
         logger.error(
             "Job {}, left beside Job {} by a move to On-Demand, is still "
             "there. Trying to delete it again on the next poll.".format(
@@ -1769,8 +1903,60 @@ def delete_jobs_left_by_moves(
             )
         )
         return False
-    jobs_left_by_moves_deleted.add(job_name)
+    if on_demand:
+        jobs_left_by_moves_deleted.add(job_name)
     return True
+
+
+# Statuses after which EvalAI records no move: it moves a submission only
+# while it is queued or running.
+ENDED_SUBMISSION_STATUSES = (
+    "finished",
+    "failed",
+    "cancelled",
+    "partially_evaluated",
+)
+
+
+def delete_job_of_refused_move(
+    api_instance, evalai, submission_pk, job_name, job_uid
+):
+    """Delete the On-Demand Job of a refused move once its submission ended.
+
+    Another worker may have just moved the submission to this very Job, and
+    then it stays, as it does while the submission is still queued or
+    running on its Spot Job: held, it cannot run, and it goes once the
+    submission ends (see delete_jobs_left_by_moves), or a later move reuses
+    it. But the submission may already have ended and its message been
+    acknowledged, leaving no poll to delete it. EvalAI records no move once
+    a submission has ended, so the Job can go; only the Job this move made
+    or reused, by its UID. If the submission cannot be read again, or
+    Kubernetes refuses the delete, the Job stays held, and Kubernetes
+    deletes it once it has passed its deadline (see
+    ON_DEMAND_JOB_TTL_SECONDS).
+    """
+    try:
+        submission = evalai.get_submission_by_pk(submission_pk) or {}
+    except Exception as e:
+        logger.error(
+            "Could not read submission {} again: {}. Leaving On-Demand Job "
+            "{} held, for Kubernetes to delete after its deadline.".format(
+                submission_pk, e, job_name
+            )
+        )
+        return
+    jobs = submission.get("job_name") or [None]
+    if (
+        job_uid is None
+        or jobs[-1] == job_name
+        or submission.get("status") not in ENDED_SUBMISSION_STATUSES
+    ):
+        return
+    logger.info(
+        "Submission {} has ended. Deleting On-Demand Job {} of its refused "
+        "move.".format(submission_pk, job_name)
+    )
+    delete_job_if_present(api_instance, job_name, uid=job_uid)
 
 
 def move_to_on_demand(
@@ -1781,16 +1967,23 @@ def move_to_on_demand(
     message_body,
     spot_job_name,
     reason,
+    core_v1_api_instance=None,
 ):
     """Run a submission again on the challenge's On-Demand fallback nodegroup.
 
-    Creates the On-Demand Job, reports it to EvalAI as queued, which makes
-    the autoscale Lambda add an On-Demand node, and only then deletes the
-    Spot Job. If creating or reporting fails, it raises and the next poll
-    repeats the move: an On-Demand Job left by an earlier attempt is reused
-    if it has not ended. EvalAI refuses the move if the submission moved on
-    since this poll read it, as when a host reran it: the On-Demand Job is
-    then deleted, and the Spot Job left to the next poll.
+    Creates the On-Demand Job, held (see MOVE_GATE), reports it to EvalAI as
+    queued, which makes the autoscale Lambda add an On-Demand node, and only
+    then releases it and deletes the Spot Job. If creating or reporting
+    fails, it raises and the next poll repeats the move: an On-Demand Job
+    left by an earlier attempt is reused if it is held and has not ended,
+    and deleted otherwise. EvalAI refuses
+    the move if the submission moved on since this poll read it, as when a
+    host reran it, or when another worker has just moved it: the On-Demand
+    Job then stays, held, and the Spot Job is left to the next poll.
+
+    Arguments:
+        core_v1_api_instance -- to release the On-Demand Job once the move
+            is recorded; without it, the next poll of the submission does
 
     Returns:
         {bool} -- True if the submission moved; False if it did not: a
@@ -1801,37 +1994,52 @@ def move_to_on_demand(
     challenge_pk = message_body["challenge_pk"]
     job = build_job_object(message_body, challenge_phase, challenge, ON_DEMAND)
     job_name = job.metadata.name
-    # From here an On-Demand Job may stand beside the Spot Job, so a check
-    # cached before no longer holds.
-    jobs_left_by_moves_deleted.discard(spot_job_name)
+    time_limit = (message_body.get("submission_meta") or {}).get(
+        "submission_time_limit"
+    )
     try:
-        create_job(api_instance, job)
+        created = create_job(api_instance, job, gates=[MOVE_GATE])
+        job_uid = getattr(getattr(created, "metadata", None), "uid", None)
     except ApiException as e:
         if e.status != 409:
             raise
-        existing = read_job(api_instance, job_name)
+        existing = find_job(api_instance, job_name)
         if existing is None:
             raise
-        if get_job_failure_reason(existing) or (
-            existing.status and existing.status.succeeded
-        ):
+        job_uid = (existing.get("metadata") or {}).get("uid")
+        # Reuse only a held Job that has not ended. One a worker from
+        # before MOVE_GATE made could run beside the Spot Job, so a Spot
+        # poll may delete it at any time (see delete_jobs_left_by_moves): a
+        # move recorded to it could lose its Job.
+        if has_ended(existing) or not is_held_until_moved(existing):
             logger.info(
                 "On-Demand Job {} of submission {} is left from an earlier "
-                "run. Deleting it before moving the submission.".format(
+                "run, or by a worker from before its Pods were held. "
+                "Deleting it before moving the submission.".format(
                     job_name, submission_pk
                 )
             )
-            delete_job(api_instance, job_name)
+            # Only the Job read: another worker's move may have made one
+            # under the same name since.
+            try:
+                if job_uid is None:
+                    delete_job(api_instance, job_name)
+                else:
+                    delete_job(api_instance, job_name, uid=job_uid)
+            except ApiException as e:
+                if e.status not in (404, 409):
+                    raise
             return False
+        # The Job reused was made by an earlier attempt, maybe by a worker
+        # started with another limit: EvalAI records its deadline from the
+        # limit the Job itself has.
+        existing_time_limit = get_job_time_limit(existing)
+        if existing_time_limit is not None:
+            time_limit = existing_time_limit
     try:
         evalai.update_submission_status(
             get_job_status_update(
-                submission_pk,
-                "queued",
-                job_name,
-                (message_body.get("submission_meta") or {}).get(
-                    "submission_time_limit"
-                ),
+                submission_pk, "queued", job_name, time_limit
             ),
             challenge_pk,
         )
@@ -1840,17 +2048,19 @@ def move_to_on_demand(
             raise
         logger.info(
             "EvalAI refused to move submission {} to On-Demand Job {}: it "
-            "is no longer queued or running on Spot Job {}. Deleting the "
-            "On-Demand Job.".format(submission_pk, job_name, spot_job_name)
+            "is no longer queued or running on Spot Job {}.".format(
+                submission_pk, job_name, spot_job_name
+            )
         )
-        # The submission may still be on its Spot Job, as when the
-        # fallback was not ready. If this delete fails, each later poll of
-        # it tries again (see delete_jobs_left_by_moves).
-        if delete_job_if_present(api_instance, job_name):
-            jobs_left_by_moves_deleted.add(spot_job_name)
+        delete_job_of_refused_move(
+            api_instance, evalai, submission_pk, job_name, job_uid
+        )
         return False
-    # The move is recorded. If this delete fails, each later poll of the
-    # submission, now on its On-Demand Job, tries it again.
+    # The move is recorded. If releasing the Job or deleting the Spot Job
+    # fails, each later poll of the submission, now on its On-Demand Job,
+    # tries it again.
+    if core_v1_api_instance is not None:
+        release_moved_job(core_v1_api_instance, job_name)
     jobs_left_by_moves_deleted.discard(job_name)
     delete_jobs_left_by_moves(api_instance, job_name)
     logger.info(
@@ -1859,6 +2069,107 @@ def move_to_on_demand(
         )
     )
     return True
+
+
+def release_moved_job(core_v1_api_instance, job_name):
+    """Let a moved submission's On-Demand Job run: remove MOVE_GATE from its
+    Pods.
+
+    Only for a Job EvalAI has recorded as the submission's. Every poll of a
+    submission on an On-Demand Job does it, as the worker that moved it may
+    have stopped before it could, and a Pod that replaces one that lost its
+    node comes held by the Job's template. Removing a gate cannot bring
+    back a Job that has been deleted, so a poll that read the submission
+    before it ended does no harm. Pods are read raw: the pinned kubernetes
+    client has no model for schedulingGates.
+
+    Returns:
+        {bool} -- False if a Pod could not be read or released; the next
+            poll tries again
+    """
+    try:
+        response = core_v1_api_instance.list_namespaced_pod(
+            namespace="default",
+            label_selector="job-name={}".format(job_name),
+            timeout_seconds=10,
+            _request_timeout=MOVE_REQUEST_TIMEOUT,
+            _preload_content=False,
+        )
+        pods = json.loads(response.data).get("items") or []
+    except Exception as e:
+        # As a timeout: the next poll tries again.
+        logger.error(
+            "Could not read the Pods of Job {}: {}".format(job_name, e)
+        )
+        return False
+    released = True
+    for pod in pods:
+        metadata = pod.get("metadata") or {}
+        gates = (pod.get("spec") or {}).get("schedulingGates") or []
+        if not any(gate.get("name") == MOVE_GATE for gate in gates):
+            continue
+        other_gates = [
+            {"name": gate.get("name")}
+            for gate in gates
+            if gate.get("name") != MOVE_GATE
+        ]
+        patch = [
+            {
+                "op": "test",
+                "path": "/metadata/resourceVersion",
+                "value": metadata.get("resourceVersion"),
+            },
+            (
+                {
+                    "op": "replace",
+                    "path": "/spec/schedulingGates",
+                    "value": other_gates,
+                }
+                if other_gates
+                else {"op": "remove", "path": "/spec/schedulingGates"}
+            ),
+        ]
+        try:
+            core_v1_api_instance.patch_namespaced_pod(
+                metadata.get("name"),
+                "default",
+                patch,
+                _request_timeout=MOVE_REQUEST_TIMEOUT,
+                _preload_content=False,
+            )
+        except Exception as e:
+            # 404: gone; 409 or 422: changed since it was read. The next
+            # poll reads it again, as after any other error.
+            if not (
+                isinstance(e, ApiException) and e.status in (404, 409, 422)
+            ):
+                logger.error(
+                    "Could not release Pod {} of Job {}: {}".format(
+                        metadata.get("name"), job_name, e
+                    )
+                )
+            released = False
+            continue
+        logger.info(
+            "Released Pod {} of On-Demand Job {}: its move is "
+            "recorded.".format(metadata.get("name"), job_name)
+        )
+    return released
+
+
+def may_release_moved_jobs(core_v1_api_instance):
+    """Return True if Kubernetes confirms that this worker may release a
+    moved submission's On-Demand Job (see MOVE_GATE), which takes updating
+    its Pods. Never raises: an error is a no, and the next poll asks again.
+    """
+    try:
+        return may_patch_pods(core_v1_api_instance.api_client)
+    except Exception as e:
+        logger.error(
+            "Could not ask Kubernetes whether this worker may update Pods: "
+            "{}".format(e)
+        )
+        return False
 
 
 def move_to_on_demand_if_needed(
@@ -1870,7 +2181,13 @@ def move_to_on_demand_if_needed(
     message_body,
     job_name,
 ):
-    """Move a submission to On-Demand if its Spot Job needs it.
+    """Move a submission to On-Demand if its Spot Job needs it, and this
+    worker can release the On-Demand Job once the move is recorded.
+
+    A move creates the On-Demand Job held (see MOVE_GATE). A worker that
+    could not release it would leave the submission on a Job that never
+    runs, so it leaves the submission on its Spot Job instead, which is
+    then handled as on a challenge without the fallback.
 
     Returns:
         {bool} -- True if the submission is being moved, so this poll must
@@ -1881,6 +2198,15 @@ def move_to_on_demand_if_needed(
     )
     if reason is None:
         return False
+    if not may_release_moved_jobs(core_v1_api_instance):
+        logger.error(
+            "Not moving submission {} to On-Demand, though {}: Kubernetes "
+            "has not confirmed that this worker may update Pods, which it "
+            "needs to start the On-Demand Job.".format(
+                message_body.get("submission_pk"), reason
+            )
+        )
+        return False
     move_to_on_demand(
         api_instance,
         evalai,
@@ -1889,6 +2215,7 @@ def move_to_on_demand_if_needed(
         message_body,
         job_name,
         reason,
+        core_v1_api_instance,
     )
     return True
 
@@ -1956,11 +2283,17 @@ def is_live(pod):
 
 
 def has_ended(job):
-    """Return True if a Job, read as a dict, has ended or is ending."""
-    return bool((job.get("metadata") or {}).get("deletionTimestamp")) or any(
-        condition.get("type") in JOB_ENDING_CONDITIONS
-        and condition.get("status") == "True"
-        for condition in (job.get("status") or {}).get("conditions") or []
+    """Return True if a Job, read as a dict, has ended or is ending: it is
+    being deleted, a Pod of it succeeded, or it has an ending condition."""
+    status = job.get("status") or {}
+    return (
+        bool((job.get("metadata") or {}).get("deletionTimestamp"))
+        or bool(status.get("succeeded"))
+        or any(
+            condition.get("type") in JOB_ENDING_CONDITIONS
+            and condition.get("status") == "True"
+            for condition in status.get("conditions") or []
+        )
     )
 
 
@@ -2504,6 +2837,8 @@ def process_next_message(
                         job_name,
                     ):
                         return
+                    if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+                        release_moved_job(core_v1_api_instance, job_name)
                     pods_list = get_pods_from_job(
                         api_instance, core_v1_api_instance, job_name
                     )
@@ -2632,6 +2967,10 @@ def process_next_message(
                     moving = True
                 if moving:
                     return
+                if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
+                    # A Pod that replaces one that lost its node comes
+                    # held by the Job's template.
+                    release_moved_job(core_v1_api_instance, job_name)
                 update_failed_jobs_and_send_logs(
                     api_instance,
                     core_v1_api_instance,

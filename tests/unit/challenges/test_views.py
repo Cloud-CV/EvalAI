@@ -9159,6 +9159,54 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
         )
         self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
 
+    def test_one_fallback_sync_runs_at_a_time(self):
+        """The claim, its release and the writes made under it, against
+        the database."""
+        import uuid
+
+        from challenges import aws_utils
+        from django.utils import timezone
+
+        first, second = uuid.uuid4(), uuid.uuid4()
+        self.assertTrue(
+            aws_utils._claim_fallback_sync(self.challenge.pk, first)
+        )
+        self.cluster.refresh_from_db()
+        self.assertFalse(self.cluster.fallback_nodegroup_ready)
+        with self.assertRaises(aws_utils.FallbackSyncBusy):
+            aws_utils._claim_fallback_sync(self.challenge.pk, second)
+        # Only the holder's writes land.
+        self.assertFalse(
+            aws_utils._record_fallback_nodegroup(
+                self.challenge.pk,
+                only_for_sync=second,
+                fallback_nodegroup_ready=True,
+            )
+        )
+        self.assertTrue(
+            aws_utils._record_fallback_nodegroup(
+                self.challenge.pk,
+                only_for_sync=first,
+                fallback_nodegroup_ready=True,
+            )
+        )
+        # A release by another sync does not end the claim; the holder's
+        # does.
+        aws_utils._release_fallback_sync(self.challenge.pk, second)
+        with self.assertRaises(aws_utils.FallbackSyncBusy):
+            aws_utils._claim_fallback_sync(self.challenge.pk, second)
+        aws_utils._release_fallback_sync(self.challenge.pk, first)
+        self.assertTrue(
+            aws_utils._claim_fallback_sync(self.challenge.pk, second)
+        )
+        # A claim left by a sync that was stopped expires.
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).update(
+            fallback_sync_expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        self.assertTrue(
+            aws_utils._claim_fallback_sync(self.challenge.pk, first)
+        )
+
     def test_challenge_without_a_cluster_has_no_fallback(self):
         ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).delete()
         self.assertIsNone(self._get("meta", "SPOT")["fallback_nodegroup_name"])
