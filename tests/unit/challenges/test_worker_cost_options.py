@@ -287,7 +287,9 @@ class TestValidateWorkerCostOptions(unittest.TestCase):
         self.assertEqual(
             self.ec2_client.describe_instance_type_offerings.call_count, 3
         )
-        self.ec2_client.describe_instance_types.assert_called_once_with(
+        # The extra types are checked for architecture and GPU. All types
+        # are described once more for their vCPUs, for the quota check.
+        self.ec2_client.describe_instance_types.assert_any_call(
             InstanceTypes=["g5.xlarge", "g6.xlarge"]
         )
 
