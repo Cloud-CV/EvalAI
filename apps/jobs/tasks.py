@@ -6,6 +6,8 @@ from datetime import timedelta
 from base.utils import send_slack_notification
 from challenges.aws_utils import (
     get_failed_spot_launches,
+    get_fallback_nodegroup_state,
+    is_on_demand_fallback_enabled,
     trigger_eks_node_autoscale,
 )
 from challenges.models import Challenge, ChallengePhase
@@ -167,6 +169,15 @@ SPOT_QUOTA_ADVICE = (
     "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
     "for this instance family is too small for one node: raise it in "
     "Service Quotas, or set the challenge to On-Demand. "
+)
+SPOT_CAPACITY_WAITS = (
+    "Until a Spot node starts, each submission waits for one and moves to "
+    "On-Demand after the worker's SPOT_CAPACITY_WAIT_SECONDS (30 minutes by "
+    "default)."
+)
+SPOT_NO_FALLBACK = (
+    "This challenge has no ready On-Demand fallback nodegroup, so its "
+    "submissions wait until a Spot node starts."
 )
 
 
@@ -385,19 +396,29 @@ def fail_stale_code_upload_submissions():
     return total_failed
 
 
-def _spot_launch_alert_text(failures):
+def _has_on_demand_fallback(challenge):
+    """
+    Return whether the worker may move the challenge's submissions to
+    On-Demand: what the challenge API tells it as on_demand_fallback.
+    """
+    name, ready = get_fallback_nodegroup_state(challenge.pk)
+    return bool(name and ready and is_on_demand_fallback_enabled(challenge))
+
+
+def _spot_launch_alert_text(challenge, failures):
     """Return the alert's text for failures from get_failed_spot_launches."""
     return (
         "{} Spot node launch(es) failed since {:%H:%M} UTC. The latest: {} "
-        "{}Until a Spot node starts, each submission waits for one and moves "
-        "to On-Demand after the worker's SPOT_CAPACITY_WAIT_SECONDS (30 "
-        "minutes by default).".format(
+        "{}{}".format(
             failures["count"],
             failures["first_failed_at"],
             failures["reason"],
             SPOT_QUOTA_ADVICE
             if "MaxSpotInstanceCountExceeded" in failures["error_codes"]
             else "",
+            SPOT_CAPACITY_WAITS
+            if _has_on_demand_fallback(challenge)
+            else SPOT_NO_FALLBACK,
         )
     )
 
@@ -421,7 +442,7 @@ def _alert_if_spot_cannot_start(challenge, now):
         challenge.pk
     )
     if failures:
-        text = _spot_launch_alert_text(failures)
+        text = _spot_launch_alert_text(challenge, failures)
     else:
         text = cache.get(undelivered_key)
         if text is None:

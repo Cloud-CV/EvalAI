@@ -4,7 +4,11 @@ import shutil
 from datetime import timedelta
 from unittest import mock
 
-from challenges.models import Challenge, ChallengePhase
+from challenges.models import (
+    Challenge,
+    ChallengeEvaluationCluster,
+    ChallengePhase,
+)
 from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -1031,6 +1035,41 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", value)
         self.assertIn("MaxSpotInstanceCountExceeded - Max spot", value)
         self.assertIn("Spot vCPU quota", value)
+
+    def test_the_alert_says_submissions_move_only_with_a_ready_fallback(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = QUOTA_FAILURE
+        self.make_submission(Submission.SUBMITTED)
+        cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="cluster",
+            nodegroup_name="nodegroup",
+            fallback_nodegroup_name="nodegroup-on-demand",
+            fallback_nodegroup_ready=True,
+        )
+
+        with mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        ):
+            alert_on_failed_spot_launches()
+            cache.clear()
+            ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+                fallback_nodegroup_ready=False
+            )
+            alert_on_failed_spot_launches()
+
+        with_fallback, without_fallback = (
+            call.kwargs["message"]["fields"][0]["value"]
+            for call in mock_slack.call_args_list
+        )
+        self.assertIn("moves to On-Demand after", with_fallback)
+        self.assertNotIn("moves to On-Demand", without_fallback)
+        self.assertIn(
+            "no ready On-Demand fallback nodegroup", without_fallback
+        )
 
     def test_capacity_failures_are_alerted_without_the_quota_advice(
         self, mock_slack, mock_failures
