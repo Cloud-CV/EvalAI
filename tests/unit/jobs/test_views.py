@@ -27,6 +27,7 @@ from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from jobs.code_upload_pending import (
+    ON_DEMAND_JOB_NAME_SUFFIX,
     UNKNOWN_TIME_LIMIT_MARGIN,
     get_stale_pending_submissions,
 )
@@ -2409,6 +2410,83 @@ class ChallengeLeaderboardTest(BaseAPITestClass):
         self.assertEqual(response.data["results"], expected["results"])
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_a_score_that_is_not_a_number_counts_as_no_score(self):
+        """A host's script can write any JSON as the score: an object, a
+        list, true or text. Such an entry ranks as one without that score,
+        instead of failing the whole leaderboard."""
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        for score in ({"value": 50.0}, [50.0, 1.0], True, "N/A"):
+            with self.subTest(score=score):
+                self.leaderboard_data.result = {
+                    "score": score,
+                    "test-score": 75.0,
+                }
+                self.leaderboard_data.save()
+
+                response = self.client.get(self.url, {})
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                # The team's other entry, scoring 10, now ranks first.
+                entry = response.data["results"][0]
+                self.assertEqual(entry["id"], self.leaderboard_data_2.id)
+                self.assertEqual(entry["filtering_score"], 10.0)
+
+    def test_a_score_written_as_text_still_ranks_by_its_value(self):
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        self.leaderboard_data_2.result = {"score": "60.5", "test-score": 20.0}
+        self.leaderboard_data_2.save()
+
+        response = self.client.get(self.url, {})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        entry = response.data["results"][0]
+        self.assertEqual(entry["id"], self.leaderboard_data_2.id)
+        self.assertEqual(entry["filtering_score"], 60.5)
+
+    def test_an_error_without_a_value_for_each_label_is_still_served(self):
+        """A host's script writes the errors as it likes: they can leave
+        out a label, or not be an object of a value per label at all."""
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        cases = [
+            ({"error_score": 0.5}, [0.5, None]),
+            ([0.5, 0.25], None),
+            ("0.5", None),
+        ]
+        for error, shown in cases:
+            with self.subTest(error=error):
+                self.leaderboard_data.error = error
+                self.leaderboard_data.save()
+
+                response = self.client.get(self.url, {})
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                entry = response.data["results"][0]
+                self.assertEqual(entry["id"], self.leaderboard_data.id)
+                self.assertEqual(entry["error"], shown)
+
+    def test_a_result_that_is_not_an_object_has_no_scores(self):
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        for data in (self.leaderboard_data, self.leaderboard_data_2):
+            data.result = [50.0, 75.0]
+            data.save()
+
+        response = self.client.get(self.url, {})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["results"][0]["result"], ["#", "#"])
+
     def test_get_leaderboard_with_baseline_entry(self):
         self.url = reverse_lazy(
             "jobs:leaderboard",
@@ -3676,6 +3754,97 @@ class UpdateSubmissionTest(BaseAPITestClass):
         response = self.client.put(self.url, self.data)
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def _report_a_finished_submission(self, url_name):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        data = {
+            "challenge_phase": self.challenge_phase.id,
+            "submission": self.submission.id,
+            "submission_status": "FINISHED",
+            "stdout": "the output",
+            "stderr": "the errors",
+            "environment_log": "the environment",
+            "result": json.dumps(
+                [
+                    {
+                        "split": self.datasetSplit.codename,
+                        "show_to_participant": True,
+                        "accuracies": {"metric1": 60, "metric2": 30},
+                    }
+                ]
+            ),
+        }
+        url = reverse_lazy(
+            url_name, kwargs={"challenge_pk": self.challenge.pk}
+        )
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.put(url, data)
+        updates = [
+            q["sql"]
+            for q in queries.captured_queries
+            if q["sql"].startswith('UPDATE "submission" ')
+        ]
+        self.submission.refresh_from_db()
+        return response, updates
+
+    def test_a_result_is_written_to_the_submission_in_one_update(self):
+        """Its files are saved along with the row, not each on its own."""
+        response, updates = self._report_a_finished_submission(
+            "jobs:update_submission"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        files = {
+            "stdout_file": b"the output",
+            "stderr_file": b"the errors",
+            "environment_log_file": b"the environment",
+        }
+        for field, content in files.items():
+            with self.subTest(field=field):
+                stored = getattr(self.submission, field)
+                stored.open("rb")
+                self.assertEqual(stored.read(), content)
+                stored.close()
+        self.assertTrue(self.submission.submission_result_file.name)
+        self.assertTrue(self.submission.submission_metadata_file.name)
+
+    def test_a_result_keeps_a_job_the_submission_moved_to_meanwhile(self):
+        """The worker can move the submission to an On-Demand Job while its
+        result is reported: the result's locked read sees the move, and its
+        save keeps it."""
+        spot_job = "submission-{}".format(self.submission.id)
+        on_demand_job = spot_job + ON_DEMAND_JOB_NAME_SUFFIX
+        self.submission.job_name = [spot_job]
+        self.submission.save()
+        stale = Submission.objects.get(pk=self.submission.pk)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            job_name=[spot_job, on_demand_job]
+        )
+
+        with mock.patch("jobs.views.get_submission_model", return_value=stale):
+            response, _ = self._report_a_finished_submission(
+                "jobs:update_submission"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.assertEqual(self.submission.job_name, [spot_job, on_demand_job])
+
+    def test_a_partial_result_is_written_to_the_submission_in_one_update(
+        self,
+    ):
+        response, updates = self._report_a_finished_submission(
+            "jobs:update_partially_evaluated_submission"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.submission.stdout_file.open("rb")
+        self.assertEqual(self.submission.stdout_file.read(), b"the output")
+        self.submission.stdout_file.close()
 
     def test_update_submission_for_invalid_data_in_result_key(self):
         self.url = reverse_lazy(

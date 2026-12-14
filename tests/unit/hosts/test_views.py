@@ -1,5 +1,7 @@
 from allauth.account.models import EmailAddress
 from django.contrib.auth.models import User
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse_lazy
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from rest_framework import status
@@ -96,6 +98,37 @@ class GetChallengeHostTeamTest(BaseAPITestClass):
         response = self.client.get(self.url, {})
         self.assertEqual(response.data["results"], expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_listing_more_teams_takes_no_more_queries(self):
+        """The teams' creators and members are read with the page, not
+        once per team and member."""
+        with CaptureQueriesContext(connection) as one_team:
+            self.client.get(self.url, {})
+        for number in range(3):
+            team = ChallengeHostTeam.objects.create(
+                team_name="Another team {}".format(number),
+                created_by=self.user2,
+            )
+            for user in (self.user, self.user2):
+                ChallengeHost.objects.create(
+                    user=user,
+                    team_name=team,
+                    status=ChallengeHost.ACCEPTED,
+                    permissions=ChallengeHost.ADMIN,
+                )
+
+        with CaptureQueriesContext(connection) as four_teams:
+            response = self.client.get(self.url, {})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 4)
+        self.assertEqual(
+            [len(team["members"]) for team in response.data["results"]],
+            [2, 2, 2, 2],
+        )
+        self.assertEqual(
+            len(four_teams.captured_queries), len(one_team.captured_queries)
+        )
 
 
 class CreateChallengeHostTeamTest(BaseAPITestClass):
