@@ -450,12 +450,12 @@ def _alert_if_spot_cannot_start(challenge, now):
     next run may see none. Its text is written again for each attempt, so
     that what it says about the fallback is current.
     """
-    readable, failures = read_spot_launch_failures(
+    conclusive, failures = read_spot_launch_failures(
         challenge, now - SPOT_LAUNCH_LOOKBACK
     )
-    if readable:
-        # Launches that could not be read say nothing about the quota: what
-        # was recorded stays until it expires.
+    if conclusive:
+        # Launches that settle nothing (unreadable, none attempted lately, or
+        # one in progress) leave what was recorded until it expires.
         record_spot_launch_failures(challenge.pk, failures)
     undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
         challenge.pk

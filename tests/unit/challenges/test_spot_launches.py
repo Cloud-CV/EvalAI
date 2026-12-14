@@ -144,10 +144,10 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
         self.assertFalse(failures["quota_refused"])
         self.assertIn("MaxSpotInstanceCountExceeded", failures["error_codes"])
 
-    def test_ambiguous_failures_alone_are_not_a_refusal(self):
+    def test_ambiguous_failures_alone_tell_nothing_about_the_quota(self):
         failures = self.failures(activity(12, "Failed", CAPACITY))
 
-        self.assertFalse(failures["quota_refused"])
+        self.assertIsNone(failures["quota_refused"])
 
     def test_launches_that_cannot_be_read_are_told_apart(self):
         self.autoscaling.describe_scaling_activities.side_effect = ClientError(
@@ -171,7 +171,29 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
                 (False, None),
             )
 
-    def test_launches_read_with_nothing_failing_are_readable(self):
+    def test_no_launch_in_the_window_settles_nothing(self):
+        # Nothing was attempted lately: that is no sign the quota was raised.
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [activity(45, "Failed", QUOTA)]
+        }
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+
+    def test_a_launch_in_progress_settles_nothing(self):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [
+                activity(2, "InProgress"),
+                activity(9, "Failed", QUOTA),
+            ]
+        }
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+
+    def test_a_successful_launch_settles_it(self):
         self.autoscaling.describe_scaling_activities.return_value = {
             "Activities": [activity(5, "Successful")]
         }
@@ -295,6 +317,13 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
         self.assertEqual(
             get_spot_quota_exceeded(2319), "MaxSpotInstanceCountExceeded"
         )
+
+    def test_failures_none_of_which_tells_keep_the_record(self):
+        record_spot_launch_failures(2319, self.failures(True))
+
+        record_spot_launch_failures(2319, self.failures(None))
+
+        self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
 
     def test_failures_that_are_not_a_quota_refusal_are_not_kept(self):
         # Spare capacity can come back within minutes, so these keep the

@@ -4335,9 +4335,9 @@ def get_failed_spot_launches(challenge_obj, since):
             first_failed_at {datetime} -- when the first of them started
             reason {str} -- the latest one's status message
             error_codes {list} -- the AWS error codes they name, sorted
-            quota_refused {bool} -- whether the latest of them that tells a
-                used-up quota from a lack of capacity names the quota
-                (SPOT_QUOTA_ERROR_CODE)
+            quota_refused {bool or None} -- whether the latest of them that
+                tells a used-up quota from a lack of capacity names the quota
+                (SPOT_QUOTA_ERROR_CODE); None when none of them tells
             quota_reason {str} -- that failure's status message, which names
                 the quota error, when quota_refused; otherwise ""
     """
@@ -4346,15 +4346,18 @@ def get_failed_spot_launches(challenge_obj, since):
 
 def read_spot_launch_failures(challenge_obj, since):
     """
-    Read a challenge's failed Spot node launches, and whether they were read.
+    Read a challenge's failed Spot node launches, and whether they settle
+    anything.
 
     Returns:
-        {tuple} -- (readable, failures). failures is as get_failed_spot_launches
-            returns it. readable is False when the launches could not be read
-            at all (no cluster or a database error looking for it,
-            credentials, an AWS error, or no main nodegroup found), so that a
-            caller can keep what it knew rather than take the None for
-            launches that stopped failing.
+        {tuple} -- (conclusive, failures). failures is as
+            get_failed_spot_launches returns it. conclusive is False when the
+            launches say nothing either way: they could not be read (no
+            cluster or a database error looking for it, credentials, an AWS
+            error, no main nodegroup or Auto Scaling group found), or none was
+            attempted since `since`, or the latest is still in progress. A
+            caller then keeps what it knew. With conclusive, None means the
+            latest launch succeeded or the nodegroup is not on Spot.
     """
     from .utils import get_aws_credentials_for_challenge
 
@@ -4386,7 +4389,7 @@ def read_spot_launch_failures(challenge_obj, since):
             "autoScalingGroups"
         ) or []
         if not groups:
-            return True, None
+            return False, None
         activities = autoscaling_client.describe_scaling_activities(
             AutoScalingGroupName=groups[0]["name"], MaxRecords=50
         )["Activities"]
@@ -4408,8 +4411,12 @@ def read_spot_launch_failures(challenge_obj, since):
         ),
         key=lambda activity: activity["StartTime"],
     )
-    if not launches or launches[-1].get("StatusCode") != "Failed":
+    if not launches:
+        return False, None
+    if launches[-1].get("StatusCode") == "Successful":
         return True, None
+    if launches[-1].get("StatusCode") != "Failed":
+        return False, None
     failed = []
     for activity in launches:
         if activity.get("StatusCode") == "Successful":
@@ -4433,7 +4440,7 @@ def read_spot_launch_failures(challenge_obj, since):
         "first_failed_at": failed[0]["StartTime"],
         "reason": failed[-1].get("StatusMessage") or "",
         "error_codes": sorted(error_codes),
-        "quota_refused": bool(quota_refused),
+        "quota_refused": quota_refused,
         "quota_reason": quota_reason,
     }
 
@@ -4451,14 +4458,17 @@ def record_spot_launch_failures(challenge_pk, failures):
     The code-upload worker reads it through the challenge API (see
     get_spot_quota_exceeded) and then moves waiting submissions to On-Demand
     at once, rather than after SPOT_CAPACITY_WAIT_SECONDS each. Only call it
-    with launches that could be read (see read_spot_launch_failures): None
-    clears it.
+    with conclusive launches (see read_spot_launch_failures). None, or
+    failures whose latest telling one is a lack of capacity, clear it;
+    failures none of which tells leave it as it was.
 
     Arguments:
         challenge_pk {int} -- challenge primary key
         failures {dict or None} -- as get_failed_spot_launches returns them
     """
     key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
+    if failures and failures["quota_refused"] is None:
+        return
     if failures and failures["quota_refused"]:
         # The message of the failure that showed the refusal, not of the
         # latest one: a later failure may carry no message, and the worker
