@@ -1,0 +1,181 @@
+"""A Spot challenge's failed node launches are read from Auto Scaling.
+
+A Spot nodegroup whose nodes cannot start fails quietly: when an AWS
+account's Spot GPU quota was 0, every launch failed for hours, and the only
+sign was submissions moving to On-Demand one by one.
+"""
+
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
+from botocore.exceptions import ClientError
+from challenges.aws_utils import get_failed_spot_launches
+from django.test import SimpleTestCase, override_settings
+
+NOW = datetime(2026, 12, 14, 15, 40, tzinfo=timezone.utc)
+SINCE = NOW - timedelta(minutes=30)
+
+QUOTA = (
+    "Could not launch Spot Instances. MaxSpotInstanceCountExceeded - Max "
+    "spot instance count exceeded. Launching EC2 instance failed."
+)
+CAPACITY = (
+    "Could not launch Spot Instances. UnfulfillableCapacity - Unable to "
+    "fulfill capacity due to your request configuration. Please adjust your "
+    "request and try again. Launching EC2 instance failed."
+)
+
+
+def activity(minutes_ago, status, message="", kind="Launching"):
+    return {
+        "StartTime": NOW - timedelta(minutes=minutes_ago),
+        "StatusCode": status,
+        "StatusMessage": message,
+        "Description": "{} a new EC2 instance: i-0123".format(kind),
+    }
+
+
+@override_settings(DEBUG=False)
+class TestGetFailedSpotLaunches(SimpleTestCase):
+    def setUp(self):
+        self.challenge = MagicMock(pk=2319)
+        self.cluster = MagicMock()
+        self.cluster.name = "cluster"
+        self.eks = MagicMock()
+        self.eks.describe_nodegroup.return_value = {
+            "nodegroup": {
+                "capacityType": "SPOT",
+                "resources": {"autoScalingGroups": [{"name": "spot-asg"}]},
+            }
+        }
+        self.autoscaling = MagicMock()
+        for target, value in (
+            ("_get_challenge_cluster", (self.challenge, self.cluster)),
+            ("_resolve_nodegroup_name", "main-nodegroup"),
+        ):
+            patcher = patch(
+                "challenges.aws_utils." + target, return_value=value
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch("challenges.utils.get_aws_credentials_for_challenge")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch(
+            "challenges.aws_utils.get_boto3_client",
+            side_effect=lambda service, keys: (
+                self.autoscaling if service == "autoscaling" else self.eks
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def failures(self, *activities):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            # Auto Scaling lists the newest first.
+            "Activities": sorted(
+                activities, key=lambda item: item["StartTime"], reverse=True
+            )
+        }
+        return get_failed_spot_launches(self.challenge, SINCE)
+
+    def test_failed_launches_are_reported_with_their_reasons(self):
+        failures = self.failures(
+            activity(25, "Failed", QUOTA),
+            activity(17, "Failed", CAPACITY),
+            activity(9, "Failed", QUOTA),
+        )
+
+        self.assertEqual(failures["count"], 3)
+        self.assertEqual(
+            failures["first_failed_at"], NOW - timedelta(minutes=25)
+        )
+        self.assertEqual(failures["reason"], QUOTA)
+        self.assertEqual(
+            failures["error_codes"],
+            ["MaxSpotInstanceCountExceeded", "UnfulfillableCapacity"],
+        )
+        self.autoscaling.describe_scaling_activities.assert_called_once_with(
+            AutoScalingGroupName="spot-asg", MaxRecords=50
+        )
+        self.eks.describe_nodegroup.assert_called_once_with(
+            clusterName="cluster", nodegroupName="main-nodegroup"
+        )
+
+    def test_nothing_is_reported_once_a_launch_succeeds(self):
+        failures = self.failures(
+            activity(25, "Failed", QUOTA),
+            activity(9, "Successful"),
+        )
+
+        self.assertIsNone(failures)
+
+    def test_only_failures_since_the_last_success_count(self):
+        failures = self.failures(
+            activity(28, "Failed", CAPACITY),
+            activity(20, "Successful"),
+            activity(12, "Failed", QUOTA),
+            activity(4, "Failed", QUOTA),
+        )
+
+        self.assertEqual(failures["count"], 2)
+        self.assertEqual(
+            failures["first_failed_at"], NOW - timedelta(minutes=12)
+        )
+        self.assertEqual(
+            failures["error_codes"], ["MaxSpotInstanceCountExceeded"]
+        )
+
+    def test_a_launch_still_in_progress_is_not_a_failure(self):
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(2, "InProgress"),
+        )
+
+        self.assertIsNone(failures)
+
+    def test_launches_before_the_window_are_ignored(self):
+        failures = self.failures(activity(45, "Failed", QUOTA))
+
+        self.assertIsNone(failures)
+
+    def test_terminations_are_not_launches(self):
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(5, "Failed", "", kind="Terminating"),
+        )
+
+        self.assertEqual(failures["count"], 1)
+
+    def test_a_main_nodegroup_not_on_spot_is_not_read(self):
+        # The setting can say Spot while the nodegroup is still On-Demand,
+        # as when a recreate has not happened or has failed.
+        self.eks.describe_nodegroup.return_value["nodegroup"][
+            "capacityType"
+        ] = "ON_DEMAND"
+
+        self.assertIsNone(self.failures(activity(5, "Failed", QUOTA)))
+        self.autoscaling.describe_scaling_activities.assert_not_called()
+
+    @patch("challenges.aws_utils.logger")
+    def test_launches_that_cannot_be_read_are_logged(self, mock_logger):
+        self.autoscaling.describe_scaling_activities.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "no"}},
+            "DescribeScalingActivities",
+        )
+
+        self.assertIsNone(get_failed_spot_launches(self.challenge, SINCE))
+        mock_logger.warning.assert_called_once()
+
+    def test_a_challenge_without_a_cluster_is_not_read(self):
+        with patch(
+            "challenges.aws_utils._get_challenge_cluster",
+            return_value=(None, None),
+        ):
+            self.assertIsNone(get_failed_spot_launches(self.challenge, SINCE))
+        self.eks.describe_nodegroup.assert_not_called()
+
+    @override_settings(DEBUG=True)
+    def test_local_development_reads_nothing(self):
+        self.assertIsNone(get_failed_spot_launches(self.challenge, SINCE))
+        self.eks.describe_nodegroup.assert_not_called()

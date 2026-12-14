@@ -4096,6 +4096,106 @@ def _resolve_nodegroup_name(client, challenge_pk, cluster):
     return nodegroup_name
 
 
+# The AWS error an Auto Scaling activity's status message names, as in
+# "Could not launch Spot Instances. MaxSpotInstanceCountExceeded - Max spot
+# instance count exceeded. Launching EC2 instance failed."
+_SCALING_ACTIVITY_ERROR_CODE = re.compile(r"\b([A-Z][A-Za-z]+) - ")
+
+
+def get_failed_spot_launches(challenge_obj, since):
+    """
+    Return a challenge's failed Spot node launches since a time, or None.
+
+    A Spot nodegroup whose nodes cannot start fails quietly: its submissions
+    wait for a node and then move to On-Demand, one by one. When an AWS
+    account's Spot GPU quota was 0, every launch failed for hours before
+    anyone noticed. This reads the launch attempts of the challenge's main
+    nodegroup, as Auto Scaling recorded them.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        since {datetime} -- aware; earlier launch attempts are ignored
+    Returns:
+        {dict or None} -- None when the main nodegroup is not on Spot, when
+            its latest launch attempt since `since` did not fail or there was
+            none, or when the attempts cannot be read. Otherwise:
+            count {int} -- failed attempts since the last successful one
+            first_failed_at {datetime} -- when the first of them started
+            reason {str} -- the latest one's status message
+            error_codes {list} -- the AWS error codes they name, sorted
+    """
+    from .utils import get_aws_credentials_for_challenge
+
+    if settings.DEBUG:
+        return None
+    challenge, cluster = _get_challenge_cluster(challenge_obj.pk)
+    if challenge is None:
+        return None
+    credentials = get_aws_credentials_for_challenge(challenge_obj.pk)
+    eks_client = get_boto3_client("eks", credentials)
+    autoscaling_client = get_boto3_client("autoscaling", credentials)
+    if eks_client is None or autoscaling_client is None:
+        return None
+    nodegroup_name = _resolve_nodegroup_name(
+        eks_client, challenge_obj.pk, cluster
+    )
+    if nodegroup_name is None:
+        return None
+    try:
+        nodegroup = eks_client.describe_nodegroup(
+            clusterName=cluster.name, nodegroupName=nodegroup_name
+        )["nodegroup"]
+        if nodegroup.get("capacityType") != "SPOT":
+            return None
+        groups = (nodegroup.get("resources") or {}).get(
+            "autoScalingGroups"
+        ) or []
+        if not groups:
+            return None
+        activities = autoscaling_client.describe_scaling_activities(
+            AutoScalingGroupName=groups[0]["name"], MaxRecords=50
+        )["Activities"]
+    except (ClientError, BotoCoreError, KeyError) as e:
+        logger.warning(
+            "Could not read the Spot node launches of challenge %s: %s",
+            challenge_obj.pk,
+            e,
+        )
+        return None
+
+    launches = sorted(
+        (
+            activity
+            for activity in activities
+            if (activity.get("Description") or "").startswith("Launching")
+            and activity.get("StartTime")
+            and activity["StartTime"] >= since
+        ),
+        key=lambda activity: activity["StartTime"],
+    )
+    if not launches or launches[-1].get("StatusCode") != "Failed":
+        return None
+    failed = []
+    for activity in launches:
+        if activity.get("StatusCode") == "Successful":
+            failed = []
+        elif activity.get("StatusCode") == "Failed":
+            failed.append(activity)
+    error_codes = set()
+    for activity in failed:
+        error_codes.update(
+            _SCALING_ACTIVITY_ERROR_CODE.findall(
+                activity.get("StatusMessage") or ""
+            )
+        )
+    return {
+        "count": len(failed),
+        "first_failed_at": failed[0]["StartTime"],
+        "reason": failed[-1].get("StatusMessage") or "",
+        "error_codes": sorted(error_codes),
+    }
+
+
 @app.task(bind=True, max_retries=settings.EKS_NODEGROUP_SYNC_MAX_RETRIES)
 def recreate_eks_nodegroup(self, challenge_pk):
     """

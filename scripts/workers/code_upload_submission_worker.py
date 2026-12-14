@@ -2063,7 +2063,9 @@ def move_to_on_demand(
         release_moved_job(core_v1_api_instance, job_name)
     jobs_left_by_moves_deleted.discard(job_name)
     delete_jobs_left_by_moves(api_instance, job_name)
-    logger.info(
+    # A move costs On-Demand rates and, when Spot nodes cannot start, a wait
+    # for every submission: worth noticing in the logs.
+    logger.warning(
         "Moved submission {} from Spot Job {} to On-Demand Job {}: {}.".format(
             submission_pk, spot_job_name, job_name, reason
         )

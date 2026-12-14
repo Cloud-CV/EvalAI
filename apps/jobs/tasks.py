@@ -1,9 +1,13 @@
 import logging
 import os
 import shutil
+from datetime import timedelta
 
 from base.utils import send_slack_notification
-from challenges.aws_utils import trigger_eks_node_autoscale
+from challenges.aws_utils import (
+    get_failed_spot_launches,
+    trigger_eks_node_autoscale,
+)
 from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -149,6 +153,21 @@ STALE_SUBMISSION_STDERR = (
 # How often the "submissions waiting but no worker" alert may repeat for one
 # challenge.
 NO_WORKER_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
+
+# How far back a Spot challenge's node launches are read. The code-upload
+# worker moves a submission to On-Demand once it has waited this long for a
+# node (its SPOT_CAPACITY_WAIT_SECONDS), so a failure older than this has
+# already cost each waiting submission that wait.
+SPOT_LAUNCH_LOOKBACK = timedelta(minutes=30)
+
+# How often the "Spot nodes cannot start" alert may repeat for one challenge.
+SPOT_LAUNCH_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
+
+SPOT_QUOTA_ADVICE = (
+    "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
+    "for this instance family is too small for one node: raise it in "
+    "Service Quotas, or set the challenge to On-Demand. "
+)
 
 
 def _stage_stale_stderr(submission, previous_status):
@@ -364,3 +383,77 @@ def fail_stale_code_upload_submissions():
                 challenge.pk,
             )
     return total_failed
+
+
+def _alert_if_spot_cannot_start(challenge, now):
+    """
+    Alert when a Spot challenge's Spot nodes fail to start.
+
+    Its submissions then each wait for a node and move to On-Demand one by
+    one, which nothing else reports: when an AWS account's Spot GPU quota
+    was 0, submissions were delayed this way for hours before anyone
+    noticed.
+    """
+    failures = get_failed_spot_launches(challenge, now - SPOT_LAUNCH_LOOKBACK)
+    if not failures:
+        return False
+    # As for the no-worker alert: at most once per interval, and two runs at
+    # once cannot both send it.
+    alert_key = "spot-launch-failure-alert-{}".format(challenge.pk)
+    if not cache.add(alert_key, True, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS):
+        return False
+    delivered = _send_code_upload_alert(
+        challenge,
+        "Spot nodes cannot start",
+        "{} Spot node launch(es) failed since {:%H:%M} UTC. The latest: {} "
+        "{}Until a Spot node starts, each submission waits for one and moves "
+        "to On-Demand after the worker's SPOT_CAPACITY_WAIT_SECONDS (30 "
+        "minutes by default).".format(
+            failures["count"],
+            failures["first_failed_at"],
+            failures["reason"],
+            SPOT_QUOTA_ADVICE
+            if "MaxSpotInstanceCountExceeded" in failures["error_codes"]
+            else "",
+        ),
+    )
+    if not delivered:
+        cache.delete(alert_key)
+    return delivered
+
+
+@app.task
+def alert_on_failed_spot_launches():
+    """
+    Alert on Spot challenges whose Spot nodes fail to start.
+
+    Runs on a schedule (see ``CELERY_BEAT_SCHEDULE``) over the docker-based,
+    non-remote challenges on Spot that have pending submissions, the only
+    ones a failed launch delays.
+
+    Returns:
+        int: the number of alerts sent
+    """
+    now = timezone.now()
+    challenge_pks = (
+        Submission.objects.filter(
+            status__in=PENDING_STATUSES,
+            challenge_phase__challenge__is_docker_based=True,
+            challenge_phase__challenge__remote_evaluation=False,
+            challenge_phase__challenge__worker_capacity_type="SPOT",
+        )
+        .values_list("challenge_phase__challenge", flat=True)
+        .distinct()
+    )
+    sent = 0
+    for challenge in Challenge.objects.filter(pk__in=list(challenge_pks)):
+        try:
+            if _alert_if_spot_cannot_start(challenge, now):
+                sent += 1
+        except Exception:  # pylint: disable=broad-exception-caught
+            # One challenge must not stop the others from being checked.
+            logger.exception(
+                "Failed to check the Spot node launches of challenge %s.",
+                challenge.pk,
+            )
+    return sent

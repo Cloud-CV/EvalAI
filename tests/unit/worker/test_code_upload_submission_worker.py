@@ -4416,6 +4416,19 @@ class TestMoveToOnDemand(unittest.TestCase):
             self.api_instance, "submission-42"
         )
 
+    def test_a_move_is_logged_as_a_warning(self):
+        with patch(WORKER_MODULE + ".logger") as mock_logger:
+            self.assertTrue(self._move())
+
+        warnings = [
+            call.args[0] for call in mock_logger.warning.call_args_list
+        ]
+        self.assertIn(
+            "Moved submission 42 from Spot Job submission-42 to On-Demand "
+            "Job submission-42-on-demand: a reason.",
+            warnings,
+        )
+
     def test_reuses_an_on_demand_job_left_by_an_earlier_attempt(self):
         moved = self._move(
             create_error=ApiException(status=409),

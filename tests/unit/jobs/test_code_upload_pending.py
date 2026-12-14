@@ -24,7 +24,9 @@ from jobs.code_upload_pending import (
 )
 from jobs.models import Submission
 from jobs.tasks import (
+    SPOT_LAUNCH_LOOKBACK,
     STALE_SUBMISSION_STDERR,
+    alert_on_failed_spot_launches,
     fail_stale_code_upload_submissions,
 )
 from participants.models import ParticipantTeam
@@ -981,3 +983,125 @@ class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):
             side_effect=RuntimeError("boom"),
         ):
             self.assertEqual(fail_stale_code_upload_submissions(), 0)
+
+
+LOCMEM_CACHE = {
+    "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+}
+QUOTA_FAILURE = {
+    "count": 3,
+    "first_failed_at": timezone.now().replace(hour=15, minute=4),
+    "reason": "Could not launch Spot Instances. MaxSpotInstanceCountExceeded "
+    "- Max spot instance count exceeded.",
+    "error_codes": ["MaxSpotInstanceCountExceeded"],
+}
+
+
+@override_settings(CACHES=LOCMEM_CACHE)
+@mock.patch("jobs.tasks.get_failed_spot_launches")
+@mock.patch("jobs.tasks.send_slack_notification")
+class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
+    """A Spot challenge whose Spot nodes fail to start is reported once."""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type="SPOT"
+        )
+
+    def test_failed_launches_are_alerted_with_the_quota_advice(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = QUOTA_FAILURE
+        self.make_submission(Submission.SUBMITTED)
+
+        self.assertEqual(alert_on_failed_spot_launches(), 1)
+
+        checked, since = mock_failures.call_args[0]
+        self.assertEqual(checked.pk, self.challenge.pk)
+        self.assertAlmostEqual(
+            since,
+            timezone.now() - SPOT_LAUNCH_LOOKBACK,
+            delta=timedelta(minutes=1),
+        )
+        message = mock_slack.call_args.kwargs["message"]
+        self.assertEqual(message["text"], "Spot nodes cannot start")
+        value = message["fields"][0]["value"]
+        self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", value)
+        self.assertIn("MaxSpotInstanceCountExceeded - Max spot", value)
+        self.assertIn("Spot vCPU quota", value)
+
+    def test_capacity_failures_are_alerted_without_the_quota_advice(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = dict(
+            QUOTA_FAILURE, error_codes=["InsufficientInstanceCapacity"]
+        )
+        self.make_submission(Submission.QUEUED)
+
+        alert_on_failed_spot_launches()
+
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertNotIn("Spot vCPU quota", value)
+
+    def test_the_alert_repeats_only_after_the_interval(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = QUOTA_FAILURE
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+        alert_on_failed_spot_launches()
+
+        mock_slack.assert_called_once()
+
+    def test_the_alert_is_retried_until_slack_takes_it(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = QUOTA_FAILURE
+        self.make_submission(Submission.SUBMITTED)
+        mock_slack.side_effect = [None, mock.Mock(ok=True)]
+
+        for _ in range(3):
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(mock_slack.call_count, 2)
+
+    def test_working_spot_launches_are_not_alerted(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = None
+        self.make_submission(Submission.SUBMITTED)
+
+        self.assertEqual(alert_on_failed_spot_launches(), 0)
+        mock_slack.assert_not_called()
+
+    def test_only_spot_challenges_with_pending_submissions_are_read(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = QUOTA_FAILURE
+        self.make_submission(Submission.FINISHED)
+
+        alert_on_failed_spot_launches()
+
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type="ON_DEMAND"
+        )
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        mock_failures.assert_not_called()
+        mock_slack.assert_not_called()
+
+    def test_an_error_on_one_challenge_is_logged_not_raised(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.side_effect = RuntimeError("AWS is down")
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch("jobs.tasks.logger") as mock_logger:
+            self.assertEqual(alert_on_failed_spot_launches(), 0)
+
+        mock_logger.exception.assert_called_once()

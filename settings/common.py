@@ -286,6 +286,12 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.queue_pending_scoring_messages",
         "schedule": datetime.timedelta(minutes=5),
     },
+    # Alerts on Spot challenges whose Spot nodes fail to start, which
+    # otherwise only shows as submissions slowly moving to On-Demand.
+    "alert-on-failed-spot-launches": {
+        "task": "jobs.tasks.alert_on_failed_spot_launches",
+        "schedule": datetime.timedelta(minutes=10),
+    },
 }
 
 # CORS Settings
