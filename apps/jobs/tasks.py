@@ -396,32 +396,9 @@ def fail_stale_code_upload_submissions():
     return total_failed
 
 
-def _alert_if_spot_cannot_start(challenge, now):
-    """
-    Alert when a Spot challenge's Spot nodes fail to start.
-
-    Its submissions then each wait for a node and move to On-Demand one by
-    one, which nothing else reports: when an AWS account's Spot GPU quota
-    was 0, submissions were delayed this way for hours before anyone
-    noticed.
-    """
-    readable, failures = read_spot_launch_failures(
-        challenge, now - SPOT_LAUNCH_LOOKBACK
-    )
-    if readable:
-        # Launches that could not be read say nothing about the quota: what
-        # was recorded stays until it expires.
-        record_spot_launch_failures(challenge.pk, failures)
-    if not failures:
-        return False
-    # As for the no-worker alert: at most once per interval, and two runs at
-    # once cannot both send it.
-    alert_key = "spot-launch-failure-alert-{}".format(challenge.pk)
-    if not cache.add(alert_key, True, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS):
-        return False
-    delivered = _send_code_upload_alert(
-        challenge,
-        "Spot nodes cannot start",
+def _spot_launch_alert_text(failures):
+    """Return the alert's text for failures from get_failed_spot_launches."""
+    return (
         "{} Spot node launch(es) failed since {:%H:%M} UTC. The latest: {} "
         "{}".format(
             failures["count"],
@@ -437,10 +414,55 @@ def _alert_if_spot_cannot_start(challenge, now):
                 if failures["quota_refused"]
                 else SPOT_CAPACITY_WAITS
             ),
-        ),
+        )
     )
-    if not delivered:
+
+
+def _alert_if_spot_cannot_start(challenge, now):
+    """
+    Alert when a Spot challenge's Spot nodes fail to start.
+
+    Its submissions then each wait for a node and move to On-Demand one by
+    one, which nothing else reports: when an AWS account's Spot GPU quota
+    was 0, submissions were delayed this way for hours before anyone
+    noticed. Whether the quota refuses them is also recorded, for the
+    worker (see record_spot_launch_failures).
+
+    An alert Slack did not take is kept and sent again on the next runs,
+    even once its failures are older than SPOT_LAUNCH_LOOKBACK: Auto Scaling
+    retries a failing launch less often as the failures go on (up to 32
+    minutes apart on that challenge), so the next run may see none.
+    """
+    readable, failures = read_spot_launch_failures(
+        challenge, now - SPOT_LAUNCH_LOOKBACK
+    )
+    if readable:
+        # Launches that could not be read say nothing about the quota: what
+        # was recorded stays until it expires.
+        record_spot_launch_failures(challenge.pk, failures)
+    undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
+        challenge.pk
+    )
+    if failures:
+        text = _spot_launch_alert_text(failures)
+    else:
+        text = cache.get(undelivered_key)
+        if text is None:
+            return False
+    # As for the no-worker alert: at most once per interval, and two runs at
+    # once cannot both send it.
+    alert_key = "spot-launch-failure-alert-{}".format(challenge.pk)
+    if not cache.add(alert_key, True, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS):
+        return False
+    delivered = _send_code_upload_alert(
+        challenge, "Spot nodes cannot start", text
+    )
+    if delivered:
+        cache.delete(undelivered_key)
+    else:
+        # Free the slot for the next run, and keep what it has to say.
         cache.delete(alert_key)
+        cache.set(undelivered_key, text, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS)
     return delivered
 
 

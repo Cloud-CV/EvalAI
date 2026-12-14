@@ -1138,6 +1138,31 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
 
         self.assertEqual(mock_slack.call_count, 2)
 
+    def test_an_alert_slack_refused_is_sent_after_its_failures_age_out(
+        self, mock_slack, mock_failures
+    ):
+        # Auto Scaling can leave more than the lookback between two failed
+        # launches, so the run after a refused post may see no failure.
+        self.make_submission(Submission.SUBMITTED)
+        mock_failures.side_effect = [
+            (True, QUOTA_FAILURE),
+            (True, None),
+            (True, None),
+        ]
+        mock_slack.side_effect = [None, mock.Mock(ok=True)]
+
+        for _ in range(3):
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(mock_slack.call_count, 2)
+        first, second = (
+            call.kwargs["message"] for call in mock_slack.call_args_list
+        )
+        self.assertEqual(first, second)
+        self.assertIn(
+            "MaxSpotInstanceCountExceeded", second["fields"][0]["value"]
+        )
+
     def test_working_spot_launches_are_not_alerted(
         self, mock_slack, mock_failures
     ):
