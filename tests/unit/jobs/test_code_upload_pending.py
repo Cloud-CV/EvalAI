@@ -1091,6 +1091,41 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
             "no ready On-Demand fallback nodegroup", without_fallback
         )
 
+    def test_a_resent_alert_states_the_fallback_as_it_is_now(
+        self, mock_slack, mock_failures
+    ):
+        # Refused while the fallback was not ready; resent once it is, after
+        # its failures aged out.
+        self.make_submission(Submission.SUBMITTED)
+        cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="cluster",
+            nodegroup_name="nodegroup",
+            fallback_nodegroup_name="nodegroup-on-demand",
+            fallback_nodegroup_ready=False,
+        )
+        mock_failures.side_effect = [(True, QUOTA_FAILURE), (True, None)]
+        mock_slack.side_effect = [None, mock.Mock(ok=True)]
+
+        with mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        ):
+            alert_on_failed_spot_launches()
+            ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+                fallback_nodegroup_ready=True
+            )
+            alert_on_failed_spot_launches()
+
+        refused, resent = (
+            call.kwargs["message"]["fields"][0]["value"]
+            for call in mock_slack.call_args_list
+        )
+        self.assertIn("no ready On-Demand fallback nodegroup", refused)
+        self.assertIn("moves each submission to On-Demand as soon as", resent)
+        self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", resent)
+
     def test_capacity_failures_are_alerted_without_the_quota_advice(
         self, mock_slack, mock_failures
     ):
