@@ -121,6 +121,52 @@ class TestSentrySettings(SimpleTestCase):
                     "https://eval.ai" + reset + "[Filtered]/[Filtered]",
                 )
 
+    def test_a_verification_key_is_filtered_from_stack_frame_variables(self):
+        """A database error while verifying leaves the key in local
+        variables: allauth's own, its key.lower() lookup and Django's view
+        arguments."""
+        options = self._init_options(ENVIRONMENT="production")
+        key = "Mw:1tKx:fakekey"
+        frames = [
+            {"function": "from_key", "vars": {"key": key, "cls": "<class>"}},
+            {"function": "get_object", "vars": {"key": key.lower()}},
+            {
+                "function": "_get_response",
+                "vars": {"callback_kwargs": {"key": key}},
+            },
+        ]
+        event = {
+            "request": {
+                "url": "https://eval.ai/api/auth/registration/"
+                "account-confirm-email/" + key + "/"
+            },
+            "exception": {"values": [{"stacktrace": {"frames": frames}}]},
+        }
+
+        sent = options["before_send"](copy.deepcopy(event), {})
+
+        self.assertNotIn("fakekey", json.dumps(sent))
+        sent_frames = sent["exception"]["values"][0]["stacktrace"]["frames"]
+        self.assertEqual(
+            sent_frames[0]["vars"], {"key": "[Filtered]", "cls": "<class>"}
+        )
+
+    def test_a_variable_named_key_is_kept_where_no_url_has_a_secret(self):
+        options = self._init_options(ENVIRONMENT="production")
+        event = {
+            "request": {"url": "https://eval.ai/api/jobs/submission/1"},
+            "exception": {
+                "values": [
+                    {"stacktrace": {"frames": [{"vars": {"key": "score"}}]}}
+                ]
+            },
+        }
+
+        sent = options["before_send"](event, {})
+
+        frame = sent["exception"]["values"][0]["stacktrace"]["frames"][0]
+        self.assertEqual(frame["vars"], {"key": "score"})
+
     def test_a_secret_in_a_url_encoded_inside_another_is_filtered(self):
         options = self._init_options(ENVIRONMENT="production")
         url = (

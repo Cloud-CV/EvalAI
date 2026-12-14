@@ -1,5 +1,6 @@
 import os
 import re
+from urllib.parse import unquote
 
 import sentry_sdk
 from django.core.exceptions import ImproperlyConfigured
@@ -53,50 +54,71 @@ def _sentry_before_send_transaction(event, hint):
 # encoded inside another one, so a slash can be %2F (or %252F).
 _URL_SLASH = r"(?:/|%(?:25)?2F)"
 _URL_PART = r"(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\s\"'<>])+"
-_URL_SECRETS = (
-    (
-        re.compile(
-            r"(account-confirm-email" + _URL_SLASH + ")" + _URL_PART,
-            re.IGNORECASE,
-        ),
-        r"\1[Filtered]",
-    ),
-    (
-        re.compile(
-            r"(password"
-            + _URL_SLASH
-            + "reset"
-            + _URL_SLASH
-            + "confirm"
-            + _URL_SLASH
-            + ")"
-            + _URL_PART
-            + "("
-            + _URL_SLASH
-            + ")"
-            + _URL_PART,
-            re.IGNORECASE,
-        ),
-        r"\1[Filtered]\2[Filtered]",
-    ),
+_VERIFICATION_URL = re.compile(
+    r"(account-confirm-email" + _URL_SLASH + ")(" + _URL_PART + ")",
+    re.IGNORECASE,
 )
+_RESET_URL = re.compile(
+    r"(password"
+    + _URL_SLASH
+    + "reset"
+    + _URL_SLASH
+    + "confirm"
+    + _URL_SLASH
+    + ")"
+    r"(" + _URL_PART + ")(" + _URL_SLASH + ")(" + _URL_PART + ")",
+    re.IGNORECASE,
+)
+# Keys and tokens are longer; a shorter match, such as the "dist" of a
+# relative template URL, is not filtered wherever else it appears.
+_MIN_SECRET_LENGTH = 8
 
 
-def _without_url_secrets(value, depth=0):
-    """Replace the URL secrets in every string of a Sentry event: the
-    request's URL, breadcrumbs such as Django's "Not Found" log lines, and
-    messages."""
+def _without_url_secrets(event):
+    """Filter the secrets of verification and reset URLs out of a Sentry
+    event. They are filtered in the URLs themselves, such as the request's
+    URL and Django's "Not Found" log lines, and wherever the same key or
+    token appears on its own, such as a stack frame's local variables:
+    allauth looks the key up as `key`, and again as `key.lower()`."""
+    found = set()
+
+    def collect(text):
+        found.update(m.group(2) for m in _VERIFICATION_URL.finditer(text))
+        found.update(m.group(4) for m in _RESET_URL.finditer(text))
+        return text
+
+    _map_strings(event, collect)
+    secrets = set()
+    for secret in found:
+        for form in (secret, unquote(secret), unquote(unquote(secret))):
+            secrets.update((form, form.lower()))
+    secrets = sorted(
+        (s for s in secrets if len(s) >= _MIN_SECRET_LENGTH),
+        key=len,
+        reverse=True,
+    )
+
+    def filter_secrets(text):
+        text = _VERIFICATION_URL.sub(r"\1[Filtered]", text)
+        text = _RESET_URL.sub(r"\1[Filtered]\3[Filtered]", text)
+        for secret in secrets:
+            text = text.replace(secret, "[Filtered]")
+        return text
+
+    return _map_strings(event, filter_secrets)
+
+
+def _map_strings(value, function, depth=0):
+    """Replace every string in a Sentry event with function(string)."""
     if isinstance(value, str):
-        for pattern, replacement in _URL_SECRETS:
-            value = pattern.sub(replacement, value)
-        return value
+        return function(value)
     if depth < 20:
         if isinstance(value, dict):
             for key in value:
-                value[key] = _without_url_secrets(value[key], depth + 1)
+                value[key] = _map_strings(value[key], function, depth + 1)
         elif isinstance(value, list):
             for index, item in enumerate(value):
-                value[index] = _without_url_secrets(item, depth + 1)
+                value[index] = _map_strings(item, function, depth + 1)
     return value
 
 
