@@ -13,6 +13,7 @@ from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import DatabaseError
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
@@ -1105,6 +1106,21 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         self.assertIn("no ready On-Demand fallback nodegroup", refused)
         self.assertIn("moves to On-Demand after", resent)
         self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", resent)
+
+    def test_an_alert_that_fails_to_be_written_is_tried_again(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = QUOTA_FAILURE
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch(
+            "jobs.tasks._has_on_demand_fallback",
+            side_effect=[DatabaseError("connection lost"), False],
+        ), mock.patch("jobs.tasks.logger"):
+            alert_on_failed_spot_launches()
+            alert_on_failed_spot_launches()
+
+        mock_slack.assert_called_once()
 
     def test_capacity_failures_are_alerted_without_the_quota_advice(
         self, mock_slack, mock_failures
