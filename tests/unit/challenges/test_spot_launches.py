@@ -9,7 +9,12 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError
-from challenges.aws_utils import get_failed_spot_launches
+from challenges.aws_utils import (
+    get_failed_spot_launches,
+    get_spot_quota_exceeded,
+    record_spot_launch_failures,
+)
+from django.core.cache import cache
 from django.test import SimpleTestCase, override_settings
 
 NOW = datetime(2026, 12, 14, 15, 40, tzinfo=timezone.utc)
@@ -179,3 +184,52 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
     def test_local_development_reads_nothing(self):
         self.assertIsNone(get_failed_spot_launches(self.challenge, SINCE))
         self.eks.describe_nodegroup.assert_not_called()
+
+
+@override_settings(
+    CACHES={
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+    }
+)
+class TestSpotQuotaExceededRecord(SimpleTestCase):
+    """What the worker learns: whether the quota refuses Spot launches."""
+
+    def setUp(self):
+        cache.clear()
+
+    def failures(self, *codes):
+        return {
+            "count": 2,
+            "first_failed_at": NOW,
+            "reason": QUOTA,
+            "error_codes": list(codes),
+        }
+
+    def test_a_quota_refusal_is_kept_with_awss_message(self):
+        record_spot_launch_failures(
+            2319,
+            self.failures(
+                "MaxSpotInstanceCountExceeded", "UnfulfillableCapacity"
+            ),
+        )
+
+        self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
+        self.assertIsNone(get_spot_quota_exceeded(2320))
+
+    def test_capacity_failures_alone_are_not_a_quota_refusal(self):
+        # Spare capacity can come back within minutes, so these keep the
+        # usual wait.
+        record_spot_launch_failures(
+            2319, self.failures("InsufficientInstanceCapacity")
+        )
+
+        self.assertIsNone(get_spot_quota_exceeded(2319))
+
+    def test_launches_that_stopped_failing_clear_it(self):
+        record_spot_launch_failures(
+            2319, self.failures("MaxSpotInstanceCountExceeded")
+        )
+
+        record_spot_launch_failures(2319, None)
+
+        self.assertIsNone(get_spot_quota_exceeded(2319))

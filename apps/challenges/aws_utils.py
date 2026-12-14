@@ -21,6 +21,7 @@ from botocore.model import OperationNotFoundError
 from celery.exceptions import MaxRetriesExceededError
 from django.conf import settings
 from django.core import serializers
+from django.core.cache import cache
 from django.core.files.temp import NamedTemporaryFile
 from django.db import DatabaseError, transaction
 from django.db.models import Q
@@ -4194,6 +4195,46 @@ def get_failed_spot_launches(challenge_obj, since):
         "reason": failed[-1].get("StatusMessage") or "",
         "error_codes": sorted(error_codes),
     }
+
+
+# The AWS error of a Spot launch refused because the account's Spot vCPU
+# quota for the instance family is used up, or 0. Unlike a shortage of spare
+# capacity, it does not pass by waiting.
+SPOT_QUOTA_ERROR_CODE = "MaxSpotInstanceCountExceeded"
+_SPOT_QUOTA_EXCEEDED_KEY = "spot-quota-exceeded-{}"
+# Three runs of the task that records it: a late run does not clear it, and
+# once launches stop failing it goes within a quarter of an hour.
+SPOT_QUOTA_EXCEEDED_TTL_SECONDS = 15 * 60
+
+
+def record_spot_launch_failures(challenge_pk, failures):
+    """
+    Keep whether the Spot quota stops a challenge's Spot nodes from starting.
+
+    The code-upload worker reads it through the challenge API (see
+    get_spot_quota_exceeded) and then moves waiting submissions to On-Demand
+    at once, rather than after SPOT_CAPACITY_WAIT_SECONDS each.
+
+    Arguments:
+        challenge_pk {int} -- challenge primary key
+        failures {dict or None} -- as get_failed_spot_launches returns them
+    """
+    key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
+    if failures and SPOT_QUOTA_ERROR_CODE in failures["error_codes"]:
+        cache.set(key, failures["reason"], SPOT_QUOTA_EXCEEDED_TTL_SECONDS)
+    else:
+        cache.delete(key)
+
+
+def get_spot_quota_exceeded(challenge_pk):
+    """
+    Return AWS's message refusing a challenge's Spot launches for its quota.
+
+    Returns:
+        {str or None} -- the latest refused launch's status message, or None
+            when no launch was recently refused for the quota
+    """
+    return cache.get(_SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk))
 
 
 @app.task(bind=True, max_retries=settings.EKS_NODEGROUP_SYNC_MAX_RETRIES)

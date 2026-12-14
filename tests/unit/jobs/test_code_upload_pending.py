@@ -4,6 +4,7 @@ import shutil
 from datetime import timedelta
 from unittest import mock
 
+from challenges.aws_utils import get_spot_quota_exceeded
 from challenges.models import Challenge, ChallengePhase
 from django.apps import apps as django_apps
 from django.contrib.auth.models import User
@@ -1044,6 +1045,28 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
 
         value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
         self.assertNotIn("Spot vCPU quota", value)
+        self.assertIn("SPOT_CAPACITY_WAIT_SECONDS", value)
+
+    def test_a_quota_refusal_is_kept_for_the_worker(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = QUOTA_FAILURE
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        self.assertEqual(
+            get_spot_quota_exceeded(self.challenge.pk),
+            QUOTA_FAILURE["reason"],
+        )
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("moves each submission to On-Demand as soon as", value)
+
+        # Recorded on every run, not only when the alert is sent.
+        mock_failures.return_value = None
+        alert_on_failed_spot_launches()
+
+        self.assertIsNone(get_spot_quota_exceeded(self.challenge.pk))
 
     def test_the_alert_repeats_only_after_the_interval(
         self, mock_slack, mock_failures

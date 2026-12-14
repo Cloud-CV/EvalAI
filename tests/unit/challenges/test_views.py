@@ -32,6 +32,7 @@ from challenges.models import (
 from challenges.serializers import HOST_ONLY_CHALLENGE_FIELDS
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings
@@ -9111,6 +9112,33 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
             response = client.get(url, format="json")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         return response.data
+
+    @override_settings(
+        CACHES={
+            "default": {
+                "BACKEND": "django.core.cache.backends.locmem.LocMemCache"
+            }
+        }
+    )
+    def test_worker_learns_when_the_spot_quota_refuses_launches(self):
+        from challenges.aws_utils import record_spot_launch_failures
+
+        cache.clear()
+        self.assertIsNone(self._get("queue", "SPOT")["spot_quota_exceeded"])
+
+        record_spot_launch_failures(
+            self.challenge.pk,
+            {
+                "reason": "MaxSpotInstanceCountExceeded - Max spot instance "
+                "count exceeded.",
+                "error_codes": ["MaxSpotInstanceCountExceeded"],
+            },
+        )
+
+        self.assertIn(
+            "MaxSpotInstanceCountExceeded",
+            self._get("queue", "SPOT")["spot_quota_exceeded"],
+        )
 
     def test_meta_names_the_fallback_nodegroup_of_a_spot_challenge(self):
         data = self._get("meta", "SPOT")

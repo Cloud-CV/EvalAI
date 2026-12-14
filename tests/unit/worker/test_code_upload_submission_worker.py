@@ -4177,6 +4177,35 @@ class TestOnDemandMoveReason(unittest.TestCase):
         )
         self.assertIn("31 minutes", reason)
 
+    def test_job_moves_at_once_when_the_spot_quota_refuses_nodes(self):
+        reason = self._reason(
+            _fallback_job(created=FALLBACK_NOW - timedelta(minutes=1)),
+            pods=[_fallback_pod()],
+            watch=self._watch(timedelta(minutes=1)),
+            challenge=dict(
+                FALLBACK_CHALLENGE,
+                spot_quota_exceeded="MaxSpotInstanceCountExceeded - Max spot "
+                "instance count exceeded.",
+            ),
+        )
+        self.assertEqual(
+            reason,
+            "no Spot node can start: the AWS account's Spot vCPU quota is "
+            "too small",
+        )
+
+    def test_a_quota_refusal_does_not_move_a_job_while_a_spot_node_is_up(
+        self,
+    ):
+        # The quota was raised since EvalAI last looked: the node is up.
+        reason = self._reason(
+            _fallback_job(),
+            pods=[_fallback_pod()],
+            nodes=[_spot_node()],
+            challenge=dict(FALLBACK_CHALLENGE, spot_quota_exceeded="refused"),
+        )
+        self.assertIsNone(reason)
+
     def test_job_does_not_move_before_the_wait_is_over(self):
         reason = self._reason(
             _fallback_job(),

@@ -5,7 +5,9 @@ from datetime import timedelta
 
 from base.utils import send_slack_notification
 from challenges.aws_utils import (
+    SPOT_QUOTA_ERROR_CODE,
     get_failed_spot_launches,
+    record_spot_launch_failures,
     trigger_eks_node_autoscale,
 )
 from challenges.models import Challenge, ChallengePhase
@@ -167,6 +169,15 @@ SPOT_QUOTA_ADVICE = (
     "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
     "for this instance family is too small for one node: raise it in "
     "Service Quotas, or set the challenge to On-Demand. "
+)
+SPOT_QUOTA_MOVES = (
+    "Until then, the worker moves each submission to On-Demand as soon as it "
+    "waits for a node."
+)
+SPOT_CAPACITY_WAITS = (
+    "Until a Spot node starts, each submission waits for one and moves to "
+    "On-Demand after the worker's SPOT_CAPACITY_WAIT_SECONDS (30 minutes by "
+    "default)."
 )
 
 
@@ -395,8 +406,10 @@ def _alert_if_spot_cannot_start(challenge, now):
     noticed.
     """
     failures = get_failed_spot_launches(challenge, now - SPOT_LAUNCH_LOOKBACK)
+    record_spot_launch_failures(challenge.pk, failures)
     if not failures:
         return False
+    quota_exceeded = SPOT_QUOTA_ERROR_CODE in failures["error_codes"]
     # As for the no-worker alert: at most once per interval, and two runs at
     # once cannot both send it.
     alert_key = "spot-launch-failure-alert-{}".format(challenge.pk)
@@ -406,15 +419,13 @@ def _alert_if_spot_cannot_start(challenge, now):
         challenge,
         "Spot nodes cannot start",
         "{} Spot node launch(es) failed since {:%H:%M} UTC. The latest: {} "
-        "{}Until a Spot node starts, each submission waits for one and moves "
-        "to On-Demand after the worker's SPOT_CAPACITY_WAIT_SECONDS (30 "
-        "minutes by default).".format(
+        "{}".format(
             failures["count"],
             failures["first_failed_at"],
             failures["reason"],
-            SPOT_QUOTA_ADVICE
-            if "MaxSpotInstanceCountExceeded" in failures["error_codes"]
-            else "",
+            SPOT_QUOTA_ADVICE + SPOT_QUOTA_MOVES
+            if quota_exceeded
+            else SPOT_CAPACITY_WAITS,
         ),
     )
     if not delivered:
