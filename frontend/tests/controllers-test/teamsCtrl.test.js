@@ -203,10 +203,7 @@ describe('Unit tests for teams controller', function () {
     });
 
     describe('Unit tests for createNewTeam function', function () {
-        var success, successResponse;
-        var errorResponse = {
-            team_name: ['error']
-        };
+        var success, successResponse, errorResponse;
         var teamList = [
             {
                 next: null,
@@ -231,6 +228,9 @@ describe('Unit tests for teams controller', function () {
         ];
 
         beforeEach(function () {
+            errorResponse = {
+                team_name: ['error']
+            };
             vm = createController();
             spyOn(vm, 'startLoader');
             spyOn(vm, 'stopLoader');
@@ -300,6 +300,15 @@ describe('Unit tests for teams controller', function () {
             expect(vm.team.error).toEqual(errorResponse.team_name[0]);
             expect(vm.stopLoader).toHaveBeenCalled();
             expect($rootScope.notify).toHaveBeenCalledWith("error", errorResponse.team_name[0]);
+        });
+
+        it('shows an error that is not about the team name, such as no response', function () {
+            success = false;
+            errorResponse = { error: "Could not reach EvalAI. Please check your connection and try again." };
+            vm.createNewTeam();
+            expect(vm.team.error).toEqual("Could not reach EvalAI. Please check your connection and try again.");
+            expect(vm.stopLoader).toHaveBeenCalled();
+            expect($rootScope.notify).toHaveBeenCalledWith("error", "Could not reach EvalAI. Please check your connection and try again.");
         });
     });
 
