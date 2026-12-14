@@ -1,7 +1,10 @@
 'use strict';
 
 describe('Unit tests for Sentry reporting', function () {
-    beforeEach(angular.mock.module('evalai'));
+    beforeEach(angular.mock.module('evalai', function ($urlRouterProvider) {
+        // Otherwise the first digest starts the app's own first state change.
+        $urlRouterProvider.deferIntercept();
+    }));
 
     var sentryReporting, $rootScope, Sentry, client, pageLoadSpan, scope, $provide, config;
 
@@ -136,9 +139,12 @@ describe('Unit tests for Sentry reporting', function () {
             sentryReporting.nameSpansByState(started, $rootScope);
         });
 
+        // As ui-router announces a state change: its start, then, once
+        // AngularJS has run what the start queued, how it ended.
         function transition(name, outcome) {
             var state = { name: name };
             $rootScope.$broadcast('$stateChangeStart', state);
+            $rootScope.$digest();
             $rootScope.$broadcast(outcome || '$stateChangeSuccess', state);
         }
 
@@ -151,23 +157,45 @@ describe('Unit tests for Sentry reporting', function () {
             expect(Sentry.startBrowserTracingNavigationSpan).not.toHaveBeenCalled();
         });
 
-        it('starts a navigation span named after each later state, from when it started', function () {
-            transition('home');
-            jasmine.clock().install();
-            jasmine.clock().mockDate(new Date(2026, 11, 13, 12, 0, 0));
+        it('names the page load as soon as the first state change starts, before it can time out', function () {
             $rootScope.$broadcast('$stateChangeStart', { name: 'web.dashboard' });
-            jasmine.clock().tick(750);
-            $rootScope.$broadcast('$stateChangeSuccess', { name: 'web.dashboard' });
-            jasmine.clock().uninstall();
+            $rootScope.$digest();
+
+            expect(pageLoadSpan.updateName).toHaveBeenCalledWith('web.dashboard');
+        });
+
+        it('starts a navigation span named after each later state', function () {
+            transition('home');
+            transition('web.dashboard');
 
             expect(pageLoadSpan.updateName.calls.count()).toBe(1);
             expect(Sentry.startBrowserTracingNavigationSpan).toHaveBeenCalledWith(client, {
                 op: 'navigation',
                 name: 'web.dashboard',
-                attributes: { 'sentry.segment.name.source': 'route' },
-                startTime: new Date(2026, 11, 13, 12, 0, 0)
+                attributes: { 'sentry.segment.name.source': 'route' }
             });
         });
+
+        it('starts the span before the state change sends its requests, so they join its trace',
+            inject(function ($http, $httpBackend) {
+                $httpBackend.whenGET(/\.html/).respond('');
+                transition('home');
+                var requestsSentBeforeSpan;
+                Sentry.startBrowserTracingNavigationSpan.and.callFake(function () {
+                    requestsSentBeforeSpan = $http.pendingRequests.length;
+                });
+                // Sooner than ui-router, which asks for the state's template
+                // and data only after every listener has seen the start.
+                $rootScope.$on('$stateChangeStart', function () {
+                    $http.get('dist/views/web/dashboard.html');
+                });
+
+                $rootScope.$broadcast('$stateChangeStart', { name: 'web.dashboard' });
+                $rootScope.$digest();
+
+                expect(requestsSentBeforeSpan).toBe(0);
+                expect($http.pendingRequests.length).toBe(1);
+            }));
 
         it('names the page load after where a redirect lands, not the state it left', function () {
             // As route-config does: cancel the parent state and go to its child
@@ -180,19 +208,32 @@ describe('Unit tests for Sentry reporting', function () {
             });
             $rootScope.$broadcast('$stateChangeStart', { name: 'web.challenge-main' });
             $rootScope.$broadcast('$stateChangeCancel', { name: 'web.challenge-main' });
-            $rootScope.$broadcast('$stateChangeSuccess', { name: 'web.challenge-main.challenge-list' });
+            $rootScope.$digest();
 
             expect(pageLoadSpan.updateName.calls.allArgs()).toEqual([['web.challenge-main.challenge-list']]);
             expect(scope.setTransactionName.calls.allArgs()).toEqual([['web.challenge-main.challenge-list']]);
         });
 
-        it('leaves out transitions that are cancelled or fail', function () {
+        it('leaves out a state change that a listener of its start cancels', function () {
             transition('home');
+            // Registered after nameSpansByState's listener, so it cancels
+            // the state change only once that listener has seen it.
+            $rootScope.$on('$stateChangeStart', function (event) {
+                event.preventDefault();
+            });
             transition('web.dashboard', '$stateChangeCancel');
-            transition('web.profile', '$stateChangeError');
 
             expect(Sentry.startBrowserTracingNavigationSpan).not.toHaveBeenCalled();
             expect(scope.setTransactionName.calls.allArgs()).toEqual([['home']]);
+        });
+
+        it('keeps a state change that fails, whose trace holds the request that failed', function () {
+            transition('home');
+            transition('web.profile', '$stateChangeError');
+
+            expect(Sentry.startBrowserTracingNavigationSpan).toHaveBeenCalledWith(client, jasmine.objectContaining({
+                name: 'web.profile'
+            }));
         });
 
         it('does nothing while Sentry is off', function () {

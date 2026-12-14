@@ -113,9 +113,10 @@
     }
 
     // Name the page load after the first state ui-router enters, and trace
-    // each later state change. Only transitions that succeed count:
-    // route-config cancels some to send them elsewhere, such as a parent
-    // state to its first child or a signed-out user to the login page.
+    // each later state change. A state change counts unless a listener of
+    // its start cancels it: route-config cancels some to send them
+    // elsewhere, such as a parent state to its first child or a signed-out
+    // user to the login page.
     function nameSpansByState(started, $rootScope) {
         if (!started) {
             return;
@@ -123,35 +124,32 @@
         var Sentry = started.Sentry;
         var source = { 'sentry.segment.name.source': 'route' };
         var firstState = true;
-        // When each pending transition started, by state name. A redirect
-        // starts its destination while the cancelled transition is still
-        // being announced, so the last start is not always the destination.
-        var startTimes = {};
         $rootScope.$on('$stateChangeStart', function(event, toState) {
-            startTimes[toState.name] = new Date();
-        });
-        $rootScope.$on('$stateChangeSuccess', function(event, toState) {
-            var startTime = startTimes[toState.name];
-            startTimes = {};
-            if (firstState) {
-                firstState = false;
-                if (started.pageLoadSpan) {
-                    started.pageLoadSpan.updateName(toState.name);
-                    started.pageLoadSpan.setAttributes(source);
+            // Decided once every listener has seen the start, so a
+            // cancellation is known, but before the state change asks for
+            // its templates and data: $http sends a request from this same
+            // queue, later, so the requests join the state change's trace.
+            $rootScope.$evalAsync(function() {
+                if (event.defaultPrevented) {
+                    return;
                 }
-                // Errors are tagged with the scope's name, which the page
-                // load set to the URL.
-                Sentry.getCurrentScope().setTransactionName(toState.name);
-                return;
-            }
-            // Started back when the transition did, so the span covers the
-            // templates and data it waited for. A new span ends the one
-            // before.
-            Sentry.startBrowserTracingNavigationSpan(started.client, {
-                op: 'navigation',
-                name: toState.name,
-                attributes: source,
-                startTime: startTime
+                if (firstState) {
+                    firstState = false;
+                    if (started.pageLoadSpan) {
+                        started.pageLoadSpan.updateName(toState.name);
+                        started.pageLoadSpan.setAttributes(source);
+                    }
+                    // Errors are tagged with the scope's name, which the
+                    // page load set to the URL.
+                    Sentry.getCurrentScope().setTransactionName(toState.name);
+                    return;
+                }
+                // A new span ends the one before.
+                Sentry.startBrowserTracingNavigationSpan(started.client, {
+                    op: 'navigation',
+                    name: toState.name,
+                    attributes: source
+                });
             });
         });
     }
