@@ -54,6 +54,14 @@ echo "### Container Insights Installed"
 # Setup EFS as persistent volume
 kubectl apply -k "github.com/kubernetes-sigs/aws-efs-csi-driver/deploy/kubernetes/overlays/stable/ecr/?ref=release-1.7"
 kubectl apply -k "github.com/kubernetes-sigs/aws-ebs-csi-driver/deploy/kubernetes/overlays/stable/?ref=release-1.25"
+# The EBS driver's controller comes with a disruption budget that lets only one
+# of its two copies stop at a time. On a one-node cluster the copy stopped first
+# has nowhere to restart, so the budget never lets the second go: every
+# scale-down waits out EKS's 15-minute drain limit with the GPU node still
+# billed. Submissions use only the EFS volume set up below, never EBS, so the
+# budget protects nothing. The apply above brings it back on every worker
+# start, so it is deleted each time.
+kubectl delete pdb ebs-csi-controller -n kube-system --ignore-not-found
 cat /code/scripts/workers/code_upload_worker_utils/persistent_volume.yaml | sed "s/{{EFS_ID}}/$EFS_ID/" | kubectl apply -f -
 kubectl apply -f /code/scripts/workers/code_upload_worker_utils/persistent_volume_claim.yaml
 kubectl apply -f /code/scripts/workers/code_upload_worker_utils/persistent_volume_storage_class.yaml
