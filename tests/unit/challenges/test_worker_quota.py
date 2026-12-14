@@ -7,7 +7,7 @@ minutes for a node and then moved to On-Demand.
 """
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from botocore.exceptions import ClientError
 from challenges.admin import ChallengeAdmin, ChallengeAdminForm
@@ -255,10 +255,20 @@ class TestWorkerQuotaErrorsUseTheChallengesOwnAccount(unittest.TestCase):
 
         self.assertEqual(get_worker_quota_errors(challenge), [])
 
-        for call in mock_get_boto3_client.call_args_list:
-            keys = call[0][1]
-            self.assertEqual(keys["AWS_REGION"], "eu-west-1")
-            self.assertEqual(keys["AWS_ACCESS_KEY_ID"], "new-key")
+        expected_keys = {
+            "AWS_ACCOUNT_ID": "123456789012",
+            "AWS_ACCESS_KEY_ID": "new-key",
+            "AWS_SECRET_ACCESS_KEY": "new-secret",
+            "AWS_REGION": "eu-west-1",
+            "AWS_STORAGE_BUCKET_NAME": "",
+        }
+        self.assertEqual(
+            mock_get_boto3_client.call_args_list,
+            [
+                call("ec2", expected_keys),
+                call("service-quotas", expected_keys),
+            ],
+        )
 
 
 class TestNodegroupValidationChecksQuotas(unittest.TestCase):
