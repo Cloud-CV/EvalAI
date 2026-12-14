@@ -1,11 +1,16 @@
+import copy
+import logging
+
 from base.admin import ImportExportTimeStampedAdmin
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.contrib.admin.helpers import ActionForm
 
 from .admin_filters import ChallengeFilter
 from .aws_utils import (
     delete_workers,
+    get_worker_quota_errors,
     recreate_eks_nodegroup,
     refresh_worker_task_definitions,
     restart_workers,
@@ -30,14 +35,78 @@ from .models import (
     UserInvitation,
 )
 
+logger = logging.getLogger(__name__)
+
+# Worker settings that decide which EC2 vCPU quota the nodes count against.
+WORKER_QUOTA_FIELDS = (
+    "worker_capacity_type",
+    "worker_instance_type",
+    "worker_extra_instance_types",
+)
+
 
 class UpdateNumOfWorkersForm(ActionForm):
     label = "Number of workers. (Enter a whole number while scaling. Otherwise, ignore.)"
     num_of_tasks = forms.IntegerField(initial=-1, label=label, required=False)
 
 
+class ChallengeAdminForm(forms.ModelForm):
+    """
+    The challenge form, refusing worker settings the AWS account cannot run.
+
+    Saving a worker setting recreates the challenge's EKS nodegroup. One
+    whose instance type the account's vCPU quota does not cover is created
+    without error, but its nodes never start. The save is refused here,
+    where the admin sees why, before the nodegroup is replaced.
+    """
+
+    class Meta:
+        model = Challenge
+        fields = "__all__"
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if not self._needs_quota_check(cleaned_data):
+            return cleaned_data
+        challenge = copy.copy(self.instance)
+        for field in WORKER_QUOTA_FIELDS:
+            if field in cleaned_data:
+                setattr(challenge, field, cleaned_data[field])
+        try:
+            errors = get_worker_quota_errors(challenge)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # The check only guards the save: failing to run it must not
+            # block one.
+            logger.exception(
+                "Could not check the AWS quotas of challenge %s.",
+                self.instance.pk,
+            )
+            errors = []
+        for error in errors:
+            self.add_error(None, error)
+        return cleaned_data
+
+    def _needs_quota_check(self, cleaned_data):
+        if settings.DEBUG or settings.TEST:
+            return False
+        if self.instance.pk is None:
+            return False
+        if not set(WORKER_QUOTA_FIELDS) & set(self.changed_data):
+            return False
+        if any(field in self.errors for field in WORKER_QUOTA_FIELDS):
+            return False
+        is_docker_based = cleaned_data.get(
+            "is_docker_based", self.instance.is_docker_based
+        )
+        remote_evaluation = cleaned_data.get(
+            "remote_evaluation", self.instance.remote_evaluation
+        )
+        return bool(is_docker_based) and not remote_evaluation
+
+
 @admin.register(Challenge)
 class ChallengeAdmin(ImportExportTimeStampedAdmin):
+    form = ChallengeAdminForm
     readonly_fields = ("created_at",)
     raw_id_fields = (
         "creator",
