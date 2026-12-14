@@ -5,9 +5,12 @@ from datetime import timedelta
 
 from base.utils import send_slack_notification
 from challenges.aws_utils import (
-    get_failed_spot_launches,
+    SPOT_QUOTA_ERROR_CODE,
     get_fallback_nodegroup_state,
+    get_spot_quota_exceeded,
     is_on_demand_fallback_enabled,
+    read_spot_launch_failures,
+    record_spot_launch_failures,
     trigger_eks_node_autoscale,
 )
 from challenges.models import Challenge, ChallengePhase
@@ -169,6 +172,10 @@ SPOT_QUOTA_ADVICE = (
     "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
     "for this instance family is too small for one node: raise it in "
     "Service Quotas, or set the challenge to On-Demand. "
+)
+SPOT_QUOTA_MOVES = (
+    "Until then, the worker moves each submission to On-Demand as soon as it "
+    "waits for a node."
 )
 SPOT_CAPACITY_WAITS = (
     "Until a Spot node starts, each submission waits for one and moves to "
@@ -414,11 +421,18 @@ def _spot_launch_alert_text(challenge, failures):
             failures["first_failed_at"],
             failures["reason"],
             SPOT_QUOTA_ADVICE
-            if "MaxSpotInstanceCountExceeded" in failures["error_codes"]
+            if SPOT_QUOTA_ERROR_CODE in failures["error_codes"]
             else "",
-            SPOT_CAPACITY_WAITS
-            if _has_on_demand_fallback(challenge)
-            else SPOT_NO_FALLBACK,
+            # What the worker is told (the recorded refusal), not these
+            # failures alone: ambiguous ones keep an earlier refusal, and a
+            # resent alert's failures may predate a launch that succeeded.
+            (
+                SPOT_NO_FALLBACK
+                if not _has_on_demand_fallback(challenge)
+                else SPOT_QUOTA_MOVES
+                if get_spot_quota_exceeded(challenge.pk)
+                else SPOT_CAPACITY_WAITS
+            ),
         )
     )
 
@@ -430,7 +444,8 @@ def _alert_if_spot_cannot_start(challenge, now):
     Its submissions then each wait for a node and move to On-Demand one by
     one, which nothing else reports: when an AWS account's Spot GPU quota
     was 0, submissions were delayed this way for hours before anyone
-    noticed.
+    noticed. Whether the quota refuses them is also recorded, for the
+    worker (see record_spot_launch_failures).
 
     The failures of an alert Slack did not take are kept, and the alert is
     sent again on the next runs, even once they are older than
@@ -439,7 +454,13 @@ def _alert_if_spot_cannot_start(challenge, now):
     next run may see none. Its text is written again for each attempt, so
     that what it says about the fallback is current.
     """
-    failures = get_failed_spot_launches(challenge, now - SPOT_LAUNCH_LOOKBACK)
+    conclusive, failures = read_spot_launch_failures(
+        challenge, now - SPOT_LAUNCH_LOOKBACK
+    )
+    if conclusive:
+        # Launches that settle nothing (unreadable, none attempted lately, or
+        # one in progress) leave what was recorded until it expires.
+        record_spot_launch_failures(challenge.pk, failures)
     undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
         challenge.pk
     )

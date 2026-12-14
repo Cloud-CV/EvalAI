@@ -9,7 +9,13 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError
-from challenges.aws_utils import get_failed_spot_launches
+from challenges.aws_utils import (
+    get_failed_spot_launches,
+    get_spot_quota_exceeded,
+    read_spot_launch_failures,
+    record_spot_launch_failures,
+)
+from django.core.cache import cache
 from django.test import SimpleTestCase, override_settings
 
 NOW = datetime(2026, 12, 14, 15, 40, tzinfo=timezone.utc)
@@ -18,6 +24,10 @@ SINCE = NOW - timedelta(minutes=30)
 QUOTA = (
     "Could not launch Spot Instances. MaxSpotInstanceCountExceeded - Max "
     "spot instance count exceeded. Launching EC2 instance failed."
+)
+SHORTAGE = (
+    "Could not launch Spot Instances. InsufficientInstanceCapacity - There "
+    "is no Spot capacity available that matches your request."
 )
 CAPACITY = (
     "Could not launch Spot Instances. UnfulfillableCapacity - Unable to "
@@ -95,11 +105,101 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
             failures["error_codes"],
             ["MaxSpotInstanceCountExceeded", "UnfulfillableCapacity"],
         )
+        self.assertTrue(failures["quota_refused"])
         self.autoscaling.describe_scaling_activities.assert_called_once_with(
             AutoScalingGroupName="spot-asg", MaxRecords=50
         )
         self.eks.describe_nodegroup.assert_called_once_with(
             clusterName="cluster", nodegroupName="main-nodegroup"
+        )
+
+    def test_an_ambiguous_latest_failure_keeps_the_quota_refusal(self):
+        # As on challenge 2319: with a Spot quota of 0, AWS answered with
+        # either error by turns.
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(12, "Failed", CAPACITY),
+        )
+
+        self.assertTrue(failures["quota_refused"])
+
+    def test_a_later_failure_without_a_message_keeps_the_quota_reason(self):
+        # AWS's StatusMessage is optional.
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(12, "Failed", ""),
+        )
+
+        self.assertTrue(failures["quota_refused"])
+        self.assertEqual(failures["reason"], "")
+        self.assertEqual(failures["quota_reason"], QUOTA)
+
+    def test_a_shortage_after_a_quota_refusal_is_not_a_refusal(self):
+        # The quota may have been raised since: only capacity is short now.
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(12, "Failed", SHORTAGE),
+        )
+
+        self.assertFalse(failures["quota_refused"])
+        self.assertIn("MaxSpotInstanceCountExceeded", failures["error_codes"])
+
+    def test_ambiguous_failures_alone_tell_nothing_about_the_quota(self):
+        failures = self.failures(activity(12, "Failed", CAPACITY))
+
+        self.assertIsNone(failures["quota_refused"])
+
+    def test_launches_that_cannot_be_read_are_told_apart(self):
+        self.autoscaling.describe_scaling_activities.side_effect = ClientError(
+            {"Error": {"Code": "Throttling", "Message": "slow down"}},
+            "DescribeScalingActivities",
+        )
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+
+    def test_a_failed_cluster_lookup_is_not_readable(self):
+        # _get_challenge_cluster answers a database error as it answers a
+        # missing cluster: neither says the launches stopped failing.
+        with patch(
+            "challenges.aws_utils._get_challenge_cluster",
+            return_value=(None, None),
+        ):
+            self.assertEqual(
+                read_spot_launch_failures(self.challenge, SINCE),
+                (False, None),
+            )
+
+    def test_no_launch_in_the_window_settles_nothing(self):
+        # Nothing was attempted lately: that is no sign the quota was raised.
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [activity(45, "Failed", QUOTA)]
+        }
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+
+    def test_a_launch_in_progress_settles_nothing(self):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [
+                activity(2, "InProgress"),
+                activity(9, "Failed", QUOTA),
+            ]
+        }
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+
+    def test_a_successful_launch_settles_it(self):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [activity(5, "Successful")]
+        }
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (True, None)
         )
 
     def test_nothing_is_reported_once_a_launch_succeeds(self):
@@ -179,3 +279,62 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
     def test_local_development_reads_nothing(self):
         self.assertIsNone(get_failed_spot_launches(self.challenge, SINCE))
         self.eks.describe_nodegroup.assert_not_called()
+
+
+@override_settings(
+    CACHES={
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+    }
+)
+class TestSpotQuotaExceededRecord(SimpleTestCase):
+    """What the worker learns: whether the quota refuses Spot launches."""
+
+    def setUp(self):
+        cache.clear()
+
+    def failures(self, quota_refused):
+        return {
+            "count": 2,
+            "first_failed_at": NOW,
+            "reason": QUOTA,
+            "error_codes": ["MaxSpotInstanceCountExceeded"],
+            "quota_refused": quota_refused,
+            "quota_reason": QUOTA if quota_refused else "",
+        }
+
+    def test_a_quota_refusal_is_kept_with_awss_message(self):
+        record_spot_launch_failures(2319, self.failures(True))
+
+        self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
+        self.assertIsNone(get_spot_quota_exceeded(2320))
+
+    def test_a_refusal_is_kept_even_with_no_message_to_keep(self):
+        # The worker reads an empty message as no refusal.
+        record_spot_launch_failures(
+            2319, dict(self.failures(True), reason="", quota_reason="")
+        )
+
+        self.assertEqual(
+            get_spot_quota_exceeded(2319), "MaxSpotInstanceCountExceeded"
+        )
+
+    def test_failures_none_of_which_tells_keep_the_record(self):
+        record_spot_launch_failures(2319, self.failures(True))
+
+        record_spot_launch_failures(2319, self.failures(None))
+
+        self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
+
+    def test_failures_that_are_not_a_quota_refusal_are_not_kept(self):
+        # Spare capacity can come back within minutes, so these keep the
+        # usual wait.
+        record_spot_launch_failures(2319, self.failures(False))
+
+        self.assertIsNone(get_spot_quota_exceeded(2319))
+
+    def test_launches_that_stopped_failing_clear_it(self):
+        record_spot_launch_failures(2319, self.failures(True))
+
+        record_spot_launch_failures(2319, None)
+
+        self.assertIsNone(get_spot_quota_exceeded(2319))

@@ -21,6 +21,7 @@ from botocore.model import OperationNotFoundError
 from celery.exceptions import MaxRetriesExceededError
 from django.conf import settings
 from django.core import serializers
+from django.core.cache import cache
 from django.core.files.temp import NamedTemporaryFile
 from django.db import DatabaseError, transaction
 from django.db.models import Q
@@ -4303,6 +4304,15 @@ def _resolve_nodegroup_name(client, challenge_pk, cluster):
 # instance count exceeded. Launching EC2 instance failed."
 _SCALING_ACTIVITY_ERROR_CODE = re.compile(r"\b([A-Z][A-Za-z]+) - ")
 
+# The AWS error of a Spot launch refused because the account's Spot vCPU
+# quota for the instance family is used up, or 0. Unlike a shortage of spare
+# capacity, it does not pass by waiting.
+SPOT_QUOTA_ERROR_CODE = "MaxSpotInstanceCountExceeded"
+# Errors AWS gives both for a used-up quota and for a lack of capacity, so
+# they tell neither: on challenge 2319, with a Spot quota of 0, launches
+# failed with UnfulfillableCapacity and MaxSpotInstanceCountExceeded by turns.
+_AMBIGUOUS_SPOT_ERROR_CODES = frozenset(["UnfulfillableCapacity"])
+
 
 def get_failed_spot_launches(challenge_obj, since):
     """
@@ -4325,35 +4335,61 @@ def get_failed_spot_launches(challenge_obj, since):
             first_failed_at {datetime} -- when the first of them started
             reason {str} -- the latest one's status message
             error_codes {list} -- the AWS error codes they name, sorted
+            quota_refused {bool or None} -- whether the latest of them that
+                tells a used-up quota from a lack of capacity names the quota
+                (SPOT_QUOTA_ERROR_CODE); None when none of them tells
+            quota_reason {str} -- that failure's status message, which names
+                the quota error, when quota_refused; otherwise ""
+    """
+    return read_spot_launch_failures(challenge_obj, since)[1]
+
+
+def read_spot_launch_failures(challenge_obj, since):
+    """
+    Read a challenge's failed Spot node launches, and whether they settle
+    anything.
+
+    Returns:
+        {tuple} -- (conclusive, failures). failures is as
+            get_failed_spot_launches returns it. conclusive is False when the
+            launches say nothing either way: they could not be read (no
+            cluster or a database error looking for it, credentials, an AWS
+            error, no main nodegroup or Auto Scaling group found), or none was
+            attempted since `since`, or the latest is still in progress. A
+            caller then keeps what it knew. With conclusive, None means the
+            latest launch succeeded or the nodegroup is not on Spot.
     """
     from .utils import get_aws_credentials_for_challenge
 
     if settings.DEBUG:
-        return None
+        return False, None
     challenge, cluster = _get_challenge_cluster(challenge_obj.pk)
     if challenge is None:
-        return None
+        # Also what a database error gives. A challenge with no cluster has
+        # no Spot launches to have recorded anything about, and what it had
+        # expires.
+        return False, None
     credentials = get_aws_credentials_for_challenge(challenge_obj.pk)
     eks_client = get_boto3_client("eks", credentials)
     autoscaling_client = get_boto3_client("autoscaling", credentials)
     if eks_client is None or autoscaling_client is None:
-        return None
+        return False, None
     nodegroup_name = _resolve_nodegroup_name(
         eks_client, challenge_obj.pk, cluster
     )
     if nodegroup_name is None:
-        return None
+        return False, None
     try:
         nodegroup = eks_client.describe_nodegroup(
             clusterName=cluster.name, nodegroupName=nodegroup_name
         )["nodegroup"]
         if nodegroup.get("capacityType") != "SPOT":
-            return None
+            return True, None
         groups = (nodegroup.get("resources") or {}).get(
             "autoScalingGroups"
         ) or []
         if not groups:
-            return None
+            return False, None
         activities = autoscaling_client.describe_scaling_activities(
             AutoScalingGroupName=groups[0]["name"], MaxRecords=50
         )["Activities"]
@@ -4363,7 +4399,7 @@ def get_failed_spot_launches(challenge_obj, since):
             challenge_obj.pk,
             e,
         )
-        return None
+        return False, None
 
     launches = sorted(
         (
@@ -4375,8 +4411,12 @@ def get_failed_spot_launches(challenge_obj, since):
         ),
         key=lambda activity: activity["StartTime"],
     )
-    if not launches or launches[-1].get("StatusCode") != "Failed":
-        return None
+    if not launches:
+        return False, None
+    if launches[-1].get("StatusCode") == "Successful":
+        return True, None
+    if launches[-1].get("StatusCode") != "Failed":
+        return False, None
     failed = []
     for activity in launches:
         if activity.get("StatusCode") == "Successful":
@@ -4384,18 +4424,73 @@ def get_failed_spot_launches(challenge_obj, since):
         elif activity.get("StatusCode") == "Failed":
             failed.append(activity)
     error_codes = set()
-    for activity in failed:
-        error_codes.update(
-            _SCALING_ACTIVITY_ERROR_CODE.findall(
-                activity.get("StatusMessage") or ""
-            )
-        )
-    return {
+    quota_refused = None
+    quota_reason = ""
+    for activity in reversed(failed):
+        message = activity.get("StatusMessage") or ""
+        codes = set(_SCALING_ACTIVITY_ERROR_CODE.findall(message))
+        error_codes.update(codes)
+        telling = codes - _AMBIGUOUS_SPOT_ERROR_CODES
+        if quota_refused is None and telling:
+            quota_refused = SPOT_QUOTA_ERROR_CODE in telling
+            if quota_refused:
+                quota_reason = message
+    return True, {
         "count": len(failed),
         "first_failed_at": failed[0]["StartTime"],
         "reason": failed[-1].get("StatusMessage") or "",
         "error_codes": sorted(error_codes),
+        "quota_refused": quota_refused,
+        "quota_reason": quota_reason,
     }
+
+
+_SPOT_QUOTA_EXCEEDED_KEY = "spot-quota-exceeded-{}"
+# Three runs of the task that records it: a late run does not clear it, and
+# once launches stop failing it goes within a quarter of an hour.
+SPOT_QUOTA_EXCEEDED_TTL_SECONDS = 15 * 60
+
+
+def record_spot_launch_failures(challenge_pk, failures):
+    """
+    Keep whether the Spot quota stops a challenge's Spot nodes from starting.
+
+    The code-upload worker reads it through the challenge API (see
+    get_spot_quota_exceeded) and then moves waiting submissions to On-Demand
+    at once, rather than after SPOT_CAPACITY_WAIT_SECONDS each. Only call it
+    with conclusive launches (see read_spot_launch_failures). None, or
+    failures whose latest telling one is a lack of capacity, clear it;
+    failures none of which tells leave it as it was.
+
+    Arguments:
+        challenge_pk {int} -- challenge primary key
+        failures {dict or None} -- as get_failed_spot_launches returns them
+    """
+    key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
+    if failures and failures["quota_refused"] is None:
+        return
+    if failures and failures["quota_refused"]:
+        # The message of the failure that showed the refusal, not of the
+        # latest one: a later failure may carry no message, and the worker
+        # reads an empty one as no refusal.
+        cache.set(
+            key,
+            failures["quota_reason"] or SPOT_QUOTA_ERROR_CODE,
+            SPOT_QUOTA_EXCEEDED_TTL_SECONDS,
+        )
+    else:
+        cache.delete(key)
+
+
+def get_spot_quota_exceeded(challenge_pk):
+    """
+    Return AWS's message refusing a challenge's Spot launches for its quota.
+
+    Returns:
+        {str or None} -- the latest refused launch's status message, or None
+            when no launch was recently refused for the quota
+    """
+    return cache.get(_SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk))
 
 
 @app.task(bind=True, max_retries=settings.EKS_NODEGROUP_SYNC_MAX_RETRIES)
