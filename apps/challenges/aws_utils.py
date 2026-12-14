@@ -4338,6 +4338,8 @@ def get_failed_spot_launches(challenge_obj, since):
             quota_refused {bool} -- whether the latest of them that tells a
                 used-up quota from a lack of capacity names the quota
                 (SPOT_QUOTA_ERROR_CODE)
+            quota_reason {str} -- that failure's status message, which names
+                the quota error, when quota_refused; otherwise ""
     """
     return read_spot_launch_failures(challenge_obj, since)[1]
 
@@ -4416,22 +4418,23 @@ def read_spot_launch_failures(challenge_obj, since):
             failed.append(activity)
     error_codes = set()
     quota_refused = None
+    quota_reason = ""
     for activity in reversed(failed):
-        codes = set(
-            _SCALING_ACTIVITY_ERROR_CODE.findall(
-                activity.get("StatusMessage") or ""
-            )
-        )
+        message = activity.get("StatusMessage") or ""
+        codes = set(_SCALING_ACTIVITY_ERROR_CODE.findall(message))
         error_codes.update(codes)
         telling = codes - _AMBIGUOUS_SPOT_ERROR_CODES
         if quota_refused is None and telling:
             quota_refused = SPOT_QUOTA_ERROR_CODE in telling
+            if quota_refused:
+                quota_reason = message
     return True, {
         "count": len(failed),
         "first_failed_at": failed[0]["StartTime"],
         "reason": failed[-1].get("StatusMessage") or "",
         "error_codes": sorted(error_codes),
         "quota_refused": bool(quota_refused),
+        "quota_reason": quota_reason,
     }
 
 
@@ -4457,7 +4460,14 @@ def record_spot_launch_failures(challenge_pk, failures):
     """
     key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
     if failures and failures["quota_refused"]:
-        cache.set(key, failures["reason"], SPOT_QUOTA_EXCEEDED_TTL_SECONDS)
+        # The message of the failure that showed the refusal, not of the
+        # latest one: a later failure may carry no message, and the worker
+        # reads an empty one as no refusal.
+        cache.set(
+            key,
+            failures["quota_reason"] or SPOT_QUOTA_ERROR_CODE,
+            SPOT_QUOTA_EXCEEDED_TTL_SECONDS,
+        )
     else:
         cache.delete(key)
 

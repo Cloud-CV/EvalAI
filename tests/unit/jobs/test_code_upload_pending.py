@@ -1001,6 +1001,7 @@ QUOTA_FAILURE = {
     "error_codes": ["MaxSpotInstanceCountExceeded"],
     "quota_refused": True,
 }
+QUOTA_FAILURE["quota_reason"] = QUOTA_FAILURE["reason"]
 
 
 @override_settings(CACHES=LOCMEM_CACHE)

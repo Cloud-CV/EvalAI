@@ -123,6 +123,17 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
 
         self.assertTrue(failures["quota_refused"])
 
+    def test_a_later_failure_without_a_message_keeps_the_quota_reason(self):
+        # AWS's StatusMessage is optional.
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(12, "Failed", ""),
+        )
+
+        self.assertTrue(failures["quota_refused"])
+        self.assertEqual(failures["reason"], "")
+        self.assertEqual(failures["quota_reason"], QUOTA)
+
     def test_a_shortage_after_a_quota_refusal_is_not_a_refusal(self):
         # The quota may have been raised since: only capacity is short now.
         failures = self.failures(
@@ -266,6 +277,7 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
             "reason": QUOTA,
             "error_codes": ["MaxSpotInstanceCountExceeded"],
             "quota_refused": quota_refused,
+            "quota_reason": QUOTA if quota_refused else "",
         }
 
     def test_a_quota_refusal_is_kept_with_awss_message(self):
@@ -273,6 +285,16 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
 
         self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
         self.assertIsNone(get_spot_quota_exceeded(2320))
+
+    def test_a_refusal_is_kept_even_with_no_message_to_keep(self):
+        # The worker reads an empty message as no refusal.
+        record_spot_launch_failures(
+            2319, dict(self.failures(True), reason="", quota_reason="")
+        )
+
+        self.assertEqual(
+            get_spot_quota_exceeded(2319), "MaxSpotInstanceCountExceeded"
+        )
 
     def test_failures_that_are_not_a_quota_refusal_are_not_kept(self):
         # Spare capacity can come back within minutes, so these keep the
