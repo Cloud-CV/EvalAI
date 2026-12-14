@@ -11,6 +11,9 @@
 
     utilities.$inject = ['$http', 'EnvironmentConfig'];
 
+    // What a request that got no response tells its error handler.
+    var NO_RESPONSE_ERROR = 'Could not reach EvalAI. Please check your connection and try again.';
+
     function utilities($http, EnvironmentConfig) {
 
         // factory for API calls
@@ -63,7 +66,16 @@
             }
 
             $http(req)
-                .then(successCallback, errorCallback);
+                .then(successCallback, errorCallback && function(response) {
+                    // A request that got no response (status -1), such as
+                    // one sent offline or cut off, has no data. Handlers
+                    // read the API's errors from it, as in
+                    // response.data.error, so it gets one in that shape.
+                    if (response.status <= 0 && response.data == null) {
+                        response.data = { error: NO_RESPONSE_ERROR };
+                    }
+                    return errorCallback(response);
+                });
         };
 
         this.storeData = function(key, value) {
