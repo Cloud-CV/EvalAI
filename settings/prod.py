@@ -1,4 +1,5 @@
 import os
+import re
 
 import sentry_sdk
 from django.core.exceptions import ImproperlyConfigured
@@ -39,7 +40,64 @@ def _sentry_before_send(event, hint):
             message = str(exc_value).lower()
             if "write error" in message or "broken pipe" in message:
                 return None
-    return event
+    return _without_url_secrets(event)
+
+
+def _sentry_before_send_transaction(event, hint):
+    return _without_url_secrets(event)
+
+
+# The parts of a URL that hold a secret: the key in an email verification
+# link, and the user ID and token in a password reset link. Sentry's own
+# scrubbing filters fields by name, not parts of a URL. A URL can also appear
+# encoded inside another one, so a slash can be %2F (or %252F).
+_URL_SLASH = r"(?:/|%(?:25)?2F)"
+_URL_PART = r"(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\s\"'<>])+"
+_URL_SECRETS = (
+    (
+        re.compile(
+            r"(account-confirm-email" + _URL_SLASH + ")" + _URL_PART,
+            re.IGNORECASE,
+        ),
+        r"\1[Filtered]",
+    ),
+    (
+        re.compile(
+            r"(password"
+            + _URL_SLASH
+            + "reset"
+            + _URL_SLASH
+            + "confirm"
+            + _URL_SLASH
+            + ")"
+            + _URL_PART
+            + "("
+            + _URL_SLASH
+            + ")"
+            + _URL_PART,
+            re.IGNORECASE,
+        ),
+        r"\1[Filtered]\2[Filtered]",
+    ),
+)
+
+
+def _without_url_secrets(value, depth=0):
+    """Replace the URL secrets in every string of a Sentry event: the
+    request's URL, breadcrumbs such as Django's "Not Found" log lines, and
+    messages."""
+    if isinstance(value, str):
+        for pattern, replacement in _URL_SECRETS:
+            value = pattern.sub(replacement, value)
+        return value
+    if depth < 20:
+        if isinstance(value, dict):
+            for key in value:
+                value[key] = _without_url_secrets(value[key], depth + 1)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                value[index] = _without_url_secrets(item, depth + 1)
+    return value
 
 
 DEBUG = False
@@ -161,6 +219,7 @@ sentry_sdk.init(
     dsn=os.environ.get("SENTRY_URL"),
     integrations=[DjangoIntegration()],
     before_send=_sentry_before_send,
+    before_send_transaction=_sentry_before_send_transaction,
     traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE,
     # Relative to traces_sample_rate: profile every traced request.
     profiles_sample_rate=1.0,

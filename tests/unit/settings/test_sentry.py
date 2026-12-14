@@ -1,4 +1,6 @@
+import copy
 import importlib
+import json
 import os
 import sys
 from unittest import mock
@@ -80,3 +82,69 @@ class TestSentrySettings(SimpleTestCase):
                 options = self._init_options(EVALAI_GIT_REVISION=value)
 
                 self.assertIsNone(options["release"])
+
+    def test_a_verification_key_or_reset_token_in_a_url_is_filtered(self):
+        """Errors and traces keep the URL, but not the secret in it."""
+        options = self._init_options(ENVIRONMENT="production")
+        verify = "/api/auth/registration/account-confirm-email/"
+        reset = "/auth/api/password/reset/confirm/"
+        event = {
+            "request": {
+                "url": "https://eval.ai" + verify + "Mw:1tKx:fakekey/"
+            },
+            "breadcrumbs": {
+                "values": [
+                    {"message": "Not Found: " + verify + "Mw:1tKx:fakekey/"},
+                    {
+                        "data": {
+                            "url": "https://eval.ai"
+                            + reset
+                            + "Nzg/cz8l-faketoken"
+                        }
+                    },
+                ]
+            },
+        }
+        for hook in ("before_send", "before_send_transaction"):
+            with self.subTest(hook=hook):
+                sent = options[hook](copy.deepcopy(event), {})
+
+                text = json.dumps(sent)
+                for secret in ("Mw:1tKx:fakekey", "Nzg", "cz8l-faketoken"):
+                    self.assertNotIn(secret, text)
+                self.assertEqual(
+                    sent["request"]["url"],
+                    "https://eval.ai" + verify + "[Filtered]/",
+                )
+                self.assertEqual(
+                    sent["breadcrumbs"]["values"][1]["data"]["url"],
+                    "https://eval.ai" + reset + "[Filtered]/[Filtered]",
+                )
+
+    def test_a_secret_in_a_url_encoded_inside_another_is_filtered(self):
+        options = self._init_options(ENVIRONMENT="production")
+        url = (
+            "https://example.com/?next=%2Fapi%2Fauth%2Fregistration"
+            "%2Faccount-confirm-email%2FMw%3A1tKx%3Afakekey%2F&lang=en"
+        )
+
+        sent = options["before_send"]({"request": {"url": url}}, {})
+
+        self.assertEqual(
+            sent["request"]["url"],
+            "https://example.com/?next=%2Fapi%2Fauth%2Fregistration"
+            "%2Faccount-confirm-email%2F[Filtered]%2F&lang=en",
+        )
+
+    def test_other_urls_are_sent_as_they_are(self):
+        options = self._init_options(ENVIRONMENT="production")
+        urls = [
+            "https://eval.ai/api/jobs/challenge_phase_split/4953/leaderboard/",
+            # The reset form posts its token in the body, not the URL.
+            "https://eval.ai/api/auth/password/reset/confirm/",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                sent = options["before_send"]({"request": {"url": url}}, {})
+
+                self.assertEqual(sent["request"]["url"], url)

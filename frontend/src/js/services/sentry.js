@@ -10,6 +10,25 @@
     // $exceptionHandler as this, followed by the reason as JSON.
     var UNHANDLED_REJECTION = 'Possibly unhandled rejection: ';
 
+    // The parts of a URL that hold a secret: the key in an email
+    // verification link, and the user ID and token in a password reset
+    // link. Sentry's own scrubbing filters fields by name, not parts of a
+    // URL. A URL can also appear encoded inside another one, as in the page
+    // address Google Analytics sends, so a slash can be %2F (or %252F).
+    var URL_SLASH = '(?:/|%(?:25)?2F)';
+    var URL_PART = '(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\\s"\'<>])+';
+    var URL_SECRETS = [
+        {
+            pattern: new RegExp('(account-confirm-email' + URL_SLASH + ')' + URL_PART, 'gi'),
+            replacement: '$1[Filtered]'
+        },
+        {
+            pattern: new RegExp('(password' + URL_SLASH + 'reset' + URL_SLASH + 'confirm' + URL_SLASH + ')' +
+                URL_PART + '(' + URL_SLASH + ')' + URL_PART, 'gi'),
+            replacement: '$1[Filtered]$2[Filtered]'
+        }
+    ];
+
     var sentryReporting = {
         setUp: setUp,
         reportingExceptionHandler: reportingExceptionHandler,
@@ -23,7 +42,7 @@
         .module('evalai')
         .constant('sentryReporting', sentryReporting)
         .config(['$provide', 'EnvironmentConfig', function($provide, EnvironmentConfig) {
-            reporting = setUp(window.Sentry, EnvironmentConfig, $provide);
+            reporting = setUp(window.Sentry, EnvironmentConfig, $provide, window.location);
         }])
         .run(['$rootScope', function($rootScope) {
             nameSpansByState(reporting, $rootScope);
@@ -32,25 +51,37 @@
     // Start Sentry, and report the errors AngularJS catches itself, which
     // never reach the browser's error handler. Returns null when Sentry is
     // off.
-    function setUp(Sentry, config, $provide) {
+    function setUp(Sentry, config, $provide, location) {
         if (!Sentry || !config.SENTRY_DSN) {
             return null;
+        }
+        var integrations = [
+            // Spans are named after ui-router states (see nameSpansByState),
+            // not URLs, which hold challenge and submission IDs.
+            Sentry.browserTracingIntegration({
+                instrumentPageLoad: false,
+                instrumentNavigation: false
+            })
+        ];
+        // A replay records the page's address where no option reaches it.
+        // A link with a secret opens from an email, as a new page load, so
+        // a page load that starts on one is not recorded.
+        if (withoutUrlSecrets(location.href) === location.href) {
+            // Masks all text and inputs and blocks media by default.
+            integrations.push(Sentry.replayIntegration());
         }
         var client = Sentry.init({
             dsn: config.SENTRY_DSN,
             environment: config.ENVIRONMENT,
             release: config.RELEASE,
-            integrations: [
-                // Spans are named after ui-router states (see
-                // nameSpansByState), not URLs, which hold challenge and
-                // submission IDs.
-                Sentry.browserTracingIntegration({
-                    instrumentPageLoad: false,
-                    instrumentNavigation: false
-                }),
-                // Masks all text and inputs and blocks media by default.
-                Sentry.replayIntegration()
-            ],
+            integrations: integrations,
+            // The page's address, breadcrumbs and span attributes hold URLs.
+            beforeSend: function(event) {
+                return scrubUrlSecrets(event, 0);
+            },
+            beforeSendSpan: function(span) {
+                return scrubUrlSecrets(span, 0);
+            },
             tracesSampleRate: config.SENTRY_TRACES_SAMPLE_RATE,
             // Only EvalAI's API, so the backend's traces join the page's.
             // Other hosts, such as S3 for submission uploads, would refuse
@@ -72,10 +103,29 @@
             // Started as early as possible, and named once ui-router picks
             // the first state.
             pageLoadSpan: Sentry.startBrowserTracingPageLoadSpan(client, {
-                name: window.location.pathname,
+                name: withoutUrlSecrets(location.pathname),
                 attributes: { 'sentry.segment.name.source': 'url' }
             })
         };
+    }
+
+    function withoutUrlSecrets(text) {
+        return URL_SECRETS.reduce(function(result, secret) {
+            return result.replace(secret.pattern, secret.replacement);
+        }, text);
+    }
+
+    // Replace the URL secrets in every string of an event or span, in place.
+    function scrubUrlSecrets(value, depth) {
+        if (typeof value === 'string') {
+            return withoutUrlSecrets(value);
+        }
+        if (value && typeof value === 'object' && depth < 20) {
+            Object.keys(value).forEach(function(key) {
+                value[key] = scrubUrlSecrets(value[key], depth + 1);
+            });
+        }
+        return value;
     }
 
     function reportingExceptionHandler(Sentry, $delegate) {
