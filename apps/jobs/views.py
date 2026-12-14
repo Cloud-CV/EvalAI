@@ -1516,12 +1516,14 @@ def update_submission(request, challenge_pk):
                 )
 
         with transaction.atomic():
+            # Read the row under a lock, before the uploads: a static upload
+            # or a move to an On-Demand Job saved meanwhile is seen here and
+            # kept by the save below, and one arriving now waits for this
+            # report.
+            submission = Submission.objects.select_for_update().get(
+                pk=submission.pk
+            )
             if job_failure:
-                # Read the row under a lock: a static upload saved meanwhile
-                # is seen here, and one arriving now waits for this report.
-                submission = Submission.objects.select_for_update().get(
-                    pk=submission.pk
-                )
                 # A Job the submission no longer runs as is refused first,
                 # whatever the submission's state: the worker then leaves
                 # the submission's latest Job, and its message, to the next
@@ -1571,19 +1573,25 @@ def update_submission(request, challenge_pk):
             submission.status = submission_status
             submission.completed_at = timezone.now()
             submission.stdout_file.save(
-                "stdout.txt", ContentFile(stdout_content)
+                "stdout.txt", ContentFile(stdout_content), save=False
             )
             submission.stderr_file.save(
-                "stderr.txt", ContentFile(stderr_content)
+                "stderr.txt", ContentFile(stderr_content), save=False
             )
             submission.environment_log_file.save(
-                "environment_log.txt", ContentFile(environment_log_content)
+                "environment_log.txt",
+                ContentFile(environment_log_content),
+                save=False,
             )
             submission.submission_result_file.save(
-                "submission_result.json", ContentFile(str(public_results))
+                "submission_result.json",
+                ContentFile(str(public_results)),
+                save=False,
             )
             submission.submission_metadata_file.save(
-                "submission_metadata_file.json", ContentFile(str(metadata))
+                "submission_metadata_file.json",
+                ContentFile(str(metadata)),
+                save=False,
             )
             submission.save()
         trigger_eks_node_autoscale(
@@ -2168,13 +2176,21 @@ def update_partially_evaluated_submission(request, challenge_pk):
 
         submission.status = submission_status
         submission.completed_at = timezone.now()
-        submission.stdout_file.save("stdout.txt", ContentFile(stdout_content))
-        submission.stderr_file.save("stderr.txt", ContentFile(stderr_content))
+        submission.stdout_file.save(
+            "stdout.txt", ContentFile(stdout_content), save=False
+        )
+        submission.stderr_file.save(
+            "stderr.txt", ContentFile(stderr_content), save=False
+        )
         submission.submission_result_file.save(
-            "submission_result.json", ContentFile(str(public_results))
+            "submission_result.json",
+            ContentFile(str(public_results)),
+            save=False,
         )
         submission.submission_metadata_file.save(
-            "submission_metadata_file.json", ContentFile(str(metadata))
+            "submission_metadata_file.json",
+            ContentFile(str(metadata)),
+            save=False,
         )
         submission.save()
         enqueue_submission_artifact_retention_tagging(
@@ -2370,13 +2386,15 @@ def update_partially_evaluated_submission(request, challenge_pk):
             submission.status = submission_status
             submission.completed_at = timezone.now()
             submission.stdout_file.save(
-                "stdout.txt", ContentFile(stdout_content)
+                "stdout.txt", ContentFile(stdout_content), save=False
             )
             submission.stderr_file.save(
-                "stderr.txt", ContentFile(stderr_content)
+                "stderr.txt", ContentFile(stderr_content), save=False
             )
             submission.submission_result_file.save(
-                "submission_result.json", ContentFile(str(public_results))
+                "submission_result.json",
+                ContentFile(str(public_results)),
+                save=False,
             )
             submission.save()
             enqueue_submission_artifact_retention_tagging(
