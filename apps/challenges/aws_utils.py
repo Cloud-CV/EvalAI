@@ -3699,9 +3699,8 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
         errors.append("worker_instance_type is empty.")
     else:
         instance_types = get_worker_instance_types(challenge_obj)
-        ec2_client = get_boto3_client(
-            "ec2", get_aws_credentials_for_challenge(challenge_obj.pk)
-        )
+        credentials = get_aws_credentials_for_challenge(challenge_obj.pk)
+        ec2_client = get_boto3_client("ec2", credentials)
         for instance_type in instance_types:
             error = _instance_type_offering_error(ec2_client, instance_type)
             if error:
@@ -3712,6 +3711,13 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
                     challenge_obj, ec2_client, instance_types[1:]
                 )
             )
+        errors.extend(
+            _worker_quota_errors(
+                challenge_obj,
+                ec2_client,
+                get_boto3_client("service-quotas", credentials),
+            )
+        )
 
     if challenge_obj.worker_capacity_type not in ("ON_DEMAND", "SPOT"):
         errors.append(
@@ -3844,6 +3850,202 @@ def get_usable_worker_instance_types(challenge_obj, ec2_client, deadline=None):
         else:
             usable.append(instance_type)
     return usable
+
+
+# Service Quotas codes of the EC2 vCPU quotas. AWS counts Spot and On-Demand
+# vCPUs against separate quotas, one per class of instance families, and the
+# codes are the same in every account.
+EC2_VCPU_QUOTA_CODES = {
+    "SPOT": {
+        "Standard": "L-34B43A08",
+        "G": "L-3819A6DF",
+        "P": "L-7212CCBC",
+        "F": "L-88CF9481",
+        "Inf": "L-B5D1601B",
+        "X": "L-E3A00192",
+        "DL": "L-85EED4F7",
+        "Trn": "L-6B0D517C",
+    },
+    "ON_DEMAND": {
+        "Standard": "L-1216C47A",
+        "G": "L-DB2E81BA",
+        "P": "L-417A185B",
+        "F": "L-74FC7D96",
+        "Inf": "L-1945791B",
+        "X": "L-7295265B",
+        "DL": "L-6E869C2A",
+        "Trn": "L-2C3B7624",
+        "HPC": "L-F7808C92",
+        "HighMem": "L-43DA4232",
+    },
+}
+
+# Family prefixes longer than one letter, matched before the first letter
+# alone decides: dl1 is DL but d3 is Standard, inf2 is Inf but i4i is
+# Standard. Mac instances run only on dedicated hosts and have no quota here.
+_LONG_FAMILY_PREFIX_QUOTA_CLASSES = (
+    ("dl", "DL"),
+    ("inf", "Inf"),
+    ("trn", "Trn"),
+    ("hpc", "HPC"),
+    ("vt", "G"),
+    ("mac", None),
+)
+_FIRST_LETTER_QUOTA_CLASSES = {
+    "g": "G",
+    "p": "P",
+    "f": "F",
+    "x": "X",
+    "u": "HighMem",
+}
+_STANDARD_FAMILY_LETTERS = "acdhimrtz"
+
+
+def _instance_quota_class(instance_type):
+    """
+    Return the class of EC2 vCPU quota an instance type counts against.
+
+    Arguments:
+        instance_type {str} -- e.g. g4dn.xlarge
+    Returns:
+        {str or None} -- a key of EC2_VCPU_QUOTA_CODES' inner dicts, or None
+            for a family this does not know
+    """
+    family = (instance_type or "").split(".", 1)[0].lower()
+    prefix = re.match(r"[a-z]*", family).group(0)
+    for long_prefix, quota_class in _LONG_FAMILY_PREFIX_QUOTA_CLASSES:
+        if prefix.startswith(long_prefix):
+            return quota_class
+    first_letter = prefix[:1]
+    if first_letter and first_letter in _STANDARD_FAMILY_LETTERS:
+        return "Standard"
+    return _FIRST_LETTER_QUOTA_CLASSES.get(first_letter)
+
+
+def _read_ec2_quota(quotas_client, quota_code):
+    """
+    Return an EC2 quota's (name, value), or None when it cannot be read.
+
+    A quota whose applied value Service Quotas does not hold is read from its
+    default instead.
+    """
+    try:
+        try:
+            quota = quotas_client.get_service_quota(
+                ServiceCode="ec2", QuotaCode=quota_code
+            )["Quota"]
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "NoSuchResourceException":
+                raise
+            quota = quotas_client.get_aws_default_service_quota(
+                ServiceCode="ec2", QuotaCode=quota_code
+            )["Quota"]
+    except (ClientError, BotoCoreError, KeyError, TypeError) as e:
+        logger.warning(
+            "Could not read EC2 quota %s, so it was not checked: %s",
+            quota_code,
+            e,
+        )
+        return None
+    value = quota.get("Value")
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return quota.get("QuotaName") or quota_code, value
+
+
+def _worker_quota_errors(challenge_obj, ec2_client, quotas_client):
+    """
+    Check that the AWS account's vCPU quota lets a node of each type start.
+
+    A nodegroup whose instance type the account's quota does not cover is
+    created without error, but none of its nodes ever start: on a Spot
+    challenge whose Spot GPU quota was 0, every submission waited for a node
+    until it moved to On-Demand. Only a definite shortfall is reported. A
+    quota or instance type this cannot read, for instance because the
+    challenge's credentials may not read quotas, is logged and passed.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        ec2_client -- boto3 EC2 client authenticated for the challenge
+        quotas_client -- boto3 Service Quotas client, the same
+    Returns:
+        {list} -- human readable problems, empty when none were found
+    """
+    capacity_type = challenge_obj.worker_capacity_type or "ON_DEMAND"
+    quota_codes = EC2_VCPU_QUOTA_CODES.get(capacity_type, {})
+    instance_types = get_worker_instance_types(challenge_obj)
+    if not instance_types or ec2_client is None or quotas_client is None:
+        return []
+    try:
+        described = ec2_client.describe_instance_types(
+            InstanceTypes=instance_types
+        )["InstanceTypes"]
+        vcpus = {}
+        for details in described:
+            count = (details.get("VCpuInfo") or {}).get("DefaultVCpus")
+            if isinstance(count, int) and not isinstance(count, bool):
+                vcpus[details.get("InstanceType")] = count
+    except (ClientError, BotoCoreError, KeyError, TypeError) as e:
+        logger.warning(
+            "Could not read the vCPUs of %s, so their quota was not "
+            "checked: %s",
+            ", ".join(instance_types),
+            e,
+        )
+        return []
+
+    capacity_label = "Spot" if capacity_type == "SPOT" else "On-Demand"
+    quotas = {}
+    errors = []
+    for instance_type in instance_types:
+        quota_code = quota_codes.get(_instance_quota_class(instance_type))
+        needed = vcpus.get(instance_type)
+        if not quota_code or not needed:
+            continue
+        if quota_code not in quotas:
+            quotas[quota_code] = _read_ec2_quota(quotas_client, quota_code)
+        if quotas[quota_code] is None:
+            continue
+        quota_name, quota_value = quotas[quota_code]
+        if quota_value < needed:
+            errors.append(
+                "No {} {} node can start: it needs {} vCPUs, and this AWS "
+                'account\'s quota "{}" ({}) in {} allows {:g}. Request an '
+                "increase in Service Quotas first.".format(
+                    capacity_label,
+                    instance_type,
+                    needed,
+                    quota_name,
+                    quota_code,
+                    quotas_client.meta.region_name,
+                    quota_value,
+                )
+            )
+    return errors
+
+
+def get_worker_quota_errors(challenge_obj):
+    """
+    Check a challenge's worker settings against its AWS account's quotas.
+
+    For a form to call before the settings are saved: see
+    _worker_quota_errors. The credentials, and so the account and region,
+    are the ones challenge_obj carries, which may not be saved yet either.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge
+            instance carrying the settings to check
+    Returns:
+        {list} -- human readable problems, empty when none were found
+    """
+    from .utils import get_aws_credentials_from_challenge
+
+    credentials = get_aws_credentials_from_challenge(challenge_obj)
+    return _worker_quota_errors(
+        challenge_obj,
+        get_boto3_client("ec2", credentials),
+        get_boto3_client("service-quotas", credentials),
+    )
 
 
 def _validate_extra_instance_types(challenge_obj, ec2_client, instance_types):
