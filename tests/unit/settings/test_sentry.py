@@ -151,6 +151,75 @@ class TestSentrySettings(SimpleTestCase):
             sent_frames[0]["vars"], {"key": "[Filtered]", "cls": "<class>"}
         )
 
+    def test_allauths_own_links_are_filtered_with_their_frame_variables(self):
+        """allauth's routes are mounted under /api/allauth/accounts/ and take
+        a verification key, or a user ID and reset token, too."""
+        options = self._init_options(ENVIRONMENT="production")
+        cases = [
+            (
+                "confirm-email/Mw:1tKx:fakekey/",
+                "confirm-email/[Filtered]/",
+                {"key": "Mw:1tKx:fakekey"},
+            ),
+            (
+                "password/reset/key/2s-cz8l-faketoken/",
+                "password/reset/key/[Filtered]/",
+                {"uidb36": "2s", "key": "cz8l-faketoken"},
+            ),
+        ]
+        for path, filtered_path, frame_vars in cases:
+            with self.subTest(path=path):
+                url = "https://eval.ai/api/allauth/accounts/"
+                event = {
+                    "request": {"url": url + path},
+                    "exception": {
+                        "values": [
+                            {
+                                "stacktrace": {
+                                    "frames": [{"vars": dict(frame_vars)}]
+                                }
+                            }
+                        ]
+                    },
+                }
+
+                sent = options["before_send"](event, {})
+
+                self.assertNotIn("fakekey", json.dumps(sent))
+                self.assertNotIn("faketoken", json.dumps(sent))
+                self.assertEqual(sent["request"]["url"], url + filtered_path)
+
+    def test_a_route_name_with_encoded_letters_is_filtered(self):
+        options = self._init_options(ENVIRONMENT="production")
+        for url, filtered in [
+            (
+                "https://eval.ai/api/auth/registration/%61ccount-confirm-email/"
+                "Mw:1tKx:fakekey/",
+                "https://eval.ai/api/auth/registration/%61ccount-confirm-email/"
+                "[Filtered]/",
+            ),
+            (
+                "https://eval.ai/auth/api/password/reset/%63onfirm/Nzg/"
+                "cz8l-faketoken",
+                "https://eval.ai/auth/api/password/reset/%63onfirm/[Filtered]/"
+                "[Filtered]",
+            ),
+        ]:
+            with self.subTest(url=url):
+                sent = options["before_send"](
+                    {
+                        "breadcrumbs": {
+                            "values": [{"message": "Not Found: " + url}]
+                        }
+                    },
+                    {},
+                )
+
+                self.assertEqual(
+                    sent["breadcrumbs"]["values"][0]["message"],
+                    "Not Found: " + filtered,
+                )
+
     def test_a_variable_named_key_is_kept_where_no_url_has_a_secret(self):
         options = self._init_options(ENVIRONMENT="production")
         event = {

@@ -130,6 +130,45 @@ describe('Unit tests for Sentry reporting', function () {
                 expect(sent.attributes['http.response.status_code']).toBe(200);
             });
 
+            it('filters it out of allauth\'s own verification and reset links', function () {
+                sentryReporting.setUp(Sentry, config, $provide, page);
+                var beforeSend = Sentry.init.calls.mostRecent().args[0].beforeSend;
+
+                var sent = beforeSend({
+                    breadcrumbs: [
+                        { data: { url: 'https://eval.ai/api/allauth/accounts/confirm-email/Mw:1tKx:fakekey/' } },
+                        { data: { url: 'https://eval.ai/api/allauth/accounts/password/reset/key/2s-cz8l-faketoken/' } }
+                    ]
+                }, {});
+
+                expectNoSecrets(sent);
+                expect(sent.breadcrumbs[0].data.url).toBe(
+                    'https://eval.ai/api/allauth/accounts/confirm-email/[Filtered]/');
+                expect(sent.breadcrumbs[1].data.url).toBe(
+                    'https://eval.ai/api/allauth/accounts/password/reset/key/[Filtered]/');
+            });
+
+            it('filters it out, and records no replay, when the route name has encoded letters', function () {
+                var encodedVerifyPage = 'https://eval.ai/auth/api/auth/registration/' +
+                    '%61ccount-confirm-email/Mw:1tKx:fakekey';
+                var encodedResetPage = 'https://eval.ai/auth/api/password/reset/%63onfirm/Nzg/cz8l-faketoken';
+                [encodedVerifyPage, encodedResetPage].forEach(function (href) {
+                    Sentry.init.calls.reset();
+                    Sentry.replayIntegration.calls.reset();
+
+                    sentryReporting.setUp(Sentry, config, $provide, {
+                        href: href,
+                        pathname: href.replace('https://eval.ai', '')
+                    });
+                    var options = Sentry.init.calls.mostRecent().args[0];
+
+                    expect(Sentry.replayIntegration).not.toHaveBeenCalled();
+                    expect(options.integrations).toEqual(['tracing']);
+                    expectNoSecrets(Sentry.startBrowserTracingPageLoadSpan.calls.mostRecent().args[1]);
+                    expectNoSecrets(options.beforeSend({ request: { url: href } }, {}));
+                });
+            });
+
             it('filters it out of a URL encoded inside another, as Google Analytics sends the page', function () {
                 sentryReporting.setUp(Sentry, config, $provide, page);
                 var beforeSendSpan = Sentry.init.calls.mostRecent().args[0].beforeSendSpan;

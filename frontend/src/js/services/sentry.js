@@ -18,14 +18,22 @@
     var URL_SLASH = '(?:/|%(?:25)?2F)';
     var URL_PART = '(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\\s"\'<>])+';
     var URL_SECRETS = [
+        // The app's verification link (account-confirm-email/<key>) and
+        // allauth's (accounts/confirm-email/<key>).
         {
-            pattern: new RegExp('(account-confirm-email' + URL_SLASH + ')' + URL_PART, 'gi'),
+            pattern: new RegExp('(' + routePattern('confirm-email/') + ')' + URL_PART, 'gi'),
             replacement: '$1[Filtered]'
         },
+        // The app's reset link (password/reset/confirm/<uid>/<token>).
         {
-            pattern: new RegExp('(password' + URL_SLASH + 'reset' + URL_SLASH + 'confirm' + URL_SLASH + ')' +
+            pattern: new RegExp('(' + routePattern('password/reset/confirm/') + ')' +
                 URL_PART + '(' + URL_SLASH + ')' + URL_PART, 'gi'),
             replacement: '$1[Filtered]$2[Filtered]'
+        },
+        // allauth's reset link (password/reset/key/<uid>-<token>).
+        {
+            pattern: new RegExp('(' + routePattern('password/reset/key/') + ')' + URL_PART, 'gi'),
+            replacement: '$1[Filtered]'
         }
     ];
 
@@ -107,6 +115,18 @@
                 attributes: { 'sentry.segment.name.source': 'url' }
             })
         };
+    }
+
+    // A route's path as a pattern that also matches each character
+    // percent-encoded (%61 for "a"): browsers and Django decode them before
+    // routing, but the URL Sentry records keeps them.
+    function routePattern(path) {
+        return path.split('').map(function(character) {
+            if (character === '/') {
+                return URL_SLASH;
+            }
+            return '(?:' + character + '|%(?:25)?' + character.charCodeAt(0).toString(16) + ')';
+        }).join('');
     }
 
     function withoutUrlSecrets(text) {

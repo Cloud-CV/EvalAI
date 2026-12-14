@@ -54,20 +54,34 @@ def _sentry_before_send_transaction(event, hint):
 # encoded inside another one, so a slash can be %2F (or %252F).
 _URL_SLASH = r"(?:/|%(?:25)?2F)"
 _URL_PART = r"(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\s\"'<>])+"
+
+
+def _route(path):
+    """A route's path as a pattern that also matches each character
+    percent-encoded (%61 for "a"): Django decodes them before routing, but
+    a URL in a breadcrumb or message keeps them."""
+    return "".join(
+        _URL_SLASH
+        if c == "/"
+        else "(?:%s|%%(?:25)?%02x)" % (re.escape(c), ord(c))
+        for c in path
+    )
+
+
+# The app's verification link (account-confirm-email/<key>) and allauth's
+# (accounts/confirm-email/<key>).
 _VERIFICATION_URL = re.compile(
-    r"(account-confirm-email" + _URL_SLASH + ")(" + _URL_PART + ")",
+    "(" + _route("confirm-email/") + ")(" + _URL_PART + ")", re.IGNORECASE
+)
+# The app's reset link (password/reset/confirm/<uid>/<token>).
+_RESET_URL = re.compile(
+    "(" + _route("password/reset/confirm/") + ")"
+    "(" + _URL_PART + ")(" + _URL_SLASH + ")(" + _URL_PART + ")",
     re.IGNORECASE,
 )
-_RESET_URL = re.compile(
-    r"(password"
-    + _URL_SLASH
-    + "reset"
-    + _URL_SLASH
-    + "confirm"
-    + _URL_SLASH
-    + ")"
-    r"(" + _URL_PART + ")(" + _URL_SLASH + ")(" + _URL_PART + ")",
-    re.IGNORECASE,
+# allauth's reset link (password/reset/key/<uid>-<token>).
+_RESET_KEY_URL = re.compile(
+    "(" + _route("password/reset/key/") + ")(" + _URL_PART + ")", re.IGNORECASE
 )
 # Keys and tokens are longer; a shorter match, such as the "dist" of a
 # relative template URL, is not filtered wherever else it appears.
@@ -85,6 +99,9 @@ def _without_url_secrets(event):
     def collect(text):
         found.update(m.group(2) for m in _VERIFICATION_URL.finditer(text))
         found.update(m.group(4) for m in _RESET_URL.finditer(text))
+        for m in _RESET_KEY_URL.finditer(text):
+            # allauth's view gets the token on its own, as `key`.
+            found.update((m.group(2), m.group(2).partition("-")[2]))
         return text
 
     _map_strings(event, collect)
@@ -101,6 +118,7 @@ def _without_url_secrets(event):
     def filter_secrets(text):
         text = _VERIFICATION_URL.sub(r"\1[Filtered]", text)
         text = _RESET_URL.sub(r"\1[Filtered]\3[Filtered]", text)
+        text = _RESET_KEY_URL.sub(r"\1[Filtered]", text)
         for secret in secrets:
             text = text.replace(secret, "[Filtered]")
         return text
