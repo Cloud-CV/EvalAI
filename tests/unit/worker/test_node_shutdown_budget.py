@@ -14,6 +14,7 @@ test_cilium_rollout_gate.py, so its retries are exercised for real.
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -31,11 +32,16 @@ DELETE_BUDGET = (
     "delete pdb ebs-csi-controller -n kube-system --ignore-not-found"
 )
 
-# Fails the first FAKE_DELETE_FAILURES calls, then succeeds.
+# Never answers the first FAKE_STALLED_CALLS calls, fails the next
+# FAKE_DELETE_FAILURES, then succeeds.
 FAKE_KUBECTL = """#!/bin/bash
 echo "$*" >> "$KUBECTL_LOG"
 calls="$(grep -c . "$KUBECTL_LOG")"
-if [ "$calls" -le "${FAKE_DELETE_FAILURES:-0}" ]; then
+stalled="${FAKE_STALLED_CALLS:-0}"
+if [ "$calls" -le "$stalled" ]; then
+  exec sleep 30
+fi
+if [ "$calls" -le "$((stalled + ${FAKE_DELETE_FAILURES:-0}))" ]; then
   echo "error: the server is currently unable to handle the request" >&2
   exit 1
 fi
@@ -84,6 +90,19 @@ def test_a_failed_delete_is_retried(run_delete):
 
     assert result.returncode == 0, result.stderr
     assert calls == [DELETE_BUDGET] * 3
+
+
+def test_a_delete_that_never_answers_is_cut_off_and_retried(run_delete):
+    started = time.monotonic()
+    result, calls = run_delete(
+        FAKE_STALLED_CALLS=1, EBS_BUDGET_DELETE_TIMEOUT=1
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert calls == [DELETE_BUDGET] * 2
+    assert time.monotonic() - started < 15, (
+        "the stalled attempt was not cut off"
+    )
 
 
 def test_a_delete_that_keeps_failing_is_reported(run_delete):

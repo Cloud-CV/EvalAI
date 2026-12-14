@@ -14,13 +14,19 @@
 # already gone counts as deleted. If every attempt fails, this script exits
 # non-zero so that the caller can report it; the caller still starts the
 # worker.
+#
+# kubectl has no deadline of its own, so each attempt is capped: a request
+# that never returns would otherwise hold up the worker's start indefinitely.
+# A capped attempt counts as failed and is retried.
 
 EBS_BUDGET_DELETE_ATTEMPTS="${EBS_BUDGET_DELETE_ATTEMPTS:-3}"
 EBS_BUDGET_RETRY_DELAY="${EBS_BUDGET_RETRY_DELAY:-5}"
+EBS_BUDGET_DELETE_TIMEOUT="${EBS_BUDGET_DELETE_TIMEOUT:-30}"
 
 attempt=1
 while true; do
-  if kubectl delete pdb ebs-csi-controller -n kube-system --ignore-not-found; then
+  if timeout "$EBS_BUDGET_DELETE_TIMEOUT" \
+      kubectl delete pdb ebs-csi-controller -n kube-system --ignore-not-found; then
     exit 0
   fi
   if [ "$attempt" -ge "$EBS_BUDGET_DELETE_ATTEMPTS" ]; then
