@@ -690,9 +690,15 @@
         .module('evalai')
         .run(runFunc);
 
-    runFunc.$inject = ['$rootScope', '$state', 'utilities', '$window', '$location', 'toaster'];
+    runFunc.$inject = ['$rootScope', '$state', 'utilities', '$window', '$location', 'toaster', 'urlSecrets'];
     
-    function runFunc($rootScope, $state, utilities, $window, $location, toaster) {
+    function runFunc($rootScope, $state, utilities, $window, $location, toaster, urlSecrets) {
+        // Google Analytics sends the address the visit started on, and its
+        // referrer, with every page view. An email verification or password
+        // reset link holds a key or token in them (see urlSecrets).
+        var landingUrl = urlSecrets.filter($window.location.href);
+        var referrer = $window.document.referrer;
+
         // setting timout for token (7days)
         // var getTokenTime = utilities.getData('tokenTime');
         // var timeNow = (new Date()).getTime();
@@ -738,7 +744,11 @@
             // Google Analytics Scripts
             if ($window.ga) {
                 $window.ga('create', 'UA-45466017-2', 'auto');
-                $window.ga('send', 'pageview', $location.path());
+                $window.ga('set', 'location', landingUrl);
+                if (urlSecrets.filter(referrer) !== referrer) {
+                    $window.ga('set', 'referrer', urlSecrets.filter(referrer));
+                }
+                $window.ga('send', 'pageview', urlSecrets.filter($location.path()));
             }
         });
 
