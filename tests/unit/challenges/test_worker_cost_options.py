@@ -476,10 +476,10 @@ class TestNodegroupTasksWaitForTheCommit(TransactionTestCase):
         challenge = make_changed_challenge(worker_capacity_type="SPOT")
 
         with override_settings(DEBUG=False, TEST=False):
-            with self.assertRaises(RuntimeError):
-                with transaction.atomic():
-                    eks_nodegroup_config_change_callback(challenge)
-                    raise RuntimeError("the save failed")
+            with transaction.atomic():
+                eks_nodegroup_config_change_callback(challenge)
+                # The save fails: the transaction rolls back on exit.
+                transaction.set_rollback(True)
 
         mock_recreate.delay.assert_not_called()
 
