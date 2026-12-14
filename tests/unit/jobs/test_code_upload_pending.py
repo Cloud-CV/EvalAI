@@ -4,7 +4,10 @@ import shutil
 from datetime import timedelta
 from unittest import mock
 
-from challenges.aws_utils import get_spot_quota_exceeded
+from challenges.aws_utils import (
+    get_spot_quota_exceeded,
+    record_spot_launch_failures,
+)
 from challenges.models import (
     Challenge,
     ChallengeEvaluationCluster,
@@ -1124,7 +1127,8 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
             for call in mock_slack.call_args_list
         )
         self.assertIn("no ready On-Demand fallback nodegroup", refused)
-        self.assertIn("moves each submission to On-Demand as soon as", resent)
+        # The launch that followed cleared the refusal: the worker waits.
+        self.assertIn("moves to On-Demand after", resent)
         self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", resent)
 
     def test_an_alert_that_fails_to_be_written_is_tried_again(
@@ -1199,6 +1203,33 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
             get_spot_quota_exceeded(self.challenge.pk),
             QUOTA_FAILURE["reason"],
         )
+
+    def test_ambiguous_failures_keep_the_move_the_worker_makes(
+        self, mock_slack, mock_failures
+    ):
+        # A refusal recorded earlier stands, so the worker still moves at
+        # once, and the alert must say so.
+        self.with_ready_fallback()
+        record_spot_launch_failures(self.challenge.pk, QUOTA_FAILURE)
+        mock_failures.return_value = (
+            True,
+            dict(
+                QUOTA_FAILURE,
+                error_codes=["UnfulfillableCapacity"],
+                quota_refused=None,
+                quota_reason="",
+            ),
+        )
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        self.assertEqual(
+            get_spot_quota_exceeded(self.challenge.pk),
+            QUOTA_FAILURE["reason"],
+        )
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("moves each submission to On-Demand as soon as", value)
 
     def test_quota_advice_without_a_move_when_capacity_failed_last(
         self, mock_slack, mock_failures

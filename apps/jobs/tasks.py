@@ -7,6 +7,7 @@ from base.utils import send_slack_notification
 from challenges.aws_utils import (
     SPOT_QUOTA_ERROR_CODE,
     get_fallback_nodegroup_state,
+    get_spot_quota_exceeded,
     is_on_demand_fallback_enabled,
     read_spot_launch_failures,
     record_spot_launch_failures,
@@ -422,11 +423,14 @@ def _spot_launch_alert_text(challenge, failures):
             SPOT_QUOTA_ADVICE
             if SPOT_QUOTA_ERROR_CODE in failures["error_codes"]
             else "",
+            # What the worker is told (the recorded refusal), not these
+            # failures alone: ambiguous ones keep an earlier refusal, and a
+            # resent alert's failures may predate a launch that succeeded.
             (
                 SPOT_NO_FALLBACK
                 if not _has_on_demand_fallback(challenge)
                 else SPOT_QUOTA_MOVES
-                if failures["quota_refused"]
+                if get_spot_quota_exceeded(challenge.pk)
                 else SPOT_CAPACITY_WAITS
             ),
         )
