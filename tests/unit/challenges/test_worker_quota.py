@@ -14,6 +14,7 @@ from challenges.admin import ChallengeAdmin, ChallengeAdminForm
 from challenges.aws_utils import (
     _instance_quota_class,
     _worker_quota_errors,
+    get_worker_quota_errors,
     validate_eks_nodegroup_config,
 )
 from challenges.models import Challenge
@@ -233,6 +234,33 @@ class TestWorkerQuotaErrors(unittest.TestCase):
         quotas.get_service_quota.assert_not_called()
 
 
+class TestWorkerQuotaErrorsUseTheChallengesOwnAccount(unittest.TestCase):
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_the_account_and_region_on_the_challenge_are_used(
+        self, mock_get_boto3_client
+    ):
+        # A form checks settings before they are saved, so the account and
+        # region it checks must be the submitted ones, not the saved ones.
+        challenge = make_challenge()
+        challenge.use_host_credentials = True
+        challenge.aws_account_id = "123456789012"
+        challenge.aws_access_key_id = "new-key"
+        challenge.aws_secret_access_key = "new-secret"
+        challenge.aws_region = "eu-west-1"
+        mock_get_boto3_client.side_effect = lambda service, keys: (
+            make_quotas_client({"L-3819A6DF": 8.0})
+            if service == "service-quotas"
+            else make_ec2_client()
+        )
+
+        self.assertEqual(get_worker_quota_errors(challenge), [])
+
+        for call in mock_get_boto3_client.call_args_list:
+            keys = call[0][1]
+            self.assertEqual(keys["AWS_REGION"], "eu-west-1")
+            self.assertEqual(keys["AWS_ACCESS_KEY_ID"], "new-key")
+
+
 class TestNodegroupValidationChecksQuotas(unittest.TestCase):
     """The recreate task refuses a configuration the quota cannot run.
 
@@ -319,6 +347,20 @@ class TestChallengeAdminFormChecksQuotas(TestCase):
         checked = mock_errors.call_args[0][0]
         self.assertEqual(checked.worker_capacity_type, "SPOT")
         self.assertEqual(checked.pk, self.challenge.pk)
+
+    @override_settings(DEBUG=False, TEST=False)
+    @patch("challenges.admin.get_worker_quota_errors")
+    def test_the_check_uses_an_account_changed_in_the_same_save(
+        self, mock_errors
+    ):
+        mock_errors.return_value = []
+
+        form = self.form(worker_capacity_type="SPOT", aws_region="eu-west-1")
+
+        self.assertTrue(form.is_valid(), form.errors)
+        checked = mock_errors.call_args[0][0]
+        self.assertEqual(checked.aws_region, "eu-west-1")
+        self.assertEqual(checked.worker_capacity_type, "SPOT")
 
     @override_settings(DEBUG=False, TEST=False)
     @patch("challenges.admin.get_worker_quota_errors")

@@ -44,6 +44,15 @@ WORKER_QUOTA_FIELDS = (
     "worker_extra_instance_types",
 )
 
+# Settings that decide which AWS account and region that quota is read from.
+AWS_ACCOUNT_FIELDS = (
+    "use_host_credentials",
+    "aws_account_id",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_region",
+)
+
 
 class UpdateNumOfWorkersForm(ActionForm):
     label = "Number of workers. (Enter a whole number while scaling. Otherwise, ignore.)"
@@ -69,7 +78,7 @@ class ChallengeAdminForm(forms.ModelForm):
         if not self._needs_quota_check(cleaned_data):
             return cleaned_data
         challenge = copy.copy(self.instance)
-        for field in WORKER_QUOTA_FIELDS:
+        for field in WORKER_QUOTA_FIELDS + AWS_ACCOUNT_FIELDS:
             if field in cleaned_data:
                 setattr(challenge, field, cleaned_data[field])
         try:

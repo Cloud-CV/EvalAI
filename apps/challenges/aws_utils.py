@@ -4029,7 +4029,8 @@ def get_worker_quota_errors(challenge_obj):
     Check a challenge's worker settings against its AWS account's quotas.
 
     For a form to call before the settings are saved: see
-    _worker_quota_errors.
+    _worker_quota_errors. The credentials, and so the account and region,
+    are the ones challenge_obj carries, which may not be saved yet either.
 
     Arguments:
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge
@@ -4037,9 +4038,9 @@ def get_worker_quota_errors(challenge_obj):
     Returns:
         {list} -- human readable problems, empty when none were found
     """
-    from .utils import get_aws_credentials_for_challenge
+    from .utils import get_aws_credentials_from_challenge
 
-    credentials = get_aws_credentials_for_challenge(challenge_obj.pk)
+    credentials = get_aws_credentials_from_challenge(challenge_obj)
     return _worker_quota_errors(
         challenge_obj,
         get_boto3_client("ec2", credentials),
