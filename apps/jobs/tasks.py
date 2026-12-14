@@ -432,20 +432,20 @@ def _alert_if_spot_cannot_start(challenge, now):
     was 0, submissions were delayed this way for hours before anyone
     noticed.
 
-    An alert Slack did not take is kept and sent again on the next runs,
-    even once its failures are older than SPOT_LAUNCH_LOOKBACK: Auto Scaling
-    retries a failing launch less often as the failures go on (up to 32
-    minutes apart on that challenge), so the next run may see none.
+    The failures of an alert Slack did not take are kept, and the alert is
+    sent again on the next runs, even once they are older than
+    SPOT_LAUNCH_LOOKBACK: Auto Scaling retries a failing launch less often
+    as the failures go on (up to 32 minutes apart on that challenge), so the
+    next run may see none. Its text is written again for each attempt, so
+    that what it says about the fallback is current.
     """
     failures = get_failed_spot_launches(challenge, now - SPOT_LAUNCH_LOOKBACK)
     undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
         challenge.pk
     )
-    if failures:
-        text = _spot_launch_alert_text(challenge, failures)
-    else:
-        text = cache.get(undelivered_key)
-        if text is None:
+    if not failures:
+        failures = cache.get(undelivered_key)
+        if failures is None:
             return False
     # As for the no-worker alert: at most once per interval, and two runs at
     # once cannot both send it.
@@ -453,14 +453,18 @@ def _alert_if_spot_cannot_start(challenge, now):
     if not cache.add(alert_key, True, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS):
         return False
     delivered = _send_code_upload_alert(
-        challenge, "Spot nodes cannot start", text
+        challenge,
+        "Spot nodes cannot start",
+        _spot_launch_alert_text(challenge, failures),
     )
     if delivered:
         cache.delete(undelivered_key)
     else:
-        # Free the slot for the next run, and keep what it has to say.
+        # Free the slot for the next run, and keep what it has to report.
         cache.delete(alert_key)
-        cache.set(undelivered_key, text, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS)
+        cache.set(
+            undelivered_key, failures, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS
+        )
     return delivered
 
 
