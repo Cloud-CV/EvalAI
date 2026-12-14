@@ -94,7 +94,7 @@
                                     ng-model="challenge.team.name" ng-pattern="/^[\w -]*$/" focus-if>
                                 <span class="form-icon form-icon-dark"><i class="fa fa-user"></i></span>
                                 <label for="name" data-error="wrong" data-success="right">Team Name*</label>
-                                <div class="wrn-msg text-highlight" ng-show="teams.team.error">
+                                <div class="wrn-msg text-highlight" ng-show="challenge.team.error">
                                     {{challenge.team.error}}</div>
                             </div>
                         </div>
