@@ -5,7 +5,11 @@ from datetime import timedelta
 from unittest import mock
 
 from challenges.aws_utils import get_spot_quota_exceeded
-from challenges.models import Challenge, ChallengePhase
+from challenges.models import (
+    Challenge,
+    ChallengeEvaluationCluster,
+    ChallengePhase,
+)
 from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -1012,6 +1016,23 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
             worker_capacity_type="SPOT"
         )
 
+    def with_ready_fallback(self):
+        """Give the challenge the ready fallback the worker can move to."""
+        ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="cluster",
+            nodegroup_name="nodegroup",
+            fallback_nodegroup_name="nodegroup-on-demand",
+            fallback_nodegroup_ready=True,
+        )
+        patcher = mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_failed_launches_are_alerted_with_the_quota_advice(
         self, mock_slack, mock_failures
     ):
@@ -1034,9 +1055,45 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         self.assertIn("MaxSpotInstanceCountExceeded - Max spot", value)
         self.assertIn("Spot vCPU quota", value)
 
+    def test_the_alert_says_submissions_move_only_with_a_ready_fallback(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+        cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="cluster",
+            nodegroup_name="nodegroup",
+            fallback_nodegroup_name="nodegroup-on-demand",
+            fallback_nodegroup_ready=True,
+        )
+
+        with mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        ):
+            alert_on_failed_spot_launches()
+            cache.clear()
+            ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+                fallback_nodegroup_ready=False
+            )
+            alert_on_failed_spot_launches()
+
+        with_fallback, without_fallback = (
+            call.kwargs["message"]["fields"][0]["value"]
+            for call in mock_slack.call_args_list
+        )
+        self.assertIn("moves each submission to On-Demand", with_fallback)
+        self.assertNotIn("moves each submission", without_fallback)
+        self.assertIn(
+            "no ready On-Demand fallback nodegroup", without_fallback
+        )
+
     def test_capacity_failures_are_alerted_without_the_quota_advice(
         self, mock_slack, mock_failures
     ):
+        self.with_ready_fallback()
         mock_failures.return_value = (
             True,
             dict(
@@ -1056,6 +1113,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_a_quota_refusal_is_kept_for_the_worker(
         self, mock_slack, mock_failures
     ):
+        self.with_ready_fallback()
         mock_failures.return_value = (True, QUOTA_FAILURE)
         self.make_submission(Submission.SUBMITTED)
 
@@ -1093,6 +1151,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_quota_advice_without_a_move_when_capacity_failed_last(
         self, mock_slack, mock_failures
     ):
+        self.with_ready_fallback()
         # A quota refusal earlier, then a capacity shortage: the quota may
         # have been raised since, so submissions keep the usual wait.
         mock_failures.return_value = (
