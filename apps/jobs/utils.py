@@ -621,20 +621,23 @@ def calculate_distinct_sorted_leaderboard_data(
     leaderboard_labels = challenge_phase_split.leaderboard.schema["labels"]
     show_scores = challenge_phase_split.show_scores_on_leaderboard
     for item in distinct_sorted_leaderboard_data:
-        item_result = []
-        for index in leaderboard_labels:
-            # Handle case for partially evaluated submissions
-            if index in item["result"].keys():
-                item_result.append(item["result"][index])
-            else:
-                item_result.append("#")
-        item["result"] = item_result
+        # A host's script can write any JSON as an entry's scores and errors,
+        # not only an object of a value per label.
+        scores = item["result"] if isinstance(item["result"], dict) else {}
+        # "#" marks a label without a score, as for a partially evaluated
+        # submission.
+        item["result"] = [
+            scores.get(label, "#") for label in leaderboard_labels
+        ]
 
-        if item["error"] is not None:
+        if isinstance(item["error"], dict):
+            # A label without an error is shown without one.
             item["error"] = [
-                item["error"]["error_{0}".format(index)]
-                for index in leaderboard_labels
+                item["error"].get("error_{0}".format(label))
+                for label in leaderboard_labels
             ]
+        else:
+            item["error"] = None
 
         if not show_scores:
             item["result"] = []

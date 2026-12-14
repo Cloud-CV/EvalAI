@@ -1516,12 +1516,14 @@ def update_submission(request, challenge_pk):
                 )
 
         with transaction.atomic():
+            # Read the row under a lock, before the uploads: a static upload
+            # or a move to an On-Demand Job saved meanwhile is seen here and
+            # kept by the save below, and one arriving now waits for this
+            # report.
+            submission = Submission.objects.select_for_update().get(
+                pk=submission.pk
+            )
             if job_failure:
-                # Read the row under a lock: a static upload saved meanwhile
-                # is seen here, and one arriving now waits for this report.
-                submission = Submission.objects.select_for_update().get(
-                    pk=submission.pk
-                )
                 # A Job the submission no longer runs as is refused first,
                 # whatever the submission's state: the worker then leaves
                 # the submission's latest Job, and its message, to the next

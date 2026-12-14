@@ -27,6 +27,7 @@ from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from jobs.code_upload_pending import (
+    ON_DEMAND_JOB_NAME_SUFFIX,
     UNKNOWN_TIME_LIMIT_MARGIN,
     get_stale_pending_submissions,
 )
@@ -2448,6 +2449,44 @@ class ChallengeLeaderboardTest(BaseAPITestClass):
         self.assertEqual(entry["id"], self.leaderboard_data_2.id)
         self.assertEqual(entry["filtering_score"], 60.5)
 
+    def test_an_error_without_a_value_for_each_label_is_still_served(self):
+        """A host's script writes the errors as it likes: they can leave
+        out a label, or not be an object of a value per label at all."""
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        cases = [
+            ({"error_score": 0.5}, [0.5, None]),
+            ([0.5, 0.25], None),
+            ("0.5", None),
+        ]
+        for error, shown in cases:
+            with self.subTest(error=error):
+                self.leaderboard_data.error = error
+                self.leaderboard_data.save()
+
+                response = self.client.get(self.url, {})
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                entry = response.data["results"][0]
+                self.assertEqual(entry["id"], self.leaderboard_data.id)
+                self.assertEqual(entry["error"], shown)
+
+    def test_a_result_that_is_not_an_object_has_no_scores(self):
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        for data in (self.leaderboard_data, self.leaderboard_data_2):
+            data.result = [50.0, 75.0]
+            data.save()
+
+        response = self.client.get(self.url, {})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["results"][0]["result"], ["#", "#"])
+
     def test_get_leaderboard_with_baseline_entry(self):
         self.url = reverse_lazy(
             "jobs:leaderboard",
@@ -3770,6 +3809,28 @@ class UpdateSubmissionTest(BaseAPITestClass):
                 stored.close()
         self.assertTrue(self.submission.submission_result_file.name)
         self.assertTrue(self.submission.submission_metadata_file.name)
+
+    def test_a_result_keeps_a_job_the_submission_moved_to_meanwhile(self):
+        """The worker can move the submission to an On-Demand Job while its
+        result is reported: the result's locked read sees the move, and its
+        save keeps it."""
+        spot_job = "submission-{}".format(self.submission.id)
+        on_demand_job = spot_job + ON_DEMAND_JOB_NAME_SUFFIX
+        self.submission.job_name = [spot_job]
+        self.submission.save()
+        stale = Submission.objects.get(pk=self.submission.pk)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            job_name=[spot_job, on_demand_job]
+        )
+
+        with mock.patch("jobs.views.get_submission_model", return_value=stale):
+            response, _ = self._report_a_finished_submission(
+                "jobs:update_submission"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.assertEqual(self.submission.job_name, [spot_job, on_demand_job])
 
     def test_a_partial_result_is_written_to_the_submission_in_one_update(
         self,
