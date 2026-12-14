@@ -1558,10 +1558,7 @@ describe('Unit tests for challenge controller', function () {
 
     describe('Unit tests for createNewTeam function \
         `participants/participant_team`', function () {
-        var success, successResponse;
-        var errorResponse = {
-            team_name: ['error']
-        };
+        var success, successResponse, errorResponse;
         var team_name_list = [
             {
                 next: null,
@@ -1586,6 +1583,9 @@ describe('Unit tests for challenge controller', function () {
         ];
 
         beforeEach(function () {
+            errorResponse = {
+                team_name: ['error']
+            };
             spyOn(vm, 'startLoader');
             spyOn(vm, 'stopLoader');
             spyOn(angular, 'element');
@@ -1651,6 +1651,15 @@ describe('Unit tests for challenge controller', function () {
             expect(angular.element).toHaveBeenCalledWith('.new-team-card');
             expect(vm.startLoader("Loading Teams"));
             expect(vm.team.error).toEqual(errorResponse.team_name[0]);
+            expect(vm.stopLoader).toHaveBeenCalled();
+            expect($rootScope.notify).toHaveBeenCalledWith("error", "New team couldn't be created.");
+        });
+
+        it('shows an error that is not about the team name, such as no response', function () {
+            success = false;
+            errorResponse = { error: "Could not reach EvalAI. Please check your connection and try again." };
+            vm.createNewTeam();
+            expect(vm.team.error).toEqual("Could not reach EvalAI. Please check your connection and try again.");
             expect(vm.stopLoader).toHaveBeenCalled();
             expect($rootScope.notify).toHaveBeenCalledWith("error", "New team couldn't be created.");
         });

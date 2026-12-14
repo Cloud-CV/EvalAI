@@ -195,14 +195,9 @@
                     utilities.sendRequest(parameters);
                 },
                 onError: function(response) {
-                    var error;
-                    if ('team_name' in response.data) {
-                        error = response.data['team_name'];
-                    }
-                    else {
-                        error = response.data['error'];
-                    }
-                    $rootScope.notify("error", error[0]);
+                    // A field's errors come as a list, others as a string.
+                    var error = response.data.team_name || response.data.error;
+                    $rootScope.notify("error", angular.isArray(error) ? error[0] : error);
                 }
             };
 
@@ -280,9 +275,11 @@
                 },
                 onError: function(response) {
                     var error = response.data;
-                    vm.team.error = error.team_name[0];
+                    // Otherwise the API's error, or that the request got no
+                    // response (see utilities.sendRequest).
+                    vm.team.error = error.team_name ? error.team_name[0] : error.error;
                     vm.stopLoader();
-                    $rootScope.notify("error",  error.team_name[0]);
+                    $rootScope.notify("error", vm.team.error);
                 }
             };
 
