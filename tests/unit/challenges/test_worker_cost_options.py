@@ -14,7 +14,8 @@ from challenges.aws_utils import (
     validate_eks_nodegroup_config,
 )
 from django.conf import settings
-from django.test import override_settings
+from django.db import transaction
+from django.test import TransactionTestCase, override_settings
 
 CLUSTER_META = {
     "SUBNET_1": "subnet-123",
@@ -381,7 +382,29 @@ class TestValidateWorkerCostOptions(unittest.TestCase):
         )
 
 
+def make_changed_challenge(**changes):
+    """A code-upload challenge with these worker settings changed since load."""
+    challenge = make_challenge(is_docker_based=True, remote_evaluation=False)
+    for name in (
+        settings.EKS_NODEGROUP_IMMUTABLE_FIELDS
+        + settings.EKS_NODEGROUP_SCALING_FIELDS
+    ):
+        setattr(
+            challenge, "_original_{}".format(name), getattr(challenge, name)
+        )
+    for name, value in changes.items():
+        setattr(challenge, name, value)
+    return challenge
+
+
 class TestCapacityChangesRecreateTheNodegroup(unittest.TestCase):
+    def setUp(self):
+        # No database here, so commit callbacks run at once. Waiting for the
+        # commit is tested in TestNodegroupTasksWaitForTheCommit.
+        patcher = patch("challenges.aws_utils.transaction")
+        patcher.start().on_commit.side_effect = lambda func: func()
+        self.addCleanup(patcher.stop)
+
     @patch("challenges.aws_utils.update_eks_nodegroup_scaling")
     @patch("challenges.aws_utils.recreate_eks_nodegroup")
     def test_capacity_or_instance_type_change_triggers_recreate(
@@ -395,19 +418,7 @@ class TestCapacityChangesRecreateTheNodegroup(unittest.TestCase):
         ):
             with self.subTest(field=field):
                 mock_recreate.reset_mock()
-                challenge = make_challenge(
-                    is_docker_based=True, remote_evaluation=False
-                )
-                for name in (
-                    settings.EKS_NODEGROUP_IMMUTABLE_FIELDS
-                    + settings.EKS_NODEGROUP_SCALING_FIELDS
-                ):
-                    setattr(
-                        challenge,
-                        "_original_{}".format(name),
-                        getattr(challenge, name),
-                    )
-                setattr(challenge, field, value)
+                challenge = make_changed_challenge(**{field: value})
 
                 with override_settings(DEBUG=False, TEST=False):
                     action = eks_nodegroup_config_change_callback(challenge)
@@ -415,6 +426,62 @@ class TestCapacityChangesRecreateTheNodegroup(unittest.TestCase):
                 self.assertEqual(action, "recreate")
                 mock_recreate.delay.assert_called_once_with(1)
                 mock_scale.delay.assert_not_called()
+
+
+class TestNodegroupTasksWaitForTheCommit(TransactionTestCase):
+    """
+    The nodegroup tasks read the challenge back from the database, so they
+    must not be queued before the save that called for them commits.
+
+    The admin saves a challenge inside a transaction. Queued from there, a
+    recreate started within the save and read the row as it was before it:
+    a challenge saved as Spot had its nodegroup recreated On-Demand. These
+    tests use real transactions, as the admin does.
+    """
+
+    @patch("challenges.aws_utils.recreate_eks_nodegroup")
+    def test_a_recreate_is_queued_only_once_the_save_commits(
+        self, mock_recreate
+    ):
+        challenge = make_changed_challenge(worker_capacity_type="SPOT")
+
+        with override_settings(DEBUG=False, TEST=False):
+            with transaction.atomic():
+                action = eks_nodegroup_config_change_callback(challenge)
+
+                self.assertEqual(action, "recreate")
+                mock_recreate.delay.assert_not_called()
+
+        mock_recreate.delay.assert_called_once_with(1)
+
+    @patch("challenges.aws_utils.update_eks_nodegroup_scaling")
+    def test_a_scaling_update_is_queued_only_once_the_save_commits(
+        self, mock_scale
+    ):
+        challenge = make_changed_challenge(max_worker_instance=8)
+
+        with override_settings(DEBUG=False, TEST=False):
+            with transaction.atomic():
+                action = eks_nodegroup_config_change_callback(challenge)
+
+                self.assertEqual(action, "scale")
+                mock_scale.delay.assert_not_called()
+
+        mock_scale.delay.assert_called_once_with(1)
+
+    @patch("challenges.aws_utils.recreate_eks_nodegroup")
+    def test_a_save_that_rolls_back_queues_nothing(self, mock_recreate):
+        # Before, a failed save still recreated the nodegroup, ending any
+        # submission running on it, though nothing had been stored.
+        challenge = make_changed_challenge(worker_capacity_type="SPOT")
+
+        with override_settings(DEBUG=False, TEST=False):
+            with transaction.atomic():
+                eks_nodegroup_config_change_callback(challenge)
+                # The save fails: the transaction rolls back on exit.
+                transaction.set_rollback(True)
+
+        mock_recreate.delay.assert_not_called()
 
 
 class TestFirstNodegroupInstanceTypes(unittest.TestCase):

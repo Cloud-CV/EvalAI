@@ -9421,6 +9421,12 @@ class TestResolveNodegroupName(unittest.TestCase):
 
 class TestEKSNodegroupConfigChangeCallback(unittest.TestCase):
     def setUp(self):
+        # These tests have no database, so commit callbacks run at once.
+        # Waiting for the commit is tested in test_worker_cost_options.py
+        # (TestNodegroupTasksWaitForTheCommit).
+        patcher = patch("challenges.aws_utils.transaction")
+        patcher.start().on_commit.side_effect = lambda func: func()
+        self.addCleanup(patcher.stop)
         self.challenge = MagicMock()
         self.challenge.pk = 1
         self.challenge.is_docker_based = True

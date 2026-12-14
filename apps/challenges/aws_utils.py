@@ -22,7 +22,7 @@ from celery.exceptions import MaxRetriesExceededError
 from django.conf import settings
 from django.core import serializers
 from django.core.files.temp import NamedTemporaryFile
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 from django.db.models import Q
 
 from evalai.celery import app
@@ -4325,6 +4325,24 @@ def update_eks_nodegroup_scaling(self, challenge_pk):
     return {"message": message}
 
 
+def _queue_after_commit(task, challenge_pk):
+    """
+    Queue a nodegroup task once the save that called for it is committed.
+
+    The task reads the challenge back from the database. Queued from inside
+    the save's transaction (the admin wraps every change in one), it can
+    start before the commit and read the row as it was: a challenge just
+    saved as Spot then had its nodegroup recreated On-Demand. A save that
+    rolls back queues nothing. With no transaction open, the task is queued
+    at once.
+
+    Arguments:
+        task -- the Celery task to queue
+        challenge_pk {int} -- challenge primary key, its only argument
+    """
+    transaction.on_commit(lambda: task.delay(challenge_pk))
+
+
 def eks_nodegroup_config_change_callback(instance):
     """
     Dispatch nodegroup work when a challenge's worker configuration changes.
@@ -4374,7 +4392,7 @@ def eks_nodegroup_config_change_callback(instance):
             instance.pk,
             ", ".join(immutable_changed),
         )
-        recreate_eks_nodegroup.delay(instance.pk)
+        _queue_after_commit(recreate_eks_nodegroup, instance.pk)
         return "recreate"
 
     logger.info(
@@ -4382,7 +4400,7 @@ def eks_nodegroup_config_change_callback(instance):
         instance.pk,
         ", ".join(scaling_changed),
     )
-    update_eks_nodegroup_scaling.delay(instance.pk)
+    _queue_after_commit(update_eks_nodegroup_scaling, instance.pk)
     return "scale"
 
 
