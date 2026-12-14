@@ -148,6 +148,18 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
             read_spot_launch_failures(self.challenge, SINCE), (False, None)
         )
 
+    def test_a_failed_cluster_lookup_is_not_readable(self):
+        # _get_challenge_cluster answers a database error as it answers a
+        # missing cluster: neither says the launches stopped failing.
+        with patch(
+            "challenges.aws_utils._get_challenge_cluster",
+            return_value=(None, None),
+        ):
+            self.assertEqual(
+                read_spot_launch_failures(self.challenge, SINCE),
+                (False, None),
+            )
+
     def test_launches_read_with_nothing_failing_are_readable(self):
         self.autoscaling.describe_scaling_activities.return_value = {
             "Activities": [activity(5, "Successful")]

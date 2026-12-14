@@ -4147,8 +4147,9 @@ def read_spot_launch_failures(challenge_obj, since):
     Returns:
         {tuple} -- (readable, failures). failures is as get_failed_spot_launches
             returns it. readable is False when the launches could not be read
-            at all (credentials, an AWS error, or no main nodegroup found), so
-            that a caller can keep what it knew rather than take the None for
+            at all (no cluster or a database error looking for it,
+            credentials, an AWS error, or no main nodegroup found), so that a
+            caller can keep what it knew rather than take the None for
             launches that stopped failing.
     """
     from .utils import get_aws_credentials_for_challenge
@@ -4157,7 +4158,10 @@ def read_spot_launch_failures(challenge_obj, since):
         return False, None
     challenge, cluster = _get_challenge_cluster(challenge_obj.pk)
     if challenge is None:
-        return True, None
+        # Also what a database error gives. A challenge with no cluster has
+        # no Spot launches to have recorded anything about, and what it had
+        # expires.
+        return False, None
     credentials = get_aws_credentials_for_challenge(challenge_obj.pk)
     eks_client = get_boto3_client("eks", credentials)
     autoscaling_client = get_boto3_client("autoscaling", credentials)
