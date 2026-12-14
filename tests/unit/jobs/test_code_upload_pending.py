@@ -995,11 +995,12 @@ QUOTA_FAILURE = {
     "reason": "Could not launch Spot Instances. MaxSpotInstanceCountExceeded "
     "- Max spot instance count exceeded.",
     "error_codes": ["MaxSpotInstanceCountExceeded"],
+    "quota_refused": True,
 }
 
 
 @override_settings(CACHES=LOCMEM_CACHE)
-@mock.patch("jobs.tasks.get_failed_spot_launches")
+@mock.patch("jobs.tasks.read_spot_launch_failures")
 @mock.patch("jobs.tasks.send_slack_notification")
 class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     """A Spot challenge whose Spot nodes fail to start is reported once."""
@@ -1014,7 +1015,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_failed_launches_are_alerted_with_the_quota_advice(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = QUOTA_FAILURE
+        mock_failures.return_value = (True, QUOTA_FAILURE)
         self.make_submission(Submission.SUBMITTED)
 
         self.assertEqual(alert_on_failed_spot_launches(), 1)
@@ -1036,8 +1037,13 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_capacity_failures_are_alerted_without_the_quota_advice(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = dict(
-            QUOTA_FAILURE, error_codes=["InsufficientInstanceCapacity"]
+        mock_failures.return_value = (
+            True,
+            dict(
+                QUOTA_FAILURE,
+                error_codes=["InsufficientInstanceCapacity"],
+                quota_refused=False,
+            ),
         )
         self.make_submission(Submission.QUEUED)
 
@@ -1050,7 +1056,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_a_quota_refusal_is_kept_for_the_worker(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = QUOTA_FAILURE
+        mock_failures.return_value = (True, QUOTA_FAILURE)
         self.make_submission(Submission.SUBMITTED)
 
         alert_on_failed_spot_launches()
@@ -1063,15 +1069,56 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         self.assertIn("moves each submission to On-Demand as soon as", value)
 
         # Recorded on every run, not only when the alert is sent.
-        mock_failures.return_value = None
+        mock_failures.return_value = (True, None)
         alert_on_failed_spot_launches()
 
         self.assertIsNone(get_spot_quota_exceeded(self.challenge.pk))
 
+    def test_launches_that_cannot_be_read_keep_the_recorded_refusal(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+        alert_on_failed_spot_launches()
+
+        # AWS could not be read this time: nothing says the quota was raised.
+        mock_failures.return_value = (False, None)
+        alert_on_failed_spot_launches()
+
+        self.assertEqual(
+            get_spot_quota_exceeded(self.challenge.pk),
+            QUOTA_FAILURE["reason"],
+        )
+
+    def test_quota_advice_without_a_move_when_capacity_failed_last(
+        self, mock_slack, mock_failures
+    ):
+        # A quota refusal earlier, then a capacity shortage: the quota may
+        # have been raised since, so submissions keep the usual wait.
+        mock_failures.return_value = (
+            True,
+            dict(
+                QUOTA_FAILURE,
+                error_codes=[
+                    "InsufficientInstanceCapacity",
+                    "MaxSpotInstanceCountExceeded",
+                ],
+                quota_refused=False,
+            ),
+        )
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        self.assertIsNone(get_spot_quota_exceeded(self.challenge.pk))
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("Spot vCPU quota", value)
+        self.assertIn("SPOT_CAPACITY_WAIT_SECONDS", value)
+
     def test_the_alert_repeats_only_after_the_interval(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = QUOTA_FAILURE
+        mock_failures.return_value = (True, QUOTA_FAILURE)
         self.make_submission(Submission.SUBMITTED)
 
         alert_on_failed_spot_launches()
@@ -1082,7 +1129,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_the_alert_is_retried_until_slack_takes_it(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = QUOTA_FAILURE
+        mock_failures.return_value = (True, QUOTA_FAILURE)
         self.make_submission(Submission.SUBMITTED)
         mock_slack.side_effect = [None, mock.Mock(ok=True)]
 
@@ -1094,7 +1141,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_working_spot_launches_are_not_alerted(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = None
+        mock_failures.return_value = (True, None)
         self.make_submission(Submission.SUBMITTED)
 
         self.assertEqual(alert_on_failed_spot_launches(), 0)
@@ -1103,7 +1150,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_only_spot_challenges_with_pending_submissions_are_read(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = QUOTA_FAILURE
+        mock_failures.return_value = (True, QUOTA_FAILURE)
         self.make_submission(Submission.FINISHED)
 
         alert_on_failed_spot_launches()

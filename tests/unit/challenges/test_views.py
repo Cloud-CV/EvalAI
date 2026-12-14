@@ -9132,6 +9132,7 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
                 "reason": "MaxSpotInstanceCountExceeded - Max spot instance "
                 "count exceeded.",
                 "error_codes": ["MaxSpotInstanceCountExceeded"],
+                "quota_refused": True,
             },
         )
 

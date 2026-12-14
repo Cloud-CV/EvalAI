@@ -6,7 +6,7 @@ from datetime import timedelta
 from base.utils import send_slack_notification
 from challenges.aws_utils import (
     SPOT_QUOTA_ERROR_CODE,
-    get_failed_spot_launches,
+    read_spot_launch_failures,
     record_spot_launch_failures,
     trigger_eks_node_autoscale,
 )
@@ -405,11 +405,15 @@ def _alert_if_spot_cannot_start(challenge, now):
     was 0, submissions were delayed this way for hours before anyone
     noticed.
     """
-    failures = get_failed_spot_launches(challenge, now - SPOT_LAUNCH_LOOKBACK)
-    record_spot_launch_failures(challenge.pk, failures)
+    readable, failures = read_spot_launch_failures(
+        challenge, now - SPOT_LAUNCH_LOOKBACK
+    )
+    if readable:
+        # Launches that could not be read say nothing about the quota: what
+        # was recorded stays until it expires.
+        record_spot_launch_failures(challenge.pk, failures)
     if not failures:
         return False
-    quota_exceeded = SPOT_QUOTA_ERROR_CODE in failures["error_codes"]
     # As for the no-worker alert: at most once per interval, and two runs at
     # once cannot both send it.
     alert_key = "spot-launch-failure-alert-{}".format(challenge.pk)
@@ -423,9 +427,16 @@ def _alert_if_spot_cannot_start(challenge, now):
             failures["count"],
             failures["first_failed_at"],
             failures["reason"],
-            SPOT_QUOTA_ADVICE + SPOT_QUOTA_MOVES
-            if quota_exceeded
-            else SPOT_CAPACITY_WAITS,
+            (
+                SPOT_QUOTA_ADVICE
+                if SPOT_QUOTA_ERROR_CODE in failures["error_codes"]
+                else ""
+            )
+            + (
+                SPOT_QUOTA_MOVES
+                if failures["quota_refused"]
+                else SPOT_CAPACITY_WAITS
+            ),
         ),
     )
     if not delivered:

@@ -12,6 +12,7 @@ from botocore.exceptions import ClientError
 from challenges.aws_utils import (
     get_failed_spot_launches,
     get_spot_quota_exceeded,
+    read_spot_launch_failures,
     record_spot_launch_failures,
 )
 from django.core.cache import cache
@@ -23,6 +24,10 @@ SINCE = NOW - timedelta(minutes=30)
 QUOTA = (
     "Could not launch Spot Instances. MaxSpotInstanceCountExceeded - Max "
     "spot instance count exceeded. Launching EC2 instance failed."
+)
+SHORTAGE = (
+    "Could not launch Spot Instances. InsufficientInstanceCapacity - There "
+    "is no Spot capacity available that matches your request."
 )
 CAPACITY = (
     "Could not launch Spot Instances. UnfulfillableCapacity - Unable to "
@@ -100,11 +105,56 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
             failures["error_codes"],
             ["MaxSpotInstanceCountExceeded", "UnfulfillableCapacity"],
         )
+        self.assertTrue(failures["quota_refused"])
         self.autoscaling.describe_scaling_activities.assert_called_once_with(
             AutoScalingGroupName="spot-asg", MaxRecords=50
         )
         self.eks.describe_nodegroup.assert_called_once_with(
             clusterName="cluster", nodegroupName="main-nodegroup"
+        )
+
+    def test_an_ambiguous_latest_failure_keeps_the_quota_refusal(self):
+        # As on challenge 2319: with a Spot quota of 0, AWS answered with
+        # either error by turns.
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(12, "Failed", CAPACITY),
+        )
+
+        self.assertTrue(failures["quota_refused"])
+
+    def test_a_shortage_after_a_quota_refusal_is_not_a_refusal(self):
+        # The quota may have been raised since: only capacity is short now.
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(12, "Failed", SHORTAGE),
+        )
+
+        self.assertFalse(failures["quota_refused"])
+        self.assertIn("MaxSpotInstanceCountExceeded", failures["error_codes"])
+
+    def test_ambiguous_failures_alone_are_not_a_refusal(self):
+        failures = self.failures(activity(12, "Failed", CAPACITY))
+
+        self.assertFalse(failures["quota_refused"])
+
+    def test_launches_that_cannot_be_read_are_told_apart(self):
+        self.autoscaling.describe_scaling_activities.side_effect = ClientError(
+            {"Error": {"Code": "Throttling", "Message": "slow down"}},
+            "DescribeScalingActivities",
+        )
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+
+    def test_launches_read_with_nothing_failing_are_readable(self):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [activity(5, "Successful")]
+        }
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (True, None)
         )
 
     def test_nothing_is_reported_once_a_launch_succeeds(self):
@@ -197,38 +247,30 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
     def setUp(self):
         cache.clear()
 
-    def failures(self, *codes):
+    def failures(self, quota_refused):
         return {
             "count": 2,
             "first_failed_at": NOW,
             "reason": QUOTA,
-            "error_codes": list(codes),
+            "error_codes": ["MaxSpotInstanceCountExceeded"],
+            "quota_refused": quota_refused,
         }
 
     def test_a_quota_refusal_is_kept_with_awss_message(self):
-        record_spot_launch_failures(
-            2319,
-            self.failures(
-                "MaxSpotInstanceCountExceeded", "UnfulfillableCapacity"
-            ),
-        )
+        record_spot_launch_failures(2319, self.failures(True))
 
         self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
         self.assertIsNone(get_spot_quota_exceeded(2320))
 
-    def test_capacity_failures_alone_are_not_a_quota_refusal(self):
+    def test_failures_that_are_not_a_quota_refusal_are_not_kept(self):
         # Spare capacity can come back within minutes, so these keep the
         # usual wait.
-        record_spot_launch_failures(
-            2319, self.failures("InsufficientInstanceCapacity")
-        )
+        record_spot_launch_failures(2319, self.failures(False))
 
         self.assertIsNone(get_spot_quota_exceeded(2319))
 
     def test_launches_that_stopped_failing_clear_it(self):
-        record_spot_launch_failures(
-            2319, self.failures("MaxSpotInstanceCountExceeded")
-        )
+        record_spot_launch_failures(2319, self.failures(True))
 
         record_spot_launch_failures(2319, None)
 

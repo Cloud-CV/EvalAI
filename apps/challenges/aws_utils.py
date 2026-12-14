@@ -4102,6 +4102,15 @@ def _resolve_nodegroup_name(client, challenge_pk, cluster):
 # instance count exceeded. Launching EC2 instance failed."
 _SCALING_ACTIVITY_ERROR_CODE = re.compile(r"\b([A-Z][A-Za-z]+) - ")
 
+# The AWS error of a Spot launch refused because the account's Spot vCPU
+# quota for the instance family is used up, or 0. Unlike a shortage of spare
+# capacity, it does not pass by waiting.
+SPOT_QUOTA_ERROR_CODE = "MaxSpotInstanceCountExceeded"
+# Errors AWS gives both for a used-up quota and for a lack of capacity, so
+# they tell neither: on challenge 2319, with a Spot quota of 0, launches
+# failed with UnfulfillableCapacity and MaxSpotInstanceCountExceeded by turns.
+_AMBIGUOUS_SPOT_ERROR_CODES = frozenset(["UnfulfillableCapacity"])
+
 
 def get_failed_spot_launches(challenge_obj, since):
     """
@@ -4124,35 +4133,52 @@ def get_failed_spot_launches(challenge_obj, since):
             first_failed_at {datetime} -- when the first of them started
             reason {str} -- the latest one's status message
             error_codes {list} -- the AWS error codes they name, sorted
+            quota_refused {bool} -- whether the latest of them that tells a
+                used-up quota from a lack of capacity names the quota
+                (SPOT_QUOTA_ERROR_CODE)
+    """
+    return read_spot_launch_failures(challenge_obj, since)[1]
+
+
+def read_spot_launch_failures(challenge_obj, since):
+    """
+    Read a challenge's failed Spot node launches, and whether they were read.
+
+    Returns:
+        {tuple} -- (readable, failures). failures is as get_failed_spot_launches
+            returns it. readable is False when the launches could not be read
+            at all (credentials, an AWS error, or no main nodegroup found), so
+            that a caller can keep what it knew rather than take the None for
+            launches that stopped failing.
     """
     from .utils import get_aws_credentials_for_challenge
 
     if settings.DEBUG:
-        return None
+        return False, None
     challenge, cluster = _get_challenge_cluster(challenge_obj.pk)
     if challenge is None:
-        return None
+        return True, None
     credentials = get_aws_credentials_for_challenge(challenge_obj.pk)
     eks_client = get_boto3_client("eks", credentials)
     autoscaling_client = get_boto3_client("autoscaling", credentials)
     if eks_client is None or autoscaling_client is None:
-        return None
+        return False, None
     nodegroup_name = _resolve_nodegroup_name(
         eks_client, challenge_obj.pk, cluster
     )
     if nodegroup_name is None:
-        return None
+        return False, None
     try:
         nodegroup = eks_client.describe_nodegroup(
             clusterName=cluster.name, nodegroupName=nodegroup_name
         )["nodegroup"]
         if nodegroup.get("capacityType") != "SPOT":
-            return None
+            return True, None
         groups = (nodegroup.get("resources") or {}).get(
             "autoScalingGroups"
         ) or []
         if not groups:
-            return None
+            return True, None
         activities = autoscaling_client.describe_scaling_activities(
             AutoScalingGroupName=groups[0]["name"], MaxRecords=50
         )["Activities"]
@@ -4162,7 +4188,7 @@ def get_failed_spot_launches(challenge_obj, since):
             challenge_obj.pk,
             e,
         )
-        return None
+        return False, None
 
     launches = sorted(
         (
@@ -4175,7 +4201,7 @@ def get_failed_spot_launches(challenge_obj, since):
         key=lambda activity: activity["StartTime"],
     )
     if not launches or launches[-1].get("StatusCode") != "Failed":
-        return None
+        return True, None
     failed = []
     for activity in launches:
         if activity.get("StatusCode") == "Successful":
@@ -4183,24 +4209,26 @@ def get_failed_spot_launches(challenge_obj, since):
         elif activity.get("StatusCode") == "Failed":
             failed.append(activity)
     error_codes = set()
-    for activity in failed:
-        error_codes.update(
+    quota_refused = None
+    for activity in reversed(failed):
+        codes = set(
             _SCALING_ACTIVITY_ERROR_CODE.findall(
                 activity.get("StatusMessage") or ""
             )
         )
-    return {
+        error_codes.update(codes)
+        telling = codes - _AMBIGUOUS_SPOT_ERROR_CODES
+        if quota_refused is None and telling:
+            quota_refused = SPOT_QUOTA_ERROR_CODE in telling
+    return True, {
         "count": len(failed),
         "first_failed_at": failed[0]["StartTime"],
         "reason": failed[-1].get("StatusMessage") or "",
         "error_codes": sorted(error_codes),
+        "quota_refused": bool(quota_refused),
     }
 
 
-# The AWS error of a Spot launch refused because the account's Spot vCPU
-# quota for the instance family is used up, or 0. Unlike a shortage of spare
-# capacity, it does not pass by waiting.
-SPOT_QUOTA_ERROR_CODE = "MaxSpotInstanceCountExceeded"
 _SPOT_QUOTA_EXCEEDED_KEY = "spot-quota-exceeded-{}"
 # Three runs of the task that records it: a late run does not clear it, and
 # once launches stop failing it goes within a quarter of an hour.
@@ -4213,14 +4241,16 @@ def record_spot_launch_failures(challenge_pk, failures):
 
     The code-upload worker reads it through the challenge API (see
     get_spot_quota_exceeded) and then moves waiting submissions to On-Demand
-    at once, rather than after SPOT_CAPACITY_WAIT_SECONDS each.
+    at once, rather than after SPOT_CAPACITY_WAIT_SECONDS each. Only call it
+    with launches that could be read (see read_spot_launch_failures): None
+    clears it.
 
     Arguments:
         challenge_pk {int} -- challenge primary key
         failures {dict or None} -- as get_failed_spot_launches returns them
     """
     key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
-    if failures and SPOT_QUOTA_ERROR_CODE in failures["error_codes"]:
+    if failures and failures["quota_refused"]:
         cache.set(key, failures["reason"], SPOT_QUOTA_EXCEEDED_TTL_SECONDS)
     else:
         cache.delete(key)
