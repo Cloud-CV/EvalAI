@@ -555,7 +555,7 @@ def change_submission_data_and_visibility(
 
     with transaction.atomic():
         if (
-            is_public is True
+            serializer.validated_data.get("is_public") is True
             and challenge_phase.is_restricted_to_select_one_submission
         ):
             submissions_already_public = Submission.objects.filter(
