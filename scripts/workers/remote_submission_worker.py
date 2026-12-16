@@ -179,6 +179,27 @@ def load_challenge():
     extract_challenge_data(challenge, phases)
 
 
+def _download_phase_annotation(challenge_pk, phase_pk, url=None):
+    create_dir(
+        PHASE_DATA_DIR.format(challenge_id=challenge_pk, phase_id=phase_pk)
+    )
+    if not url:
+        # Acquire the grant immediately before transfer, including on a retry.
+        grant = get_challenge_phases_by_challenge_pk(
+            challenge_pk, annotation_for=phase_pk
+        )
+        if isinstance(grant, list):
+            # Older servers return the full phase list.
+            grant = next(item for item in grant if item["id"] == phase_pk)
+        url = grant["test_annotation"]
+    name = os.path.basename(urlsplit(url).path)
+    path = PHASE_ANNOTATION_FILE_PATH.format(
+        challenge_id=challenge_pk, phase_id=phase_pk, annotation_file=name
+    )
+    download_and_extract_file(url, path)
+    PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk][phase_pk] = name
+
+
 def extract_challenge_data(challenge, phases):
     """
     * Expects a challenge object and an array of phase object
@@ -207,32 +228,21 @@ def extract_challenge_data(challenge, phases):
     create_dir(phase_data_base_directory)
 
     for phase in phases:
-        phase_data_directory = PHASE_DATA_DIR.format(
-            challenge_id=challenge.get("id"), phase_id=phase.get("id")
-        )
-        # create phase directory
-        create_dir(phase_data_directory)
-        # Acquire a fresh grant after archive extraction and any earlier
-        # transfers. Older servers supply the file directly in the list.
-        if phase.get("request_annotation"):
-            grant = get_challenge_phases_by_challenge_pk(
-                challenge["id"], annotation_for=phase["id"]
+        try:
+            _download_phase_annotation(
+                challenge["id"],
+                phase["id"],
+                None
+                if phase.get("request_annotation")
+                else phase.get("test_annotation"),
             )
-            annotation_file_url = grant["test_annotation"]
-        else:
-            annotation_file_url = phase.get("test_annotation")
-        annotation_file_name = os.path.basename(
-            urlsplit(annotation_file_url).path
-        )
-        PHASE_ANNOTATION_FILE_NAME_MAP[challenge.get("id")][
-            phase.get("id")
-        ] = annotation_file_name
-        annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
-            challenge_id=challenge.get("id"),
-            phase_id=phase.get("id"),
-            annotation_file=annotation_file_name,
-        )
-        download_and_extract_file(annotation_file_url, annotation_file_path)
+        except Exception as exc:
+            logger.error(
+                "Annotation unavailable for challenge %s phase %s (%s)",
+                challenge["id"],
+                phase["id"],
+                type(exc).__name__,
+            )
     previous = EVALUATION_SCRIPTS.pop(challenge["id"], None)
     if previous:
         previous.close()
@@ -368,18 +378,7 @@ def make_request(url, method, data=None):
             response = requests.put(url=url, headers=headers, data=data)
             response.raise_for_status()
         except requests.exceptions.RequestException:
-            # `response` is unbound when requests.put() itself raises, and the
-            # message used `{}` with the `%` operator, so this handler raised
-            # TypeError/NameError and masked the original failure. Match the
-            # PATCH/POST branches: logger.exception already logs the traceback.
-            logger.exception(
-                "The worker is not able to establish connection with EvalAI"
-            )
-            raise
-        except requests.exceptions.HTTPError:
-            logger.exception(
-                f"The request to URL {url} is failed due to {response.json()}"
-            )
+            logger.info("Failed to report submission result")
             raise
         return response.json()
 
@@ -392,11 +391,6 @@ def make_request(url, method, data=None):
                 "The worker is not able to establish connection with EvalAI"
             )
             raise
-        except requests.exceptions.HTTPError:
-            logger.info(
-                f"The request to URL {url} is failed due to {response.json()}"
-            )
-            raise
         return response.json()
 
     elif method == "POST":
@@ -406,11 +400,6 @@ def make_request(url, method, data=None):
         except requests.exceptions.RequestException:
             logger.info(
                 "The worker is not able to establish connection with EvalAI"
-            )
-            raise
-        except requests.exceptions.HTTPError:
-            logger.info(
-                f"The request to URL {url} is failed due to {response.json()}"
             )
             raise
         return response.json()
@@ -521,6 +510,8 @@ def run_submission(
     submission_output = None
     phase_pk = challenge_phase.get("id")
     submission_pk = submission.get("id")
+    if phase_pk not in PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk]:
+        _download_phase_annotation(challenge_pk, phase_pk)
     annotation_file_name = PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk][
         phase_pk
     ]
@@ -533,9 +524,12 @@ def run_submission(
         submission_id=submission.get("id")
     )
 
+    # Use the identity fetched with the input, never a later lookup.
+    attempt = submission.get("evaluation_attempt", 0)
     submission_data = {
         "submission_status": "running",
         "submission": submission_pk,
+        "evaluation_attempt": attempt,
     }
     update_submission_status(submission_data, challenge_pk)
     status = "running"
@@ -562,6 +556,8 @@ def run_submission(
             for key, value in submission.items()
             if not key.endswith("_file") and key != "evaluation_attempt"
         }
+        if remote_evaluation:
+            metadata["evaluation_attempt"] = attempt
         submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
             annotation_file_path,
             user_annotation_file_path,
@@ -586,6 +582,7 @@ def run_submission(
         submission_data = {
             "challenge_phase": phase_pk,
             "submission": submission_pk,
+            "evaluation_attempt": attempt,
             "submission_status": status,
             "stdout": stdout_content,
             "stderr": stderr_content,
@@ -607,6 +604,7 @@ def run_submission(
     submission_data = {
         "challenge_phase": phase_pk,
         "submission": submission_pk,
+        "evaluation_attempt": attempt,
         "submission_status": status,
         "stdout": stdout_content,
         "stderr": stderr_content,

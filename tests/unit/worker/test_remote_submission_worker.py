@@ -279,6 +279,44 @@ class TestExtractChallengeData(unittest.TestCase):
     @patch.object(worker_mod, "create_dir")
     @patch.object(worker_mod, "ChallengeEvaluator")
     @patch.object(worker_mod, "download_and_extract_zip_file")
+    @patch.object(worker_mod, "get_challenge_phases_by_challenge_pk")
+    @patch.object(worker_mod, "download_and_extract_file")
+    def test_retry_an_unavailable_phase_with_a_fresh_download(
+        self, download, fetch, archive, evaluator, mkdir, package
+    ):
+        fetch.side_effect = [
+            RuntimeError,
+            {"test_annotation": "https://files.invalid/other.txt"},
+            {"test_annotation": "https://files.invalid/new.txt"},
+        ]
+        with patch.dict(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP, {1: {2: "old.txt"}}
+        ), patch.dict(worker_mod.EVALUATION_SCRIPTS, clear=True):
+            extract_challenge_data(
+                {
+                    "id": 1,
+                    "evaluation_script": "https://files.invalid/code.zip",
+                },
+                [{"id": pk, "request_annotation": True} for pk in (2, 3)],
+            )
+            self.assertIn(1, worker_mod.EVALUATION_SCRIPTS)
+            annotations = worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP[1]
+            self.assertEqual(annotations, {3: "other.txt"})
+            with patch.object(
+                worker_mod,
+                "update_submission_status",
+                side_effect=RuntimeError,
+            ) as status, self.assertRaises(RuntimeError):
+                run_submission(1, {"id": 2}, {"id": 4}, "input.txt", True)
+            status.assert_called_once()
+            fetch.assert_called_with(1, annotation_for=2)
+            self.assertEqual(annotations[2], "new.txt")
+            self.assertEqual(download.call_count, 2)
+
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "create_dir")
+    @patch.object(worker_mod, "ChallengeEvaluator")
+    @patch.object(worker_mod, "download_and_extract_zip_file")
     @patch.object(worker_mod, "make_request")
     @patch.object(worker_mod, "download_and_extract_file")
     def test_fetch_each_annotation_after_archive_and_previous_download(
@@ -676,7 +714,10 @@ class TestMakeRequestExceptions(unittest.TestCase):
         self.assertIs(raised.exception, transport_error)
         # The handler also has to survive long enough to log; that is what
         # broke when it referenced the unbound `response`.
-        mock_logger.exception.assert_called_once()
+        mock_logger.exception.assert_not_called()
+        mock_logger.info.assert_called_once_with(
+            "Failed to report submission result"
+        )
 
     @patch("scripts.workers.remote_submission_worker.logger")
     @patch("scripts.workers.remote_submission_worker.requests.put")
@@ -694,7 +735,10 @@ class TestMakeRequestExceptions(unittest.TestCase):
 
         self.assertIs(raised.exception, http_error)
         mock_put.return_value.raise_for_status.assert_called_once()
-        mock_logger.exception.assert_called_once()
+        mock_logger.exception.assert_not_called()
+        mock_logger.info.assert_called_once_with(
+            "Failed to report submission result"
+        )
 
 
 class TestMakeRequestPatchHttpError(unittest.TestCase):
@@ -720,11 +764,24 @@ class TestRunSubmission(unittest.TestCase):
             worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP, {1: {2: "ann.txt"}}
         ), patch.dict(worker_mod.EVALUATION_SCRIPTS, {1: dispatcher}):
             run_submission(
-                1, {"id": 2, "codename": "phase"}, {"id": 3}, "input.txt", True
+                1,
+                {"id": 2, "codename": "phase"},
+                {"id": 3, "evaluation_attempt": 42},
+                "input.txt",
+                True,
             )
 
         self.assertTrue(dispatcher.evaluate.call_args[1]["acknowledge_only"])
         update_status.assert_called_once()
+        self.assertEqual(
+            update_status.call_args.args[0]["evaluation_attempt"], 42
+        )
+        self.assertEqual(
+            dispatcher.evaluate.call_args.kwargs["submission_metadata"][
+                "evaluation_attempt"
+            ],
+            42,
+        )
         update_data.assert_not_called()
 
     @patch("scripts.workers.remote_submission_worker.read_file_content")

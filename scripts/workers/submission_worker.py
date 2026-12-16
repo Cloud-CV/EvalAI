@@ -581,14 +581,34 @@ def configure_challenge_pip_environment(
     return effective_path
 
 
+def _download_phase_annotation(challenge_id, phase):
+    from jobs.annotations import worker_annotation_url
+
+    phase_data_directory = PHASE_DATA_DIR.format(
+        challenge_id=challenge_id, phase_id=phase.id
+    )
+    create_dir(phase_data_directory)
+    annotation_file_url = worker_annotation_url(phase)
+    annotation_file_url = return_file_url_per_environment(annotation_file_url)
+    annotation_file_name = os.path.basename(phase.test_annotation.name)
+    annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
+        challenge_id=challenge_id,
+        phase_id=phase.id,
+        annotation_file=annotation_file_name,
+    )
+    download_and_extract_file(annotation_file_url, annotation_file_path)
+    # Publish only fully downloaded annotations, never a stale or partial file.
+    PHASE_ANNOTATION_FILE_NAME_MAP[challenge_id][phase.id] = (
+        annotation_file_name
+    )
+
+
 def extract_challenge_data(challenge, phases):
     """
     * Expects a challenge object and an array of phase object
     * Extracts `evaluation_script` for challenge and `annotation_file` for each phase
 
     """
-
-    from jobs.fields import worker_annotation_url
 
     challenge_data_directory = CHALLENGE_DATA_DIR.format(
         challenge_id=challenge.id
@@ -632,25 +652,17 @@ def extract_challenge_data(challenge, phases):
     create_dir(phase_data_base_directory)
 
     for phase in phases:
-        phase_data_directory = PHASE_DATA_DIR.format(
-            challenge_id=challenge.id, phase_id=phase.id
-        )
-        # create phase directory
-        create_dir(phase_data_directory)
-        annotation_file_url = worker_annotation_url(phase)
-        annotation_file_url = return_file_url_per_environment(
-            annotation_file_url
-        )
-        annotation_file_name = os.path.basename(phase.test_annotation.name)
-        PHASE_ANNOTATION_FILE_NAME_MAP[challenge.id][phase.id] = (
-            annotation_file_name
-        )
-        annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
-            challenge_id=challenge.id,
-            phase_id=phase.id,
-            annotation_file=annotation_file_name,
-        )
-        download_and_extract_file(annotation_file_url, annotation_file_path)
+        try:
+            _download_phase_annotation(challenge.id, phase)
+        except Exception as exc:
+            # Keep the other phases available. A delivery for this phase
+            # retries the download before it claims a running status.
+            logger.error(
+                "Annotation unavailable for challenge %s phase %s (%s)",
+                challenge.id,
+                phase.id,
+                type(exc).__name__,
+            )
 
     previous = EVALUATION_SCRIPTS.pop(challenge.id, None)
     if previous:
@@ -804,9 +816,9 @@ def run_submission(
 
     submission_output = None
     phase_id = challenge_phase.id
-    annotation_file_name = PHASE_ANNOTATION_FILE_NAME_MAP.get(
-        challenge_id
-    ).get(phase_id)
+    annotation_file_name = PHASE_ANNOTATION_FILE_NAME_MAP[challenge_id][
+        phase_id
+    ]
     annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
         challenge_id=challenge_id,
         phase_id=phase_id,
@@ -976,11 +988,14 @@ def run_submission(
 
     def evaluate():
         require_owner()
+        metadata = submission_serializer.data
+        if remote_evaluation:
+            metadata["evaluation_attempt"] = submission.evaluation_attempt
         return EVALUATION_SCRIPTS[challenge_id].evaluate(
             annotation_file_path,
             user_annotation_file_path,
             challenge_phase.codename,
-            submission_metadata=submission_serializer.data,
+            submission_metadata=metadata,
             acknowledge_only=remote_evaluation,
             stdout=MultiOut(stdout, sys.stdout) if log_enabled else None,
             stderr=MultiOut(stderr, sys.stderr) if log_enabled else None,
@@ -1252,6 +1267,9 @@ def process_submission_message(message):
             return
 
         challenge_id = challenge_phase.challenge_id
+        annotations = PHASE_ANNOTATION_FILE_NAME_MAP.get(challenge_id)
+        if annotations is not None and phase_id not in annotations:
+            _download_phase_annotation(challenge_id, challenge_phase)
 
         if submission_instance.challenge_phase.challenge.is_static_dataset_code_upload:
             input_file_name = submission_instance.submission_input_file.name

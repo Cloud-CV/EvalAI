@@ -4,8 +4,8 @@ from unittest.mock import patch
 from django.core.files.storage import FileSystemStorage, default_storage
 from django.core.signing import BadSignature
 from django.test import SimpleTestCase, override_settings
+from jobs.annotations import worker_annotation_url
 from jobs.artifacts import multipart_signer
-from jobs.fields import worker_annotation_url
 from jobs.models import Submission
 from jobs.s3_retention import SUBMISSION_ARTIFACT_FIELDS
 

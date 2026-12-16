@@ -64,6 +64,8 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
+from rest_framework.exceptions import APIException
+from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.authentication import JWTAuthentication
@@ -82,7 +84,6 @@ from .artifacts import (
 )
 from .aws_utils import generate_aws_eks_bearer_token
 from .code_upload_pending import (
-    ON_DEMAND_JOB_NAME_SUFFIX,
     can_move_to_on_demand,
     get_code_upload_job_timing,
     is_move_to_on_demand,
@@ -119,6 +120,36 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class StaleEvaluationReport(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = (
+        "The report does not match the current evaluation attempt."
+    )
+
+
+def _locked_worker_submission(request, challenge_pk):
+    """Serialize status and score writes with a resume of the same submission."""
+    submission = get_object_or_404(
+        Submission.objects.select_for_update(of=("self",)).select_related(
+            "challenge_phase__challenge"
+        ),
+        pk=request.data.get("submission"),
+        challenge_phase__challenge_id=challenge_pk,
+    )
+    challenge = submission.challenge_phase.challenge
+    # A remote evaluator keeps the attempt it received at dispatch. Legacy
+    # reports are safe only for the initial attempt. Code-upload jobs use
+    # their own Job identity and can run under a remote challenge too.
+    if (
+        challenge.remote_evaluation
+        and not challenge.is_docker_based
+        and str(request.data.get("evaluation_attempt", 0))
+        != str(submission.evaluation_attempt)
+    ):
+        raise StaleEvaluationReport
+    return submission
 
 
 def _save_worker_logs(request, submission, *, include_environment=False):
@@ -1540,33 +1571,32 @@ def update_submission(request, challenge_pk):
                 if show_to_participant:
                     public_results.append(accuracies)
 
-            try:
-                with transaction.atomic():
-                    for serializer in leaderboard_data_list:
-                        serializer.save()
-            except IntegrityError:
-                logger.exception(
-                    "Failed to update submission_id {} related metadata".format(
-                        submission_pk
-                    )
-                )
-                response_data = {
-                    "error": "Failed to update submission_id {} related metadata".format(
-                        submission_pk
-                    )
-                }
-                return Response(
-                    response_data, status=status.HTTP_400_BAD_REQUEST
-                )
-
         with transaction.atomic():
             # Read the row under a lock, before the uploads: a static upload
             # or a move to an On-Demand Job saved meanwhile is seen here and
             # kept by the save below, and one arriving now waits for this
             # report.
-            submission = Submission.objects.select_for_update().get(
-                pk=submission.pk
-            )
+            submission = _locked_worker_submission(request, challenge_pk)
+            if successful_submission:
+                try:
+                    with transaction.atomic():
+                        for serializer in leaderboard_data_list:
+                            serializer.save()
+                except IntegrityError:
+                    logger.error(
+                        "Failed to update submission_id {} related metadata".format(
+                            submission_pk
+                        )
+                    )
+                    response_data = {
+                        "error": "Failed to update submission_id {} related metadata".format(
+                            submission_pk
+                        )
+                    }
+                    return Response(
+                        response_data, status=status.HTTP_400_BAD_REQUEST
+                    )
+
             if job_failure:
                 # A Job the submission no longer runs as is refused first,
                 # whatever the submission's state: the worker then leaves
@@ -1755,13 +1785,7 @@ def update_submission(request, challenge_pk):
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
-            if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
-                # Read the row under a lock: a rerun or cancellation saved
-                # meanwhile is seen here, and one arriving now waits for
-                # this report.
-                submission = Submission.objects.select_for_update().get(
-                    pk=submission.pk
-                )
+            submission = _locked_worker_submission(request, challenge_pk)
             jobs = submission.job_name
             previous_submission_status = submission.status
             moved_to_on_demand = is_move_to_on_demand(
@@ -2005,6 +2029,7 @@ def update_submission(request, challenge_pk):
 @throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def update_partially_evaluated_submission(request, challenge_pk):
     """
     API endpoint to update submission related attributes
@@ -2048,13 +2073,13 @@ def update_partially_evaluated_submission(request, challenge_pk):
         }
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
+    submission = _locked_worker_submission(request, challenge_pk)
     if request.method == "PUT":
         challenge_phase_pk = request.data.get("challenge_phase")
         submission_pk = request.data.get("submission")
         submission_status = request.data.get("submission_status", "").lower()
         submission_result = request.data.get("result", "")
         metadata = request.data.get("metadata", "")
-        submission = get_submission_model(submission_pk)
 
         public_results = []
         successful_submission = (
@@ -2238,7 +2263,6 @@ def update_partially_evaluated_submission(request, challenge_pk):
         submission_pk = request.data.get("submission")
         submission_status = request.data.get("submission_status", "").lower()
         job_name = request.data.get("job_name", "").lower()
-        submission = get_submission_model(submission_pk)
         jobs = submission.job_name
         if job_name:
             jobs.append(job_name)

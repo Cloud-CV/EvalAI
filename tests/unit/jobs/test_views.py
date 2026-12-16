@@ -4056,6 +4056,66 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_resumed_remote_evaluation_rejects_earlier_reports(self, _scale):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        self.challenge.remote_evaluation = True
+        self.challenge.save()
+        self.submission.status = Submission.RESUMING
+        self.submission.rerun_resumed_at = timezone.now()
+        self.submission.save()
+        attempt = self.submission.evaluation_attempt
+        self.assertGreater(attempt, 0)
+        data = {
+            "challenge_phase": self.challenge_phase.pk,
+            "submission": self.submission.pk,
+            "submission_status": "finished",
+            "result": json.dumps(
+                [
+                    {
+                        "split": self.datasetSplit.codename,
+                        "accuracies": {"metric1": 60, "metric2": 30},
+                    }
+                ]
+            ),
+        }
+        for endpoint in (
+            "update_partially_evaluated_submission",
+            "update_submission",
+        ):
+            url = reverse_lazy(
+                "jobs:" + endpoint, kwargs={"challenge_pk": self.challenge.pk}
+            )
+            for previous in (
+                {},
+                {"evaluation_attempt": 0},
+                {"evaluation_attempt": attempt - 1},
+            ):
+                with self.subTest(endpoint=endpoint, previous=previous):
+                    patch = self.client.patch(
+                        url,
+                        {**data, **previous, "submission_status": "running"},
+                    )
+                    self.assertEqual(
+                        patch.status_code, status.HTTP_409_CONFLICT
+                    )
+                    result = self.client.put(url, {**data, **previous})
+                    self.assertEqual(
+                        result.status_code, status.HTTP_409_CONFLICT
+                    )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.RESUMING)
+        scores = LeaderboardData.objects.filter(submission=self.submission)
+        self.assertFalse(scores.exists())
+        data["evaluation_attempt"] = attempt
+        current = self.client.patch(
+            url, {**data, "submission_status": "running"}
+        )
+        self.assertEqual(current.status_code, status.HTTP_200_OK)
+        result = self.client.put(url, data)
+        self.assertEqual(result.status_code, status.HTTP_200_OK)
+        self.assertTrue(scores.exists())
+
     def test_update_submission_for_successful_submission(self):
         self.url = reverse_lazy(
             "jobs:update_submission",

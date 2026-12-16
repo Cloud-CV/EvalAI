@@ -83,9 +83,9 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
+from jobs.annotations import worker_annotation_url
 from jobs.artifacts import ArtifactDownloads, supports_private_files
 from jobs.code_upload_pending import get_code_upload_pending_breakdown
-from jobs.fields import worker_annotation_url
 from jobs.filters import SubmissionFilter
 from jobs.models import Submission
 from jobs.s3_retention import SUBMISSION_ARTIFACT_FIELDS
