@@ -1,6 +1,7 @@
 """Exercise real imports, native stdout/stderr and children with fake values."""
 
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -141,6 +142,8 @@ def build_wheel(*args, **kwargs):
         raise RuntimeError("inherited coordinator settings")
     assert os.environ["PIP_CONSTRAINT"].endswith("pins.txt")
     assert os.environ["PIP_BUILD_CONSTRAINT"] == os.environ["PIP_CONSTRAINT"]
+    assert os.environ.get("PIP_NO_INDEX") == "1"
+    assert "PIP_INDEX_URL" not in os.environ
     print("RDS_PASSWORD=old-build-value", flush=True)
     raise RuntimeError("ran clean build hook")
 """
@@ -151,7 +154,12 @@ def build_wheel(*args, **kwargs):
     constraints.touch()
     with patch.dict(
         os.environ,
-        {"UNLISTED_SETTING": CANARY, "AWS_SECRET_ACCESS_KEY": CANARY},
+        {
+            "UNLISTED_SETTING": CANARY,
+            "AWS_SECRET_ACCESS_KEY": CANARY,
+            "PIP_NO_INDEX": "true",
+            "PIP_INDEX_URL": "https://synthetic.example.invalid/simple",
+        },
     ), pytest.raises(subprocess.CalledProcessError) as error:
         ChallengeEvaluator(
             str(worker_dir.parent),
@@ -363,3 +371,157 @@ def evaluate(phase, submission_metadata):
         assert (
             runner.evaluate("recovered", submission_metadata={}) == "recovered"
         )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_native_thread_output_stays_with_its_submission(worker_dir, enabled):
+    (worker_dir / "threaded.py").write_text(
+        """
+import os, threading
+
+release = threading.Event()
+pending = []
+def late_output():
+    release.wait()
+    os.write(1, b"earlier output")
+    os.write(2, b"earlier warning")
+
+def evaluate(phase, submission_metadata):
+    if phase == "first":
+        thread = threading.Thread(target=late_output, daemon=True)
+        thread.start()
+        pending.append(thread)
+    else:
+        release.set()
+        for thread in pending:
+            thread.join()
+        print("current")
+    return phase
+"""
+    )
+    first = StringIO() if enabled else None
+    second = StringIO()
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "threaded")
+    ) as runner:
+        runner.evaluate(
+            "first", submission_metadata={}, stdout=first, stderr=first
+        )
+        runner.evaluate(
+            "second", submission_metadata={}, stdout=second, stderr=second
+        )
+    assert second.getvalue() == "current\n"
+
+
+def test_request_write_stops_if_runner_dies_with_an_open_socket(worker_dir):
+    (worker_dir / "echo.py").write_text(
+        "def evaluate(phase, submission_metadata): return phase\n"
+    )
+    with closing(ChallengeEvaluator(str(worker_dir.parent), "echo")) as runner:
+        # A held socket that nobody reads models a surviving descendant.
+        sender, holder = socket.socketpair()
+        with sender, holder, patch.object(
+            runner._process, "poll", side_effect=[None, 1]
+        ):
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            sender.settimeout(3)
+            runner._channel = sender
+            with pytest.raises(ConnectionError):
+                runner.evaluate(
+                    "large", submission_metadata={"text": "a" * 500000}
+                )
+        assert (
+            runner.evaluate("recovered", submission_metadata={}) == "recovered"
+        )
+
+
+def test_remote_handoff_does_not_serialize_unused_result(worker_dir):
+    (worker_dir / "dispatch.py").write_text(
+        """
+def evaluate(phase, submission_metadata):
+    if phase == "error":
+        raise ValueError("dispatch failed")
+    return "x" * 4096
+"""
+    )
+    with patch("scripts.workers.evaluator._REPLY_LIMIT", 1024), closing(
+        ChallengeEvaluator(str(worker_dir.parent), "dispatch")
+    ) as runner:
+        assert (
+            runner.evaluate(
+                "ok", submission_metadata={}, acknowledge_only=True
+            )
+            is None
+        )
+        with pytest.raises(RuntimeError, match="dispatch failed"):
+            runner.evaluate(
+                "error", submission_metadata={}, acknowledge_only=True
+            )
+        with pytest.raises(ConnectionError, match="Oversized"):
+            runner.evaluate("ok", submission_metadata={})
+
+
+def test_private_worker_pip_settings_do_not_fall_back_to_public_index(
+    worker_dir, monkeypatch
+):
+    monkeypatch.setenv("PIP_INDEX_URL", "https://private.invalid/simple")
+    monkeypatch.setenv("PIP_CONFIG_FILE", "/private/worker/pip.conf")
+    (worker_dir / "packages.py").write_text(
+        """
+import os, subprocess, sys
+at_import = os.getenv("PIP_NO_INDEX")
+assert "PIP_INDEX_URL" not in os.environ
+assert os.getenv("PIP_CONFIG_FILE") != "/private/worker/pip.conf"
+def evaluate(submission_metadata):
+    result = subprocess.check_output(
+        [sys.executable, "-c", "import os; print(os.getenv('PIP_NO_INDEX'))"]
+    )
+    return [at_import, result.strip().decode()]
+"""
+    )
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "packages")
+    ) as runner:
+        assert runner.evaluate(submission_metadata={}) == ["1", "1"]
+
+
+def test_explicit_evaluator_pip_config_is_used_at_import(
+    worker_dir, monkeypatch
+):
+    config = worker_dir / "test-pip.conf"
+    config.write_text(
+        "[global]\nindex-url = https://approved.invalid/simple\n"
+    )
+    monkeypatch.setattr(
+        "scripts.workers.evaluator._EVALUATOR_PIP_CONFIG", config
+    )
+    monkeypatch.setenv("PIP_INDEX_URL", "https://private.invalid/simple")
+    (worker_dir / "packages.py").write_text(
+        """
+import os, subprocess, sys
+assert "PIP_INDEX_URL" not in os.environ
+settings = subprocess.check_output([
+    sys.executable, "-m", "pip", "config", "list"
+])
+def evaluate(submission_metadata):
+    return b"global.index-url='https://approved.invalid/simple'" in settings.splitlines()
+"""
+    )
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "packages")
+    ) as runner:
+        assert runner.evaluate(submission_metadata={}) is True
+
+
+def test_unreadable_evaluator_config_stops_package_setup(
+    worker_dir, monkeypatch
+):
+    config = worker_dir / "test-pip.conf"
+    config.touch(mode=0o000)
+    monkeypatch.setattr(
+        "scripts.workers.evaluator._EVALUATOR_PIP_CONFIG", config
+    )
+    with pytest.raises(
+        RuntimeError, match="cannot read its pip configuration"
+    ):
+        ChallengeEvaluator(str(worker_dir.parent), "unused")

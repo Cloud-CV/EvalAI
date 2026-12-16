@@ -776,6 +776,7 @@ def run_submission(
             user_annotation_file_path,
             challenge_phase.codename,
             submission_metadata=submission_serializer.data,
+            acknowledge_only=remote_evaluation,
             stdout=MultiOut(stdout, sys.stdout) if log_enabled else None,
             stderr=MultiOut(stderr, sys.stderr) if log_enabled else None,
         )

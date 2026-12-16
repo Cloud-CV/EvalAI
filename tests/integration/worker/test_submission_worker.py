@@ -486,6 +486,7 @@ class RunSubmissionTestClass(BaseTestClass):
             user_annotation_file_path,
             self.challenge_phase.codename,
             submission_metadata="",
+            acknowledge_only=False,
             stdout=mock.ANY,
             stderr=mock.ANY,
         )
@@ -565,6 +566,7 @@ class RunSubmissionTestClass(BaseTestClass):
             user_annotation_file_path,
             self.challenge_phase.codename,
             submission_metadata="",
+            acknowledge_only=False,
             stdout=mock.ANY,
             stderr=mock.ANY,
         )
