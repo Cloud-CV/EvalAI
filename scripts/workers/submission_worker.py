@@ -43,7 +43,7 @@ from challenges.models import (  # noqa:E402
 from django.conf import settings  # noqa:E402
 from django.core.files.base import ContentFile  # noqa:E402
 from django.utils import timezone  # noqa:E402
-from jobs.fields import worker_annotation_url  # noqa:E402
+from jobs.evaluation import evaluation_lock  # noqa:E402
 from jobs.models import Submission  # noqa:E402
 from jobs.s3_retention import (  # noqa:E402
     enqueue_submission_artifact_retention_tagging,
@@ -542,6 +542,8 @@ def extract_challenge_data(challenge, phases):
 
     """
 
+    from jobs.fields import worker_annotation_url
+
     challenge_data_directory = CHALLENGE_DATA_DIR.format(
         challenge_id=challenge.id
     )
@@ -640,7 +642,7 @@ def load_challenge(challenge):
     extract_challenge_data(challenge, phases)
 
 
-def extract_submission_data(submission_id):
+def extract_submission_data(submission_id, evaluation_attempt=None):
     """
     * Expects submission id and extracts input file for it.
 
@@ -664,6 +666,18 @@ def extract_submission_data(submission_id):
         # This also indicates that we don't want to take action
         # for message corresponding to which submission entry
         # does not exist
+        return None
+    # A retry can arrive after the evaluator saved its result or a host
+    # started a new run. Old producers did not include an attempt number.
+    if submission.status in (
+        Submission.FINISHED,
+        Submission.FAILED,
+        Submission.PARTIALLY_EVALUATED,
+        Submission.ARCHIVED,
+    ) or (
+        evaluation_attempt is not None
+        and evaluation_attempt != submission.evaluation_attempt
+    ):
         return None
     # Ignore submissions with status cancelled
     if submission.status == Submission.CANCELLED:
@@ -1013,7 +1027,9 @@ def process_submission_message(message):
     challenge_id = message.get("challenge_pk")
     phase_id = message.get("phase_pk")
     submission_id = message.get("submission_pk")
-    submission_instance = extract_submission_data(submission_id)
+    submission_instance = extract_submission_data(
+        submission_id, message.get("evaluation_attempt")
+    )
     previous_submission_status = (
         submission_instance.status if submission_instance else None
     )
@@ -1095,7 +1111,10 @@ def process_submission_callback(body):
         logger.info("%s Received submission message", SUBMISSION_LOGS_PREFIX)
         body = yaml.safe_load(body)
         body = dict((k, int(v)) for k, v in body.items())
-        process_submission_message(body)
+        with evaluation_lock(body["submission_pk"]) as acquired:
+            if not acquired:
+                return False
+            process_submission_message(body)
         return True
     except Exception as exc:
         logger.error(
@@ -1166,14 +1185,21 @@ def main():
     queue = get_or_create_sqs_queue(queue_name, challenge)
     while True:
         for message in queue.receive_messages(WaitTimeSeconds=20):
-            if json.loads(message.body).get(
-                "is_static_dataset_code_upload_submission"
-            ):
+            payload = json.loads(message.body)
+            if payload.get("is_static_dataset_code_upload_submission"):
                 continue
             if limit_concurrency:
-                running = Submission.objects.filter(
-                    challenge_phase__challenge=challenge.id, status="running"
-                ).count()
+                # The redelivery of a running row does not consume a second
+                # slot. The session lock distinguishes a live owner from a
+                # worker that disappeared without updating its status.
+                running = (
+                    Submission.objects.filter(
+                        challenge_phase__challenge=challenge.id,
+                        status="running",
+                    )
+                    .exclude(pk=payload.get("submission_pk"))
+                    .count()
+                )
                 if running >= maximum_concurrent_submissions:
                     continue
             # An unsuccessful fetch must remain available for redelivery.

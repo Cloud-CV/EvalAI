@@ -2256,6 +2256,8 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         self.assertIsNone(old.data["stdout_file"])
         current = self.client.get(self.url, HTTP_X_EVALAI_WORKER_FILES="1")
         self.assertEqual(current.status_code, 200)
+        self.assertEqual(current.data["evaluation_attempt"], 0)
+        self.assertNotIn("evaluation_attempt", old.data)
         self.assertTrue(current.data["input_file"].endswith("example.txt"))
         self.assertEqual(current["Cache-Control"], "private, no-store")
         self.client.force_authenticate(user=self.user1)

@@ -261,6 +261,20 @@ def process_submission_callback(body):
         return False
 
 
+def delivery_complete(submission, attempt):
+    return submission.get("status") in (
+        "finished",
+        "failed",
+        "cancelled",
+        "partially_evaluated",
+        "archived",
+    ) or (
+        attempt is not None
+        and "evaluation_attempt" in submission
+        and attempt != submission["evaluation_attempt"]
+    )
+
+
 def process_submission_message(message):
     """
     Extracts the submission related metadata from the message
@@ -269,7 +283,9 @@ def process_submission_message(message):
     challenge_pk = int(message.get("challenge_pk"))
     phase_pk = message.get("phase_pk")
     submission_pk = message.get("submission_pk")
-    submission_instance = extract_submission_data(submission_pk)
+    submission_instance = extract_submission_data(
+        submission_pk, message.get("evaluation_attempt")
+    )
 
     # so that the further execution does not happen
     if not submission_instance:
@@ -293,7 +309,7 @@ def process_submission_message(message):
     )
 
 
-def extract_submission_data(submission_pk):
+def extract_submission_data(submission_pk, evaluation_attempt=None):
     """
     * Expects submission id and extracts input file for it.
     """
@@ -307,6 +323,8 @@ def extract_submission_data(submission_pk):
         # does not exist
         return
 
+    if delivery_complete(submission, evaluation_attempt):
+        return
     submission_input_file = submission.get("input_file")
 
     submission_data_directory = SUBMISSION_DATA_DIR.format(
@@ -426,8 +444,20 @@ def get_challenge_phases_by_challenge_pk(challenge_pk, annotation_for=None):
     if annotation_for is not None:
         url += "?annotation_for={}".format(int(annotation_for))
     url = return_url_per_environment(url)
-    response = make_request(url, "GET")
-    return response
+    # Several workers can share a host's API budget. Retry only a rate
+    # limit and only this request, without restarting the archive transfer.
+    for retry in range(4):
+        try:
+            return make_request(url, "GET")
+        except requests.HTTPError as exc:
+            response = exc.response
+            if response is None or response.status_code != 429 or retry == 3:
+                raise
+            try:
+                delay = int(response.headers.get("Retry-After", "60"))
+            except (TypeError, ValueError):
+                delay = 60
+            time.sleep(min(120, max(1, delay)))
 
 
 def get_challenge_by_queue_name():
@@ -530,7 +560,7 @@ def run_submission(
         metadata = {
             key: value
             for key, value in submission.items()
-            if not key.endswith("_file")
+            if not key.endswith("_file") and key != "evaluation_attempt"
         }
         submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
             annotation_file_path,
@@ -614,12 +644,14 @@ def main():
             submission_pk = message_body.get("submission_pk")
             submission = get_submission_by_pk(submission_pk)
             if submission:
-                if submission.get("status") == "finished":
+                if delivery_complete(
+                    submission, message_body.get("evaluation_attempt")
+                ):
                     message_receipt_handle = message.get("receipt_handle")
                     delete_message_from_sqs_queue(message_receipt_handle)
-                elif submission.get("status") == "running":
-                    continue
-                elif process_submission_callback(message_body):
+                elif submission.get(
+                    "status"
+                ) != "running" and process_submission_callback(message_body):
                     delete_message_from_sqs_queue(
                         message.get("receipt_handle")
                     )

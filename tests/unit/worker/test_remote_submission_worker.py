@@ -131,6 +131,66 @@ class TestDownloadAndExtractZipFile(unittest.TestCase):
 
 
 class TestLoadChallenge(unittest.TestCase):
+    @patch.object(worker_mod.time, "sleep")
+    @patch.object(worker_mod, "make_request")
+    def test_annotation_throttle_waits_for_the_same_phase(
+        self, request, sleep
+    ):
+        response = requests.Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "7"
+        limited = requests.HTTPError(response=response)
+        grant = {"test_annotation": "https://files.invalid/test.txt"}
+        request.side_effect = [limited, grant]
+        self.assertEqual(
+            worker_mod.get_challenge_phases_by_challenge_pk(
+                1, annotation_for=2
+            ),
+            grant,
+        )
+        self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+        sleep.assert_called_once_with(7)
+        request.side_effect = limited
+        sleep.reset_mock()
+        with self.assertRaises(requests.HTTPError):
+            worker_mod.get_challenge_phases_by_challenge_pk(1)
+        self.assertEqual(sleep.call_count, 3)
+        response.status_code = 403
+        sleep.reset_mock()
+        with self.assertRaises(requests.HTTPError):
+            worker_mod.get_challenge_phases_by_challenge_pk(1)
+        sleep.assert_not_called()
+
+    @patch.object(worker_mod, "GracefulKiller")
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "load_challenge")
+    @patch.object(worker_mod.time, "sleep")
+    @patch.object(worker_mod, "get_message_from_sqs_queue")
+    @patch.object(worker_mod, "get_submission_by_pk")
+    @patch.object(worker_mod, "delete_message_from_sqs_queue")
+    @patch.object(worker_mod, "process_submission_message")
+    def test_terminal_or_superseded_delivery_is_acknowledged_without_running(
+        self, process, delete, submission, receive, sleep, load, create, killer
+    ):
+        killer.return_value.kill_now = True
+        receive.return_value = {
+            "body": {"submission_pk": 1, "evaluation_attempt": 0},
+            "receipt_handle": "message",
+        }
+        for state, attempt in (
+            ("failed", 0),
+            ("finished", 0),
+            ("resuming", 1),
+        ):
+            submission.return_value = {
+                "status": state,
+                "evaluation_attempt": attempt,
+            }
+            worker_mod.main()
+            process.assert_not_called()
+            delete.assert_called_once_with("message")
+            delete.reset_mock()
+
     @patch.object(worker_mod, "GracefulKiller")
     @patch.object(worker_mod, "create_dir_as_python_package")
     @patch.object(worker_mod, "load_challenge")
@@ -422,7 +482,7 @@ class TestExtractChallengeData(unittest.TestCase):
         process_submission_message(mock_message)
 
         # Assertions to ensure all functions are called with correct parameters
-        mock_extract_submission_data.assert_called_once_with(3)
+        mock_extract_submission_data.assert_called_once_with(3, None)
         mock_get_challenge_by_queue_name.assert_called_once()
         mock_get_challenge_phase_by_pk.assert_called_once_with(1, 2)
         mock_run_submission.assert_called_once()
@@ -443,7 +503,7 @@ class TestExtractChallengeData(unittest.TestCase):
         # Call the function and expect it to return early
         result = process_submission_message(mock_message)
         self.assertIsNone(result)
-        mock_extract_submission_data.assert_called_once_with(3)
+        mock_extract_submission_data.assert_called_once_with(3, None)
 
     @patch("scripts.workers.remote_submission_worker.requests.get")
     @patch("scripts.workers.remote_submission_worker.get_request_headers")

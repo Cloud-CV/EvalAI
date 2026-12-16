@@ -169,6 +169,13 @@ class Submission(TimeStampedModel):
         ]
 
     @property
+    def evaluation_attempt(self):
+        """A stable integer shared by the producer and worker for this run."""
+        if not self.rerun_resumed_at:
+            return 0
+        return round(self.rerun_resumed_at.timestamp() * 1_000_000)
+
+    @property
     def execution_time(self):
         """Returns the execution time of a submission"""
         # if self.self.completed_at and self.started_at:

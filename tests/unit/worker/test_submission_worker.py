@@ -1286,7 +1286,8 @@ class MainFunctionTest(BaseAPITestClass):
                 )
                 mock_queue.receive_messages.return_value = [mock_message]
                 mock_get_or_create_sqs_queue.return_value = mock_queue
-                mock_Submission.objects.filter.return_value.count.return_value = 0
+                running = mock_Submission.objects.filter.return_value
+                running.exclude.return_value.count.return_value = 0
 
                 main()
 
@@ -1433,6 +1434,36 @@ class MainFunctionTest(BaseAPITestClass):
             mock_process_submission_callback.assert_called_with(
                 mock_message.body
             )
+
+    @patch("scripts.workers.submission_worker.run_submission")
+    @patch("scripts.workers.submission_worker.download_and_extract_file")
+    @patch("scripts.workers.submission_worker.create_dir_as_python_package")
+    def test_completed_and_superseded_attempts_are_not_replayed(
+        self, create, download, run
+    ):
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+            "evaluation_attempt": 0,
+        }
+        records = Submission.objects.filter(pk=self.submission.pk)
+        for status in (
+            Submission.FINISHED,
+            Submission.FAILED,
+            Submission.PARTIALLY_EVALUATED,
+        ):
+            records.update(status=status)
+            process_submission_message(message)
+        records.update(
+            status=Submission.RESUMING, rerun_resumed_at=timezone.now()
+        )
+        process_submission_message(message)
+        run.assert_not_called()
+        download.assert_not_called()
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.RESUMING)
+        self.assertGreater(self.submission.evaluation_attempt, 0)
 
 
 class DeleteOldTempDirectoriesTest(BaseAPITestClass):

@@ -1145,6 +1145,10 @@ def get_submission_by_pk(request, submission_id):
                 context={"request": request, "omit_downloads": omit_downloads},
             )
             response_data = serializer.data
+            if is_host and supports_private_files(request):
+                response_data["evaluation_attempt"] = (
+                    submission.evaluation_attempt
+                )
             return Response(
                 response_data, headers={"Cache-Control": "private, no-store"}
             )
@@ -3617,6 +3621,7 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 
     submission_message = {
         "submission_pk": submission.pk,
+        "evaluation_attempt": submission.evaluation_attempt,
         "phase_pk": submission.challenge_phase_id,
         "challenge_pk": challenge.pk,
     }
