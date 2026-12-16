@@ -33,6 +33,7 @@ from jobs.code_upload_pending import (
 )
 from jobs.models import Submission
 from jobs.scoring_outbox import SCORING_PUBLISH_GRACE, queue_pending_scoring
+from jobs.serializers import SubmissionSerializer
 from jobs.utils import (
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
@@ -1945,6 +1946,299 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.challenge.participant_teams.add(self.participant_team)
         response = self.client.patch(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def other_candidate(self, *, public=False, team=None):
+        return Submission.objects.create(
+            participant_team=team or self.participant_team,
+            challenge_phase=self.challenge_phase_restricted_to_one_submission,
+            created_by=self.user1,
+            input_file=self.challenge_phase.test_annotation,
+            is_public=public,
+        )
+
+    def metadata_url(self, submission):
+        return reverse_lazy(
+            "jobs:update_submission_meta",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "submission_pk": submission.pk,
+            },
+        )
+
+    def test_inactive_team_members_cannot_edit_or_publish(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        candidate = self.other_candidate()
+        for membership in (Participant.PENDING, Participant.DENIED):
+            self.participant.status = membership
+            self.participant.save(update_fields=["status"])
+            response = self.edit_candidate(candidate, {"is_public": True})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(
+                self.client.patch(
+                    self.metadata_url(candidate), {"method_name": "new"}
+                ).status_code,
+                404,
+            )
+        candidate.refresh_from_db()
+        self.assertFalse(candidate.is_public)
+        self.assertNotEqual(candidate.method_name, "new")
+
+    def test_restricted_async_submissions_start_private(self):
+        serializer = SubmissionSerializer(
+            data={
+                "input_file": SimpleUploadedFile("input.txt", b"test"),
+                "status": Submission.SUBMITTED,
+                "is_baseline": True,
+                "is_verified_by_host": True,
+            },
+            context={
+                "participant_team": self.participant_team,
+                "challenge_phase": self.challenge_phase_restricted_to_one_submission,
+                "request": mock.Mock(method="POST", user=self.user1),
+            },
+        )
+        serializer.is_valid(raise_exception=True)
+        candidate = serializer.save()
+        self.assertFalse(candidate.is_public)
+        self.assertFalse(candidate.is_baseline)
+        self.assertFalse(candidate.is_verified_by_host)
+
+    def test_metadata_actions_do_not_replace_the_selection(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        candidate = self.other_candidate()
+        url = self.metadata_url(candidate)
+        for data in (
+            {"is_public": True},
+            {"status": Submission.FINISHED},
+            {"is_baseline": True},
+            {"is_verified_by_host": True},
+        ):
+            with self.subTest(fields=list(data)):
+                self.assertEqual(self.client.patch(url, data).status_code, 400)
+        self.assertEqual(
+            self.client.patch(url, {"method_name": "new"}).status_code, 200
+        )
+        self.assertEqual(
+            self.client.patch(
+                url, {"status": Submission.CANCELLED}
+            ).status_code,
+            200,
+        )
+        candidate.refresh_from_db()
+        self.assertFalse(candidate.is_public)
+        self.assertFalse(candidate.is_baseline)
+        self.assertFalse(candidate.is_verified_by_host)
+        self.assertEqual(candidate.method_name, "new")
+        self.assertEqual(candidate.status, Submission.CANCELLED)
+        self.client.force_authenticate(user=self.challenge_host.user)
+        self.assertEqual(
+            self.client.patch(url, {"is_public": True}).status_code, 400
+        )
+        self.assertEqual(
+            self.client.patch(url, {"is_verified_by_host": True}).status_code,
+            200,
+        )
+        candidate.refresh_from_db()
+        self.assertTrue(candidate.is_verified_by_host)
+        self.assertFalse(candidate.is_public)
+
+    def test_metadata_cannot_cross_team_or_challenge_boundaries(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        other = self.host_participant_team_submission
+        self.assertEqual(
+            self.client.patch(
+                self.metadata_url(other), {"status": Submission.CANCELLED}
+            ).status_code,
+            404,
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        another = Challenge.objects.get(pk=self.challenge.pk)
+        another.pk = None
+        another.title = "Separate challenge"
+        another.queue = "separate-queue"
+        another.save()
+        url = reverse_lazy(
+            "jobs:update_submission_meta",
+            kwargs={"challenge_pk": another.pk, "submission_pk": other.pk},
+        )
+        self.assertEqual(
+            self.client.patch(url, {"is_verified_by_host": True}).status_code,
+            404,
+        )
+        other.refresh_from_db()
+        self.assertFalse(other.is_verified_by_host)
+        self.assertEqual(other.status, Submission.SUBMITTED)
+
+    def test_delete_only_ignores_the_submission(self):
+        candidate = self.other_candidate()
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk", kwargs={"submission_id": candidate.pk}
+        )
+        response = self.client.delete(url, {"is_public": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        candidate.refresh_from_db()
+        self.assertTrue(candidate.ignore_submission)
+        self.assertFalse(candidate.is_public)
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    def test_restricted_multipart_input_waits_for_explicit_selection(
+        self, presign, workers
+    ):
+        self.challenge.participant_teams.add(self.participant_team)
+        self.client.force_authenticate(user=self.challenge_host.user)
+        phase = self.challenge_phase_restricted_to_one_submission
+        presign.return_value = {"upload_id": "pending", "presigned_urls": []}
+        url = reverse_lazy(
+            "jobs:get_submission_file_presigned_url",
+            kwargs={"challenge_phase_pk": phase.pk},
+        )
+        response = self.client.post(
+            url,
+            {
+                "file_name": "ready.txt",
+                "num_file_chunks": 1,
+                "is_public": "true",
+                "status": "submitting",
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        submission = Submission.objects.get(pk=response.data["submission_pk"])
+        self.assertFalse(submission.is_public)
+        self.assertIsNone(submission.when_made_public)
+
+    def edit_candidate(self, candidate, data, form="json"):
+        self.challenge.participant_teams.add(self.participant_team)
+        url = reverse_lazy(
+            "jobs:change_submission_data_and_visibility",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "challenge_phase_pk": candidate.challenge_phase_id,
+                "submission_pk": candidate.pk,
+            },
+        )
+        return self.client.patch(url, data, format=form)
+
+    def test_rejected_selection_preserves_the_existing_public_submission(self):
+        original = self.submission_restricted_to_one_for_leaderboard
+        candidate = self.other_candidate()
+        response = self.edit_candidate(
+            candidate, {"is_public": True, "project_url": "x" * 1001}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("project_url", response.data)
+        original.refresh_from_db()
+        candidate.refresh_from_db()
+        self.assertTrue(original.is_public)
+        self.assertFalse(candidate.is_public)
+        self.assertIsNone(candidate.when_made_public)
+
+    def test_selection_normalizes_booleans_and_repairs_duplicate_selections(
+        self,
+    ):
+        old = self.other_candidate(public=True)
+        unrelated = self.other_candidate(
+            public=True, team=self.host_participant_team
+        )
+        candidate = self.other_candidate()
+        response = self.edit_candidate(
+            candidate, {"is_public": "true"}, "multipart"
+        )
+        self.assertEqual(response.status_code, 200)
+        candidate.refresh_from_db()
+        self.assertTrue(candidate.is_public)
+        self.assertIsNotNone(candidate.when_made_public)
+        for previous in (
+            old,
+            self.submission_restricted_to_one_for_leaderboard,
+        ):
+            previous.refresh_from_db()
+            self.assertFalse(previous.is_public)
+        for other in (unrelated, self.submission):
+            other.refresh_from_db()
+            self.assertTrue(other.is_public)
+
+        selected_at = candidate.when_made_public
+        again = self.edit_candidate(candidate, {"is_public": True})
+        self.assertEqual(again.status_code, 200)
+        candidate.refresh_from_db()
+        self.assertEqual(candidate.when_made_public, selected_at)
+
+    def test_metadata_and_private_updates_leave_the_public_selection_alone(
+        self,
+    ):
+        candidate = self.other_candidate()
+        for data in ({"method_name": "revised"}, {"is_public": "false"}):
+            self.assertEqual(
+                self.edit_candidate(candidate, data).status_code, 200
+            )
+        candidate.refresh_from_db()
+        self.assertEqual(candidate.method_name, "revised")
+        self.assertFalse(candidate.is_public)
+        self.assertIsNone(candidate.when_made_public)
+        original = self.submission_restricted_to_one_for_leaderboard
+        original.refresh_from_db()
+        self.assertTrue(original.is_public)
+
+    def test_selection_cannot_edit_server_owned_fields_or_clear_a_baseline(
+        self,
+    ):
+        candidate = self.other_candidate()
+        for data in (
+            {"when_made_public": "2020-01-01T00:00:00Z"},
+            {"is_baseline": False},
+            {"participant_team": self.host_participant_team.pk},
+        ):
+            response = self.edit_candidate(
+                candidate, {"is_public": True, **data}
+            )
+            self.assertEqual(response.status_code, 400)
+        candidate.refresh_from_db()
+        self.assertFalse(candidate.is_public)
+        self.assertEqual(
+            candidate.participant_team_id, self.participant_team.pk
+        )
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_restricted_upload_only_replaces_the_selection_on_success(
+        self, ensure, publish
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        for public, method, expected in (
+            ("true", "x" * 1001, 406),
+            ("invalid", "test", 406),
+            ("true", "test", 201),
+        ):
+            response = self.client.post(
+                url,
+                {
+                    "status": "submitting",
+                    "input_file": SimpleUploadedFile("file.txt", b"data"),
+                    "is_public": public,
+                    "method_name": method,
+                },
+                format="multipart",
+            )
+            self.assertEqual(
+                response.status_code, expected, list(response.data)
+            )
+            original.refresh_from_db()
+            self.assertEqual(original.is_public, expected != 201)
+        publish.assert_called_once()
+        self.assertTrue(response.data["is_public"])
+        self.assertIsNotNone(response.data["when_made_public"])
 
     def test_toggle_baseline_when_user_is_not_a_host(self):
         self.url = reverse_lazy(

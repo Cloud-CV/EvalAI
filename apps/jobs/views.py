@@ -33,7 +33,6 @@ from challenges.utils import (
     get_challenge_model,
     get_challenge_phase_model,
     get_challenge_phase_split_model,
-    get_participant_model,
 )
 from django.conf import settings
 from django.core.files.base import ContentFile
@@ -51,7 +50,7 @@ from hosts.utils import (
     is_user_a_staff_or_host,
     is_user_part_of_host_team,
 )
-from participants.models import ParticipantTeam
+from participants.models import Participant, ParticipantTeam
 from participants.utils import (
     get_participant_team_id_of_user_for_a_challenge,
     get_participant_team_model,
@@ -93,6 +92,8 @@ from .serializers import (
     CreateLeaderboardDataSerializer,
     LeaderboardDataSerializer,
     RemainingSubmissionDataSerializer,
+    SubmissionEditSerializer,
+    SubmissionMetadataSerializer,
     SubmissionSerializer,
 )
 from .tasks import download_file_and_publish_submission_message
@@ -317,9 +318,9 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             request.user, challenge_id
         )
         try:
-            participant_team = ParticipantTeam.objects.get(
-                pk=participant_team_id
-            )
+            participant_team = active_submission_teams(
+                request.user, challenge.pk
+            ).get(pk=participant_team_id)
         except ParticipantTeam.DoesNotExist:
             response_data = {
                 "error": "You haven't participated in the challenge"
@@ -407,43 +408,12 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 submission_meta_attributes
             )
 
-        if request.data.get("is_public") is None:
-            request.data["is_public"] = (
-                True if challenge_phase.is_submission_public else False
-            )
-        else:
-            request.data["is_public"] = json.loads(request.data["is_public"])
-            if (
-                request.data.get("is_public")
-                and challenge_phase.is_restricted_to_select_one_submission
-            ):
-                # Handle corner case for restrict one public lb submission
-                submissions_already_public = Submission.objects.filter(
-                    is_public=True,
-                    participant_team=participant_team,
-                    challenge_phase=challenge_phase,
-                )
-                # Make the existing public submission private before making the
-                # new submission public
-                if submissions_already_public.count() == 1:
-                    # Case when the phase is restricted to make only one
-                    # submission as public
-                    submission_serializer = SubmissionSerializer(
-                        submissions_already_public[0],
-                        data={"is_public": False},
-                        context={
-                            "participant_team": participant_team,
-                            "challenge_phase": challenge_phase,
-                            "request": request,
-                        },
-                        partial=True,
-                    )
-                    if submission_serializer.is_valid():
-                        submission_serializer.save()
-
-        # Override submission visibility if leaderboard_public = False for a
-        # challenge phase
-        if not challenge_phase.leaderboard_public:
+        # Apply the phase default before validation. DRF normalizes booleans
+        # from both JSON and form submissions.
+        if (
+            request.data.get("is_public") is None
+            or not challenge_phase.leaderboard_public
+        ):
             request.data["is_public"] = challenge_phase.is_submission_public
 
         serializer = SubmissionSerializer(
@@ -478,9 +448,10 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 )
 
         if serializer.is_valid():
-            serializer.save()
+            submission = save_submission_selection(
+                serializer, participant_team, challenge_phase
+            )
             response_data = serializer.data
-            submission = serializer.instance
             enqueue_submission_artifact_retention_tagging(
                 submission, [submission.input_file.name]
             )
@@ -517,6 +488,12 @@ def change_submission_data_and_visibility(
     # check if the challenge phase exists or not
     challenge_phase = get_challenge_phase_model(challenge_phase_pk)
 
+    if challenge_phase.challenge_id != challenge.pk:
+        return Response(
+            {"error": "Challenge phase does not exist"},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
     if not challenge.is_active:
         response_data = {"error": "Challenge is not active"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
@@ -528,84 +505,68 @@ def change_submission_data_and_visibility(
                 "error": "Sorry, cannot accept submissions since challenge phase is not public"
             }
             return Response(response_data, status=status.HTTP_403_FORBIDDEN)
-        elif request.data.get("is_baseline"):
+        elif "is_baseline" in request.data:
             response_data = {
                 "error": "Sorry, you are not authorized to make this request"
             }
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-    participant_team_pk = get_participant_team_id_of_user_for_a_challenge(
+    participant_team = active_submission_teams(
         request.user, challenge_pk
-    )
-
-    try:
-        participant_team = ParticipantTeam.objects.get(pk=participant_team_pk)
-    except ParticipantTeam.DoesNotExist:
+    ).first()
+    if participant_team is None:
         response_data = {"error": "You haven't participated in the challenge"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
+    edit = SubmissionEditSerializer(data=request.data, partial=True)
+    edit.is_valid(raise_exception=True)
     try:
-        submission = Submission.objects.get(
-            participant_team=participant_team,
-            challenge_phase=challenge_phase,
-            id=submission_pk,
+        submission = save_submission_selection(
+            edit, participant_team, challenge_phase, submission_pk
         )
     except Submission.DoesNotExist:
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    try:
-        is_public = request.data["is_public"]
-        if is_public is True:
-            when_made_public = datetime.datetime.now()
-            request.data["when_made_public"] = when_made_public
-
-            submissions_already_public = Submission.objects.filter(
-                is_public=True,
-                participant_team=participant_team,
-                challenge_phase=challenge_phase,
-            )
-            # Make the existing public submission private before making the new
-            # submission public
-            if (
-                challenge_phase.is_restricted_to_select_one_submission
-                and is_public
-                and submissions_already_public.count() == 1
-            ):
-                # Case when the phase is restricted to make only one submission
-                # as public
-                submission_serializer = SubmissionSerializer(
-                    submissions_already_public[0],
-                    data={"is_public": False},
-                    context={
-                        "participant_team": participant_team,
-                        "challenge_phase": challenge_phase,
-                        "request": request,
-                    },
-                    partial=True,
-                )
-                if submission_serializer.is_valid():
-                    submission_serializer.save()
-    except KeyError:
-        pass
-
-    serializer = SubmissionSerializer(
-        submission,
-        data=request.data,
-        context={
-            "participant_team": participant_team,
-            "challenge_phase": challenge_phase,
-            "request": request,
-        },
-        partial=True,
+    return Response(
+        SubmissionSerializer(submission, context={"request": request}).data
     )
 
-    if serializer.is_valid():
-        serializer.save()
-        response_data = serializer.data
-        return Response(response_data, status=status.HTTP_200_OK)
-    else:
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+def active_submission_teams(user, challenge_pk):
+    return ParticipantTeam.objects.filter(
+        challenge=challenge_pk,
+        participants__user=user,
+        participants__status__in=(Participant.SELF, Participant.ACCEPTED),
+    ).distinct()
+
+
+@transaction.atomic
+def save_submission_selection(serializer, team, phase, submission_pk=None):
+    """Apply a validated submission edit or upload and its visibility together."""
+    publish = serializer.validated_data.get("is_public") is True
+    single = publish and phase.is_restricted_to_select_one_submission
+    if single:
+        # The previously public set may be empty. Competing picks for the
+        # same team must lock a stable row before either locks its target.
+        ParticipantTeam.objects.select_for_update().only("pk").get(pk=team.pk)
+    current = None
+    if submission_pk is not None:
+        current = Submission.objects.select_for_update().get(
+            participant_team=team, challenge_phase=phase, pk=submission_pk
+        )
+        serializer.instance = current
+    extra = {}
+    if publish and (current is None or not current.is_public):
+        extra["when_made_public"] = timezone.now()
+    saved = serializer.save(**extra)
+    if single:
+        Submission.objects.filter(
+            participant_team=team, challenge_phase=phase, is_public=True
+        ).exclude(pk=saved.pk).update(
+            is_public=False, modified_at=timezone.now()
+        )
+    return saved
 
 
 @extend_schema(
@@ -1136,19 +1097,12 @@ def get_submission_by_pk(request, submission_id):
             return Response(response_data, status=status.HTTP_200_OK)
 
         elif request.method == "DELETE":
+            submission.ignore_submission = True
+            submission.save(update_fields=["ignore_submission", "modified_at"])
             serializer = SubmissionSerializer(
-                submission,
-                data=request.data,
-                context={"ignore_submission": True, "request": request},
-                partial=True,
+                submission, context={"request": request}
             )
-            if serializer.is_valid():
-                serializer.save()
-                response_data = serializer.data
-                return Response(response_data, status=status.HTTP_200_OK)
-            return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response(serializer.data)
     response_data = {
         "error": "Sorry, you are not authorized to access this submission."
     }
@@ -3263,16 +3217,13 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
     )
     submission_data = request.data.copy()
 
-    if submission_data.get("is_public") is None:
-        submission_data["is_public"] = (
-            True if challenge_phase.is_submission_public else False
-        )
-    else:
-        submission_data["is_public"] = json.loads(request.data["is_public"])
-
-    # Override submission visibility if leaderboard_public = False for a
-    # challenge phase
-    if not challenge_phase.leaderboard_public:
+    # A multipart reservation has no completed input to select yet.
+    if challenge_phase.is_restricted_to_select_one_submission:
+        submission_data["is_public"] = False
+    elif (
+        submission_data.get("is_public") is None
+        or not challenge_phase.leaderboard_public
+    ):
         submission_data["is_public"] = challenge_phase.is_submission_public
 
     submission_data["input_file"] = input_file
@@ -3670,61 +3621,31 @@ def update_submission_started_at(request, submission_pk):
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def update_submission_meta(request, challenge_pk, submission_pk):
-    """
-    Common API Endpoint for updating the submission meta data for hosts and participants.
-    """
-
-    if is_user_a_host_of_challenge(request.user, challenge_pk):
-        submission = get_submission_model(submission_pk)
-
-        serializer = SubmissionSerializer(
-            submission,
-            data=request.data,
-            context={
-                "request": request,
-            },
-            partial=True,
+    """Apply only role-appropriate actions to a submission in this challenge."""
+    host = is_user_a_host_of_challenge(request.user, challenge_pk)
+    submissions = Submission.objects.filter(
+        pk=submission_pk,
+        challenge_phase__challenge_id=challenge_pk,
+    )
+    if not host:
+        teams = active_submission_teams(request.user, challenge_pk)
+        submissions = submissions.filter(participant_team__in=teams)
+    submission = submissions.select_for_update().first()
+    if submission is None:
+        return Response(
+            {"error": "Submission does not exist"},
+            status=status.HTTP_404_NOT_FOUND,
         )
-
-        if serializer.is_valid():
-            serializer.save()
-            response_data = serializer.data
-            return Response(response_data, status=status.HTTP_200_OK)
-        else:
-            return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
-            )
-    else:
-        participant_team_pk = get_participant_team_id_of_user_for_a_challenge(
-            request.user, challenge_pk
-        )
-
-        participant_team = get_participant_model(participant_team_pk)
-
-        try:
-            submission = Submission.objects.get(
-                id=submission_pk,
-                participant_team=participant_team,
-            )
-        except Submission.DoesNotExist:
-            response_data = {
-                "error": "Submission {} does not exist".format(submission_pk)
-            }
-            return Response(response_data, status=status.HTTP_404_NOT_FOUND)
-
-        serializer = SubmissionSerializer(
-            submission,
-            data=request.data,
-            context={"request": request},
-            partial=True,
-        )
-
-        if serializer.is_valid():
-            serializer.save()
-            response_data = serializer.data
-            return Response(response_data, status=status.HTTP_200_OK)
-        else:
-            return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
-            )
+    edit = SubmissionMetadataSerializer(
+        submission,
+        data=request.data,
+        partial=True,
+        context={"is_host": host},
+    )
+    edit.is_valid(raise_exception=True)
+    edit.save()
+    return Response(
+        SubmissionSerializer(submission, context={"request": request}).data
+    )
