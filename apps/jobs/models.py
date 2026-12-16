@@ -307,6 +307,7 @@ class EvaluationLease(models.Model):
     )
     owner = models.UUIDField()
     expires_at = models.DateTimeField()
+    dispatch_attempt = models.BigIntegerField(null=True)
     handed_off_for = models.DateTimeField(null=True)
 
     class Meta:

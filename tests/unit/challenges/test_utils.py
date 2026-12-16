@@ -23,6 +23,7 @@ from challenges.utils import (
     add_prizes_to_challenge,
     add_sponsors_to_challenge,
     add_tags_to_challenge,
+    complete_s3_multipart_file_upload,
     generate_presigned_url,
     generate_presigned_url_for_multipart_upload,
     get_challenge_host_required_error,
@@ -192,7 +193,8 @@ class TestGeneratePresignedUrl(unittest.TestCase):
 
         result = generate_presigned_url("file_key", 1)
         assert result == {"error": "Could not fetch presigned url."}
-        mock_logger.exception.assert_called_once()
+        mock_logger.exception.assert_not_called()
+        mock_logger.error.assert_called_once_with("Could not sign upload")
 
     @patch("challenges.utils.get_boto3_client")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
@@ -245,7 +247,29 @@ class TestGeneratePresignedUrl(unittest.TestCase):
 
         result = generate_presigned_url_for_multipart_upload("file_key", 1, 2)
         assert result == {"error": "Could not fetch presigned urls."}
-        mock_logger.exception.assert_called_once()
+        mock_logger.exception.assert_not_called()
+        mock_logger.error.assert_called_once_with(
+            "Could not start multipart upload"
+        )
+
+    @patch("challenges.utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
+    @patch("challenges.utils.logger")
+    def test_multipart_completion_omits_storage_error_details(
+        self, logger, credentials, client
+    ):
+        client.return_value.complete_multipart_upload.side_effect = OSError(
+            "private storage detail"
+        )
+        result = complete_s3_multipart_file_upload(
+            [], "example", "file_key", 1
+        )
+        self.assertEqual(result, {"error": "Could not fetch presigned urls."})
+        client.return_value.complete_multipart_upload.assert_called_once()
+        logger.exception.assert_not_called()
+        logger.error.assert_called_once_with(
+            "Could not complete multipart upload"
+        )
 
 
 class TestChallengeUtils(unittest.TestCase):

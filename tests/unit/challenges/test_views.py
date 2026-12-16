@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+import secrets
 import shutil
 import zipfile
 from datetime import timedelta
@@ -7432,6 +7433,64 @@ class GetAWSCredentialsForParticipantTeamTest(BaseChallengePhaseClass):
 
 @mock_s3
 class PresignedURLAnnotationTest(BaseChallengePhaseClass):
+    @mock.patch("challenges.views.complete_s3_multipart_file_upload")
+    @mock.patch("challenges.views.generate_presigned_url_for_multipart_upload")
+    def test_annotation_completion_requires_the_private_upload_for_that_phase(
+        self, initiate, complete
+    ):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        original = secrets.token_urlsafe(24)
+        initiate.return_value = {"upload_id": original, "presigned_urls": []}
+        complete.return_value = {}
+
+        def endpoint(action, phase):
+            return reverse_lazy(
+                f"challenges:{action}",
+                kwargs={"challenge_phase_pk": phase.pk},
+            )
+
+        phase = self.challenge_phase
+        start = endpoint("get_annotation_file_presigned_url", phase)
+        finish = endpoint("finish_annotation_file_upload", phase)
+        other = endpoint(
+            "finish_annotation_file_upload", self.private_challenge_phase
+        )
+        issued = self.client.post(start, {"file_name": "labels.txt"})
+        self.assertEqual(issued.status_code, status.HTTP_200_OK)
+        upload_id = issued.data["upload_id"]
+
+        def submit(url, value):
+            return self.client.post(
+                url, {"upload_id": value, "parts": "[]"}, format="json"
+            )
+
+        for url, invalid in (
+            (finish, original),
+            (finish, upload_id + "x"),
+            (finish, []),
+            (other, upload_id),
+        ):
+            denied = submit(url, invalid)
+            self.assertEqual(denied.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertNotIn(original, str(denied.data))
+            complete.assert_not_called()
+
+        previous = phase.test_annotation.name
+        phase.test_annotation.name = "test_annotations/replacement.txt"
+        phase.save(update_fields=["test_annotation"])
+        self.assertEqual(
+            submit(finish, upload_id).status_code, status.HTTP_400_BAD_REQUEST
+        )
+        complete.assert_not_called()
+        phase.test_annotation.name = previous
+        phase.save(update_fields=["test_annotation"])
+        accepted = submit(finish, upload_id)
+        self.assertEqual(accepted.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(accepted.data["upload_id"], upload_id)
+        complete.assert_called_once_with(
+            [], original, initiate.call_args[0][0], phase.challenge.pk
+        )
+
     @mock.patch("challenges.utils.get_aws_credentials_for_challenge")
     def test_get_annotation_presigned_url(self, mock_get_aws_creds):
         self.url = (  # pylint: disable=attribute-defined-outside-init

@@ -66,6 +66,7 @@ from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.signing import BadSignature, Signer
 from django.db import transaction
 from django.db.models import Count, Prefetch
 from django.http import HttpResponse
@@ -4245,6 +4246,13 @@ def manage_ec2_instance(request, challenge_pk, action):
     return Response(response_data, status=status_code)
 
 
+def _annotation_upload_signer(phase, file_key):
+    """Only complete uploads initiated under the private annotation policy."""
+    return Signer(
+        salt=f"challenges.annotation.private.v1:{phase.pk}:{file_key}"
+    )
+
+
 @api_view(["POST"])
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
@@ -4327,7 +4335,9 @@ def get_annotation_file_presigned_url(request, challenge_phase_pk):
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
     response_data = {
         "presigned_urls": response.get("presigned_urls"),
-        "upload_id": response.get("upload_id"),
+        "upload_id": _annotation_upload_signer(
+            challenge_phase, file_key_on_s3
+        ).sign(response["upload_id"]),
     }
     return Response(response_data, status=status.HTTP_200_OK)
 
@@ -4370,18 +4380,34 @@ def finish_annotation_file_upload(request, challenge_phase_pk):
         response_data = {"error": "Uploaded file upload Id is missing!"}
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-    file_parts = json.loads(request.data["parts"])
     upload_id = request.data["upload_id"]
     file_key_on_s3 = "{}/{}".format(
         settings.MEDIAFILES_LOCATION, challenge_phase.test_annotation.name
     )
+    try:
+        if not isinstance(upload_id, str):
+            raise BadSignature
+        original_id = _annotation_upload_signer(
+            challenge_phase, file_key_on_s3
+        ).unsign(upload_id)
+    except BadSignature:
+        return Response(
+            {
+                "error": "Invalid or outdated upload. Restart the annotation upload."
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     annotations_uploaded_using_cli = request.data.get(
         "annotations_uploaded_using_cli"
     )
     response = {}
     try:
+        file_parts = json.loads(request.data["parts"])
         data = complete_s3_multipart_file_upload(
-            file_parts, upload_id, file_key_on_s3, challenge_phase.challenge.pk
+            file_parts,
+            original_id,
+            file_key_on_s3,
+            challenge_phase.challenge.pk,
         )
         if data.get("error"):
             response_data = data
