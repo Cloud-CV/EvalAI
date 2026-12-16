@@ -188,6 +188,52 @@ class TestLoadChallenge(unittest.TestCase):
 
 
 class TestExtractChallengeData(unittest.TestCase):
+    def test_worker_negotiates_private_files(self):
+        self.assertEqual(
+            worker_mod.get_request_headers()["X-EvalAI-Worker-Files"], "1"
+        )
+
+    @patch("scripts.workers.remote_submission_worker.requests.get")
+    def test_rejected_file_download_stops_evaluation(self, get):
+        get.return_value.status_code = 403
+        with self.assertRaisesRegex(
+            RuntimeError, "Worker file download failed"
+        ):
+            worker_mod.download_and_extract_file(
+                "https://files.invalid/annotation", "unused"
+            )
+
+    @patch(
+        "scripts.workers.remote_submission_worker.download_and_extract_file"
+    )
+    @patch(
+        "scripts.workers.remote_submission_worker.download_and_extract_zip_file"
+    )
+    @patch("scripts.workers.remote_submission_worker.ChallengeEvaluator")
+    @patch("scripts.workers.remote_submission_worker.create_dir")
+    @patch(
+        "scripts.workers.remote_submission_worker.create_dir_as_python_package"
+    )
+    def test_annotation_filename_excludes_query_parameters(self, *mocks):
+        challenge = {
+            "id": 1234,
+            "evaluation_script": "https://files.invalid/code.zip",
+        }
+        phases = [
+            {
+                "id": 1,
+                "test_annotation": "https://files.invalid/labels.json?expires=300",
+            }
+        ]
+        self.addCleanup(worker_mod.EVALUATION_SCRIPTS.pop, 1234, None)
+        self.addCleanup(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP.pop, 1234, None
+        )
+        extract_challenge_data(challenge, phases)
+        self.assertEqual(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP[1234][1], "labels.json"
+        )
+
     @patch(
         "scripts.workers.remote_submission_worker.download_and_extract_file"
     )

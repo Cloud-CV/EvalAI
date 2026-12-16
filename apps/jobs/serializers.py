@@ -12,7 +12,7 @@ from .models import Submission
 
 class SubmissionArtifactField(serializers.FileField):
     def to_representation(self, value):
-        if not value:
+        if not value or self.context.get("omit_downloads"):
             return None
         return self.parent.downloads.url(
             self.context.get("request"), value.instance, self.field_name

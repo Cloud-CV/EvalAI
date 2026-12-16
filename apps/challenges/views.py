@@ -81,8 +81,9 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
-from jobs.artifacts import ArtifactDownloads
+from jobs.artifacts import ArtifactDownloads, supports_private_files
 from jobs.code_upload_pending import get_code_upload_pending_breakdown
+from jobs.fields import worker_annotation_url
 from jobs.filters import SubmissionFilter
 from jobs.models import Submission
 from jobs.s3_retention import SUBMISSION_ARTIFACT_FIELDS
@@ -3575,7 +3576,12 @@ def get_challenge_phases_by_challenge_pk(request, challenge_pk):
         challenge_phases, context={"request": request}, many=True
     )
     response_data = serializer.data
-    return Response(response_data, status=status.HTTP_200_OK)
+    if supports_private_files(request):
+        for phase, row in zip(challenge_phases, response_data):
+            row["test_annotation"] = worker_annotation_url(phase)
+    return Response(
+        response_data, headers={"Cache-Control": "private, no-store"}
+    )
 
 
 @api_view(["GET"])

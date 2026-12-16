@@ -2246,6 +2246,60 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         self.assertNotIn("environment_log_file", data)
         self.assertEqual(data["id"], self.submission.pk)
 
+    def test_remote_worker_opts_in_to_private_files_after_upgrade(self):
+        self.challenge.remote_evaluation = True
+        self.challenge.save()
+        self.client.force_authenticate(user=self.user)
+        old = self.client.get(self.url)
+        self.assertEqual(old.status_code, 200)
+        self.assertIsNone(old.data["input_file"])
+        self.assertIsNone(old.data["stdout_file"])
+        current = self.client.get(self.url, HTTP_X_EVALAI_WORKER_FILES="1")
+        self.assertEqual(current.status_code, 200)
+        self.assertTrue(current.data["input_file"].endswith("example.txt"))
+        self.assertEqual(current["Cache-Control"], "private, no-store")
+        self.client.force_authenticate(user=self.user1)
+        self.assertTrue(self.client.get(self.url).data["input_file"])
+
+    @mock.patch("jobs.views.get_or_create_sqs_queue")
+    def test_legacy_remote_worker_cannot_take_a_job(self, queue):
+        self.challenge.remote_evaluation = True
+        self.challenge.queue = "private-files-test"
+        self.challenge.save()
+        self.client.force_authenticate(user=self.user)
+        url = reverse_lazy(
+            "jobs:get_submission_message_from_queue",
+            kwargs={"queue_name": self.challenge.queue},
+        )
+        self.assertEqual(self.client.get(url).status_code, 409)
+        queue.assert_not_called()
+        queue.return_value.receive_messages.return_value = []
+        self.assertEqual(
+            self.client.get(url, HTTP_X_EVALAI_WORKER_FILES="1").status_code,
+            200,
+        )
+        queue.return_value.receive_messages.assert_called_once()
+
+    def test_legacy_diagnostic_clients_must_request_filtered_delivery(self):
+        self.client.force_authenticate(user=self.user1)
+        self.submission.stdout_file.save(
+            "out.txt", SimpleUploadedFile("out.txt", b"result")
+        )
+        query = {
+            "bucket": "test-bucket",
+            "key": "media/" + self.submission.stdout_file.name,
+        }
+        with self.settings(AWS_STORAGE_BUCKET_NAME="test-bucket"):
+            legacy = self.client.get(self.download_url, query)
+            self.assertEqual(legacy.status_code, 406)
+            self.assertNotIn("signed_url", legacy.data)
+            filtered = self.client.get(
+                self.download_url, {**query, "delivery": "filtered"}
+            )
+            self.assertEqual(filtered.status_code, 200)
+            self.assertEqual(filtered.data["log"], "result")
+            self.assertNotIn("signed_url", filtered.data)
+
     def test_invalid_or_unreadable_logs_never_return_raw_data(self):
         self.client.force_authenticate(user=self.user)
         for raw in (b"\x00", b"\xff", b"a" * (1024 * 1024 + 1)):
@@ -4340,6 +4394,19 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
                 "submission_pk": expected["submission_pk"],
             },
         )
+
+        for old_id in ("previous-upload", expected["upload_id"] + "-changed"):
+            with mock.patch(
+                "jobs.views.complete_s3_multipart_file_upload", return_value={}
+            ) as complete:
+                invalid = self.client.post(
+                    self.url,
+                    data={"parts": json.dumps(parts), "upload_id": old_id},
+                )
+                self.assertEqual(
+                    invalid.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                complete.assert_not_called()
 
         response = self.client.post(
             self.url,

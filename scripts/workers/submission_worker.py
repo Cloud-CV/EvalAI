@@ -43,6 +43,7 @@ from challenges.models import (  # noqa:E402
 from django.conf import settings  # noqa:E402
 from django.core.files.base import ContentFile  # noqa:E402
 from django.utils import timezone  # noqa:E402
+from jobs.fields import worker_annotation_url  # noqa:E402
 from jobs.models import Submission  # noqa:E402
 from jobs.s3_retention import (  # noqa:E402
     enqueue_submission_artifact_retention_tagging,
@@ -162,17 +163,18 @@ def download_and_extract_file(url, download_location):
     * `download_location` should include name of file as well.
     """
     try:
-        response = requests.get(url, stream=True)
+        with requests.get(url, stream=True, timeout=(10, 60)) as response:
+            if response.status_code == 200:
+                with open(download_location, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=1024):
+                        if chunk:
+                            f.write(chunk)
+                return
     except Exception as exc:
         # Signed URLs and request exception details may contain credentials.
         logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
-        response = None
-
-    if response and response.status_code == 200:
-        with open(download_location, "wb") as f:
-            for chunk in response.iter_content(chunk_size=1024):
-                if chunk:
-                    f.write(chunk)
+    # Never continue an evaluation with a missing or stale local file.
+    raise RuntimeError("Worker file download failed")
 
 
 def extract_zip_file(download_location, extract_location):
@@ -587,7 +589,7 @@ def extract_challenge_data(challenge, phases):
         )
         # create phase directory
         create_dir(phase_data_directory)
-        annotation_file_url = phase.test_annotation.url
+        annotation_file_url = worker_annotation_url(phase)
         annotation_file_url = return_file_url_per_environment(
             annotation_file_url
         )

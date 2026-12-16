@@ -171,43 +171,40 @@ class ProcessSubmissionCallbackTestClass(BaseTestClass):
             "Exception",
         )
 
-    @mock.patch(
-        "scripts.workers.submission_worker.SUBMISSION_DATA_DIR",
-        "mocked/dir/submission_{submission_id}",
-    )
-    @mock.patch(
-        "scripts.workers.submission_worker.os.path.basename",
-        return_value="user_annotation_file.txt",
-    )
     @mock.patch("scripts.workers.submission_worker.run_submission")
-    def test_process_submission_message_succesfully(
-        self, mock_rs, mock_basename
-    ):
+    def test_process_submission_message_succesfully(self, mock_rs):
+        def check_input(challenge_id, phase, submission, file_path):
+            self.assertEqual(Path(file_path).read_bytes(), b"test input")
+
+        mock_rs.side_effect = check_input
         message = {
             "challenge_pk": self.challenge.pk,
             "phase_pk": self.challenge_phase.pk,
             "submission_pk": self.submission.pk,
         }
-        user_annotation_file_path = (
-            "mocked/dir/submission_{}/user_annotation_file.txt".format(
-                self.submission.pk
+        with tempfile.TemporaryDirectory() as root:
+            directory = os.path.join(root, "submission_{submission_id}")
+            path = os.path.join(directory, "{input_file}")
+            with mock.patch.multiple(
+                submission_worker,
+                SUBMISSION_DATA_DIR=directory,
+                SUBMISSION_INPUT_FILE_PATH=path,
+            ), mock.patch.object(submission_worker.requests, "get") as get:
+                response = get.return_value.__enter__.return_value
+                response.status_code = 200
+                response.iter_content.return_value = [b"test input"]
+                submission_worker.process_submission_message(message)
+            target = path.format(
+                submission_id=self.submission.pk,
+                input_file=os.path.basename(self.submission.input_file.name),
             )
-        )
-
-        with mock.patch(
-            "scripts.workers.submission_worker.extract_submission_data"
-        ) as mock_esd:
-            submission_worker.process_submission_message(message)
-            mock_esd.assert_called_with(self.submission.pk)
-
-        submission_worker.process_submission_message(message)
-
-        mock_rs.assert_called_with(
-            self.challenge.pk,
-            self.challenge_phase,
-            self.submission,
-            user_annotation_file_path,
-        )
+            self.assertFalse(Path(target).exists())
+            mock_rs.assert_called_once_with(
+                self.challenge.pk,
+                self.challenge_phase,
+                self.submission,
+                target,
+            )
 
     @mock.patch("scripts.workers.submission_worker.extract_submission_data")
     def test_process_submission_message_when_submission_does_not_exist(

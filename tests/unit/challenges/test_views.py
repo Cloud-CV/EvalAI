@@ -7170,6 +7170,32 @@ class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
             verified=True,
         )
 
+    @mock.patch("challenges.views.worker_annotation_url")
+    def test_only_upgraded_host_workers_receive_private_annotations(self, url):
+        url.return_value = "https://files.invalid/annotation.json"
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        url.assert_not_called()
+        response = self.client.get(self.url, HTTP_X_EVALAI_WORKER_FILES="1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertTrue(response.data)
+        self.assertTrue(
+            all(
+                row["test_annotation"] == url.return_value
+                for row in response.data
+            )
+        )
+        url.reset_mock()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(
+            self.client.get(
+                self.url, HTTP_X_EVALAI_WORKER_FILES="1"
+            ).status_code,
+            401,
+        )
+        url.assert_not_called()
+
     def test_get_challenge_phases_by_challenge_pk(self):
         expected = [
             {

@@ -36,6 +36,7 @@ from challenges.utils import (
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.signing import BadSignature
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Prefetch, Q
 from django.http import HttpResponse
@@ -73,7 +74,9 @@ from .artifacts import (
     LOG_FIELDS,
     ArtifactDownloads,
     filtered_log,
+    multipart_signer,
     resolve_artifact,
+    supports_private_files,
 )
 from .aws_utils import generate_aws_eks_bearer_token
 from .code_upload_pending import (
@@ -1127,16 +1130,23 @@ def get_submission_by_pk(request, submission_id):
         return Response(response_data, status=status.HTTP_404_NOT_FOUND)
 
     host_team = submission.challenge_phase.challenge.creator
-    if (
-        request.user.id == submission.created_by_id
-        or is_user_part_of_host_team(request.user, host_team)
-    ):
+    is_host = is_user_part_of_host_team(request.user, host_team)
+    if request.user.id == submission.created_by_id or is_host:
         if request.method == "GET":
+            # Older remote workers forward all fields to the evaluator.
+            omit_downloads = (
+                is_host
+                and submission.challenge_phase.challenge.remote_evaluation
+                and not supports_private_files(request)
+            )
             serializer = SubmissionSerializer(
-                submission, context={"request": request}
+                submission,
+                context={"request": request, "omit_downloads": omit_downloads},
             )
             response_data = serializer.data
-            return Response(response_data, status=status.HTTP_200_OK)
+            return Response(
+                response_data, headers={"Cache-Control": "private, no-store"}
+            )
 
         elif request.method == "DELETE":
             serializer = SubmissionSerializer(
@@ -2707,6 +2717,12 @@ def get_submission_message_from_queue(request, queue_name):
         }
         return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
 
+    if challenge.remote_evaluation and not supports_private_files(request):
+        # Leave jobs available for an upgraded worker during rolling deploys.
+        return Response(
+            {"error": "Upgrade the remote worker before fetching jobs."},
+            status=status.HTTP_409_CONFLICT,
+        )
     queue = get_or_create_sqs_queue(queue_name, challenge)
     try:
         messages = queue.receive_messages()
@@ -2851,6 +2867,18 @@ def get_signed_url_for_submission_related_file(request):
     if url and field not in LOG_FIELDS:
         return Response({"signed_url": url}, headers=headers)
     if url:
+        if (
+            "submission" not in request.query_params
+            and request.query_params.get("delivery") != "filtered"
+            and request.query_params.get("download") != "1"
+        ):
+            return Response(
+                {
+                    "error": "Use delivery=filtered for log text or download=1 for a file."
+                },
+                status=status.HTTP_406_NOT_ACCEPTABLE,
+                headers=headers,
+            )
         text = filtered_log(submission, field)
         if text is not None:
             filename = f"submission-{submission.pk}-{field}.txt"
@@ -3293,7 +3321,9 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
         else:
             response_data = {
                 "presigned_urls": response.get("presigned_urls"),
-                "upload_id": response.get("upload_id"),
+                "upload_id": multipart_signer(submission).sign(
+                    response["upload_id"]
+                ),
                 "submission_pk": submission.pk,
             }
             response = Response(response_data, status=status.HTTP_201_CREATED)
@@ -3426,8 +3456,17 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
         file_key_on_s3 = "{}/{}".format(
             settings.MEDIAFILES_LOCATION, submission.input_file.name
         )
+        try:
+            if not isinstance(upload_id, str):
+                raise BadSignature
+            original_id = multipart_signer(submission).unsign(upload_id)
+        except BadSignature:
+            return Response(
+                {"error": "Invalid or outdated upload. Start a new upload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         data = complete_s3_multipart_file_upload(
-            file_parts, upload_id, file_key_on_s3, challenge.pk
+            file_parts, original_id, file_key_on_s3, challenge.pk
         )
         if data.get("error"):
             response_data = data

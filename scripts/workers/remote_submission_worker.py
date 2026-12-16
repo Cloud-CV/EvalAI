@@ -91,15 +91,16 @@ def download_and_extract_file(url, download_location):
     * `download_location` should include name of file as well.
     """
     try:
-        response = requests.get(url)
+        response = requests.get(url, timeout=(10, 60))
     except Exception as exc:
         # Signed URLs and request exception details may contain credentials.
         logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
-    if response and response.status_code == 200:
-        with open(download_location, "wb") as f:
-            f.write(response.content)
+    if response is None or response.status_code != 200:
+        raise RuntimeError("Worker file download failed")
+    with open(download_location, "wb") as f:
+        f.write(response.content)
 
 
 def download_and_extract_zip_file(url, download_location, extract_location):
@@ -212,7 +213,9 @@ def extract_challenge_data(challenge, phases):
         # create phase directory
         create_dir(phase_data_directory)
         annotation_file_url = phase.get("test_annotation")
-        annotation_file_name = os.path.basename(phase.get("test_annotation"))
+        annotation_file_name = os.path.basename(
+            urlsplit(annotation_file_url).path
+        )
         PHASE_ANNOTATION_FILE_NAME_MAP[challenge.get("id")][
             phase.get("id")
         ] = annotation_file_name
@@ -315,6 +318,7 @@ def extract_submission_data(submission_pk):
 
 def get_request_headers():
     headers = {"Authorization": "Token {}".format(AUTH_TOKEN)}
+    headers["X-EvalAI-Worker-Files"] = "1"
     return headers
 
 

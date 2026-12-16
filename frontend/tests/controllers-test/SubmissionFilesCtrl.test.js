@@ -35,7 +35,7 @@ describe('Unit tests for submission files controller', function () {
             spyOn(utilities, 'sendRequest');
             createController();
             expect(utilities.sendRequest.calls.mostRecent().args[0].url).toBe(
-                'jobs/submission_files/?bucket=test-bucket&key=media%2Fexample%20%26%20file.txt'
+                'jobs/submission_files/?bucket=test-bucket&key=media%2Fexample%20%26%20file.txt&delivery=filtered'
             );
         });
 
@@ -70,7 +70,8 @@ describe('Unit tests for submission files controller', function () {
                     });
                 } else {
                     parameters.callback.onError({
-                        data: errorResponse
+                        data: errorResponse,
+                        status: status
                     });
                 }
             };
@@ -105,9 +106,25 @@ describe('Unit tests for submission files controller', function () {
             expect($state.go).toHaveBeenCalledWith('error-404');
         });
 
+        it('leaves login to the interceptor and resumes the original download after a 401', function () {
+            success = false;
+            status = 401;
+            $stateParams.submission = '15';
+            $stateParams.field = 'stdout_file';
+            createController();
+            delete $stateParams.submission;
+            expect($rootScope.previousState).toBe('get-submission-related-files');
+            expect($rootScope.previousStateParams.submission).toBe('15');
+            expect($rootScope.previousStateParams.field).toBe('stdout_file');
+            expect($state.go).not.toHaveBeenCalled();
+            expect($rootScope.notify).not.toHaveBeenCalled();
+        });
+
         it('backend error `jobs/submission_files/?bucket=<bucket>&key=<key>`', function () {
             success = false;
+            status = 404;
             vm = createController();
+            expect($state.go).toHaveBeenCalledWith('error-404');
             expect(vm.data).toEqual(errorResponse);
             expect($rootScope.notify).toHaveBeenCalledWith('error', errorResponse.error);
         });

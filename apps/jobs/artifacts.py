@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 
 from base.utils import get_url_from_hostname
 from django.conf import settings
+from django.core.signing import Signer
 from django.urls import reverse
 from django.utils.functional import cached_property
 from hosts.utils import get_challenge_host_teams_for_user
@@ -19,6 +20,18 @@ from .s3_retention import (
 )
 
 LOG_FIELDS = ("stdout_file", "stderr_file", "environment_log_file")
+
+
+def supports_private_files(request):
+    """Protocol negotiation only. Callers must independently check membership."""
+    return request.headers.get("X-EvalAI-Worker-Files") == "1"
+
+
+def multipart_signer(submission):
+    """Only complete uploads started under the private submission policy."""
+    return Signer(
+        salt=f"jobs.multipart.private.v1:{submission.pk}:{submission.input_file.name}"
+    )
 
 
 class ArtifactDownloads:

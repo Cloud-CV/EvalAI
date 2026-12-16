@@ -429,12 +429,25 @@ class DownloadAndExtractFileTest(BaseAPITestClass):
             self.assertEqual(f.read(), self.file_content)
 
     @responses.activate
+    def test_failed_annotation_fetch_stops_processing_with_a_stale_file(self):
+        with open(self.download_location, "wb") as previous:
+            previous.write(b"earlier annotation")
+        responses.add(responses.GET, self.req_url, status=403)
+        with self.assertRaisesRegex(
+            RuntimeError, "Worker file download failed"
+        ):
+            download_and_extract_file(self.req_url, self.download_location)
+
+    @responses.activate
     @mock.patch("scripts.workers.submission_worker.logger.error")
     def test_download_and_extract_file_when_download_fails(self, mock_logger):
         error = "request failed: X-Amz-Signature=private-download"
         responses.add(responses.GET, self.req_url, body=Exception(error))
 
-        download_and_extract_file(self.req_url, self.download_location)
+        with self.assertRaisesRegex(
+            RuntimeError, "Worker file download failed"
+        ):
+            download_and_extract_file(self.req_url, self.download_location)
 
         mock_logger.assert_called_once_with(
             "Failed to fetch worker input (%s)", "Exception"
