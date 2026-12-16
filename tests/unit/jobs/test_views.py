@@ -3787,6 +3787,46 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.submission.refresh_from_db()
         return response, updates
 
+    def test_worker_log_artifacts_are_filtered_on_upload(self):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.save()
+        for endpoint in (
+            "update_submission",
+            "update_partially_evaluated_submission",
+        ):
+            with self.subTest(endpoint=endpoint):
+                response = self.client.put(
+                    reverse_lazy(
+                        f"jobs:{endpoint}",
+                        kwargs={"challenge_pk": self.challenge.pk},
+                    ),
+                    {
+                        "challenge_phase": self.challenge_phase.id,
+                        "submission": self.submission.id,
+                        "submission_status": "FAILED",
+                        "stdout": f"{endpoint}\nAWS_SECRET_ACCESS_KEY=old-value",
+                        "stderr": f"{endpoint} failed with fake-host-value",
+                        "environment_log": "ran with fake-worker-value",
+                    },
+                    HTTP_AUTHORIZATION="Bearer fake-worker-value",
+                )
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.submission.refresh_from_db()
+                self.assertEqual(
+                    self.submission.stdout_file.read(),
+                    f"{endpoint}\n[REDACTED]".encode(),
+                )
+                self.assertEqual(
+                    self.submission.stderr_file.read(),
+                    f"{endpoint} failed with [REDACTED]".encode(),
+                )
+                if endpoint == "update_submission":
+                    self.assertEqual(
+                        self.submission.environment_log_file.read(),
+                        b"ran with [REDACTED]",
+                    )
+
     def test_a_result_is_written_to_the_submission_in_one_update(self):
         """Its files are saved along with the row, not each on its own."""
         response, updates = self._report_a_finished_submission(

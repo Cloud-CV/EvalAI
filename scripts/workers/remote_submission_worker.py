@@ -5,14 +5,11 @@ from __future__ import (
     unicode_literals,
 )
 
-import contextlib
-import importlib
 import json
 import logging
 import os
 import shutil
 import signal
-import sys
 import tempfile
 import time
 import traceback
@@ -20,6 +17,9 @@ import zipfile
 from os.path import join
 
 import requests
+
+from evalai.worker_logs import WorkerLogRedactor, configure_worker_logging
+from scripts.workers.evaluator import ChallengeEvaluator
 
 # all challenge and submission will be stored in temp directory
 BASE_TEMP_DIR = tempfile.mkdtemp()
@@ -80,24 +80,6 @@ class ExecutionTimeLimitExceeded(Exception):
     pass
 
 
-@contextlib.contextmanager
-def stdout_redirect(where):
-    sys.stdout = where
-    try:
-        yield where
-    finally:
-        sys.stdout = sys.__stdout__
-
-
-@contextlib.contextmanager
-def stderr_redirect(where):
-    sys.stderr = where
-    try:
-        yield where
-    finally:
-        sys.stderr = sys.__stderr__
-
-
 def alarm_handler(signum, frame):
     raise ExecutionTimeLimitExceeded
 
@@ -109,9 +91,9 @@ def download_and_extract_file(url, download_location):
     """
     try:
         response = requests.get(url)
-    except Exception as e:
-        logger.error("Failed to fetch file from {}, error {}".format(url, e))
-        traceback.print_exc()
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
     if response and response.status_code == 200:
@@ -126,15 +108,16 @@ def download_and_extract_zip_file(url, download_location, extract_location):
     """
     try:
         response = requests.get(url)
-    except Exception as e:
-        logger.error("Failed to fetch file from {}, error {}".format(url, e))
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
     if response and response.status_code == 200:
         with open(download_location, "wb") as f:
             f.write(response.content)
         # extract zip file
-        from base.zip_utils import safe_extract_zip_file
+        from apps.base.zip_utils import safe_extract_zip_file
 
         zip_ref = zipfile.ZipFile(download_location, "r")
         try:
@@ -150,7 +133,6 @@ def download_and_extract_zip_file(url, download_location, extract_location):
                     download_location, e
                 )
             )
-            traceback.print_exc()
 
 
 def create_dir(directory):
@@ -188,9 +170,7 @@ def load_challenge():
     try:
         challenge = get_challenge_by_queue_name()
     except Exception:
-        logger.exception(
-            "Challenge with queue name %s does not exists" % (QUEUE_NAME)
-        )
+        logger.exception("Failed to load the challenge for this queue")
         raise
     challenge_pk = challenge.get("id")
     phases = get_challenge_phases_by_challenge_pk(challenge_pk)
@@ -241,12 +221,14 @@ def extract_challenge_data(challenge, phases):
             annotation_file=annotation_file_name,
         )
         download_and_extract_file(annotation_file_url, annotation_file_path)
+    previous = EVALUATION_SCRIPTS.pop(challenge["id"], None)
+    if previous:
+        previous.close()
     try:
-        # import the challenge after everything is finished
-        challenge_module = importlib.import_module(
-            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge.get("id"))
+        EVALUATION_SCRIPTS[challenge["id"]] = ChallengeEvaluator(
+            BASE_TEMP_DIR,
+            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge["id"]),
         )
-        EVALUATION_SCRIPTS[challenge.get("id")] = challenge_module
     except Exception:
         logger.exception(
             "Exception raised while creating Python module for challenge_id: %s"
@@ -257,13 +239,11 @@ def extract_challenge_data(challenge, phases):
 
 def process_submission_callback(body):
     try:
-        logger.info("[x] Received submission message %s" % body)
+        logger.info("Received submission message")
         process_submission_message(body)
-    except Exception as e:
-        logger.exception(
-            "Exception while processing message from submission queue with error {}".format(
-                e
-            )
+    except Exception as exc:
+        logger.error(
+            "Failed to process submission message (%s)", type(exc).__name__
         )
 
 
@@ -284,11 +264,7 @@ def process_submission_message(message):
     remote_evaluation = challenge.get("remote_evaluation")
     challenge_phase = get_challenge_phase_by_pk(challenge_pk, phase_pk)
     if not challenge_phase:
-        logger.exception(
-            "Challenge Phase {} does not exist for queue {}".format(
-                phase_pk, QUEUE_NAME
-            )
-        )
+        logger.error("Challenge phase %s does not exist", phase_pk)
         raise
     user_annotation_file_path = join(
         SUBMISSION_DATA_DIR.format(submission_id=submission_pk),
@@ -311,7 +287,6 @@ def extract_submission_data(submission_pk):
     submission = get_submission_by_pk(submission_pk)
     if not submission:
         logger.critical("Submission {} does not exist".format(submission_pk))
-        traceback.print_exc()
         # return from here so that the message can be acked
         # This also indicates that we don't want to take action
         # for message corresponding to which submission entry
@@ -471,7 +446,7 @@ def read_file_content(file_path):
         file_content = obj.read()
         if not file_content:
             file_content = " "
-        return file_content
+        return WorkerLogRedactor().diagnostic(file_content)
 
 
 def run_submission(
@@ -523,25 +498,33 @@ def run_submission(
     stdout_file = join(temp_run_dir, "temp_stdout.txt")
     stderr_file = join(temp_run_dir, "temp_stderr.txt")
 
-    stdout = open(stdout_file, "a+")
-    stderr = open(stderr_file, "a+")
+    # A retry must not append to an earlier submission's diagnostics.
+    stdout = open(stdout_file, "w", encoding="utf-8")
+    stderr = open(stderr_file, "w", encoding="utf-8")
 
     try:
         logger.info(
             "Sending submission {} for evaluation".format(submission_pk)
         )
-        with stdout_redirect(stdout), stderr_redirect(stderr):
-            submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
-                annotation_file_path,
-                user_annotation_file_path,
-                challenge_phase.get("codename"),
-                submission_metadata=submission,
-            )
-        if remote_evaluation:
-            return
+        # The API request runs with host credentials. Do not forward the
+        # host-only environment log link to the evaluator on retries.
+        metadata = submission.copy()
+        metadata.pop("environment_log_file", None)
+        submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
+            annotation_file_path,
+            user_annotation_file_path,
+            challenge_phase.get("codename"),
+            submission_metadata=metadata,
+            acknowledge_only=remote_evaluation,
+            stdout=stdout if not challenge_phase.get("disable_logs") else None,
+            stderr=stderr if not challenge_phase.get("disable_logs") else None,
+        )
     except Exception:
         status = "failed"
-        stderr.write(traceback.format_exc())
+        if not challenge_phase.get("disable_logs"):
+            stderr.write(
+                WorkerLogRedactor().diagnostic(traceback.format_exc())
+            )
         stdout.close()
         stderr.close()
 
@@ -562,6 +545,9 @@ def run_submission(
 
     stdout.close()
     stderr.close()
+    if remote_evaluation:
+        shutil.rmtree(temp_run_dir)
+        return
 
     stdout_content = read_file_content(stdout_file)
     stderr_content = read_file_content(stderr_file)
@@ -591,20 +577,15 @@ def run_submission(
 
 def main():
     killer = GracefulKiller()
-    logger.info(
-        "Using {0} as temp directory to store data".format(BASE_TEMP_DIR)
-    )
+    logger.info("Starting remote submission worker")
     create_dir_as_python_package(COMPUTE_DIRECTORY_PATH)
-    sys.path.append(COMPUTE_DIRECTORY_PATH)
 
     # create submission base data directory
     create_dir_as_python_package(SUBMISSION_DATA_BASE_DIR)
     load_challenge()
 
     while True:
-        logger.info(
-            "Fetching new messages from the queue {}".format(QUEUE_NAME)
-        )
+        logger.info("Fetching new messages from the queue")
         message = get_message_from_sqs_queue()
         message_body = message.get("body")
         if message_body:
@@ -618,9 +599,6 @@ def main():
                     continue
                 else:
                     message_receipt_handle = message.get("receipt_handle")
-                    logger.info(
-                        "Processing message body: {}".format(message_body)
-                    )
                     process_submission_callback(message_body)
                     # Let the queue know that the message is processed
                     delete_message_from_sqs_queue(message_receipt_handle)
@@ -630,5 +608,6 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_worker_logging()
     main()
     logger.info("Quitting Submission Worker.")

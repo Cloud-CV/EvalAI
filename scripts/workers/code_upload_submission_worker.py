@@ -15,7 +15,12 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 from requests.exceptions import HTTPError
 
+from evalai.worker_logs import WorkerLogRedactor, configure_worker_logging
+
 from .worker_utils import EvalAI_Interface
+
+if __name__ == "__main__":
+    configure_worker_logging()
 
 
 class GracefulKiller:
@@ -80,14 +85,10 @@ def _get_non_negative_int_env(name, default):
     try:
         value = int(raw_value)
     except (TypeError, ValueError):
-        logger.warning(
-            "Invalid %s=%r; falling back to %s", name, raw_value, default
-        )
+        logger.warning("Invalid %s, falling back to default", name)
         return default
     if value < 0:
-        logger.warning(
-            "Negative %s=%s; falling back to %s", name, value, default
-        )
+        logger.warning("Negative %s, falling back to default", name)
         return default
     return value
 
@@ -263,9 +264,7 @@ def _get_bool_env(name, default):
         return True
     if value in ("0", "false", "no", "off"):
         return False
-    logger.warning(
-        "Invalid %s=%r; falling back to %s", name, raw_value, default
-    )
+    logger.warning("Invalid %s, falling back to default", name)
     return default
 
 
@@ -635,18 +634,17 @@ STARTED_AT_REPORT_TIMEOUT_SECONDS = 30
 
 
 def get_submission_meta_update_curl(submission_pk):
-    url = "{}/api/jobs/submission/{}/update_started_at/".format(
-        EVALAI_API_SERVER, submission_pk
-    )
+    # Keep credentials out of the command in Job descriptions and suppress
+    # the API response, which would otherwise become an init-container log.
     curl_request = (
         "curl --max-time {} --retry {} --retry-delay {} --retry-connrefused "
-        "--location --request PATCH '{}' --header 'Authorization: Bearer {}'"
+        '--location --request PATCH "$EVALAI_API_SERVER/api/jobs/submission/{}/update_started_at/" '
+        '--header "Authorization: Bearer $AUTH_TOKEN" --silent --output /dev/null'
     ).format(
         STARTED_AT_REPORT_TIMEOUT_SECONDS,
         STARTED_AT_REPORT_RETRIES,
         STARTED_AT_REPORT_RETRY_DELAY_SECONDS,
-        url,
-        AUTH_TOKEN,
+        submission_pk,
     )
     return curl_request
 
@@ -725,6 +723,10 @@ def get_init_container(submission_pk):
     init_container = client.V1Container(
         name="init-container",
         image="ubuntu",
+        env=[
+            client.V1EnvVar(name="AUTH_TOKEN", value=AUTH_TOKEN),
+            client.V1EnvVar(name="EVALAI_API_SERVER", value=EVALAI_API_SERVER),
+        ],
         command=[
             "/bin/bash",
             "-c",
@@ -1105,7 +1107,7 @@ def process_submission_callback(
         evalai {[EvalAI class object]} -- EvalAI class object imported from worker_utils
     """
     try:
-        logger.info("[x] Received submission message %s" % body)
+        logger.info("Received submission message")
         # A new Job is never pinned to a capacity type (see get_affinity).
         job = build_job_object(body, challenge_phase, challenge, None)
         response = create_job(
@@ -1119,11 +1121,10 @@ def process_submission_callback(
             (body.get("submission_meta") or {}).get("submission_time_limit"),
         )
         evalai.update_submission_status(submission_data, body["challenge_pk"])
-    except Exception as e:
-        logger.exception(
-            "Exception while receiving message from submission queue with error {}".format(
-                e
-            )
+    except Exception as exc:
+        # A rejected Job can include its environment in the API error body.
+        logger.error(
+            "Failed to process submission message (%s)", type(exc).__name__
         )
 
 
@@ -1481,8 +1482,14 @@ def update_failed_jobs_and_send_logs(
                                 container=container.name,
                             )
                         )
-                        pod_log = pod_log_response.data.decode("utf-8")
-                        pod_log = pod_log[-10000:]
+                        # Redact first so the tail cannot drop the name of a
+                        # variable while retaining the value on that line.
+                        redact = WorkerLogRedactor((AUTH_TOKEN,))
+                        pod_log = redact(
+                            pod_log_response.data.decode(
+                                "utf-8", errors="replace"
+                            )
+                        )[-10000:]
                         clean_submission = True
                         if container.name == "environment":
                             code_upload_environment_error = pod_log

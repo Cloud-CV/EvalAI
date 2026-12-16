@@ -5,8 +5,6 @@ from __future__ import (
     unicode_literals,
 )
 
-import contextlib
-import importlib
 import json
 import logging
 import os
@@ -24,6 +22,12 @@ from typing import List, Optional, Set
 import django
 import requests
 import yaml
+
+from evalai.worker_logs import WorkerLogRedactor, configure_worker_logging
+from scripts.workers.evaluator import ChallengeEvaluator
+
+if __name__ == "__main__":
+    configure_worker_logging()
 
 # fmt: off
 django.setup()  # isort:skip noqa:E402
@@ -110,32 +114,16 @@ class ExecutionTimeLimitExceeded(Exception):
 class MultiOut(object):
     def __init__(self, *args):
         self.handles = args
+        self.redact = WorkerLogRedactor()
 
     def write(self, s):
+        s = self.redact.diagnostic(s)
         for f in self.handles:
             f.write(s)
 
     def flush(self):
         for f in self.handles:
             f.flush()
-
-
-@contextlib.contextmanager
-def stdout_redirect(where):
-    sys.stdout = where
-    try:
-        yield where
-    finally:
-        sys.stdout = sys.__stdout__
-
-
-@contextlib.contextmanager
-def stderr_redirect(where):
-    sys.stderr = where
-    try:
-        yield where
-    finally:
-        sys.stderr = sys.__stderr__
 
 
 def alarm_handler(signum, frame):
@@ -175,13 +163,9 @@ def download_and_extract_file(url, download_location):
     """
     try:
         response = requests.get(url, stream=True)
-    except Exception as e:
-        logger.error(
-            "{} Failed to fetch file from {}, error {}".format(
-                WORKER_LOGS_PREFIX, url, e
-            )
-        )
-        traceback.print_exc()
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
     if response and response.status_code == 200:
@@ -221,7 +205,6 @@ def delete_zip_file(download_location):
                 WORKER_LOGS_PREFIX, download_location, e
             )
         )
-        traceback.print_exc()
 
 
 def delete_submission_data_directory(location):
@@ -279,12 +262,9 @@ def download_and_extract_zip_file(url, download_location, extract_location):
     """
     try:
         response = requests.get(url, stream=True)
-    except Exception as e:
-        logger.error(
-            "{} Failed to fetch file from {}, error {}".format(
-                WORKER_LOGS_PREFIX, url, e
-            )
-        )
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
     if response and response.status_code == 200:
@@ -482,21 +462,13 @@ def read_challenge_constraint_overrides(
 def configure_challenge_pip_environment(
     challenge_data_directory: Optional[str] = None,
 ) -> Optional[str]:
-    """Build the effective challenge pip constraints and export them.
+    """Build constraints for one challenge without modifying the coordinator.
 
-    Derives a permissive constraints file from the worker's pinned manifest
-    (see ``build_challenge_pip_constraint_lines``) so a challenge may upgrade
-    non-ABI-critical packages while numpy stays capped, honoring any
-    per-challenge override file (``worker_constraint_overrides.txt``). Both
-    challenge dependency paths run pip: the ``requirements.txt`` install in
-    ``extract_challenge_data`` and the ``install()`` helper shipped inside a
-    challenge's ``evaluation_script/__init__.py`` (which runs
-    ``sys.executable -m pip install`` at import time). Exporting
-    ``PIP_CONSTRAINT``/``PIP_BUILD_CONSTRAINT`` makes *both* subprocesses
-    inherit the derived constraints.
+    Derive these from the worker manifest and any challenge overrides. The
+    evaluator sets both pip variables for the installer and the challenge
+    package's own install helper, including during import.
 
-    Returns the effective constraints file path applied, or ``None`` when no
-    manifest is found (environment left untouched, preserving prior behavior).
+    Return the effective constraints path, or None if there is no manifest.
     """
     manifest_path = get_challenge_pip_constraints_file()
     if not manifest_path:
@@ -558,8 +530,6 @@ def configure_challenge_pip_environment(
                 "enforced.".format(WORKER_LOGS_PREFIX, relaxed_names)
             )
 
-    os.environ["PIP_CONSTRAINT"] = effective_path
-    os.environ["PIP_BUILD_CONSTRAINT"] = effective_path
     return effective_path
 
 
@@ -593,47 +563,15 @@ def extract_challenge_data(challenge, phases):
 
     # Derive the challenge-facing pip constraints from the worker's pinned
     # manifest (numpy capped for ABI safety, other packages floored so a
-    # challenge may upgrade them), honoring any per-challenge override file, and
-    # export them. Runs after the zip is extracted so the override file is
-    # visible, and before both pip paths: the requirements.txt install below and
-    # the challenge __init__.py install() helper that runs at import time.
+    # challenge may upgrade them). Do this after extraction so overrides are
+    # visible and before starting the installer or importing the package.
     constraints_file = configure_challenge_pip_environment(
         challenge_data_directory
     )
 
     requirements_location = join(challenge_data_directory, "requirements.txt")
-    if os.path.isfile(requirements_location):
-        pip_install_command = [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "-r",
-            requirements_location,
-        ]
-        if constraints_file:
-            pip_install_command += ["-c", constraints_file]
-        try:
-            subprocess.check_output(
-                pip_install_command, stderr=subprocess.STDOUT
-            )
-        except subprocess.CalledProcessError as e:
-            # Surface dependency-install failures directly on the challenge
-            # instead of swallowing them and continuing to a misleading
-            # import error below.
-            pip_output = (
-                e.output.decode("utf-8", errors="replace") if e.output else ""
-            )
-            error_message = (
-                "Failed to install requirements for challenge {}:\n{}".format(
-                    challenge.id, pip_output
-                )
-            )
-            challenge.evaluation_module_error = error_message
-            challenge.save()
-            logger.exception("{} {}".format(WORKER_LOGS_PREFIX, error_message))
-            raise
-    else:
+    if not os.path.isfile(requirements_location):
+        requirements_location = None
         logger.info(
             "No custom requirements for challenge {}".format(challenge.id)
         )
@@ -664,26 +602,28 @@ def extract_challenge_data(challenge, phases):
         )
         download_and_extract_file(annotation_file_url, annotation_file_path)
 
+    previous = EVALUATION_SCRIPTS.pop(challenge.id, None)
+    if previous:
+        previous.close()
     try:
-        # import the challenge after everything is finished
-        importlib.invalidate_caches()
-        challenge_module = importlib.import_module(
-            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge.id)
+        EVALUATION_SCRIPTS[challenge.id] = ChallengeEvaluator(
+            BASE_TEMP_DIR,
+            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge.id),
+            requirements=requirements_location,
+            constraints=constraints_file,
         )
-        EVALUATION_SCRIPTS[challenge.id] = challenge_module
         challenge.evaluation_module_error = None
         challenge.save()
-    except Exception:
-        # Catch the exception and save the traceback in the Challenge object's
-        # errors attribute
-        traceback_msg = traceback.format_exc()
-        challenge.evaluation_module_error = traceback_msg
+    except Exception as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            details = (exc.output or b"").decode("utf-8", errors="replace")
+            message = f"Failed to install requirements for challenge {challenge.id}:\n{details}"
+        else:
+            message = traceback.format_exc()
+        challenge.evaluation_module_error = WorkerLogRedactor()(message)
         challenge.save()
-
-        logger.exception(
-            "{} Exception raised while creating Python module for challenge_id: {}".format(
-                WORKER_LOGS_PREFIX, challenge.id
-            )
+        logger.error(
+            "%s Failed to load challenge %s", WORKER_LOGS_PREFIX, challenge.id
         )
         raise
 
@@ -718,7 +658,6 @@ def extract_submission_data(submission_id):
                 SUBMISSION_LOGS_PREFIX, submission_id
             )
         )
-        traceback.print_exc()
         # return from here so that the message can be acked
         # This also indicates that we don't want to take action
         # for message corresponding to which submission entry
@@ -799,13 +738,48 @@ def run_submission(
     stdout_file = join(temp_run_dir, "temp_stdout.txt")
     stderr_file = join(temp_run_dir, "temp_stderr.txt")
 
-    stdout = open(stdout_file, "a+")
-    stderr = open(stderr_file, "a+")
+    # A retry must not append to an earlier submission's diagnostics.
+    stdout = open(stdout_file, "w", encoding="utf-8")
+    stderr = open(stderr_file, "w", encoding="utf-8")
+    redact = WorkerLogRedactor()
 
     remote_evaluation = submission.challenge_phase.challenge.remote_evaluation
     log_submission_artifact_upload_context(
         submission, "submission_worker.run_submission.before_eval"
     )
+
+    log_enabled = not challenge_phase.disable_logs
+
+    def write_failure(message=""):
+        if log_enabled:
+            if message:
+                stderr.write(redact(message))
+            stderr.write(redact.diagnostic(traceback.format_exc()))
+
+    def save_logs(include_stderr):
+        # A single artifact can contain both evaluator output and a worker
+        # traceback. Apply the limit to their combined, filtered bytes.
+        streams = [(submission.stdout_file, stdout_file, "stdout.txt")]
+        if include_stderr:
+            streams.append((submission.stderr_file, stderr_file, "stderr.txt"))
+        paths = []
+        for field, path, filename in streams:
+            with open(path, "r", encoding="utf-8") as source:
+                content = redact.diagnostic(source.read()).encode("utf-8")
+            field.save(filename, ContentFile(content))
+            paths.append(field.name)
+        enqueue_submission_artifact_retention_tagging(submission, paths)
+
+    def evaluate():
+        return EVALUATION_SCRIPTS[challenge_id].evaluate(
+            annotation_file_path,
+            user_annotation_file_path,
+            challenge_phase.codename,
+            submission_metadata=submission_serializer.data,
+            acknowledge_only=remote_evaluation,
+            stdout=MultiOut(stdout, sys.stdout) if log_enabled else None,
+            stderr=MultiOut(stderr, sys.stderr) if log_enabled else None,
+        )
 
     if remote_evaluation:
         try:
@@ -814,48 +788,21 @@ def run_submission(
                     SUBMISSION_LOGS_PREFIX, submission.id
                 )
             )
-            with stdout_redirect(
-                MultiOut(stdout, sys.__stdout__)
-            ) as _new_stdout, stderr_redirect(  # noqa
-                MultiOut(stderr, sys.__stderr__)
-            ) as _new_stderr:  # noqa
-                submission_output = EVALUATION_SCRIPTS[challenge_id].evaluate(
-                    annotation_file_path,
-                    user_annotation_file_path,
-                    challenge_phase.codename,
-                    submission_metadata=submission_serializer.data,
-                )
-            return
+            evaluate()
         except Exception:
-            stderr.write(traceback.format_exc())
+            write_failure()
             stderr.close()
             stdout.close()
             submission.status = Submission.FAILED
             submission.completed_at = timezone.now()
             submission.save()
-            if not challenge_phase.disable_logs:
+            if log_enabled:
                 try:
                     log_submission_artifact_upload_context(
                         submission,
                         "submission_worker.run_submission.remote_eval_failed_logs",
                     )
-                    with open(stdout_file, "r") as stdout_fh:
-                        stdout_content = stdout_fh.read().encode("utf-8")
-                        submission.stdout_file.save(
-                            "stdout.txt", ContentFile(stdout_content)
-                        )
-                    with open(stderr_file, "r") as stderr_fh:
-                        stderr_content = stderr_fh.read().encode("utf-8")
-                        submission.stderr_file.save(
-                            "stderr.txt", ContentFile(stderr_content)
-                        )
-                    enqueue_submission_artifact_retention_tagging(
-                        submission,
-                        [
-                            submission.stdout_file.name,
-                            submission.stderr_file.name,
-                        ],
-                    )
+                    save_logs(include_stderr=True)
                 except Exception:
                     logger.exception(
                         "{} Failed to persist remote-eval logs for submission {}".format(
@@ -863,25 +810,15 @@ def run_submission(
                         )
                     )
 
-            # delete the complete temp run directory
-            shutil.rmtree(temp_run_dir)
-            return
+        else:
+            stdout.close()
+            stderr.close()
+        shutil.rmtree(temp_run_dir)
+        return
 
-    # call `main` from globals and set `status` to running and hence
-    # `started_at`
     try:
         successful_submission_flag = True
-        with stdout_redirect(
-            MultiOut(stdout, sys.__stdout__)
-        ) as _new_stdout, stderr_redirect(  # noqa
-            MultiOut(stderr, sys.__stderr__)
-        ) as _new_stderr:  # noqa
-            submission_output = EVALUATION_SCRIPTS[challenge_id].evaluate(
-                annotation_file_path,
-                user_annotation_file_path,
-                challenge_phase.codename,
-                submission_metadata=submission_serializer.data,
-            )
+        submission_output = evaluate()
         """
         A submission will be marked successful only if it is of the format
             {
@@ -930,11 +867,10 @@ def run_submission(
                         dataset_split__codename=split_code_name,
                     )
                 except Exception:
-                    stderr.write(
+                    write_failure(
                         "ORGINIAL EXCEPTION: No such relation between Challenge Phase and DatasetSplit"
                         " specified by Challenge Host \n"
                     )
-                    stderr.write(traceback.format_exc())
                     successful_submission_flag = False
                     break
 
@@ -943,11 +879,10 @@ def run_submission(
                 try:
                     dataset_split = challenge_phase_split.dataset_split
                 except Exception:
-                    stderr.write(
+                    write_failure(
                         "ORGINIAL EXCEPTION: The codename specified by your Challenge Host doesn't match"
                         " with that in the evaluation Script.\n"
                     )
-                    stderr.write(traceback.format_exc())
                     successful_submission_flag = False
                     break
 
@@ -981,7 +916,7 @@ def run_submission(
             successful_submission_flag = False
 
     except Exception:
-        stderr.write(traceback.format_exc())
+        write_failure()
         successful_submission_flag = False
         # Set submission_output to None to handle case when evaluation script throws exception
         # In case of exception from evaluation script submission_output is
@@ -1005,29 +940,13 @@ def run_submission(
     # evaluate() return values (dict metadata without dumps, numpy scalars,
     # etc.) or retention-tagging failures used to raise here and skip logs,
     # leaving users with finished/failed submissions and empty file fields.
-    if not challenge_phase.disable_logs:
+    if log_enabled:
         try:
             log_submission_artifact_upload_context(
                 submission,
                 "submission_worker.run_submission.before_stdout_stderr",
             )
-            with open(stdout_file, "r") as stdout_fh:
-                stdout_content = stdout_fh.read().encode("utf-8")
-                submission.stdout_file.save(
-                    "stdout.txt", ContentFile(stdout_content)
-                )
-            if submission_status == Submission.FAILED:
-                with open(stderr_file, "r") as stderr_fh:
-                    stderr_content = stderr_fh.read().encode("utf-8")
-                    submission.stderr_file.save(
-                        "stderr.txt", ContentFile(stderr_content)
-                    )
-            artifact_paths = [submission.stdout_file.name]
-            if submission.stderr_file.name:
-                artifact_paths.append(submission.stderr_file.name)
-            enqueue_submission_artifact_retention_tagging(
-                submission, artifact_paths
-            )
+            save_logs(include_stderr=submission_status == Submission.FAILED)
         except Exception:
             logger.exception(
                 "{} Failed to persist stdout/stderr for submission {}".format(
@@ -1171,19 +1090,15 @@ def process_add_challenge_message(message):
 
 def process_submission_callback(body):
     try:
-        logger.info(
-            "{} [x] Received submission message {}".format(
-                SUBMISSION_LOGS_PREFIX, body
-            )
-        )
+        logger.info("%s Received submission message", SUBMISSION_LOGS_PREFIX)
         body = yaml.safe_load(body)
         body = dict((k, int(v)) for k, v in body.items())
         process_submission_message(body)
-    except Exception as e:
-        logger.exception(
-            "{} Exception while receiving message from submission queue with error {}".format(
-                SUBMISSION_LOGS_PREFIX, e
-            )
+    except Exception as exc:
+        logger.error(
+            "%s Failed to process submission message (%s)",
+            SUBMISSION_LOGS_PREFIX,
+            type(exc).__name__,
         )
 
 
@@ -1206,21 +1121,9 @@ def load_challenge_and_return_max_submissions(q_params):
 
 def main():
     killer = GracefulKiller()
-    logger.info(
-        "{} Submission worker revision {} "
-        "(set EVALAI_GIT_REVISION at image build to match Django API)".format(
-            WORKER_LOGS_PREFIX,
-            os.environ.get("EVALAI_GIT_REVISION", "unknown"),
-        )
-    )
-    logger.info(
-        "{} Using {} as temp directory to store data".format(
-            WORKER_LOGS_PREFIX, BASE_TEMP_DIR
-        )
-    )
+    logger.info("%s Starting submission worker", WORKER_LOGS_PREFIX)
     delete_old_temp_directories()
     create_dir_as_python_package(COMPUTE_DIRECTORY_PATH)
-    sys.path.append(COMPUTE_DIRECTORY_PATH)
 
     q_params = {}
 
@@ -1280,20 +1183,10 @@ def main():
                     ):
                         pass
                     else:
-                        logger.info(
-                            "{} Processing message body: {}".format(
-                                WORKER_LOGS_PREFIX, message.body
-                            )
-                        )
                         process_submission_callback(message.body)
                         # Let the queue know that the message is processed
                         message.delete()
                 else:
-                    logger.info(
-                        "{} Processing message body: {}".format(
-                            WORKER_LOGS_PREFIX, message.body
-                        )
-                    )
                     process_submission_callback(message.body)
                     # Let the queue know that the message is processed
                     message.delete()
@@ -1307,11 +1200,6 @@ def main():
                 ):
                     pass
                 else:
-                    logger.info(
-                        "{} Processing message body: {}".format(
-                            WORKER_LOGS_PREFIX, message.body
-                        )
-                    )
                     process_submission_callback(message.body)
                     # Let the queue know that the message is processed
                     message.delete()

@@ -448,13 +448,16 @@ class TestConfigFunctions(unittest.TestCase):
         self.assertEqual(args[0], "curl")
         self.assertEqual(args[args.index("--request") + 1], "PATCH")
         self.assertIn(
-            "http://example.com/api/jobs/submission/123/update_started_at/",
+            "$EVALAI_API_SERVER/api/jobs/submission/123/update_started_at/",
             args,
         )
         self.assertEqual(
             args[args.index("--header") + 1],
-            "Authorization: Bearer test-auth-token",
+            "Authorization: Bearer $AUTH_TOKEN",
         )
+        self.assertNotIn("test-auth-token", " ".join(args))
+        self.assertIn("--silent", args)
+        self.assertEqual(args[args.index("--output") + 1], "/dev/null")
         self.assertEqual(args[args.index("--retry") + 1], "5")
         self.assertEqual(args[args.index("--retry-delay") + 1], "10")
         self.assertEqual(args[args.index("--max-time") + 1], "30")
@@ -520,7 +523,14 @@ class TestConfigFunctions(unittest.TestCase):
         # Assert
         MockGetSubmissionMetaUpdateCurl.assert_called_once_with(submission_pk)
         MockV1Container.assert_called_once_with(
-            name="init-container", image="ubuntu", command=expected_command
+            name="init-container",
+            image="ubuntu",
+            command=expected_command,
+            env=mock.ANY,
+        )
+        self.assertEqual(
+            [item.name for item in MockV1Container.call_args[1]["env"]],
+            ["AUTH_TOKEN", "EVALAI_API_SERVER"],
         )
         self.assertEqual(result, MockV1Container.return_value)
 
@@ -1054,9 +1064,7 @@ class TestConfigFunctions(unittest.TestCase):
         )
 
         # Assert
-        MockLogger.info.assert_called_with(
-            "[x] Received submission message %s" % mock_body
-        )
+        MockLogger.info.assert_called_with("Received submission message")
         MockCreateJobObject.assert_called_once_with(
             mock_body,
             mock_challenge_phase["environment_image"],
@@ -1166,9 +1174,7 @@ class TestConfigFunctions(unittest.TestCase):
         )
 
         # Assert
-        MockLogger.info.assert_called_with(
-            "[x] Received submission message %s" % mock_body
-        )
+        MockLogger.info.assert_called_with("Received submission message")
         MockCreateStaticJobObject.assert_called_once_with(
             mock_body, mock_challenge, None
         )
@@ -1572,7 +1578,7 @@ class TestProcessSubmissionCallbackException(unittest.TestCase):
     def test_process_submission_callback_logs_exception(self, MockLogger):
         with patch(
             "scripts.workers.code_upload_submission_worker.create_job_object",
-            side_effect=Exception("Test exception"),
+            side_effect=Exception("AUTH_TOKEN=fake-job-value"),
         ):
             mock_api_instance = MagicMock()
             mock_body = {
@@ -1593,11 +1599,10 @@ class TestProcessSubmissionCallbackException(unittest.TestCase):
             )
 
             # Assert
-            MockLogger.exception.assert_called()
-            assert (
-                "Exception while receiving message from submission queue with error Test exception"
-                in str(MockLogger.exception.call_args[0][0])
+            MockLogger.error.assert_called_once_with(
+                "Failed to process submission message (%s)", "Exception"
             )
+            MockLogger.exception.assert_not_called()
 
 
 class TestGetRunningJobsException(unittest.TestCase):
@@ -1813,7 +1818,11 @@ class TestUpdateFailedJobsAndSendLogsPodLog(unittest.TestCase):
         mock_get_pods_from_job.return_value = mock_pods_list
 
         mock_pod_log_response = MagicMock()
-        mock_pod_log_response.data.decode.return_value = "log-data"
+        mock_pod_log_response.data = (
+            b"AUTH_TOKEN="
+            + b"x" * 10000
+            + b"\nlog-data\nRDS_PASSWORD=old-value"
+        )
         mock_core_v1_api_instance.read_namespaced_pod_log.return_value = (
             mock_pod_log_response
         )
@@ -1838,6 +1847,10 @@ class TestUpdateFailedJobsAndSendLogsPodLog(unittest.TestCase):
             _return_http_data_only=True,
             _preload_content=False,
             container="environment",
+        )
+        self.assertEqual(
+            mock_cleanup_submission.call_args[0][7],
+            "[REDACTED]\nlog-data\n[REDACTED]",
         )
 
 

@@ -40,7 +40,10 @@ from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from jobs.models import Submission
-from jobs.serializers import ChallengeSubmissionManagementSerializer
+from jobs.serializers import (
+    ChallengeSubmissionManagementSerializer,
+    SubmissionSerializer,
+)
 from moto import mock_s3
 from participants.models import Participant, ParticipantTeam
 from rest_framework import status
@@ -114,6 +117,52 @@ class BaseAPITestClass(APITestCase):
         )
 
         self.client.force_authenticate(user=self.user)
+
+
+class GetWorkerLogsTest(BaseAPITestClass):
+    def setUp(self):
+        super().setUp()
+        self.url = reverse_lazy(
+            "challenges:get_worker_logs",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_host_receives_filtered_uncached_logs(self, client):
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.save()
+        client.return_value.filter_log_events.return_value = {
+            "events": [
+                {"message": "Scored submission"},
+                {"message": "old\nRDS_PASSWORD=old-value"},
+                {"message": "failed using fake-host-value"},
+            ],
+        }
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(
+            response.data["logs"],
+            [
+                "Scored submission",
+                "old\n[REDACTED]",
+                "failed using [REDACTED]",
+            ],
+        )
+
+    @mock.patch("challenges.views.get_logs_from_cloudwatch")
+    def test_participant_cannot_read_logs(self, fetch):
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        fetch.assert_not_called()
+
+    @mock.patch("challenges.views.get_logs_from_cloudwatch")
+    def test_anonymous_viewer_cannot_read_logs(self, fetch):
+        self.client.force_authenticate(user=None)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        fetch.assert_not_called()
 
 
 class GetChallengeTest(BaseAPITestClass):
@@ -5966,6 +6015,42 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
         self.assertEqual(response_phase1.status_code, status.HTTP_200_OK)
         self.assertEqual(response_phase2.data["results"], [])
         self.assertEqual(response_phase2.status_code, status.HTTP_200_OK)
+
+    def test_public_submission_does_not_publish_its_log_links(self):
+        self.challenge5.participant_teams.add(self.participant_team6)
+        submission = self.submission1
+        submission.is_public = True
+        submission.stdout_file = "stdout.txt"
+        submission.stderr_file = "stderr.txt"
+        submission.environment_log_file = "environment.txt"
+        submission.save()
+        self.assertNotIn(
+            "environment_log_file", SubmissionSerializer(submission).data
+        )
+        url = reverse_lazy(
+            "challenges:get_all_submissions_of_challenge",
+            kwargs={
+                "challenge_pk": self.challenge5.pk,
+                "challenge_phase_pk": self.challenge5_phase3.pk,
+            },
+        )
+        self.client.force_authenticate(user=self.user5)
+        host = self.client.get(url).data["results"][0]
+        self.assertTrue(
+            host["environment_log_file"].endswith("environment.txt")
+        )
+
+        self.client.force_authenticate(user=self.user6)
+        participant = self.client.get(url).data["results"][0]
+        self.assertNotIn("environment_log_file", participant)
+        for field in ("stdout_file", "stderr_file"):
+            self.assertTrue(participant[field])
+            self.assertEqual(participant[field], host[field])
+
+        self.client.force_authenticate(user=self.user7)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertNotIn("results", response.data)
 
     def test_get_all_submissions_when_user_is_participant_of_challenge(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init
