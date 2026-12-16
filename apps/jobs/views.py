@@ -3589,6 +3589,7 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 
     submission_message = {
         "submission_pk": submission.pk,
+        "evaluation_attempt": submission.evaluation_attempt,
         "phase_pk": submission.challenge_phase_id,
         "challenge_pk": challenge.pk,
     }
