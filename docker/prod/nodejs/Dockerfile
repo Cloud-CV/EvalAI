@@ -99,8 +99,10 @@ ENV CHROME_BIN=/usr/bin/google-chrome
 ENV CHROME_PATH=/usr/bin/google-chrome
 ENV DISPLAY=:99.0
 
-# Build frontend assets
-RUN gulp ${NODE_ENV}
+# Build frontend assets. push.sh passes the commit being built, which gulp
+# writes into the config as the release of the frontend's Sentry events.
+ARG EVALAI_GIT_REVISION=unknown
+RUN EVALAI_GIT_REVISION=${EVALAI_GIT_REVISION} gulp ${NODE_ENV}
 
 # Clean up npm and bower caches
 RUN rm -rf /root/.npm && \

@@ -1791,7 +1791,9 @@
                 },
                 onError: function(response) {
                     var error = response.data;
-                    vm.team.error = error.team_name[0];
+                    // Otherwise the API's error, or that the request got no
+                    // response (see utilities.sendRequest).
+                    vm.team.error = error.team_name ? error.team_name[0] : error.error;
                     vm.stopLoader();
                     $rootScope.notify("error", "New team couldn't be created.");
                 }
