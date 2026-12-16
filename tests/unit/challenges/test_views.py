@@ -116,6 +116,45 @@ class BaseAPITestClass(APITestCase):
         self.client.force_authenticate(user=self.user)
 
 
+class GetWorkerLogsTest(BaseAPITestClass):
+    def setUp(self):
+        super().setUp()
+        self.url = reverse_lazy(
+            "challenges:get_worker_logs",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_host_receives_filtered_uncached_logs(self, client):
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.save()
+        client.return_value.filter_log_events.return_value = {
+            "events": [
+                {"message": "Scored submission"},
+                {"message": "old\nRDS_PASSWORD=old-value"},
+                {"message": "failed using fake-host-value"},
+            ],
+        }
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(
+            response.data["logs"],
+            [
+                "Scored submission",
+                "old\n[REDACTED]",
+                "failed using [REDACTED]",
+            ],
+        )
+
+    @mock.patch("challenges.views.get_logs_from_cloudwatch")
+    def test_participant_cannot_read_logs(self, fetch):
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        fetch.assert_not_called()
+
+
 class GetChallengeTest(BaseAPITestClass):
     url = reverse_lazy("challenges:get_challenge_list")
 

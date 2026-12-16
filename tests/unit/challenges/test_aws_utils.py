@@ -3525,6 +3525,31 @@ class TestFileContentChanged(TestCase):
 
 
 class TestGetLogsFromCloudwatch(TestCase):
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_historical_worker_environment_is_not_returned(self, client):
+        # Also protect messages written before a key rotation or worker upgrade.
+        client.return_value.filter_log_events.side_effect = [
+            {
+                "events": [
+                    {"message": "AWS_SECRET_ACCESS_KEY=old-test-value"}
+                ],
+                "nextToken": "next",
+            },
+            {"events": [{"message": "RDS_PASSWORD=old-test-password"}]},
+        ]
+        logs = get_logs_from_cloudwatch("group", "worker", 1, 2, "", 100)
+        self.assertEqual(logs, ["[REDACTED]", "[REDACTED]"])
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_sdk_failure_before_a_response_does_not_return_details(
+        self, client
+    ):
+        error = Exception("RDS_PASSWORD=old-password")
+        error.response = None
+        client.side_effect = error
+        logs = get_logs_from_cloudwatch("group", "worker", 1, 2, "", 100)
+        self.assertEqual(logs, ["Unable to retrieve worker logs."])
+
     @patch("challenges.aws_utils.settings", DEBUG=True)
     def test_get_logs_from_cloudwatch_debug_mode(self, mock_settings, *args):
         # Test when DEBUG is True
@@ -3637,7 +3662,7 @@ class TestGetLogsFromCloudwatch(TestCase):
         mock_client = MagicMock()
         mock_get_boto3_client.return_value = mock_client
 
-        exception = Exception("Some error")
+        exception = Exception("AWS_SECRET_ACCESS_KEY=old-test-value")
         exception.response = {"Error": {"Code": "OtherException"}}
         mock_client.filter_log_events.side_effect = exception
 
@@ -3657,12 +3682,10 @@ class TestGetLogsFromCloudwatch(TestCase):
             limit,
         )
 
-        expected_logs = [
-            "There is an error in displaying logs. Please find the full error traceback here Some error"
-        ]
-
-        self.assertEqual(logs, expected_logs)
-        mock_logger.exception.assert_called_once_with(exception)
+        self.assertEqual(logs, ["Unable to retrieve worker logs."])
+        mock_logger.error.assert_called_once_with(
+            "Worker log retrieval failed (%s)", "Exception"
+        )
 
     @patch(
         "challenges.aws_utils.settings"

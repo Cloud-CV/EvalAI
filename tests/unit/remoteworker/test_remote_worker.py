@@ -201,12 +201,10 @@ class ProcessSubmissionCallback(BaseTestClass):
         }
 
         process_submission_callback(message)
-        mock_logger.assert_called_with(
-            "[x] Received submission message {}".format(message)
-        )
+        mock_logger.assert_called_with("Received submission message")
         mock_process_submission_message.assert_called_with(message)
 
-    @mock.patch("scripts.workers.remote_submission_worker.logger.exception")
+    @mock.patch("scripts.workers.remote_submission_worker.logger.error")
     def test_process_submission_callback_with_exception(
         self, mock_logger, mock_process_submission_message
     ):
@@ -216,14 +214,12 @@ class ProcessSubmissionCallback(BaseTestClass):
             "submission_pk": self.submission_pk,
         }
 
-        error = "Exception"
+        error = "AUTH_TOKEN=fake-message-token"
         mock_process_submission_message.side_effect = Exception(error)
 
         process_submission_callback(message)
-        mock_logger.assert_called_with(
-            "Exception while processing message from submission queue with error {}".format(
-                error
-            )
+        mock_logger.assert_called_once_with(
+            "Failed to process submission message (%s)", "Exception"
         )
 
 
@@ -281,11 +277,9 @@ class DownloadAndExtractFileTest(BaseTestClass):
     def test_download_and_extract_file_when_download_fails(self, mock_logger):
         error = "ExampleError: Example Error description"
         responses.add(responses.GET, self.req_url, body=Exception(error))
-        expected = "Failed to fetch file from {}, error {}".format(
-            self.req_url, error
-        )
-
         download_and_extract_file(self.req_url, self.download_location)
 
-        mock_logger.assert_called_with(expected)
+        mock_logger.assert_called_once_with(
+            "Failed to fetch worker input (%s)", "Exception"
+        )
         self.assertFalse(os.path.exists(self.download_location))

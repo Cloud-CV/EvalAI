@@ -1054,9 +1054,7 @@ class TestConfigFunctions(unittest.TestCase):
         )
 
         # Assert
-        MockLogger.info.assert_called_with(
-            "[x] Received submission message %s" % mock_body
-        )
+        MockLogger.info.assert_called_with("Received submission message")
         MockCreateJobObject.assert_called_once_with(
             mock_body,
             mock_challenge_phase["environment_image"],
@@ -1166,9 +1164,7 @@ class TestConfigFunctions(unittest.TestCase):
         )
 
         # Assert
-        MockLogger.info.assert_called_with(
-            "[x] Received submission message %s" % mock_body
-        )
+        MockLogger.info.assert_called_with("Received submission message")
         MockCreateStaticJobObject.assert_called_once_with(
             mock_body, mock_challenge, None
         )
@@ -1572,7 +1568,7 @@ class TestProcessSubmissionCallbackException(unittest.TestCase):
     def test_process_submission_callback_logs_exception(self, MockLogger):
         with patch(
             "scripts.workers.code_upload_submission_worker.create_job_object",
-            side_effect=Exception("Test exception"),
+            side_effect=Exception("AUTH_TOKEN=fake-job-value"),
         ):
             mock_api_instance = MagicMock()
             mock_body = {
@@ -1593,11 +1589,10 @@ class TestProcessSubmissionCallbackException(unittest.TestCase):
             )
 
             # Assert
-            MockLogger.exception.assert_called()
-            assert (
-                "Exception while receiving message from submission queue with error Test exception"
-                in str(MockLogger.exception.call_args[0][0])
+            MockLogger.error.assert_called_once_with(
+                "Failed to process submission message (%s)", "Exception"
             )
+            MockLogger.exception.assert_not_called()
 
 
 class TestGetRunningJobsException(unittest.TestCase):
@@ -1813,7 +1808,11 @@ class TestUpdateFailedJobsAndSendLogsPodLog(unittest.TestCase):
         mock_get_pods_from_job.return_value = mock_pods_list
 
         mock_pod_log_response = MagicMock()
-        mock_pod_log_response.data.decode.return_value = "log-data"
+        mock_pod_log_response.data = (
+            b"AUTH_TOKEN="
+            + b"x" * 10000
+            + b"\nlog-data\nRDS_PASSWORD=old-value"
+        )
         mock_core_v1_api_instance.read_namespaced_pod_log.return_value = (
             mock_pod_log_response
         )
@@ -1838,6 +1837,10 @@ class TestUpdateFailedJobsAndSendLogsPodLog(unittest.TestCase):
             _return_http_data_only=True,
             _preload_content=False,
             container="environment",
+        )
+        self.assertEqual(
+            mock_cleanup_submission.call_args[0][7],
+            "[REDACTED]\nlog-data\n[REDACTED]",
         )
 
 

@@ -6,10 +6,8 @@ unzip awscliv2.zip
 ./aws/install
 echo "### AWS CLI Installed"
 
-aws configure set aws_access_key_id $AWS_ACCESS_KEY_ID
-aws configure set aws_secret_access $AWS_SECRET_ACCESS_KEY
-aws configure set default.region $AWS_DEFAULT_REGION
-echo "### AWS CLI Configured"
+# Let the CLI use its credential providers. Never copy worker keys into
+# command arguments or a shared credentials file.
 
 # Install iam-authenticator
 curl -o aws-iam-authenticator https://amazon-eks.s3.us-west-2.amazonaws.com/1.17.7/2020-07-08/bin/linux/amd64/aws-iam-authenticator

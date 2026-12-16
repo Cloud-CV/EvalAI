@@ -166,7 +166,14 @@ RUN ldconfig
 ENV PIP_CONSTRAINT=/code/requirements/worker_py3_8.txt \
     PIP_BUILD_CONSTRAINT=/code/requirements/worker_py3_8.txt
 
-# Copy application code
-COPY . /code/
+# Keep deployment env files, certificates and local credentials out of workers.
+COPY scripts/__init__.py /code/scripts/
+COPY scripts/workers/*.py /code/scripts/workers/
+COPY apps/ /code/apps/
+COPY evalai/ /code/evalai/
+COPY middleware/ /code/middleware/
+COPY settings/ /code/settings/
+COPY requirements/ /code/requirements/
+RUN test -x /usr/bin/setpriv
 
 CMD ["python", "-m", "scripts.workers.submission_worker"]

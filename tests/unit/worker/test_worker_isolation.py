@@ -1,0 +1,268 @@
+"""Exercise real imports, native stdout/stderr and children with fake values."""
+
+import os
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from scripts.workers import remote_submission_worker, submission_worker
+from scripts.workers.evaluator import ChallengeEvaluator
+
+CANARY = "synthetic-worker-canary"
+PRIVATE_SETTINGS = {
+    "UNLISTED_SETTING",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "SECRET_KEY",
+    "RDS_PASSWORD",
+    "EMAIL_HOST_PASSWORD",
+    "AUTH_TOKEN",
+    "PYTHONPATH",
+}
+MODULE = """
+import os
+import subprocess
+import sys
+
+at_import = list(os.environ)
+runs = 0
+
+def evaluate(annotation, submission, phase, submission_metadata):
+    global runs
+    runs += 1
+    child = subprocess.check_output([
+        sys.executable, "-c",
+        "import os; print('UNLISTED_SETTING' in os.environ)",
+    ])
+    return {
+        "imported_with_env": at_import,
+        "evaluated_with_env": list(os.environ),
+        "child_with_env": child.strip() == b"True",
+        "django": "django.conf" in sys.modules,
+        "runs": runs,
+        "metadata": submission_metadata,
+        "uid": os.geteuid(),
+    }
+"""
+
+
+@pytest.mark.parametrize(
+    "worker", [submission_worker, remote_submission_worker]
+)
+def test_challenge_does_not_inherit_worker_environment(worker):
+    challenge_id = 81881
+    with tempfile.TemporaryDirectory() as tmp:
+        compute = Path(tmp) / "compute"
+        package = compute / "challenge_data" / f"challenge_{challenge_id}"
+        package.mkdir(parents=True)
+        (package.parent / "__init__.py").touch()
+
+        def install_package(*args):
+            (package / "__init__.py").write_text(MODULE)
+
+        scripts = {}
+        challenge = SimpleNamespace(
+            id=challenge_id,
+            evaluation_script=SimpleNamespace(url="test.zip"),
+            save=Mock(),
+        )
+        if worker is remote_submission_worker:
+            challenge = {"id": challenge_id, "evaluation_script": "test.zip"}
+        with patch.dict(
+            os.environ, dict.fromkeys(PRIVATE_SETTINGS, CANARY)
+        ), patch.multiple(
+            worker,
+            BASE_TEMP_DIR=tmp,
+            COMPUTE_DIRECTORY_PATH=str(compute),
+            CHALLENGE_DATA_DIR=str(package),
+            PHASE_DATA_BASE_DIR=str(package / "phase_data"),
+            PHASE_ANNOTATION_FILE_NAME_MAP={},
+            EVALUATION_SCRIPTS=scripts,
+            download_and_extract_zip_file=install_package,
+        ):
+            worker.extract_challenge_data(challenge, [])
+            with closing(scripts[challenge_id]) as evaluator:
+                for run in (1, 2):
+                    result = evaluator.evaluate(
+                        "annotation",
+                        "submission",
+                        "phase",
+                        submission_metadata={"id": 12},
+                    )
+                    assert PRIVATE_SETTINGS.isdisjoint(
+                        result["imported_with_env"]
+                    )
+                    assert PRIVATE_SETTINGS.isdisjoint(
+                        result["evaluated_with_env"]
+                    )
+                    assert not result["child_with_env"]
+                    assert not result["django"]
+                    assert result["runs"] == run
+                    assert result["metadata"] == {"id": 12}
+                    if os.geteuid() == 0:
+                        assert result["uid"] != 0
+                assert all(
+                    os.environ[name] == CANARY for name in PRIVATE_SETTINGS
+                )
+
+
+@pytest.fixture
+def worker_dir():
+    with tempfile.TemporaryDirectory() as root:
+        compute = Path(root) / "compute"
+        compute.mkdir()
+        yield compute
+
+
+def test_pip_build_hook_runs_with_clean_environment_and_constraints(
+    worker_dir,
+):
+    # An offline PEP 517 build hook runs before a challenge is ever imported.
+    # End the build with a diagnostic so nothing is installed into the worker.
+    (worker_dir / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "sample_backend"\n'
+        'backend-path = ["."]\n'
+    )
+    (worker_dir / "sample_backend.py").write_text(
+        """
+import os
+def build_wheel(*args, **kwargs):
+    if "UNLISTED_SETTING" in os.environ or "AWS_SECRET_ACCESS_KEY" in os.environ:
+        raise RuntimeError("inherited coordinator settings")
+    assert os.environ["PIP_CONSTRAINT"].endswith("pins.txt")
+    assert os.environ["PIP_BUILD_CONSTRAINT"] == os.environ["PIP_CONSTRAINT"]
+    print("RDS_PASSWORD=old-build-value", flush=True)
+    raise RuntimeError("ran clean build hook")
+"""
+    )
+    requirements = worker_dir / "requirements.txt"
+    requirements.write_text(f"--no-index\n{worker_dir}\n")
+    constraints = worker_dir / "pins.txt"
+    constraints.touch()
+    with patch.dict(
+        os.environ,
+        {"UNLISTED_SETTING": CANARY, "AWS_SECRET_ACCESS_KEY": CANARY},
+    ), pytest.raises(subprocess.CalledProcessError) as error:
+        ChallengeEvaluator(
+            str(worker_dir.parent),
+            "unused",
+            str(requirements),
+            str(constraints),
+        )
+    assert b"ran clean build hook" in error.value.output
+    assert b"old-build-value" not in error.value.output
+    assert b"[REDACTED]" in error.value.output
+    assert b"inherited coordinator settings" not in error.value.output
+    assert "-c" in error.value.cmd
+    assert "-r" in error.value.cmd
+
+
+def test_import_and_evaluation_logs_are_filtered_at_file_descriptor_level(
+    worker_dir, capsys
+):
+    (worker_dir / "scorer.py").write_text(
+        r"""
+import os, sys, subprocess
+print("model loaded")
+os.write(1, b"AWS_SECRET_ACCESS_KEY=")
+os.write(1, b"fake-old-value\n")
+def evaluate(phase, submission_metadata):
+    print("scoring")
+    os.write(2, b"RDS_PASSWORD=fake-old-value\n")
+    subprocess.run([sys.executable, "-c", "print('OTHER_VAR=fake-old-value')"])
+    if phase == "fail":
+        raise ValueError("EMAIL_HOST_PASSWORD=fake-old-value")
+    return {"result": [{"test": {"score": 1.5}}]}
+"""
+    )
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "scorer")
+    ) as evaluator:
+        with pytest.raises(RuntimeError) as error:
+            evaluator.evaluate(
+                "fail",
+                submission_metadata={},
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+            )
+        assert "fake-old-value" not in str(error.value)
+        assert "[REDACTED]" in str(error.value)
+        result = evaluator.evaluate("test", submission_metadata={})
+        assert result == {"result": [{"test": {"score": 1.5}}]}
+    stdout, stderr = capsys.readouterr()
+    assert "model loaded" in stdout
+    assert "scoring" in stdout
+    assert "fake-old-value" not in stdout + stderr
+    assert "[REDACTED]" in stdout
+    assert "[REDACTED]" in stderr
+
+
+def test_import_failure_does_not_leak_a_worker_secret(worker_dir):
+    (worker_dir / "broken.py").write_text(f'raise ValueError("{CANARY}")\n')
+    with patch.dict(os.environ, {"AUTH_TOKEN": CANARY}), pytest.raises(
+        RuntimeError
+    ) as error:
+        ChallengeEvaluator(str(worker_dir.parent), "broken")
+    assert "ValueError" in str(error.value)
+    assert "[REDACTED]" in str(error.value)
+    assert CANARY not in str(error.value)
+
+
+def test_crashed_evaluator_is_replaced_without_replaying_submission(
+    worker_dir,
+):
+    (worker_dir / "unstable.py").write_text(
+        """
+import os
+from pathlib import Path
+def evaluate(phase, submission_metadata):
+    with Path("history").open("a") as history:
+        history.write(phase)
+    if phase == "crash":
+        os._exit(1)
+    assert "UNLISTED_SETTING" not in os.environ
+    return Path("history").read_text()
+"""
+    )
+    with patch.dict(os.environ, {"UNLISTED_SETTING": CANARY}), closing(
+        ChallengeEvaluator(str(worker_dir.parent), "unstable")
+    ) as evaluator:
+        with pytest.raises(ConnectionError):
+            evaluator.evaluate("crash", submission_metadata={})
+        assert evaluator.evaluate("ok", submission_metadata={}) == "crashok"
+
+
+def test_oversized_logs_are_cut_at_complete_lines(worker_dir, capsys):
+    (worker_dir / "loud.py").write_text(
+        'print("safe line")\nprint("RDS_PASSWORD=" + "x" * 600)\n'
+    )
+    with patch("scripts.workers.evaluator._LOG_LIMIT", 100), closing(
+        ChallengeEvaluator(str(worker_dir.parent), "loud")
+    ):
+        assert capsys.readouterr().out == "safe line\n[log truncated]\n"
+
+
+def test_no_output_destination_discards_scoring_logs(worker_dir, capsys):
+    (worker_dir / "quiet.py").write_text(
+        """
+import sys
+def evaluate(submission_metadata):
+    print("disabled output")
+    print("disabled warning", file=sys.stderr)
+    return {}
+"""
+    )
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "quiet")
+    ) as evaluator:
+        assert evaluator.evaluate(submission_metadata={}) == {}
+    assert capsys.readouterr() == ("", "")

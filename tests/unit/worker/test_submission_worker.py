@@ -431,15 +431,14 @@ class DownloadAndExtractFileTest(BaseAPITestClass):
     @responses.activate
     @mock.patch("scripts.workers.submission_worker.logger.error")
     def test_download_and_extract_file_when_download_fails(self, mock_logger):
-        error = "ExampleError: Example Error description"
+        error = "request failed: X-Amz-Signature=private-download"
         responses.add(responses.GET, self.req_url, body=Exception(error))
-        expected = "{} Failed to fetch file from {}, error {}".format(
-            self.WORKER_LOGS_PREFIX, self.req_url, error
-        )
 
         download_and_extract_file(self.req_url, self.download_location)
 
-        mock_logger.assert_called_with(expected)
+        mock_logger.assert_called_once_with(
+            "Failed to fetch worker input (%s)", "Exception"
+        )
         self.assertFalse(os.path.exists(self.download_location))
 
 
@@ -499,15 +498,13 @@ class DownloadAndExtractZipFileTest(BaseAPITestClass):
     ):
         e = "Error description"
         responses.add(responses.GET, self.req_url, body=Exception(e))
-        error_message = "{} Failed to fetch file from {}, error {}".format(
-            self.WORKER_LOGS_PREFIX, self.req_url, e
-        )
-
         download_and_extract_zip_file(
             self.req_url, self.download_location, self.extract_location
         )
 
-        mock_logger.assert_called_with(error_message)
+        mock_logger.assert_called_once_with(
+            "Failed to fetch worker input (%s)", "Exception"
+        )
 
     def test_extract_zip_file(self):
         with open(self.download_location, "wb") as zf:
@@ -600,14 +597,10 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.create_dir")
     @patch("scripts.workers.submission_worker.download_and_extract_file")
     @patch("scripts.workers.submission_worker.os.path.isfile")
-    @patch("scripts.workers.submission_worker.subprocess.check_output")
-    @patch("scripts.workers.submission_worker.importlib.import_module")
-    @patch("scripts.workers.submission_worker.importlib.invalidate_caches")
+    @patch("scripts.workers.submission_worker.ChallengeEvaluator")
     def test_extract_challenge_data_success(
         self,
-        mock_invalidate_caches,
-        mock_import_module,
-        mock_check_output,
+        mock_evaluator,
         mock_isfile,
         mock_download_and_extract_file,
         mock_create_dir,
@@ -624,8 +617,7 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
         mock_download_and_extract_zip_file.assert_called()
         mock_create_dir.assert_called()
         mock_download_and_extract_file.assert_called()
-        mock_invalidate_caches.assert_called()
-        mock_import_module.assert_called()
+        mock_evaluator.assert_called_once()
         self.assertIsNone(challenge.evaluation_module_error)
 
     @patch("scripts.workers.submission_worker.create_dir_as_python_package")
@@ -633,16 +625,12 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.create_dir")
     @patch("scripts.workers.submission_worker.download_and_extract_file")
     @patch("scripts.workers.submission_worker.os.path.isfile")
-    @patch("scripts.workers.submission_worker.subprocess.check_output")
     @patch("scripts.workers.submission_worker.logger.info")
-    @patch("scripts.workers.submission_worker.importlib.import_module")
-    @patch("scripts.workers.submission_worker.importlib.invalidate_caches")
+    @patch("scripts.workers.submission_worker.ChallengeEvaluator")
     def test_extract_challenge_data_no_requirements(
         self,
-        mock_invalidate_caches,
-        mock_import_module,
+        mock_evaluator,
         mock_logger_info,
-        mock_check_output,
         mock_isfile,
         mock_download_and_extract_file,
         mock_create_dir,
@@ -658,22 +646,18 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
         mock_logger_info.assert_any_call(
             "No custom requirements for challenge {}".format(challenge.id)
         )
-        mock_import_module.assert_called()
-        mock_invalidate_caches.assert_called()
+        mock_evaluator.assert_called_once()
+        self.assertIsNone(mock_evaluator.call_args[1]["requirements"])
 
     @patch("scripts.workers.submission_worker.create_dir_as_python_package")
     @patch("scripts.workers.submission_worker.download_and_extract_zip_file")
     @patch("scripts.workers.submission_worker.create_dir")
     @patch("scripts.workers.submission_worker.download_and_extract_file")
     @patch("scripts.workers.submission_worker.os.path.isfile")
-    @patch("scripts.workers.submission_worker.subprocess.check_output")
-    @patch("scripts.workers.submission_worker.importlib.import_module")
-    @patch("scripts.workers.submission_worker.importlib.invalidate_caches")
+    @patch("scripts.workers.submission_worker.ChallengeEvaluator")
     def test_extract_challenge_data_requirements_error(
         self,
-        mock_invalidate_caches,
-        mock_import_module,
-        mock_check_output,
+        mock_evaluator,
         mock_isfile,
         mock_download_and_extract_file,
         mock_create_dir,
@@ -684,10 +668,10 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
         # evaluation_module_error and abort, rather than being swallowed and
         # continuing to a misleading import error.
         mock_isfile.return_value = True
-        mock_check_output.side_effect = subprocess.CalledProcessError(
+        mock_evaluator.side_effect = subprocess.CalledProcessError(
             returncode=1,
             cmd="pip install",
-            output=b"ERROR: Could not find a version for numpy==2.0.2",
+            output=b"RDS_PASSWORD=fake-install-value\nERROR: Could not find a version for numpy==2.0.2",
         )
         challenge = self.challenge
         phase = self.challenge_phase
@@ -699,23 +683,20 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
         self.assertIn(
             "Could not find a version", challenge.evaluation_module_error
         )
-        # Worker must not import a challenge whose requirements failed to install
-        mock_import_module.assert_not_called()
-        mock_invalidate_caches.assert_not_called()
+        self.assertNotIn(
+            "fake-install-value", challenge.evaluation_module_error
+        )
+        mock_evaluator.assert_called_once()
 
     @patch("scripts.workers.submission_worker.create_dir_as_python_package")
     @patch("scripts.workers.submission_worker.download_and_extract_zip_file")
     @patch("scripts.workers.submission_worker.create_dir")
     @patch("scripts.workers.submission_worker.download_and_extract_file")
     @patch("scripts.workers.submission_worker.os.path.isfile")
-    @patch("scripts.workers.submission_worker.subprocess.check_output")
-    @patch("scripts.workers.submission_worker.importlib.import_module")
-    @patch("scripts.workers.submission_worker.importlib.invalidate_caches")
+    @patch("scripts.workers.submission_worker.ChallengeEvaluator")
     def test_extract_challenge_data_pins_core_constraints(
         self,
-        mock_invalidate_caches,
-        mock_import_module,
-        mock_check_output,
+        mock_evaluator,
         mock_isfile,
         mock_download_and_extract_file,
         mock_create_dir,
@@ -732,11 +713,10 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
 
         extract_challenge_data(challenge, [phase])
 
-        mock_check_output.assert_called_once()
-        pip_command = mock_check_output.call_args[0][0]
-        self.assertIn("-r", pip_command)
-        self.assertIn("-c", pip_command)
-        constraints_arg = pip_command[pip_command.index("-c") + 1]
+        mock_evaluator.assert_called_once()
+        args = mock_evaluator.call_args[1]
+        self.assertTrue(args["requirements"].endswith("requirements.txt"))
+        constraints_arg = args["constraints"]
         self.assertIn("requirements", constraints_arg)
         self.assertTrue(constraints_arg.endswith(".txt"))
 
@@ -744,8 +724,6 @@ class ExtractChallengeDataWorkerTest(BaseAPITestClass):
 class RunSubmissionRemoteEvaluationTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch(
         "scripts.workers.submission_worker.open",
         new_callable=mock.mock_open,
@@ -756,8 +734,6 @@ class RunSubmissionRemoteEvaluationTest(BaseAPITestClass):
         self,
         mock_rmtree,
         mock_open_builtin,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
         mock_multiout,
         mock_evaluation_scripts,
     ):
@@ -803,8 +779,6 @@ class RunSubmissionRemoteEvaluationTest(BaseAPITestClass):
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch(
         "scripts.workers.submission_worker.open",
         new_callable=mock.mock_open,
@@ -815,8 +789,6 @@ class RunSubmissionRemoteEvaluationTest(BaseAPITestClass):
         self,
         mock_rmtree,
         mock_open_builtin,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
         mock_multiout,
         mock_evaluation_scripts,
     ):
@@ -857,14 +829,18 @@ class RunSubmissionRemoteEvaluationTest(BaseAPITestClass):
         assert submission.completed_at is not None
 
         assert mock_open_builtin.call_count < 4
+        targets = mock_evaluation_scripts.__getitem__.return_value.evaluate.call_args[
+            1
+        ]
+        self.assertIsNone(targets["stdout"])
+        self.assertIsNone(targets["stderr"])
+        mock_multiout.assert_not_called()
         mock_rmtree.assert_called_with(temp_run_dir)
 
 
 class RunSubmissionDatasetSplitExceptionTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch(
         "scripts.workers.submission_worker.open",
         new_callable=mock.mock_open,
@@ -875,8 +851,6 @@ class RunSubmissionDatasetSplitExceptionTest(BaseAPITestClass):
         self,
         mock_rmtree,
         mock_open_builtin,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
         mock_multiout,
         mock_evaluation_scripts,
     ):
@@ -928,8 +902,6 @@ class RunSubmissionDatasetSplitExceptionTest(BaseAPITestClass):
 class RunSubmissionLeaderboardDataTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch(
         "scripts.workers.submission_worker.open",
         new_callable=mock.mock_open,
@@ -944,8 +916,6 @@ class RunSubmissionLeaderboardDataTest(BaseAPITestClass):
         mock_leaderboard_data,
         mock_rmtree,
         mock_open_builtin,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
         mock_multiout,
         mock_evaluation_scripts,
     ):
@@ -989,8 +959,6 @@ class RunSubmissionLeaderboardDataTest(BaseAPITestClass):
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch(
         "scripts.workers.submission_worker.open",
         new_callable=mock.mock_open,
@@ -1005,8 +973,6 @@ class RunSubmissionLeaderboardDataTest(BaseAPITestClass):
         mock_leaderboard_data,
         mock_rmtree,
         mock_open_builtin,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
         mock_multiout,
         mock_evaluation_scripts,
     ):
@@ -1076,8 +1042,6 @@ class RunSubmissionLeaderboardDataReevalTest(BaseAPITestClass):
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch(
         "scripts.workers.submission_worker.open",
         new_callable=mock.mock_open,
@@ -1088,8 +1052,6 @@ class RunSubmissionLeaderboardDataReevalTest(BaseAPITestClass):
         self,
         mock_rmtree,
         mock_open_builtin,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
         mock_multiout,
         mock_evaluation_scripts,
     ):
@@ -1178,8 +1140,6 @@ class ProcessAddChallengeMessageTest(BaseAPITestClass):
 class RunSubmissionEvaluationExceptionTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch(
         "scripts.workers.submission_worker.open",
         new_callable=mock.mock_open,
@@ -1190,8 +1150,6 @@ class RunSubmissionEvaluationExceptionTest(BaseAPITestClass):
         self,
         mock_rmtree,
         mock_open_builtin,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
         mock_multiout,
         mock_evaluation_scripts,
     ):
@@ -1230,8 +1188,6 @@ class RunSubmissionEvaluationExceptionTest(BaseAPITestClass):
 
 
 class MainFunctionTest(BaseAPITestClass):
-    @patch("scripts.workers.submission_worker.importlib.import_module")
-    @patch("scripts.workers.submission_worker.importlib.invalidate_caches")
     @patch("scripts.workers.submission_worker.GracefulKiller")
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.delete_old_temp_directories")
@@ -1252,8 +1208,6 @@ class MainFunctionTest(BaseAPITestClass):
         mock_delete_old_temp_directories,
         mock_logger_info,
         mock_GracefulKiller,
-        mock_invalidate_caches,
-        mock_import_module,
     ):
         with patch.object(sys, "argv", ["worker"]), patch(
             "scripts.workers.submission_worker.settings"
@@ -1312,8 +1266,6 @@ class MainFunctionTest(BaseAPITestClass):
                     mock_message.body
                 )
 
-    @patch("scripts.workers.submission_worker.importlib.import_module")
-    @patch("scripts.workers.submission_worker.importlib.invalidate_caches")
     @patch("scripts.workers.submission_worker.GracefulKiller")
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.delete_old_temp_directories")
@@ -1334,8 +1286,6 @@ class MainFunctionTest(BaseAPITestClass):
         mock_delete_old_temp_directories,
         mock_logger_info,
         mock_GracefulKiller,
-        mock_invalidate_caches,
-        mock_import_module,
     ):
         """
         The production path (settings.DEBUG=False) must be able to load a
@@ -1371,8 +1321,6 @@ class MainFunctionTest(BaseAPITestClass):
                     {"pk": str(self.challenge.pk)}
                 )
 
-    @patch("scripts.workers.submission_worker.importlib.import_module")
-    @patch("scripts.workers.submission_worker.importlib.invalidate_caches")
     @patch("scripts.workers.submission_worker.GracefulKiller")
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.delete_old_temp_directories")
@@ -1383,8 +1331,10 @@ class MainFunctionTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.get_or_create_sqs_queue")
     @patch("scripts.workers.submission_worker.process_submission_callback")
     @patch("scripts.workers.submission_worker.Submission")
+    @patch("scripts.workers.submission_worker.load_challenge")
     def test_main_debug_no_limit_concurrent(
         self,
+        mock_load_challenge,
         mock_Submission,
         mock_process_submission_callback,
         mock_get_or_create_sqs_queue,
@@ -1393,8 +1343,6 @@ class MainFunctionTest(BaseAPITestClass):
         mock_delete_old_temp_directories,
         mock_logger_info,
         mock_GracefulKiller,
-        mock_invalidate_caches,
-        mock_import_module,
     ):
         with patch.object(sys, "argv", ["worker"]), patch(
             "scripts.workers.submission_worker.settings"
@@ -1429,6 +1377,7 @@ class MainFunctionTest(BaseAPITestClass):
             # dev/test loader and must keep excluding expired
             # challenges - unlike the CHALLENGE_PK-pinned case above.
             filter_call_kwargs = mock_Challenge.objects.filter.call_args.kwargs
+            mock_load_challenge.assert_called_once_with(mock_challenge)
             self.assertIn("end_date__gte", filter_call_kwargs)
             self.assertNotIn("pk", filter_call_kwargs)
             assert any(
@@ -1520,9 +1469,11 @@ class ConfigureChallengePipEnvironmentTest(APITestCase):
     @patch(
         "scripts.workers.submission_worker.get_challenge_pip_constraints_file"
     )
-    def test_sets_both_pip_constraint_env_vars(self, mock_constraints):
+    def test_builds_constraints_without_changing_the_worker_env(
+        self, mock_constraints
+    ):
         # With no challenge directory to write a derived file into, the exact
-        # manifest is used as the fallback constraint and exported to both vars.
+        # manifest is used as the fallback constraint.
         manifest = tempfile.NamedTemporaryFile(
             mode="w", suffix=".txt", delete=False
         )
@@ -1534,8 +1485,8 @@ class ConfigureChallengePipEnvironmentTest(APITestCase):
         returned = configure_challenge_pip_environment()
 
         self.assertEqual(returned, manifest.name)
-        self.assertEqual(os.environ["PIP_CONSTRAINT"], manifest.name)
-        self.assertEqual(os.environ["PIP_BUILD_CONSTRAINT"], manifest.name)
+        self.assertNotIn("PIP_CONSTRAINT", os.environ)
+        self.assertNotIn("PIP_BUILD_CONSTRAINT", os.environ)
 
     @patch(
         "scripts.workers.submission_worker.get_challenge_pip_constraints_file"
@@ -1561,8 +1512,7 @@ class ConfigureChallengePipEnvironmentTest(APITestCase):
     )
     def test_writes_derived_file_and_honors_overrides(self, mock_constraints):
         # With a challenge directory, a derived constraints file is written
-        # there (numpy capped, others floored) honoring the override file, and
-        # both pip env vars point at the derived file rather than the manifest.
+        # there (numpy capped, others floored) honoring the override file.
         challenge_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, challenge_dir, ignore_errors=True)
         manifest_path = join(challenge_dir, "manifest.txt")
@@ -1579,8 +1529,8 @@ class ConfigureChallengePipEnvironmentTest(APITestCase):
         returned = configure_challenge_pip_environment(challenge_dir)
 
         self.assertTrue(returned.endswith("pip_constraints.effective.txt"))
-        self.assertEqual(os.environ["PIP_CONSTRAINT"], returned)
-        self.assertEqual(os.environ["PIP_BUILD_CONSTRAINT"], returned)
+        self.assertNotIn("PIP_CONSTRAINT", os.environ)
+        self.assertNotIn("PIP_BUILD_CONSTRAINT", os.environ)
         with open(returned) as handle:
             body = handle.read()
         # numpy stays capped; relaxed packages are dropped entirely.
@@ -1619,10 +1569,10 @@ class ConfigureChallengePipEnvironmentTest(APITestCase):
         with patch("builtins.open", side_effect=fail_on_effective_write):
             returned = configure_challenge_pip_environment(challenge_dir)
 
-        # Fell back to the exact manifest, and both env vars point at it.
+        # Fell back to the exact manifest.
         self.assertEqual(returned, manifest_path)
-        self.assertEqual(os.environ["PIP_CONSTRAINT"], manifest_path)
-        self.assertEqual(os.environ["PIP_BUILD_CONSTRAINT"], manifest_path)
+        self.assertNotIn("PIP_CONSTRAINT", os.environ)
+        self.assertNotIn("PIP_BUILD_CONSTRAINT", os.environ)
         # The relaxation warning must reflect that pins are still enforced.
         warnings = " ".join(
             str(call.args[0]) for call in mock_warning.call_args_list
@@ -1707,7 +1657,7 @@ class ReadChallengeConstraintOverridesTest(TestCase):
 
 
 class ExtractChallengeDataConstraintEnvTest(APITestCase):
-    @patch("scripts.workers.submission_worker.importlib.import_module")
+    @patch("scripts.workers.submission_worker.ChallengeEvaluator")
     @patch("scripts.workers.submission_worker.download_and_extract_file")
     @patch("scripts.workers.submission_worker.download_and_extract_zip_file")
     @patch("scripts.workers.submission_worker.create_dir_as_python_package")
@@ -1726,12 +1676,12 @@ class ExtractChallengeDataConstraintEnvTest(APITestCase):
         mock_create_pkg,
         mock_zip,
         mock_file,
-        mock_import,
+        mock_evaluator,
     ):
         # Fail if the challenge module is imported before the pip environment
         # is configured (the install() helper runs at import time).
         mock_configure.side_effect = lambda *args, **kwargs: (
-            mock_import.assert_not_called()
+            mock_evaluator.assert_not_called()
         )
 
         challenge = MagicMock()
@@ -1749,7 +1699,7 @@ class ExtractChallengeDataConstraintEnvTest(APITestCase):
         mock_configure.assert_called_once()
         (constraint_arg,) = mock_configure.call_args[0]
         self.assertTrue(constraint_arg.endswith("challenge_356"))
-        mock_import.assert_called_once()
+        mock_evaluator.assert_called_once()
 
 
 class SerializeSubmissionArtifactTest(TestCase):
@@ -1787,9 +1737,6 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         }
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
-    @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch("scripts.workers.submission_worker.shutil.rmtree")
     @patch("scripts.workers.submission_worker.LeaderboardData")
     @patch("scripts.workers.submission_worker.ChallengePhaseSplit.objects.get")
@@ -1798,9 +1745,6 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         mock_cps_get,
         mock_leaderboard_data,
         mock_rmtree,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
-        mock_multiout,
         mock_evaluation_scripts,
     ):
         """Dict submission_metadata used to TypeError in ContentFile and skip
@@ -1827,10 +1771,17 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
             SUBMISSION_DATA_DIR.format(submission_id=submission.id), "run"
         )
         os.makedirs(temp_run_dir, exist_ok=True)
+        # A retry must start with empty logs, even after a failed cleanup.
         with open(join(temp_run_dir, "temp_stdout.txt"), "w") as fh:
-            fh.write("eval stdout")
-        with open(join(temp_run_dir, "temp_stderr.txt"), "w") as fh:
-            fh.write("")
+            fh.write("previous run\n")
+
+        evaluator = mock_evaluation_scripts.__getitem__.return_value.evaluate
+
+        def score(*args, stdout, **kwargs):
+            stdout.write("eval stdout")
+            return evaluator.return_value
+
+        evaluator.side_effect = score
 
         run_submission(
             self.challenge.id,
@@ -1844,7 +1795,7 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         self.assertTrue(bool(submission.stdout_file.name))
         self.assertTrue(bool(submission.submission_result_file.name))
         self.assertTrue(bool(submission.submission_metadata_file.name))
-        self.assertIn(b"eval stdout", submission.stdout_file.read())
+        self.assertEqual(b"eval stdout", submission.stdout_file.read())
         self.assertEqual(
             json.loads(submission.submission_metadata_file.read().decode()),
             {"foo": "bar", "split": "dev"},
@@ -1855,9 +1806,6 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         )
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
-    @patch("scripts.workers.submission_worker.MultiOut")
-    @patch("scripts.workers.submission_worker.stdout_redirect")
-    @patch("scripts.workers.submission_worker.stderr_redirect")
     @patch("scripts.workers.submission_worker.shutil.rmtree")
     @patch("scripts.workers.submission_worker.LeaderboardData")
     @patch("scripts.workers.submission_worker.ChallengePhaseSplit.objects.get")
@@ -1871,9 +1819,6 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         mock_cps_get,
         mock_leaderboard_data,
         mock_rmtree,
-        mock_stderr_redirect,
-        mock_stdout_redirect,
-        mock_multiout,
         mock_evaluation_scripts,
     ):
         """Failures while saving/tagging result files must not drop stdout."""
@@ -1899,10 +1844,17 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
             SUBMISSION_DATA_DIR.format(submission_id=submission.id), "run"
         )
         os.makedirs(temp_run_dir, exist_ok=True)
+        # A retry must start with empty logs, even after a failed cleanup.
         with open(join(temp_run_dir, "temp_stdout.txt"), "w") as fh:
-            fh.write("kept stdout")
-        with open(join(temp_run_dir, "temp_stderr.txt"), "w") as fh:
-            fh.write("")
+            fh.write("previous run\n")
+
+        evaluator = mock_evaluation_scripts.__getitem__.return_value.evaluate
+
+        def score(*args, stdout, **kwargs):
+            stdout.write("kept stdout")
+            return evaluator.return_value
+
+        evaluator.side_effect = score
 
         run_submission(
             self.challenge.id,
@@ -1914,7 +1866,7 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         submission.refresh_from_db()
         self.assertEqual(submission.status, Submission.FINISHED)
         self.assertTrue(bool(submission.stdout_file.name))
-        self.assertIn(b"kept stdout", submission.stdout_file.read())
+        self.assertEqual(b"kept stdout", submission.stdout_file.read())
         # Second enqueue (result/metadata tagging) must have raised after
         # result files were already saved; stdout must still be present.
         self.assertEqual(mock_enqueue.call_count, 2)

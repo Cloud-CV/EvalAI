@@ -15,6 +15,8 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 from requests.exceptions import HTTPError
 
+from evalai.worker_logs import WorkerLogRedactor
+
 from .worker_utils import EvalAI_Interface
 
 
@@ -1105,7 +1107,7 @@ def process_submission_callback(
         evalai {[EvalAI class object]} -- EvalAI class object imported from worker_utils
     """
     try:
-        logger.info("[x] Received submission message %s" % body)
+        logger.info("Received submission message")
         # A new Job is never pinned to a capacity type (see get_affinity).
         job = build_job_object(body, challenge_phase, challenge, None)
         response = create_job(
@@ -1119,11 +1121,10 @@ def process_submission_callback(
             (body.get("submission_meta") or {}).get("submission_time_limit"),
         )
         evalai.update_submission_status(submission_data, body["challenge_pk"])
-    except Exception as e:
-        logger.exception(
-            "Exception while receiving message from submission queue with error {}".format(
-                e
-            )
+    except Exception as exc:
+        # A rejected Job can include its environment in the API error body.
+        logger.error(
+            "Failed to process submission message (%s)", type(exc).__name__
         )
 
 
@@ -1481,8 +1482,14 @@ def update_failed_jobs_and_send_logs(
                                 container=container.name,
                             )
                         )
-                        pod_log = pod_log_response.data.decode("utf-8")
-                        pod_log = pod_log[-10000:]
+                        # Redact first so the tail cannot drop the name of a
+                        # variable while retaining the value on that line.
+                        redact = WorkerLogRedactor((AUTH_TOKEN,))
+                        pod_log = redact(
+                            pod_log_response.data.decode(
+                                "utf-8", errors="replace"
+                            )
+                        )[-10000:]
                         clean_submission = True
                         if container.name == "environment":
                             code_upload_environment_error = pod_log
