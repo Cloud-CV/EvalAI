@@ -2154,6 +2154,41 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_inactive_host_cannot_read_or_ignore_another_users_submission(
+        self,
+    ):
+        member = ChallengeHost.objects.create(
+            user=self.user1,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.DENIED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+        self.client.force_authenticate(user=member.user)
+        for method in (self.client.get, self.client.delete):
+            with self.subTest(method=method.__name__):
+                response = method(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+        self.submission.refresh_from_db()
+        self.assertFalse(self.submission.ignore_submission)
+
+    def test_inactive_host_can_read_own_submission_without_host_logs(self):
+        self.challenge_host.status = ChallengeHost.PENDING
+        self.challenge_host.save()
+        self.client.force_authenticate(user=self.submission.created_by)
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("environment_log_file", response.data)
+
     def test_get_submission_by_pk_when_user_is_neither_challenge_host_nor_submission_owner(
         self,
     ):

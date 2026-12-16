@@ -2,6 +2,7 @@ from accounts.models import Profile
 from challenges.models import ChallengePhase, LeaderboardData
 from django.contrib.auth.models import User
 from hosts.models import ChallengeHost
+from hosts.utils import ACTIVE_HOST_STATUSES
 from participants.models import Participant, ParticipantTeam
 from rest_framework import serializers
 
@@ -87,7 +88,8 @@ class SubmissionSerializer(serializers.ModelSerializer):
         if cache_key not in self._challenge_hosts_cache:
             self._challenge_hosts_cache[cache_key] = list(
                 ChallengeHost.objects.filter(
-                    team_name=challenge_host_team
+                    team_name=challenge_host_team,
+                    status__in=ACTIVE_HOST_STATUSES,
                 ).values_list("user__pk", flat=True)
             )
 
