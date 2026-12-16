@@ -41,13 +41,16 @@ class BaseAPITestClass(APITestCase):
 
         self.client.force_authenticate(user=self.user)
 
-    def authenticate_invitee(self):
+    def verify_invitee(self):
         EmailAddress.objects.create(
             user=self.invite_user,
             email=self.invite_user.email,
             primary=True,
             verified=True,
         )
+
+    def authenticate_invitee(self):
+        self.verify_invitee()
         self.client.force_authenticate(user=self.invite_user)
 
 
@@ -580,6 +583,29 @@ class HostMembershipAuthorizationTest(BaseAPITestClass):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.challenge_host.refresh_from_db()
 
+    def test_disabled_account_cannot_take_over_as_the_only_admin(self):
+        self.add_member(ChallengeHost.ADMIN)
+        self.invite_user.is_active = False
+        self.invite_user.save(update_fields=["is_active"])
+        self.client.force_authenticate(user=self.user)
+        response = self.client.delete(self.member_url(self.challenge_host))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.challenge_host.refresh_from_db()
+
+    def test_unverified_account_cannot_take_over_as_the_only_admin(self):
+        self.add_member(ChallengeHost.ADMIN)
+        EmailAddress.objects.filter(user=self.invite_user).update(
+            verified=False
+        )
+        self.client.force_authenticate(user=self.user)
+        response = self.client.patch(
+            self.member_url(self.challenge_host),
+            {"permissions": ChallengeHost.WRITE},
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.challenge_host.refresh_from_db()
+        self.assertEqual(self.challenge_host.permissions, ChallengeHost.ADMIN)
+
     def test_invited_member_cannot_promote_self_or_become_creator(self):
         member = self.add_member()
         response = self.client.patch(
@@ -728,6 +754,7 @@ class UpdateParticularChallengeHost(BaseAPITestClass):
     def setUp(self):
         super(UpdateParticularChallengeHost, self).setUp()
         # These tests change the caller's own admin status.
+        self.verify_invitee()
         ChallengeHost.objects.create(
             user=self.invite_user,
             team_name=self.challenge_host_team,

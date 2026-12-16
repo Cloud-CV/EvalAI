@@ -50,8 +50,12 @@ def _membership_team(request, pk, missing="ChallengeHostTeam does not exist"):
 
 
 def _team_admins(team):
+    # A successor must be able to sign in and pass HasVerifiedEmail.
     return team.challengehost_set.filter(
-        status__in=ACTIVE_HOST_STATUSES, permissions=ChallengeHost.ADMIN
+        status__in=ACTIVE_HOST_STATUSES,
+        permissions=ChallengeHost.ADMIN,
+        user__is_active=True,
+        user__emailaddress__verified=True,
     )
 
 
@@ -60,7 +64,7 @@ def _require_admin_if_nonempty(team):
     # The creator can still initialize an empty team through the legacy API.
     if not _team_admins(team).exists() and team.challengehost_set.exists():
         raise ValidationError(
-            {"error": "Make another active team member an admin first."}
+            {"error": "Choose an active admin with a verified email first."}
         )
 
 
