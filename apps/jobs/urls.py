@@ -1,6 +1,6 @@
 from django.conf.urls import url
 
-from . import views
+from . import artifacts, views
 
 urlpatterns = [
     url(
@@ -76,6 +76,11 @@ urlpatterns = [
         r"^submission_files/$",
         views.get_signed_url_for_submission_related_file,
         name="get_signed_url_for_submission_related_file",
+    ),
+    url(
+        r"^submission_files/log/$",
+        artifacts.download_submission_log,
+        name="download_submission_log",
     ),
     url(
         r"^leaderboard_data/(?P<leaderboard_data_pk>[0-9]+)/$",

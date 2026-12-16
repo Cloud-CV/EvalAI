@@ -9,7 +9,6 @@ from accounts.permissions import HasVerifiedEmail
 from base.throttles import WorkerRateThrottle
 from base.utils import (
     StandardResultSetPagination,
-    get_boto3_client,
     get_or_create_sqs_queue,
     is_user_a_staff,
     paginated_queryset,
@@ -29,7 +28,6 @@ from challenges.models import (
 from challenges.utils import (
     complete_s3_multipart_file_upload,
     generate_presigned_url_for_multipart_upload,
-    get_aws_credentials_for_challenge,
     get_challenge_model,
     get_challenge_phase_model,
     get_challenge_phase_split_model,
@@ -54,9 +52,7 @@ from hosts.utils import (
 from participants.models import ParticipantTeam
 from participants.utils import (
     get_participant_team_id_of_user_for_a_challenge,
-    get_participant_team_model,
     get_participant_team_of_user_for_a_challenge,
-    is_user_part_of_participant_team,
 )
 from rest_framework import permissions, status
 from rest_framework.decorators import (
@@ -72,6 +68,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 from evalai.worker_logs import WorkerLogRedactor
 
+from .artifacts import ArtifactDownloads, resolve_artifact
 from .aws_utils import generate_aws_eks_bearer_token
 from .code_upload_pending import (
     ON_DEMAND_JOB_NAME_SUFFIX,
@@ -2839,61 +2836,19 @@ def delete_submission_message_from_queue(request, queue_name):
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_signed_url_for_submission_related_file(request):
-    """Returns S3 signed URL for a particular file residing on S3 bucket
-
-    Arguments:
-        request {object} -- Request object
-
-    Returns:
-        Response object -- Response object with appropriate response code (200/400/403/404)
-    """
-
-    # Assumption: file will be stored in this format:
-    # 'team_{id}/submission_{id}/.../file.log'
-    bucket = request.query_params.get("bucket", None)
-    key = request.query_params.get("key", None)
-
-    if not bucket or not key:
-        response_data = {"error": "key and bucket names can't be empty"}
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    try:
-        splits = key.split("/")
-        participant_team_id, submission_id = (
-            splits[0].replace("team_", ""),
-            splits[1].replace("submission_", ""),
+    """Issue a fresh download grant after rechecking current membership."""
+    submission, field = resolve_artifact(request.query_params)
+    url = submission and ArtifactDownloads(request.user).url(
+        request, submission, field
+    )
+    if not url:
+        return Response(
+            {"error": "Submission file unavailable."},
+            status=status.HTTP_404_NOT_FOUND,
         )
-    except Exception:
-        response_data = {
-            "error": "Invalid file path format. Please try again with correct file path format."
-        }
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    participant_team = get_participant_team_model(participant_team_id)
-    submission = get_submission_model(submission_id)
-    challenge_pk = submission.challenge_phase.challenge.pk
-
-    if submission.participant_team != participant_team:
-        response_data = {
-            "error": "You are not authorized to access this file."
-        }
-        return Response(response_data, status=status.HTTP_403_FORBIDDEN)
-
-    if is_user_part_of_participant_team(
-        request.user, participant_team
-    ) or is_user_a_host_of_challenge(request.user, challenge_pk):
-        aws_keys = get_aws_credentials_for_challenge(challenge_pk)
-        s3 = get_boto3_client("s3", aws_keys)
-        url = s3.generate_presigned_url(
-            ClientMethod="get_object", Params={"Bucket": bucket, "Key": key}
-        )
-        response_data = {"signed_url": url}
-        return Response(response_data, status=status.HTTP_200_OK)
-    else:
-        response_data = {
-            "error": "You are not authorized to access this file."
-        }
-        return Response(response_data, status=status.HTTP_403_FORBIDDEN)
+    return Response(
+        {"signed_url": url}, headers={"Cache-Control": "private, no-store"}
+    )
 
 
 @api_view(["PATCH"])

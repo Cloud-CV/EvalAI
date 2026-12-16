@@ -15,6 +15,7 @@ import time
 import traceback
 import zipfile
 from os.path import join
+from urllib.parse import urlsplit
 
 import requests
 
@@ -268,7 +269,7 @@ def process_submission_message(message):
         raise
     user_annotation_file_path = join(
         SUBMISSION_DATA_DIR.format(submission_id=submission_pk),
-        os.path.basename(submission_instance.get("input_file")),
+        os.path.basename(urlsplit(submission_instance["input_file"]).path),
     )
     run_submission(
         challenge_pk,
@@ -298,7 +299,9 @@ def extract_submission_data(submission_pk):
     submission_data_directory = SUBMISSION_DATA_DIR.format(
         submission_id=submission.get("id")
     )
-    submission_input_file_name = os.path.basename(submission_input_file)
+    submission_input_file_name = os.path.basename(
+        urlsplit(submission_input_file).path
+    )
     submission_input_file_path = SUBMISSION_INPUT_FILE_PATH.format(
         submission_id=submission.get("id"),
         input_file=submission_input_file_name,
@@ -506,10 +509,13 @@ def run_submission(
         logger.info(
             "Sending submission {} for evaluation".format(submission_pk)
         )
-        # The API request runs with host credentials. Do not forward the
-        # host-only environment log link to the evaluator on retries.
-        metadata = submission.copy()
-        metadata.pop("environment_log_file", None)
+        # The worker downloads the input with host credentials. The evaluator
+        # receives the local path and must never inherit those download grants.
+        metadata = {
+            key: value
+            for key, value in submission.items()
+            if not key.endswith("_file")
+        }
         submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
             annotation_file_path,
             user_annotation_file_path,

@@ -1,28 +1,43 @@
 from accounts.models import Profile
 from challenges.models import ChallengePhase, LeaderboardData
 from django.contrib.auth.models import User
-from hosts.models import ChallengeHost
-from hosts.utils import ACTIVE_HOST_STATUSES
+from django.utils.functional import cached_property
 from participants.models import Participant, ParticipantTeam
 from rest_framework import serializers
 
+from .artifacts import ArtifactDownloads
+from .fields import SubmissionFileField
 from .models import Submission
 
 
-class SubmissionSerializer(serializers.ModelSerializer):
+class SubmissionArtifactField(serializers.FileField):
+    def to_representation(self, value):
+        if not value:
+            return None
+        return self.parent.downloads.url(
+            self.context.get("request"), value.instance, self.field_name
+        )
+
+
+class ArtifactSerializer(serializers.ModelSerializer):
+    serializer_field_mapping = {
+        **serializers.ModelSerializer.serializer_field_mapping,
+        SubmissionFileField: SubmissionArtifactField,
+    }
+
+    @cached_property
+    def downloads(self):
+        return ArtifactDownloads(
+            getattr(self.context.get("request"), "user", None)
+        )
+
+
+class SubmissionSerializer(ArtifactSerializer):
     participant_team_name = serializers.SerializerMethodField()
     execution_time = serializers.SerializerMethodField()
 
     def __init__(self, *args, **kwargs):
         context = kwargs.get("context")
-        self.created_by = None
-        # Host user ids by host team, kept for this serializer only (one
-        # request), so a change to a host team shows up on the next request.
-        self._challenge_hosts_cache = {}
-        if context:
-            created_by = context.get("request").user
-            self.created_by = created_by
-
         if context and context.get("request").method == "POST":
             created_by = context.get("request").user
             kwargs["data"]["created_by"] = created_by.pk
@@ -74,27 +89,7 @@ class SubmissionSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        # Requestless serialization also builds metadata for scoring code.
-        # Only a verified host context should include this diagnostic link.
-        if not self.created_by:
-            ret.pop("environment_log_file", None)
-            return ret
-        # Use the already-loaded relationship instead of a new query
-        challenge_host_team = instance.challenge_phase.challenge.creator
-
-        # Cache the challenge_hosts_pk lookup since it's the same for all
-        # submissions in a request
-        cache_key = challenge_host_team.id if challenge_host_team else None
-        if cache_key not in self._challenge_hosts_cache:
-            self._challenge_hosts_cache[cache_key] = list(
-                ChallengeHost.objects.filter(
-                    team_name=challenge_host_team,
-                    status__in=ACTIVE_HOST_STATUSES,
-                ).values_list("user__pk", flat=True)
-            )
-
-        challenge_hosts_pk = self._challenge_hosts_cache[cache_key]
-        if self.created_by.pk not in challenge_hosts_pk:
+        if not self.downloads.is_host(instance):
             ret.pop("environment_log_file", None)
         return ret
 
@@ -130,7 +125,7 @@ class LeaderboardDataSerializer(serializers.ModelSerializer):
         return obj.leaderboard.schema
 
 
-class ChallengeSubmissionManagementSerializer(serializers.ModelSerializer):
+class ChallengeSubmissionManagementSerializer(ArtifactSerializer):
     participant_team = serializers.SerializerMethodField()
     challenge_phase = serializers.SerializerMethodField()
     created_by = serializers.SerializerMethodField()

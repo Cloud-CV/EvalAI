@@ -289,7 +289,9 @@ class TestExtractChallengeData(unittest.TestCase):
     ):
         # Mock data
         mock_message = {"challenge_pk": 1, "phase_pk": 2, "submission_pk": 3}
-        mock_submission_instance = {"input_file": "file.txt"}
+        mock_submission_instance = {
+            "input_file": "https://example.com/file.txt?download=test"
+        }
         mock_challenge = {"remote_evaluation": True}
         mock_challenge_phase = Mock()
 
@@ -305,7 +307,10 @@ class TestExtractChallengeData(unittest.TestCase):
         mock_extract_submission_data.assert_called_once_with(3)
         mock_get_challenge_by_queue_name.assert_called_once()
         mock_get_challenge_phase_by_pk.assert_called_once_with(1, 2)
-        mock_run_submission.assert_called_once()  # Removed the incorrect assertion
+        mock_run_submission.assert_called_once()
+        self.assertEqual(
+            os.path.basename(mock_run_submission.call_args[0][3]), "file.txt"
+        )
 
     @patch("scripts.workers.remote_submission_worker.extract_submission_data")
     def test_process_submission_message_no_submission_instance(
@@ -449,7 +454,8 @@ class TestExtractSubmissionDataHappyPath(unittest.TestCase):
     def test_extract_submission_data_happy_path(
         self, mock_get_submission_by_pk, mock_create_dir, mock_download_file
     ):
-        submission = {"id": 42, "input_file": "/tmp/input.txt"}
+        url = "https://example.com/tmp/input.txt?download=test"
+        submission = {"id": 42, "input_file": url}
         mock_get_submission_by_pk.return_value = submission
 
         result = extract_submission_data(42)
@@ -464,7 +470,7 @@ class TestExtractSubmissionDataHappyPath(unittest.TestCase):
 
         mock_create_dir.assert_called_once_with(submission_data_directory)
         mock_download_file.assert_called_once_with(
-            "/tmp/input.txt", submission_input_file_path
+            url, submission_input_file_path
         )
         assert result == submission
 
@@ -573,6 +579,9 @@ class TestRunSubmission(unittest.TestCase):
         submission = {
             "id": submission_pk,
             "environment_log_file": "private-link",
+            "input_file": "download-link",
+            "stdout_file": "diagnostic-link",
+            "submission_result_file": "result-link",
         }
         user_annotation_file_path = "/tmp/user.txt"
         remote_evaluation = False

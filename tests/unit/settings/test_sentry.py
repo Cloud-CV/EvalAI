@@ -251,6 +251,27 @@ class TestSentrySettings(SimpleTestCase):
             "%2Faccount-confirm-email%2F[Filtered]%2F&lang=en",
         )
 
+    def test_download_grants_are_removed_from_urls_and_query_strings(self):
+        options = self._init_options(ENVIRONMENT="production")
+        for hook in ("before_send", "before_send_transaction"):
+            event = {
+                "request": {
+                    "url": "https://example.com/submission_files/log/?ticket=temporary-log-ticket",
+                    "query_string": "ticket=temporary-log-ticket",
+                },
+                "breadcrumbs": {
+                    "values": [
+                        {
+                            "url": "https://example.com/file?AWSAccessKeyId=example-identity&Signature=test%2Bsignature"
+                        }
+                    ]
+                },
+            }
+            sent = json.dumps(options[hook](event, {}))
+            self.assertNotIn("temporary-log-ticket", sent)
+            self.assertNotIn("example-identity", sent)
+            self.assertNotIn("test%2Bsignature", sent)
+
     def test_other_urls_are_sent_as_they_are(self):
         options = self._init_options(ENVIRONMENT="production")
         urls = [

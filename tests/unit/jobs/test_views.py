@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 import boto3
 import mock
@@ -33,6 +34,7 @@ from jobs.code_upload_pending import (
 )
 from jobs.models import Submission
 from jobs.scoring_outbox import SCORING_PUBLISH_GRACE, queue_pending_scoring
+from jobs.serializers import SubmissionSerializer
 from jobs.utils import (
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
@@ -43,7 +45,7 @@ from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
 
-class BaseAPITestClass(APITestCase):
+class SubmissionAPIFixtures(APITestCase):
     def setUp(self):
         self.client = APIClient(enforce_csrf_checks=True)
 
@@ -215,6 +217,8 @@ class BaseAPITestClass(APITestCase):
     def tearDown(self):
         shutil.rmtree("/tmp/evalai")
 
+
+class BaseAPITestClass(SubmissionAPIFixtures):
     def test_challenge_submission_when_challenge_does_not_exist(self):
         self.url = reverse_lazy(
             "jobs:challenge_submission",
@@ -2205,6 +2209,174 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         response = self.client.get(self.url)
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class SubmissionDownloadTest(SubmissionAPIFixtures):
+    def setUp(self):
+        super().setUp()
+        self.download_url = reverse_lazy(
+            "jobs:get_signed_url_for_submission_related_file"
+        )
+        self.submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.user1,
+            status=Submission.FINISHED,
+            input_file="submission_files/example.txt",
+            environment_log_file="submission_files/environment.txt",
+            stdout_file="submission_files/out.txt",
+            is_public=True,
+        )
+        self.url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+
+    def test_worker_metadata_does_not_contain_download_grants(self):
+        data = SubmissionSerializer(self.submission).data
+        self.assertIsNone(data["input_file"])
+        self.assertIsNone(data["stdout_file"])
+        self.assertNotIn("environment_log_file", data)
+        self.assertEqual(data["id"], self.submission.pk)
+
+    def test_invalid_or_unreadable_logs_never_return_raw_data(self):
+        self.client.force_authenticate(user=self.user)
+        for raw in (b"\x00", b"\xff", b"a" * (1024 * 1024 + 1)):
+            self.submission.stdout_file.save(
+                "out.txt", SimpleUploadedFile("out.txt", raw)
+            )
+            link = self.client.get(self.url).data["stdout_file"]
+            response = self.client.get(link)
+            self.assertEqual(response.status_code, 404)
+            self.assertFalse(response.content)
+        self.assertEqual(self.client.get(link + "x").status_code, 404)
+        self.assertEqual(
+            self.client.get(
+                reverse_lazy("jobs:download_submission_log")
+            ).status_code,
+            404,
+        )
+
+    def test_log_download_rechecks_verified_email_and_account_status(self):
+        self.submission.stdout_file.save(
+            "out.txt", SimpleUploadedFile("out.txt", b"Output")
+        )
+        self.client.force_authenticate(user=self.user1)
+        link = self.client.get(self.url).data["stdout_file"]
+        email = EmailAddress.objects.filter(user=self.user1)
+        email.update(verified=False)
+        self.assertEqual(self.client.get(link).status_code, 404)
+        email.update(verified=True)
+        self.user1.is_active = False
+        self.user1.save()
+        self.assertEqual(self.client.get(link).status_code, 404)
+
+    def test_user_sees_filtered_log_after_membership_and_file_checks(self):
+        raw = b"Example output\nEXAMPLE_SETTING=oldvalue\n"
+        self.submission.stdout_file.save(
+            "out.txt", SimpleUploadedFile("out.txt", raw)
+        )
+        self.client.force_authenticate(user=self.user1)
+        data = self.client.get(self.url).data
+        self.assertNotIn("environment_log_file", data)
+        self.assertTrue(data["input_file"].endswith("example.txt"))
+        link = data["stdout_file"]
+        self.assertNotIn(self.submission.stdout_file.name, link)
+        self.client.force_authenticate(user=None)
+        response = self.client.get(link)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.content, b"Example output\n[REDACTED]\n")
+        self.assertIn("attachment", response["Content-Disposition"])
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
+        with self.submission.stdout_file.open("rb") as original:
+            self.assertEqual(original.read(), raw)
+        self.challenge_phase.disable_logs = True
+        self.challenge_phase.save()
+        self.assertEqual(
+            self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
+        )
+        self.client.force_authenticate(user=self.user1)
+        self.assertIsNone(self.client.get(self.url).data["stdout_file"])
+
+    def test_host_log_grant_expires_and_is_revoked_when_host_leaves(self):
+        self.submission.environment_log_file.save(
+            "env.txt", SimpleUploadedFile("env.txt", b"Output")
+        )
+        self.client.force_authenticate(user=self.user)
+        link = self.client.get(self.url).data["environment_log_file"]
+        self.assertEqual(urlsplit(link).netloc, "testserver")
+        self.assertEqual(self.client.get(link).content, b"Output")
+        with mock.patch(
+            "django.core.signing.time.time",
+            return_value=timezone.now().timestamp() + 301,
+        ):
+            self.assertEqual(
+                self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
+            )
+        self.challenge_host.delete()
+        self.assertEqual(
+            self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
+        )
+
+    def test_old_ticket_cannot_read_a_replacement_file(self):
+        self.client.force_authenticate(user=self.user)
+        link = self.client.get(self.url).data["stdout_file"]
+        self.submission.stdout_file.save(
+            "other.txt", SimpleUploadedFile("other.txt", b"New output")
+        )
+        self.assertEqual(
+            self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
+        )
+
+    def test_public_scores_do_not_grant_file_access(self):
+        self.challenge_host.status = ChallengeHost.PENDING
+        self.challenge_host.save()
+        self.client.force_authenticate(user=self.user)
+        query = {"submission": self.submission.pk, "field": "input_file"}
+        self.assertEqual(
+            self.client.get(self.download_url, query).status_code, 404
+        )
+        teammate = Participant.objects.create(
+            user=self.user,
+            team=self.participant_team,
+            status=Participant.PENDING,
+        )
+        self.assertEqual(
+            self.client.get(self.download_url, query).status_code, 404
+        )
+        teammate.status = Participant.ACCEPTED
+        teammate.save()
+        response = self.client.get(self.download_url, query)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertTrue(response.data["signed_url"].endswith("example.txt"))
+        for field in (
+            "environment_log_file",
+            "submission_metadata_file",
+            "status",
+        ):
+            query["field"] = field
+            self.assertEqual(
+                self.client.get(self.download_url, query).status_code, 404
+            )
+
+    def test_legacy_download_references_must_match_a_stored_file(self):
+        self.client.force_authenticate(user=self.user1)
+        self.submission.input_file.save(
+            "in.txt", SimpleUploadedFile("in.txt", b"Input")
+        )
+        key = "media/" + self.submission.input_file.name
+        with self.settings(AWS_STORAGE_BUCKET_NAME="test-bucket"):
+            for bucket, name, expected in (
+                ("test-bucket", key, 200),
+                ("test-bucket", key + ".old", 404),
+                ("other-bucket", key, 404),
+            ):
+                response = self.client.get(
+                    self.download_url, {"bucket": bucket, "key": name}
+                )
+                self.assertEqual(response.status_code, expected)
 
 
 class ChallengeLeaderboardTest(BaseAPITestClass):

@@ -20,6 +20,26 @@ describe('Unit tests for submission files controller', function () {
     }));
 
     describe('Global variables', function () {
+        it('requests a fresh download for an exported submission field', function () {
+            $stateParams.submission = '15';
+            $stateParams.field = 'stdout_file';
+            spyOn(utilities, 'sendRequest');
+            createController();
+            expect(utilities.sendRequest.calls.mostRecent().args[0].url).toBe(
+                'jobs/submission_files/?submission=15&field=stdout_file'
+            );
+        });
+
+        it('encodes the complete storage key for older links', function () {
+            $stateParams.bucket = 'test-bucket';
+            $stateParams.key = 'media/example & file.txt';
+            spyOn(utilities, 'sendRequest');
+            createController();
+            expect(utilities.sendRequest.calls.mostRecent().args[0].url).toBe(
+                'jobs/submission_files/?bucket=test-bucket&key=media%2Fexample%20%26%20file.txt'
+            );
+        });
+
         it('has default values', function () {
             utilities.storeData('userKey', 'encrypted key');
             spyOn(utilities, 'getData');

@@ -6083,16 +6083,16 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
         )
         self.client.force_authenticate(user=self.user5)
         host = self.client.get(url).data["results"][0]
-        self.assertTrue(
-            host["environment_log_file"].endswith("environment.txt")
-        )
+        self.assertTrue(host["environment_log_file"])
+        self.assertNotIn("environment.txt", host["environment_log_file"])
 
         self.client.force_authenticate(user=self.user6)
         participant = self.client.get(url).data["results"][0]
         self.assertNotIn("environment_log_file", participant)
         for field in ("stdout_file", "stderr_file"):
             self.assertTrue(participant[field])
-            self.assertEqual(participant[field], host[field])
+            self.assertTrue(host[field])
+            self.assertNotEqual(participant[field], host[field])
 
         self.client.force_authenticate(user=self.user7)
         response = self.client.get(url)
@@ -6375,8 +6375,16 @@ class DownloadAllSubmissionsFileTest(BaseAPITestClass):  # pylint: disable=too-m
                 },
             )
         )
-        response = self.client.get(self.url, {})
+        with self.settings(HOSTNAME="example.com"):
+            response = self.client.get(self.url, {})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            f"http://example.com/web/submission-files?submission={self.submission.pk}&field=input_file",
+            response.content.decode("utf-8"),
+        )
+        self.assertNotIn(
+            self.submission.input_file.name.encode(), response.content
+        )
 
     def test_download_all_submissions_for_host_with_custom_fields(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init

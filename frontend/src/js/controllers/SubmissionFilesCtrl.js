@@ -16,7 +16,13 @@
         vm.key = $stateParams.key;
         var userKey = utilities.getData('userKey');
         var parameters = {};
-        parameters.url = 'jobs/submission_files/?bucket=' + vm.bucket + '&key=' + vm.key;
+        parameters.url = 'jobs/submission_files/?';
+        if ($stateParams.submission && $stateParams.field) {
+            parameters.url += 'submission=' + encodeURIComponent($stateParams.submission) +
+                '&field=' + encodeURIComponent($stateParams.field);
+        } else {
+            parameters.url += 'bucket=' + encodeURIComponent(vm.bucket) + '&key=' + encodeURIComponent(vm.key);
+        }
         parameters.method = 'GET';
         parameters.token = userKey;
         parameters.callback = {

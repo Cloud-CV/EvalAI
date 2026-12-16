@@ -196,6 +196,28 @@ class TestGeneratePresignedUrl(unittest.TestCase):
 
     @patch("challenges.utils.get_boto3_client")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
+    def test_multipart_upload_preserves_tags_without_public_grant(
+        self, credentials, client
+    ):
+        credentials.return_value = {"AWS_STORAGE_BUCKET_NAME": "test-bucket"}
+        s3 = client.return_value
+        s3.create_multipart_upload.return_value = {"UploadId": "new"}
+        s3.generate_presigned_url.return_value = "part-url"
+        result = generate_presigned_url_for_multipart_upload(
+            "media/submission_files/sample", 1, 1, {"retention-tier": "short"}
+        )
+        s3.create_multipart_upload.assert_called_once_with(
+            Bucket="test-bucket",
+            Key="media/submission_files/sample",
+            Tagging="retention-tier=short",
+        )
+        self.assertEqual(result["upload_id"], "new")
+        self.assertEqual(
+            result["presigned_urls"], [{"partNumber": 1, "url": "part-url"}]
+        )
+
+    @patch("challenges.utils.get_boto3_client")
+    @patch("challenges.utils.get_aws_credentials_for_challenge")
     @patch("challenges.utils.logger")
     @patch("challenges.utils.settings")
     def test_generate_presigned_url_for_multipart_upload_exception(

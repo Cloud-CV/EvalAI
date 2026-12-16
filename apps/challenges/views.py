@@ -81,9 +81,11 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
+from jobs.artifacts import ArtifactDownloads
 from jobs.code_upload_pending import get_code_upload_pending_breakdown
 from jobs.filters import SubmissionFilter
 from jobs.models import Submission
+from jobs.s3_retention import SUBMISSION_ARTIFACT_FIELDS
 from jobs.serializers import (
     ChallengeSubmissionManagementSerializer,
     SubmissionSerializer,
@@ -2574,6 +2576,7 @@ def download_all_submissions(
         }
         return Response(response_data, status=status.HTTP_404_NOT_FOUND)
 
+    downloads = ArtifactDownloads(request.user)
     if request.method == "GET":
         if file_type == "csv":
             if is_user_a_host_of_challenge(
@@ -2661,36 +2664,18 @@ def download_all_submissions(
                             submission.created_by.username,
                             submission.execution_time,
                             submission.submission_number,
-                            (
-                                submission.input_file.url
-                                if submission.input_file
-                                else ""
-                            ),
-                            (
-                                submission.stdout_file.url
-                                if submission.stdout_file
-                                else ""
-                            ),
-                            (
-                                submission.stderr_file.url
-                                if submission.stderr_file
-                                else ""
-                            ),
-                            (
-                                submission.environment_log_file.url
-                                if submission.environment_log_file
-                                else ""
+                            downloads.export_link(submission, "input_file"),
+                            downloads.export_link(submission, "stdout_file"),
+                            downloads.export_link(submission, "stderr_file"),
+                            downloads.export_link(
+                                submission, "environment_log_file"
                             ),
                             submission.created_at,
-                            (
-                                submission.submission_result_file.url
-                                if submission.submission_result_file
-                                else ""
+                            downloads.export_link(
+                                submission, "submission_result_file"
                             ),
-                            (
-                                submission.submission_metadata_file.url
-                                if submission.submission_metadata_file
-                                else ""
+                            downloads.export_link(
+                                submission, "submission_metadata_file"
                             ),
                             submission.method_name or "",
                             submission.method_description or "",
@@ -2724,12 +2709,15 @@ def download_all_submissions(
 
                 # Filter submissions on the basis of challenge phase for a
                 # participant.
-                submissions = Submission.objects.filter(
-                    participant_team=participant_team_pk,
-                    challenge_phase=challenge_phase,
-                ).order_by("-submitted_at")
-                submissions = ChallengeSubmissionManagementSerializer(
-                    submissions, many=True, context={"request": request}
+                submissions = (
+                    Submission.objects.filter(
+                        participant_team=participant_team_pk,
+                        challenge_phase=challenge_phase,
+                    )
+                    .select_related(
+                        "participant_team", "challenge_phase__challenge"
+                    )
+                    .order_by("-submitted_at")
                 )
 
                 # Use helper function to generate filename
@@ -2755,18 +2743,20 @@ def download_all_submissions(
                         "Submitted At",
                     ]
                 )
-                for submission in submissions.data:
+                for submission in submissions:
                     writer.writerow(
                         [
-                            submission["participant_team"],
-                            submission["method_name"],
-                            submission["status"],
-                            submission["execution_time"],
-                            submission["input_file"],
-                            submission["submission_result_file"],
-                            submission["stdout_file"],
-                            submission["stderr_file"],
-                            submission["created_at"],
+                            submission.participant_team.team_name,
+                            submission.method_name,
+                            submission.status,
+                            submission.execution_time,
+                            downloads.export_link(submission, "input_file"),
+                            downloads.export_link(
+                                submission, "submission_result_file"
+                            ),
+                            downloads.export_link(submission, "stdout_file"),
+                            downloads.export_link(submission, "stderr_file"),
+                            submission.created_at,
                         ]
                     )
                 return response
@@ -2872,47 +2862,15 @@ def download_all_submissions(
                             row.append(submission.execution_time)
                         elif field == "submission_number":
                             row.append(submission.submission_number)
-                        elif field == "input_file":
+                        elif field in SUBMISSION_ARTIFACT_FIELDS:
                             row.append(
-                                submission.input_file.url
-                                if submission.input_file
-                                else ""
-                            )
-                        elif field == "stdout_file":
-                            row.append(
-                                submission.stdout_file.url
-                                if submission.stdout_file
-                                else ""
-                            )
-                        elif field == "stderr_file":
-                            row.append(
-                                submission.stderr_file.url
-                                if submission.stderr_file
-                                else ""
-                            )
-                        elif field == "environment_log_file":
-                            row.append(
-                                submission.environment_log_file.url
-                                if submission.environment_log_file
-                                else ""
+                                downloads.export_link(submission, field)
                             )
                         elif field == "created_at":
                             row.append(
                                 submission.created_at.strftime(
                                     "%m/%d/%Y %H:%M:%S"
                                 )
-                            )
-                        elif field == "submission_result_file":
-                            row.append(
-                                submission.submission_result_file.url
-                                if submission.submission_result_file
-                                else ""
-                            )
-                        elif field == "submission_metadata_file":
-                            row.append(
-                                submission.submission_metadata_file.url
-                                if submission.submission_metadata_file
-                                else ""
                             )
                         elif field == "method_name":
                             row.append(submission.method_name or "")

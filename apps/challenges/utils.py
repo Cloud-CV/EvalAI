@@ -352,7 +352,6 @@ def generate_presigned_url_for_multipart_upload(
         create_multipart_upload_kwargs = {
             "Bucket": aws_keys["AWS_STORAGE_BUCKET_NAME"],
             "Key": file_key_on_s3,
-            "ACL": "public-read",
         }
         if s3_tags:
             from jobs.s3_retention import encode_s3_tagging
