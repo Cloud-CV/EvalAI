@@ -7,6 +7,7 @@ from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.base import ContentFile
+from django.db import transaction
 from django.http import HttpRequest
 from django.utils import timezone
 from participants.models import ParticipantTeam
@@ -23,8 +24,7 @@ from .code_upload_pending import (
 )
 from .downloads import DOWNLOAD_TIMEOUT, get_file_from_url
 from .models import Submission
-from .scoring_outbox import queue_pending_scoring
-from .sender import publish_submission_message
+from .scoring_outbox import queue_downloaded_submission, queue_pending_scoring
 from .serializers import SubmissionSerializer
 
 logger = logging.getLogger(__name__)
@@ -80,30 +80,16 @@ def download_file_and_publish_submission_message(
             if not serializer.is_valid():
                 logger.warning("URL submission did not pass validation")
                 return
-            serializer.save()
-            submission = serializer.instance
-        from .s3_retention import (
-            enqueue_submission_artifact_retention_tagging,
-        )
+            # The model saves its file in a second write. Commit both writes
+            # and the recovery marker together, after the network download.
+            with transaction.atomic():
+                submission = serializer.save()
+                pending_since = timezone.now()
+                Submission.objects.filter(pk=submission.pk).update(
+                    scoring_publish_pending_since=pending_since
+                )
 
-        enqueue_submission_artifact_retention_tagging(
-            submission, [submission.input_file.name]
-        )
-
-        # publish messages in the submission worker queue
-        publish_submission_message(
-            {
-                "challenge_pk": challenge_phase.challenge.pk,
-                "phase_pk": challenge_phase.pk,
-                "submission_pk": submission.pk,
-            }
-        )
-        trigger_eks_node_autoscale(
-            challenge_phase.challenge.pk,
-            trigger_source="submission_created",
-            submission_pk=submission.pk,
-            submission_status=Submission.SUBMITTED,
-        )
+        queue_downloaded_submission(submission, pending_since)
         logger.info("Message published to submission worker successfully!")
     except SoftTimeLimitExceeded:
         raise
@@ -287,7 +273,7 @@ def _alert_if_waiting_without_worker(challenge, now):
 @app.task
 def queue_pending_scoring_messages():
     """
-    Queue static code-upload predictions whose scoring message was lost.
+    Retry interrupted handoffs for URL inputs and static predictions.
 
     Runs on a schedule (see ``CELERY_BEAT_SCHEDULE``). See
     ``jobs.scoring_outbox`` for when a scoring message counts as lost.

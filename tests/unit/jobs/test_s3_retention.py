@@ -157,6 +157,26 @@ class S3RetentionTestCase(TestCase):
             queue="evalai-celery",
         )
 
+    @patch(
+        "jobs.s3_retention.should_tag_submission_artifacts", return_value=True
+    )
+    @patch("jobs.s3_retention.tag_submission_artifacts_for_retention")
+    @patch(
+        "jobs.tasks.tag_submission_artifact_retention_tags.apply_async",
+        side_effect=RuntimeError,
+    )
+    def test_durable_dispatch_retains_a_failed_tagging_handoff(
+        self, enqueue, sync, should_tag
+    ):
+        with self.assertRaises(RuntimeError):
+            enqueue_submission_artifact_retention_tagging(
+                self.submission,
+                [self.submission.input_file.name],
+                require_handoff=True,
+            )
+        enqueue.assert_called_once()
+        sync.assert_not_called()
+
     @patch.dict("os.environ", {}, clear=True)
     @patch("jobs.s3_retention.tag_submission_artifacts_for_retention")
     def test_enqueue_submission_artifact_retention_tagging_falls_back_to_sync(

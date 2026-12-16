@@ -133,7 +133,7 @@ def get_celery_queue_for_retention_tagging():
 
 
 def enqueue_submission_artifact_retention_tagging(
-    submission, artifact_paths=None
+    submission, artifact_paths=None, *, require_handoff=False
 ):
     artifact_paths = [
         path
@@ -146,7 +146,7 @@ def enqueue_submission_artifact_retention_tagging(
         return
 
     celery_queue = get_celery_queue_for_retention_tagging()
-    if celery_queue:
+    if celery_queue or require_handoff:
         from jobs.tasks import tag_submission_artifact_retention_tags
 
         try:
@@ -156,6 +156,10 @@ def enqueue_submission_artifact_retention_tagging(
             )
             return
         except Exception:
+            # A durable producer can replay the handoff. Do not acknowledge
+            # it via the best-effort fallback if the broker is unavailable.
+            if require_handoff:
+                raise
             logger.exception(
                 "Failed to enqueue retention tagging, falling back to sync: "
                 "submission_id=%s",

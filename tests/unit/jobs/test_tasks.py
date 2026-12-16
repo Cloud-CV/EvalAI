@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from jobs.models import Submission
 from jobs.tasks import (
@@ -14,8 +15,9 @@ from jobs.tasks import (
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_file_from_url")
 @patch("jobs.tasks.SubmissionSerializer")
-@patch("jobs.tasks.publish_submission_message")
+@patch("jobs.scoring_outbox.publish_submission_message")
 @patch("jobs.s3_retention.enqueue_submission_artifact_retention_tagging")
+@pytest.mark.django_db
 def test_download_file_and_publish_submission_message_success(
     mock_enqueue_tagging,
     mock_publish,
@@ -45,6 +47,9 @@ def test_download_file_and_publish_submission_message_success(
 
     mock_serializer_instance = MagicMock()
     mock_serializer_instance.is_valid.return_value = True
+    mock_serializer_instance.save.return_value = (
+        mock_serializer_instance.instance
+    )
     mock_serializer_instance.instance.pk = 123
     mock_serializer_instance.instance.input_file.name = (
         "submission_files/foo/bar.txt"
@@ -67,6 +72,7 @@ def test_download_file_and_publish_submission_message_success(
     mock_enqueue_tagging.assert_called_once_with(
         mock_serializer_instance.instance,
         ["submission_files/foo/bar.txt"],
+        require_handoff=True,
     )
     mock_publish.assert_called()
     assert upload.closed
@@ -165,6 +171,7 @@ def test_download_file_and_publish_submission_message_exception(
 @patch("jobs.tasks.get_file_from_url")
 @patch("jobs.tasks.logger")
 @patch("jobs.tasks.SubmissionSerializer")
+@pytest.mark.django_db
 def test_worker_closes_download_after_a_failed_save(
     mock_serializer,
     mock_logger,
@@ -213,7 +220,7 @@ def test_worker_closes_download_after_a_failed_save(
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_participant_team_id_of_user_for_a_challenge")
 @patch("jobs.tasks.ParticipantTeam.objects.get")
-@patch("jobs.tasks.publish_submission_message")
+@patch("jobs.scoring_outbox.publish_submission_message")
 @patch("jobs.tasks.logger")
 def test_download_file_and_publish_submission_message_skipped_when_challenge_paused(
     mock_logger,
@@ -253,7 +260,7 @@ def test_download_file_and_publish_submission_message_skipped_when_challenge_pau
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_participant_team_id_of_user_for_a_challenge")
 @patch("jobs.tasks.ParticipantTeam.objects.get")
-@patch("jobs.tasks.publish_submission_message")
+@patch("jobs.scoring_outbox.publish_submission_message")
 @patch("jobs.tasks.logger")
 def test_download_file_and_publish_submission_message_skipped_when_phase_paused(
     mock_logger,

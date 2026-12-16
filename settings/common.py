@@ -280,8 +280,7 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.fail_stale_code_upload_submissions",
         "schedule": datetime.timedelta(minutes=30),
     },
-    # Queues static code-upload predictions for scoring when the upload
-    # that saved them did not confirm queueing them.
+    # Recover interrupted dispatch of downloaded inputs and static predictions.
     "queue-pending-scoring-messages": {
         "task": "jobs.tasks.queue_pending_scoring_messages",
         "schedule": datetime.timedelta(minutes=5),

@@ -1,14 +1,19 @@
 from datetime import timedelta
 from unittest import mock
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
+from django.core.files.uploadedfile import SimpleUploadedFile
 from jobs.models import Submission
 from jobs.scoring_outbox import (
     SCORING_PUBLISH_GRACE,
     queue_for_scoring,
     queue_pending_scoring,
 )
-from jobs.tasks import queue_pending_scoring_messages
+from jobs.tasks import (
+    download_file_and_publish_submission_message,
+    queue_pending_scoring_messages,
+)
 
 from tests.unit.jobs.test_code_upload_pending import CodeUploadPendingTestCase
 
@@ -16,6 +21,99 @@ PUBLISH = "jobs.scoring_outbox.publish_submission_message"
 
 
 class ScoringOutboxTest(CodeUploadPendingTestCase):
+    def submit_url(self):
+        self.challenge.is_static_dataset_code_upload = False
+        self.challenge.is_docker_based = False
+        self.challenge.save()
+        with mock.patch(
+            "jobs.tasks.get_participant_team_id_of_user_for_a_challenge",
+            return_value=self.participant_team.pk,
+        ), mock.patch(
+            "jobs.tasks.get_file_from_url",
+            return_value=SimpleUploadedFile("predictions.json", b"{}"),
+        ):
+            download_file_and_publish_submission_message(
+                {
+                    "file_url": "https://files.invalid/predictions.json",
+                    "method_name": "Test method",
+                    "method_description": "Description",
+                    "project_url": "https://example.org/project",
+                    "publication_url": "https://example.org/paper",
+                },
+                self.user.pk,
+                "POST",
+                self.phase.pk,
+            )
+
+    @mock.patch(PUBLISH)
+    @mock.patch(
+        "jobs.s3_retention.enqueue_submission_artifact_retention_tagging"
+    )
+    def test_interrupted_url_submission_recovers_tagging_and_dispatch(
+        self, tag, publish
+    ):
+        tag.side_effect = SoftTimeLimitExceeded
+        with self.assertRaises(SoftTimeLimitExceeded):
+            self.submit_url()
+        publish.assert_not_called()
+        submission = Submission.objects.get(challenge_phase=self.phase)
+        self.assertTrue(submission.input_file.name)
+        self.assertIsNotNone(submission.scoring_publish_pending_since)
+        self.assertFalse(submission.input_file_url)
+        tag.side_effect = None
+        recover_at = (
+            submission.scoring_publish_pending_since + SCORING_PUBLISH_GRACE
+        )
+        self.assertEqual(
+            queue_pending_scoring(now=recover_at), [submission.pk]
+        )
+        tag.assert_called_with(
+            submission, [submission.input_file.name], require_handoff=True
+        )
+        self.assertEqual(tag.call_count, 2)
+        self.assertEqual(
+            publish.call_args.args[0]["submission_pk"], submission.pk
+        )
+        self.assertIsNone(self.pending_since(submission))
+        self.assertEqual(queue_pending_scoring(now=recover_at), [])
+        self.assertEqual(
+            Submission.objects.filter(challenge_phase=self.phase).count(), 1
+        )
+
+    @mock.patch(PUBLISH)
+    @mock.patch(
+        "jobs.s3_retention.enqueue_submission_artifact_retention_tagging"
+    )
+    def test_url_dispatch_that_times_out_replays_only_the_saved_submission(
+        self, tag, publish
+    ):
+        publish.side_effect = SoftTimeLimitExceeded
+        with self.assertRaises(SoftTimeLimitExceeded):
+            self.submit_url()
+        submission = Submission.objects.get(challenge_phase=self.phase)
+        self.assertIsNotNone(submission.scoring_publish_pending_since)
+        publish.side_effect = None
+        recover_at = (
+            submission.scoring_publish_pending_since + SCORING_PUBLISH_GRACE
+        )
+        self.assertEqual(
+            queue_pending_scoring(now=recover_at), [submission.pk]
+        )
+        self.assertEqual(publish.call_count, 2)
+        self.assertEqual(publish.call_args_list[0], publish.call_args_list[1])
+        self.assertIsNone(self.pending_since(submission))
+
+    @mock.patch(PUBLISH)
+    def test_recovery_does_not_dispatch_a_running_url_submission(
+        self, publish
+    ):
+        self.make_submission(
+            Submission.RUNNING,
+            scoring_publish_pending_since=self.now - SCORING_PUBLISH_GRACE,
+        )
+        self.assertEqual(queue_pending_scoring(now=self.now), [])
+        publish.assert_not_called()
+
     def predictions_saved(self, status=Submission.RUNNING, ago=None):
         """A submission whose upload saved its predictions and stopped
         before it queued them for scoring."""
