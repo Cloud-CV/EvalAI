@@ -2284,6 +2284,59 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
 
     @mock.patch("jobs.views.publish_submission_message")
     @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_worker_progress_recovers_a_choice_after_interrupted_dispatch(
+        self, ensure, publish
+    ):
+        from jobs.tasks import queue_pending_scoring_messages
+
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        publish.side_effect = RuntimeError("interrupted after send")
+        with self.assertRaisesRegex(RuntimeError, "interrupted after send"):
+            self.client.post(
+                url,
+                {
+                    "status": "submitting",
+                    "is_public": "true",
+                    "input_file": SimpleUploadedFile("choice.txt", b"data"),
+                },
+                format="multipart",
+            )
+        queued = Submission.objects.get(
+            pk=publish.call_args[0][0]["submission_pk"]
+        )
+        queue_pending_scoring_messages()
+        original.refresh_from_db()
+        queued.refresh_from_db()
+        self.assertTrue(original.is_public)
+        self.assertFalse(queued.is_public)
+        Submission.objects.filter(pk=queued.pk).update(
+            status=Submission.RUNNING
+        )
+        queue_pending_scoring_messages()
+        original.refresh_from_db()
+        queued.refresh_from_db()
+        self.assertFalse(original.is_public)
+        self.assertTrue(queued.is_public)
+        self.assertIsNotNone(queued.when_made_public)
+        queue_pending_scoring_messages()
+        self.assertEqual(
+            Submission.objects.get(pk=queued.pk).when_made_public,
+            queued.when_made_public,
+        )
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
     def test_direct_upload_waits_for_dispatch_before_replacing_a_selection(
         self, ensure, publish
     ):

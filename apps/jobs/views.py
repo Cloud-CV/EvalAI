@@ -87,7 +87,12 @@ from .s3_retention import (
     log_submission_artifact_upload_context,
 )
 from .scoring_outbox import queue_for_scoring
-from .selection import reserve_upload_selection, save_submission_selection
+from .selection import (
+    confirm_upload_selection,
+    remember_upload_selection,
+    reserve_upload_selection,
+    save_submission_selection,
+)
 from .sender import notify_submission, publish_submission_message
 from .serializers import (
     CreateLeaderboardDataSerializer,
@@ -475,22 +480,14 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             )
             message["submission_pk"] = submission.id
             if select_after_dispatch:
+                pending = remember_upload_selection(submission, upload_version)
                 if not publish_submission_message(message, notify=False):
+                    pending.delete()
                     return Response(
                         {"error": "Could not queue submission."},
                         status=status.HTTP_503_SERVICE_UNAVAILABLE,
                     )
-                selection = SubmissionEditSerializer(
-                    submission, data={"is_public": True}, partial=True
-                )
-                selection.is_valid(raise_exception=True)
-                submission = save_submission_selection(
-                    selection,
-                    participant_team,
-                    challenge_phase,
-                    submission.pk,
-                    upload_version=upload_version,
-                )
+                submission = confirm_upload_selection(pending)
                 serializer.instance = submission
                 notify_submission(challenge, submission)
             else:

@@ -174,6 +174,8 @@ class ChallengeEvaluator:
             self._runner.enter_context(stack.pop_all())
 
     def _stop(self):
+        if self._channel is None:
+            return
         self._channel = None
         try:
             os.killpg(self._process.pid, signal.SIGKILL)
@@ -291,9 +293,10 @@ class ChallengeEvaluator:
             try:
                 line = self._read_reply(selector)
             except BaseException:
-                # The original error drives scorer cleanup, especially if
-                # ownership expired. Diagnostics are best effort on failure.
+                # A diagnostic destination can block. Reap the scorer before
+                # touching it, including during the initial import handshake.
                 with suppress(Exception):
+                    self._stop()
                     drain_logs()
                 raise
             drain_logs()

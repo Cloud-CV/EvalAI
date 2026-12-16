@@ -5,15 +5,22 @@ from unittest.mock import patch
 
 from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import DatabaseError, connections
 from django.db.models import QuerySet
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
 from jobs.models import Submission
-from jobs.selection import reserve_upload_selection, save_submission_selection
+from jobs.selection import (
+    confirm_upload_selection,
+    recover_upload_selections,
+    remember_upload_selection,
+    reserve_upload_selection,
+    save_submission_selection,
+)
 from jobs.serializers import SubmissionEditSerializer
-from participants.models import ParticipantTeam
+from participants.models import ParticipantTeam, PendingUploadSelection
 
 
 class SubmissionSelectionTests(TransactionTestCase):
@@ -41,6 +48,7 @@ class SubmissionSelectionTests(TransactionTestCase):
             end_date=end,
             test_annotation="labels.txt",
             is_restricted_to_select_one_submission=True,
+            leaderboard_public=True,
             max_submissions=10,
             max_submissions_per_day=10,
             max_submissions_per_month=10,
@@ -124,13 +132,47 @@ class SubmissionSelectionTests(TransactionTestCase):
         self.assertFalse(result.is_public)
         self.assertIsNone(result.when_made_public)
 
-    def test_overlapping_dispatches_only_apply_the_last_choice(self):
+    def test_an_unconfirmed_upload_cannot_veto_an_accepted_choice(self):
         older = reserve_upload_selection(self.team, self.phase)
         newer = reserve_upload_selection(self.team, self.phase)
         first, second = self.candidates
-        self.assertFalse(self.finish_upload(first, older).is_public)
+        self.assertTrue(self.finish_upload(first, older).is_public)
         self.assertTrue(self.finish_upload(second, newer).is_public)
         self.assertFalse(self.finish_upload(first, older).is_public)
+
+    def test_older_dispatch_finishing_last_cannot_override_a_newer_acceptance(
+        self,
+    ):
+        older = reserve_upload_selection(self.team, self.phase)
+        newer = reserve_upload_selection(self.team, self.phase)
+        first, second = self.candidates
+        self.assertTrue(self.finish_upload(second, newer).is_public)
+        self.assertFalse(self.finish_upload(first, older).is_public)
+
+    def test_selection_during_file_storage_survives_the_post_save_signal(self):
+        original = self.candidates[0]
+        self.select(original)
+        storage = Submission._meta.get_field("input_file").storage
+
+        def choose_upload(name, content):
+            upload = Submission.objects.latest("pk")
+            self.select(upload)
+            return name
+
+        with patch.object(storage, "_save", side_effect=choose_upload):
+            uploaded = Submission.objects.create(
+                participant_team=self.team,
+                created_by=original.created_by,
+                challenge_phase=self.phase,
+                input_file=SimpleUploadedFile("selected.txt", b"example"),
+                is_public=False,
+            )
+        original.refresh_from_db()
+        uploaded.refresh_from_db()
+        self.assertTrue(uploaded.input_file)
+        self.assertFalse(original.is_public)
+        self.assertTrue(uploaded.is_public)
+        self.assertIsNotNone(uploaded.when_made_public)
 
     def test_unrelated_changes_do_not_cancel_an_upload_choice(self):
         upload = self.candidates[0]
@@ -147,6 +189,58 @@ class SubmissionSelectionTests(TransactionTestCase):
         result = self.finish_upload(upload, revision)
         self.assertTrue(result.is_public)
         self.assertEqual(result.method_name, "updated")
+
+    def test_recovery_does_not_override_a_private_edit_or_publish_a_failed_upload(
+        self,
+    ):
+        previous, upload = self.candidates
+        self.select(previous)
+        pending = remember_upload_selection(
+            upload, reserve_upload_selection(self.team, self.phase)
+        )
+        edit = SubmissionEditSerializer(
+            data={"is_public": False}, partial=True
+        )
+        edit.is_valid(raise_exception=True)
+        save_submission_selection(edit, self.team, self.phase, upload.pk)
+        self.assertFalse(PendingUploadSelection.objects.exists())
+        # A recovery pass may have read the pending row just before the edit.
+        self.assertFalse(confirm_upload_selection(pending).is_public)
+        remember_upload_selection(
+            upload, reserve_upload_selection(self.team, self.phase)
+        )
+        Submission.objects.filter(pk=upload.pk).update(
+            status=Submission.FAILED
+        )
+        recover_upload_selections()
+        previous.refresh_from_db()
+        upload.refresh_from_db()
+        self.assertTrue(previous.is_public)
+        self.assertFalse(upload.is_public)
+        self.assertFalse(PendingUploadSelection.objects.exists())
+
+    def test_rolled_back_recovery_keeps_the_pending_choice_for_retry(self):
+        previous, upload = self.candidates
+        self.select(previous)
+        remember_upload_selection(
+            upload, reserve_upload_selection(self.team, self.phase)
+        )
+        Submission.objects.filter(pk=upload.pk).update(
+            status=Submission.FINISHED
+        )
+        with patch.object(QuerySet, "update", side_effect=DatabaseError):
+            recover_upload_selections()
+        previous.refresh_from_db()
+        upload.refresh_from_db()
+        self.assertTrue(previous.is_public)
+        self.assertFalse(upload.is_public)
+        self.assertTrue(PendingUploadSelection.objects.exists())
+        recover_upload_selections()
+        previous.refresh_from_db()
+        upload.refresh_from_db()
+        self.assertFalse(previous.is_public)
+        self.assertTrue(upload.is_public)
+        self.assertFalse(PendingUploadSelection.objects.exists())
 
     @skipUnlessDBFeature("has_select_for_update")
     def test_simultaneous_first_picks_leave_one_public_submission(self):

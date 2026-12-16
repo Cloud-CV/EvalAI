@@ -36,7 +36,8 @@ def skip_saving_file(sender, instance, **kwargs):
 def save_file(sender, instance, created, **kwargs):
     if created and hasattr(instance, "_input_file"):
         instance.input_file = getattr(instance, "_input_file")
-        instance.save()
+        # A concurrent edit can commit while the file is being stored.
+        instance.save(update_fields=["input_file"])
 
 
 class Submission(TimeStampedModel):
@@ -166,6 +167,13 @@ class Submission(TimeStampedModel):
                 name="sub_phase_team_date_idx",
             ),
         ]
+
+    @property
+    def evaluation_attempt(self):
+        """A stable integer shared by the producer and worker for this run."""
+        if not self.rerun_resumed_at:
+            return 0
+        return round(self.rerun_resumed_at.timestamp() * 1_000_000)
 
     @property
     def execution_time(self):
@@ -299,6 +307,7 @@ class EvaluationLease(models.Model):
     )
     owner = models.UUIDField()
     expires_at = models.DateTimeField()
+    dispatch_attempt = models.BigIntegerField(null=True)
     handed_off_for = models.DateTimeField(null=True)
 
     class Meta:

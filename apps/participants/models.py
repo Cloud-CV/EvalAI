@@ -72,7 +72,23 @@ class TeamSelectionVersion(models.Model):
         "challenges.ChallengePhase", on_delete=models.CASCADE, related_name="+"
     )
     version = models.BigIntegerField(default=0)
+    applied_version = models.BigIntegerField(default=0)
 
     class Meta:
         app_label = "participants"
         unique_together = (("team", "phase"),)
+
+
+class PendingUploadSelection(models.Model):
+    """An explicit public choice awaiting evidence of queue acceptance."""
+
+    submission = models.OneToOneField(
+        "jobs.Submission",
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="+",
+    )
+    version = models.BigIntegerField()
+
+    class Meta:
+        app_label = "participants"
