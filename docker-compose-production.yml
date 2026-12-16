@@ -82,6 +82,18 @@ services:
       dockerfile: docker/prod/nodejs/Dockerfile
       args:
         NODE_ENV: production
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          code=$$(curl --silent --show-error --max-time 4 --noproxy '*'
+          --resolve eval.ai:443:127.0.0.1 --output /dev/null
+          --write-out '%{http_code}' https://eval.ai/index.html)
+          && test "$$code" = 200
+      interval: 5s
+      timeout: 5s
+      retries: 8
+      start_period: 10s
     ports:
       - "80:80"
       - "443:443"

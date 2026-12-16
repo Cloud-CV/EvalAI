@@ -73,8 +73,33 @@ class TokenResource(resources.ModelResource):
 
 class TokenAdmin(TokenAdmin):
     resource_class = TokenResource
+    list_display = ("user", "created")
     list_filter = ("created",)
     search_fields = ("user__username",)
+
+    # DRF moved the admin to a proxy. Honor existing user and group grants
+    # on the concrete model alongside Django's new proxy permissions.
+    def has_view_permission(self, request, obj=None):
+        return (
+            super().has_view_permission(request, obj)
+            or request.user.has_perm("authtoken.view_token")
+            or request.user.has_perm("authtoken.change_token")
+        )
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(
+            request, obj
+        ) or request.user.has_perm("authtoken.change_token")
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) or request.user.has_perm(
+            "authtoken.add_token"
+        )
+
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(
+            request, obj
+        ) or request.user.has_perm("authtoken.delete_token")
 
 
 # DRF registers its TokenAdmin on TokenProxy (not Token) so that admin URLs

@@ -269,7 +269,7 @@ docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
   django python manage.py collectstatic --noinput \
   </dev/null
-docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --force-recreate --remove-orphans django nodejs celery memcached
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --wait --wait-timeout 90 --force-recreate --remove-orphans django nodejs celery memcached
 
 # Refresh challenge workers only after the core application has been deployed.
 # A stale or missing ECS service is challenge-specific and must not prevent the
@@ -316,7 +316,7 @@ case "${operation_name}" in
     deploy-nodejs)
         validate_target_environment
         echo "Deploying nodejs docker container..."
-        docker compose -f "docker-compose-${target_environment}.yml" up -d nodejs
+        docker compose -f "docker-compose-${target_environment}.yml" up -d --wait --wait-timeout 90 nodejs
         echo "Completed deploy operation."
         ;;
     deploy-nodejs-v2)

@@ -7,7 +7,7 @@ from accounts.models import JwtToken
 from allauth.account.models import EmailAddress
 from django.contrib import admin
 from django.contrib.admin.sites import AdminSite
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, Permission, User
 from django.test import TestCase
 from django.urls import reverse, reverse_lazy
 from rest_framework.authtoken.models import Token, TokenProxy
@@ -103,6 +103,52 @@ class JwtTokenAdminRegistrationTest(TestCase):
 
 
 class TokenAdminRegistrationTest(TestCase):
+    def test_original_group_view_grant_only_allows_reading(self):
+        staff = User.objects.create_user("reader", is_staff=True)
+        group = Group.objects.create(name="readers")
+        group.permissions.add(
+            Permission.objects.get(
+                content_type__app_label="authtoken", codename="view_token"
+            )
+        )
+        staff.groups.add(group)
+        token = Token.objects.create(user=staff)
+        self.client.force_login(staff)
+        response = self.client.get(
+            reverse("admin:authtoken_tokenproxy_changelist")
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(token.key.encode() in response.content)
+        model_admin = admin.site._registry[TokenProxy]
+        self.assertFalse(
+            model_admin.has_change_permission(response.wsgi_request)
+        )
+        self.assertFalse(model_admin.has_add_permission(response.wsgi_request))
+        self.assertFalse(
+            model_admin.has_delete_permission(response.wsgi_request)
+        )
+
+    def test_original_change_grant_allows_change_but_not_deletion(self):
+        staff = User.objects.create_user("editor", is_staff=True)
+        Token.objects.create(user=staff)
+        self.client.force_login(staff)
+        url = reverse("admin:authtoken_tokenproxy_change", args=[staff.pk])
+        self.assertEqual(self.client.get(url).status_code, 403)
+        staff.user_permissions.add(
+            Permission.objects.get(
+                content_type__app_label="authtoken", codename="change_token"
+            )
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        model_admin = admin.site._registry[TokenProxy]
+        self.assertTrue(
+            model_admin.has_change_permission(response.wsgi_request)
+        )
+        self.assertFalse(
+            model_admin.has_delete_permission(response.wsgi_request)
+        )
+
     def test_token_admin_replaces_drf_admin_on_token_proxy(self):
         # DRF registers its TokenAdmin on TokenProxy, not Token.
         registry = admin.site._registry  # pylint: disable=protected-access
