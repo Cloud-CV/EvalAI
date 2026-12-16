@@ -763,9 +763,20 @@ describe('Unit tests for challenge controller', function () {
             vm.eligible_to_submit = true;
             vm.isSubmissionUsingUrl = true;
             vm.fileUrl = 'https://files.example.org/submission.zip?version=two';
-            vm.currentPhaseAllowedSubmissionFileTypes = ['zip'];
+            vm.currentPhaseAllowedSubmissionFileTypes = '.json, .zip, .csv';
             vm.makeSubmission();
             expect($rootScope.notify).toHaveBeenCalledWith('success', 'Your submission has been recorded succesfully!');
+        });
+
+        it('rejects missing or partial extensions for comma-separated allowed types', function () {
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.currentPhaseAllowedSubmissionFileTypes = '.json, .zip, .csv';
+            ['zip', 'entry.zi', 'entry.son', 'entry.'].forEach(function (name) {
+                vm.fileUrl = 'https://files.example.org/' + name;
+                expect(vm.makeSubmission()).toBe(false);
+            });
         });
 
         it('asks for HTTP or HTTPS when the URL scheme is unsupported', function () {

@@ -17,6 +17,7 @@ from django.utils.text import get_valid_filename
 _PORTS = {"http": 80, "https": 443}
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _CHUNK_SIZE = 64 * 1024
+DOWNLOAD_TIMEOUT = 15 * 60
 
 
 def _destination(url):
@@ -97,6 +98,13 @@ def _request(url, method):
         with closing(response):
             if response.status != 200:
                 raise ValueError("Expected a direct download")
+            if (
+                response.headers.get("Content-Encoding", "identity")
+                .strip()
+                .lower()
+                != "identity"
+            ):
+                raise ValueError("Expected an unencoded response")
             size = response.headers.get("Content-Length")
             if size is not None:
                 size = int(size)
@@ -116,7 +124,7 @@ def is_url_valid(url):
 @contextmanager
 def get_file_from_url(url):
     """Stream into an automatically removed file, including on save errors."""
-    deadline = time.monotonic() + 900
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT
     with _request(url, "GET") as (response, filename, expected):
         with TemporaryUploadedFile(
             filename, "application/octet-stream", 0, None

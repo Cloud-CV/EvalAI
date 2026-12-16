@@ -4,8 +4,10 @@ import ssl
 import tempfile
 from unittest.mock import patch
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.test import SimpleTestCase, override_settings
 from jobs.downloads import get_file_from_url, is_url_valid
+from jobs.tasks import download_file_and_publish_submission_message
 
 
 class SubmissionDownloadTests(SimpleTestCase):
@@ -116,6 +118,32 @@ class SubmissionDownloadTests(SimpleTestCase):
         self.response.stream.assert_not_called()
         self.assertEqual(self.pool.urlopen.call_count, 6)
         self.assertEqual(self.response.close.call_count, 6)
+
+    def test_unexpected_content_encoding_never_reaches_the_file(self):
+        self.response.headers["Content-Encoding"] = "gzip"
+        self.assertFalse(is_url_valid(self.url))
+        with self.assertRaises(ValueError), get_file_from_url(self.url):
+            self.fail("A content encoding must not change the submitted bytes")
+        self.response.stream.assert_not_called()
+        self.assertEqual(self.response.close.call_count, 2)
+        self.response.headers["Content-Encoding"] = "Identity"
+        self.assertTrue(is_url_valid(self.url))
+
+    def test_worker_interrupts_blocked_reads_and_cleans_up(self):
+        task = download_file_and_publish_submission_message
+        self.assertEqual(task.soft_time_limit, 900)
+        self.assertLessEqual(task.time_limit, 960)
+        with tempfile.TemporaryDirectory() as tmp, self.settings(
+            FILE_UPLOAD_TEMP_DIR=tmp
+        ):
+            self.response.stream.side_effect = SoftTimeLimitExceeded
+            with self.assertRaises(SoftTimeLimitExceeded), get_file_from_url(
+                self.url
+            ):
+                self.fail("Timed-out content was handed to the task")
+            self.assertEqual(os.listdir(tmp), [])
+        self.response.close.assert_called_once()
+        self.pool.close.assert_called_once()
 
     @override_settings(DATA_UPLOAD_MAX_MEMORY_SIZE=5)
     def test_bound_both_declared_and_actual_size_and_remove_partial_files(

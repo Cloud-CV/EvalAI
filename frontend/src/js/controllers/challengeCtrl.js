@@ -699,8 +699,13 @@
                         }
                         var isUrlValid = fileUrl && /^https?:$/.test(fileUrl.protocol) &&
                             !fileUrl.username && !fileUrl.password && !fileUrl.port && !fileUrl.hash;
-                        var extension = isUrlValid && fileUrl.pathname.split('/').pop().split('.').pop();
-                        if (isUrlValid && extension && validExtensions.includes(extension)) {
+                        var filename = isUrlValid && fileUrl.pathname.split('/').pop();
+                        var allowed = filename && String(validExtensions || '').split(',').some(function (type) {
+                            var suffix = type.trim().replace(/^\./, '').toLowerCase();
+                            return suffix && filename.length > suffix.length + 1 &&
+                                filename.toLowerCase().endsWith('.' + suffix);
+                        });
+                        if (allowed) {
                             formData.append("file_url", vm.fileUrl);
                         } else {
                             vm.stopLoader();

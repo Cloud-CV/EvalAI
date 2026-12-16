@@ -1,6 +1,7 @@
 import logging
 
 from base.utils import send_slack_notification
+from celery.exceptions import SoftTimeLimitExceeded
 from challenges.aws_utils import trigger_eks_node_autoscale
 from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
@@ -20,7 +21,7 @@ from .code_upload_pending import (
     get_stale_pending_submissions,
     has_live_worker,
 )
-from .downloads import get_file_from_url
+from .downloads import DOWNLOAD_TIMEOUT, get_file_from_url
 from .models import Submission
 from .scoring_outbox import queue_pending_scoring
 from .sender import publish_submission_message
@@ -29,7 +30,9 @@ from .serializers import SubmissionSerializer
 logger = logging.getLogger(__name__)
 
 
-@app.task
+# The prefork worker can interrupt a blocked read even when bytes arrive
+# frequently enough to keep the socket timeout from firing.
+@app.task(soft_time_limit=DOWNLOAD_TIMEOUT, time_limit=DOWNLOAD_TIMEOUT + 60)
 def download_file_and_publish_submission_message(
     request_data, user_pk, request_method, challenge_phase_id
 ):
@@ -102,6 +105,8 @@ def download_file_and_publish_submission_message(
             submission_status=Submission.SUBMITTED,
         )
         logger.info("Message published to submission worker successfully!")
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as exc:
         # HTTP exceptions and tracebacks can include a signed URL.
         logger.error("URL submission failed (%s)", type(exc).__name__)
