@@ -525,6 +525,38 @@ class HostMembershipAuthorizationTest(BaseAPITestClass):
             self.challenge_host_team.challengehost_set.get(), member
         )
 
+    def test_team_with_a_challenge_cannot_restart_membership_setup(self):
+        self.challenge_host_team.challenge_creator.create(title="Hosted")
+        self.challenge_host.delete()
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post(self.members_url, self.admin_data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(self.challenge_host_team.challengehost_set.exists())
+
+    def test_last_host_cannot_abandon_an_enabled_challenge(self):
+        challenge = self.challenge_host_team.challenge_creator.create(
+            title="Hosted", published=True, approved_by_admin=True
+        )
+        admin = self.add_member(ChallengeHost.ADMIN)
+        self.challenge_host.delete()
+        leave = reverse_lazy(
+            "hosts:remove_self_from_challenge_host_team",
+            kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
+        )
+        for url in (leave, self.member_url(admin)):
+            with self.subTest(url=str(url)):
+                response = self.client.delete(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                admin.refresh_from_db()
+
+        challenge.is_disabled = True
+        challenge.save(update_fields=["is_disabled"])
+        self.assertEqual(
+            self.client.delete(leave).status_code, status.HTTP_204_NO_CONTENT
+        )
+
     def test_last_admin_must_hand_over_before_leaving_a_team_with_members(
         self,
     ):

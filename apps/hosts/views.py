@@ -59,10 +59,16 @@ def _team_admins(team):
     )
 
 
-def _require_admin_if_nonempty(team):
+def _team_in_use(team):
+    return (
+        team.challengehost_set.exists()
+        or team.challenge_creator.filter(is_disabled=False).exists()
+    )
+
+
+def _require_admin_if_in_use(team):
     # Called inside the membership transaction. Raising rolls back the change.
-    # The creator can still initialize an empty team through the legacy API.
-    if not _team_admins(team).exists() and team.challengehost_set.exists():
+    if not _team_admins(team).exists() and _team_in_use(team):
         raise ValidationError(
             {"error": "Choose an active admin with a verified email first."}
         )
@@ -178,14 +184,13 @@ def challenge_host_list(request, challenge_host_team_pk):
         return paginator.get_paginated_response(response_data)
 
     elif request.method == "POST":
-        # The legacy two-step flow lets the creator initialize an empty team.
-        # Once it has members, new hosts must be added through an invitation.
+        # Legacy setup is only for teams without members or enabled challenges.
         admin = (
             _team_admins(challenge_host_team).filter(user=request.user).first()
         )
         if admin is None and (
             challenge_host_team.created_by_id != request.user.pk
-            or challenge_host_team.challengehost_set.exists()
+            or _team_in_use(challenge_host_team)
         ):
             raise PermissionDenied("Ask a member of this team to invite you.")
 
@@ -234,12 +239,12 @@ def challenge_host_detail(request, challenge_host_team_pk, pk):
         )
         serializer.is_valid(raise_exception=True)
         serializer.save()
-        _require_admin_if_nonempty(challenge_host_team)
+        _require_admin_if_in_use(challenge_host_team)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     elif request.method == "DELETE":
         challenge_host.delete()
-        _require_admin_if_nonempty(challenge_host_team)
+        _require_admin_if_in_use(challenge_host_team)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -262,12 +267,12 @@ def create_challenge_host_team(request):
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 @transaction.atomic
 def remove_self_from_challenge_host_team(request, challenge_host_team_pk):
-    """Leave the team while preserving admin access for remaining members."""
+    """Keep an admin for remaining members and enabled challenges."""
     team = _membership_team(request, challenge_host_team_pk)
     was_admin = _team_admins(team).filter(user=request.user).exists()
     team.challengehost_set.filter(user=request.user).delete()
     if was_admin:
-        _require_admin_if_nonempty(team)
+        _require_admin_if_in_use(team)
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
