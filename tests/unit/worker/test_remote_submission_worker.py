@@ -1,8 +1,7 @@
-import io
 import logging
 import os
 import signal
-import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
 
@@ -24,8 +23,6 @@ from scripts.workers.remote_submission_worker import (
     process_submission_message,
     read_file_content,
     run_submission,
-    stderr_redirect,
-    stdout_redirect,
 )
 
 logger = logging.getLogger()
@@ -51,18 +48,6 @@ class TestGracefulKiller(unittest.TestCase):
         self.assertEqual(
             signal.getsignal(signal.SIGTERM), killer.exit_gracefully
         )
-
-
-class TestContextManagers(unittest.TestCase):
-    def test_stdout_redirect(self):
-        with io.StringIO() as buf, stdout_redirect(buf):
-            print("Hello, World!")
-            self.assertEqual(buf.getvalue(), "Hello, World!\n")
-
-    def test_stderr_redirect(self):
-        with io.StringIO() as buf, stderr_redirect(buf):
-            print("Error!", file=sys.stderr)
-            self.assertEqual(buf.getvalue(), "Error!\n")
 
 
 class TestAlarmHandler(unittest.TestCase):
@@ -101,18 +86,18 @@ class TestDownloadAndExtractZipFile(unittest.TestCase):
     @patch("os.remove")
     def test_download_failure(self, mock_remove, mock_get):
         # Simulate a failed file download
-        mock_get.side_effect = Exception("Network error")
+        mock_get.side_effect = Exception("X-Amz-Signature=private-download")
 
         with self.assertLogs(logger, level="ERROR") as log:
             download_and_extract_zip_file(
-                "http://example.com/test.zip",
+                "http://example.com/test.zip?X-Amz-Signature=private-download",
                 "/path/to/download.zip",
                 "/path/to/extract/",
             )
             self.assertIn(
-                "Failed to fetch file from http://example.com/test.zip, error Network error",
-                log.output[0],
+                "Failed to fetch worker input (Exception)", log.output[0]
             )
+            self.assertNotIn("private-download", log.output[0])
 
         mock_remove.assert_not_called()
 
@@ -197,7 +182,7 @@ class TestLoadChallenge(unittest.TestCase):
         with self.assertLogs(logger, level="ERROR") as log:
             with self.assertRaises(Exception):
                 load_challenge()
-            self.assertIn("Challenge with queue name", log.output[0])
+            self.assertIn("Failed to load the challenge", log.output[0])
 
         mock_create_dir.assert_called_once_with(CHALLENGE_DATA_BASE_DIR)
 
@@ -206,7 +191,10 @@ class TestExtractChallengeData(unittest.TestCase):
     @patch(
         "scripts.workers.remote_submission_worker.download_and_extract_file"
     )
-    @patch("scripts.workers.remote_submission_worker.importlib.import_module")
+    @patch(
+        "scripts.workers.remote_submission_worker.download_and_extract_zip_file"
+    )
+    @patch("scripts.workers.remote_submission_worker.ChallengeEvaluator")
     @patch("scripts.workers.remote_submission_worker.create_dir")
     @patch(
         "scripts.workers.remote_submission_worker.create_dir_as_python_package"
@@ -215,7 +203,8 @@ class TestExtractChallengeData(unittest.TestCase):
         self,
         mock_create_dir_as_pkg,
         mock_create_dir,
-        mock_import_module,
+        mock_evaluator,
+        mock_download_zip,
         mock_download_file,
     ):
         # Mock the challenge and phases data
@@ -228,7 +217,7 @@ class TestExtractChallengeData(unittest.TestCase):
         ]
 
         # Simulate an exception during import
-        mock_import_module.side_effect = ImportError("Import failed")
+        mock_evaluator.side_effect = ImportError("Import failed")
 
         with self.assertLogs(logger, level="ERROR") as log:
             with self.assertRaises(ImportError):
@@ -243,6 +232,7 @@ class TestExtractChallengeData(unittest.TestCase):
         )
 
         mock_download_file.assert_called_once()
+        mock_download_zip.assert_called_once()
 
     @patch(
         "scripts.workers.remote_submission_worker.download_and_extract_file"
@@ -250,7 +240,7 @@ class TestExtractChallengeData(unittest.TestCase):
     @patch(
         "scripts.workers.remote_submission_worker.download_and_extract_zip_file"
     )
-    @patch("scripts.workers.remote_submission_worker.importlib.import_module")
+    @patch("scripts.workers.remote_submission_worker.ChallengeEvaluator")
     @patch("scripts.workers.remote_submission_worker.create_dir")
     @patch(
         "scripts.workers.remote_submission_worker.create_dir_as_python_package"
@@ -259,7 +249,7 @@ class TestExtractChallengeData(unittest.TestCase):
         self,
         mock_create_dir_as_pkg,
         mock_create_dir,
-        mock_import_module,
+        mock_evaluator,
         mock_download_zip,
         mock_download_file,
     ):
@@ -280,7 +270,7 @@ class TestExtractChallengeData(unittest.TestCase):
 
         mock_download_file.assert_called_once()
         mock_download_zip.assert_called_once()
-        mock_import_module.assert_called_once()
+        mock_evaluator.assert_called_once()
 
     @patch(
         "scripts.workers.remote_submission_worker.get_challenge_by_queue_name"
@@ -444,7 +434,7 @@ class TestExtractSubmissionDataNoSubmission(unittest.TestCase):
         mock_logger.critical.assert_called_once_with(
             "Submission {} does not exist".format(123)
         )
-        mock_traceback.print_exc.assert_called_once()
+        mock_traceback.print_exc.assert_not_called()
         assert result is None
 
 
@@ -533,6 +523,26 @@ class TestMakeRequestPatchHttpError(unittest.TestCase):
 
 
 class TestRunSubmission(unittest.TestCase):
+    @patch.object(worker_mod, "update_submission_status")
+    @patch.object(worker_mod, "update_submission_data")
+    def test_remote_dispatch_only_waits_for_acknowledgement(
+        self, update_data, update_status
+    ):
+        dispatcher = Mock()
+        dispatcher.evaluate.return_value = None
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            worker_mod, "SUBMISSION_DATA_DIR", folder
+        ), patch.dict(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP, {1: {2: "ann.txt"}}
+        ), patch.dict(worker_mod.EVALUATION_SCRIPTS, {1: dispatcher}):
+            run_submission(
+                1, {"id": 2, "codename": "phase"}, {"id": 3}, "input.txt", True
+            )
+
+        self.assertTrue(dispatcher.evaluate.call_args[1]["acknowledge_only"])
+        update_status.assert_called_once()
+        update_data.assert_not_called()
+
     @patch("scripts.workers.remote_submission_worker.read_file_content")
     @patch("scripts.workers.remote_submission_worker.update_submission_data")
     @patch("scripts.workers.remote_submission_worker.update_submission_status")
@@ -560,7 +570,10 @@ class TestRunSubmission(unittest.TestCase):
         phase_pk = 2
         submission_pk = 3
         challenge_phase = {"id": phase_pk, "codename": "phase-code"}
-        submission = {"id": submission_pk}
+        submission = {
+            "id": submission_pk,
+            "environment_log_file": "private-link",
+        }
         user_annotation_file_path = "/tmp/user.txt"
         remote_evaluation = False
 
@@ -587,6 +600,20 @@ class TestRunSubmission(unittest.TestCase):
 
         mock_update_status.assert_called()
         mock_update_data.assert_called()
+        self.assertEqual(
+            mock_eval.evaluate.call_args[1]["submission_metadata"],
+            {"id": submission_pk},
+        )
+        self.assertEqual(submission["environment_log_file"], "private-link")
+        self.assertFalse(mock_eval.evaluate.call_args[1]["acknowledge_only"])
+        self.assertIs(
+            mock_eval.evaluate.call_args[1]["stdout"],
+            mock_open_func.return_value,
+        )
+        self.assertIs(
+            mock_eval.evaluate.call_args[1]["stderr"],
+            mock_open_func.return_value,
+        )
         mock_rmtree.assert_called()
 
     @patch("scripts.workers.remote_submission_worker.read_file_content")

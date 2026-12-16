@@ -16,6 +16,7 @@ import requests
 import yaml
 from accounts.permissions import HasVerifiedEmail
 from allauth.account.models import EmailAddress
+from base.throttles import WorkerRateThrottle
 from base.utils import (
     get_queue_name,
     get_slug,
@@ -80,6 +81,7 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
+from jobs.code_upload_pending import get_code_upload_pending_breakdown
 from jobs.filters import SubmissionFilter
 from jobs.models import Submission
 from jobs.serializers import (
@@ -112,13 +114,16 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from yaml.scanner import ScannerError
 
 from apps.accounts.authentication import ExpiringTokenAuthentication
+from evalai.worker_logs import WorkerLogRedactor
 
 from .aws_utils import (
     create_ec2_instance,
     delete_workers,
     describe_ec2_instance,
+    get_fallback_nodegroup_state,
     get_log_group_name,
     get_logs_from_cloudwatch,
+    is_on_demand_fallback_enabled,
     restart_ec2_instance,
     restart_workers,
     sanitize_ecs_resource_name,
@@ -209,13 +214,11 @@ def challenge_list(request, challenge_host_team_pk):
         return paginator.get_paginated_response(response_data)
 
     elif request.method == "POST":
-        if not ChallengeHost.objects.filter(
-            user=request.user, team_name_id=challenge_host_team_pk
-        ).exists():
-            response_data = {
-                "error": "Sorry, you do not belong to this Host Team!"
-            }
-            return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
+        membership_error = get_challenge_host_team_membership_error(
+            request, challenge_host_team_pk
+        )
+        if membership_error:
+            return membership_error
 
         serializer = ZipChallengeSerializer(
             data=request.data,
@@ -251,7 +254,9 @@ def challenge_detail(request, challenge_host_team_pk, challenge_pk):
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     try:
-        challenge = Challenge.objects.get(pk=challenge_pk)
+        challenge = Challenge.objects.get(
+            pk=challenge_pk, creator=challenge_host_team
+        )
     except Challenge.DoesNotExist:
         response_data = {"error": "Challenge does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
@@ -3568,7 +3573,19 @@ def get_challenge_by_queue_name(request, queue_name):
     serializer = ZipChallengeSerializer(
         challenge, context={"request": request}
     )
-    response_data = serializer.data
+    response_data = dict(serializer.data)
+    # The code-upload worker moves submissions to the On-Demand fallback
+    # nodegroup only while on_demand_fallback is true, and keeps every other
+    # Job off it while it exists.
+    fallback_nodegroup_name, fallback_ready = get_fallback_nodegroup_state(
+        challenge.pk
+    )
+    response_data["on_demand_fallback"] = bool(
+        fallback_nodegroup_name
+        and fallback_ready
+        and is_on_demand_fallback_enabled(challenge)
+    )
+    response_data["fallback_nodegroup_name"] = fallback_nodegroup_name
     return Response(response_data, status=status.HTTP_200_OK)
 
 
@@ -3827,11 +3844,24 @@ def get_worker_logs(request, challenge_pk):
     end_time = current_time
 
     logs = get_logs_from_cloudwatch(
-        log_group_name, log_stream_prefix, start_time, end_time, pattern, limit
+        log_group_name,
+        log_stream_prefix,
+        start_time,
+        end_time,
+        pattern,
+        limit,
+        extra_secrets=(
+            challenge.aws_access_key_id,
+            challenge.aws_secret_access_key,
+        ),
     )
 
     response_data = {"logs": logs}
-    return Response(response_data, status=status.HTTP_200_OK)
+    return Response(
+        response_data,
+        status=status.HTTP_200_OK,
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @api_view(["PUT"])
@@ -4417,6 +4447,12 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
     except ChallengeHostTeam.DoesNotExist:
         response_data = {"error": "ChallengeHostTeam does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+
+    membership_error = get_challenge_host_team_membership_error(
+        request, challenge_host_team_pk
+    )
+    if membership_error:
+        return membership_error
 
     challenge_queryset = Challenge.objects.filter(
         github_repository=request.data["GITHUB_REPOSITORY"], is_disabled=False
@@ -5734,7 +5770,7 @@ def _authenticate_lambda_request(request):
 
 
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes(())
 @authentication_classes(())
 def get_challenge_autoscale_meta(request, challenge_pk):
@@ -5755,12 +5791,16 @@ def get_challenge_autoscale_meta(request, challenge_pk):
 
     cluster_name = None
     nodegroup_name = None
+    fallback_nodegroup_name = None
     try:
         challenge_evaluation_cluster = ChallengeEvaluationCluster.objects.get(
             challenge=challenge
         )
         cluster_name = challenge_evaluation_cluster.name
         nodegroup_name = challenge_evaluation_cluster.nodegroup_name
+        fallback_nodegroup_name = (
+            challenge_evaluation_cluster.fallback_nodegroup_name
+        )
     except ChallengeEvaluationCluster.DoesNotExist:
         # Some challenges might not have cluster setup yet.
         pass
@@ -5775,6 +5815,13 @@ def get_challenge_autoscale_meta(request, challenge_pk):
         ),
         "cluster_name": cluster_name,
         "nodegroup_name": nodegroup_name,
+        # Set while the challenge has an On-Demand fallback nodegroup to
+        # scale, for the submissions in pending_on_demand_submissions. It
+        # stays set until the fallback is deleted, even once the challenge
+        # left Spot, so that it is still scaled down. The worker moves
+        # submissions there only while the challenge is on Spot (see
+        # get_on_demand_fallback_nodegroup).
+        "fallback_nodegroup_name": fallback_nodegroup_name,
         "is_disabled": challenge.is_disabled,
         "queue": challenge.queue,
         "aws_region": challenge.aws_region
@@ -5787,12 +5834,17 @@ def get_challenge_autoscale_meta(request, challenge_pk):
 
 
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes(())
 @authentication_classes(())
 def get_challenge_pending_submission_count(request, challenge_pk):
     """
     Internal API endpoint to return pending submission counts for autoscaling.
+
+    ``pending_submissions`` counts only the submissions that still need a GPU
+    node. ``status_counts`` has every submission in a pending status, and
+    ``excluded`` says why the rest are not counted: see
+    ``jobs.code_upload_pending``.
     """
     auth_error = _authenticate_lambda_request(request)
     if auth_error:
@@ -5806,36 +5858,15 @@ def get_challenge_pending_submission_count(request, challenge_pk):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    pending_statuses = [
-        Submission.RUNNING,
-        Submission.SUBMITTED,
-        Submission.QUEUED,
-        Submission.RESUMING,
-    ]
-    grouped_counts = (
-        Submission.objects.filter(
-            challenge_phase__challenge=challenge, status__in=pending_statuses
-        )
-        .values("status")
-        .annotate(count=Count("id"))
-    )
-    status_counts = {row["status"]: row["count"] for row in grouped_counts}
-    for status_key in pending_statuses:
-        status_counts.setdefault(status_key, 0)
-
-    pending_submissions = sum(status_counts.values())
+    breakdown = get_code_upload_pending_breakdown(challenge)
     return Response(
-        {
-            "challenge_pk": challenge.pk,
-            "pending_submissions": pending_submissions,
-            "status_counts": status_counts,
-        },
+        {"challenge_pk": challenge.pk, **breakdown},
         status=status.HTTP_200_OK,
     )
 
 
 @api_view(["GET"])
-@throttle_classes([UserRateThrottle])
+@throttle_classes([WorkerRateThrottle])
 @permission_classes(())
 @authentication_classes(())
 def get_autoscale_eligible_challenges(request):
@@ -5913,7 +5944,10 @@ def update_evaluation_module_error(request, challenge_pk):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    challenge.evaluation_module_error = error_message
+    redact = WorkerLogRedactor(
+        (challenge.aws_access_key_id, challenge.aws_secret_access_key)
+    )
+    challenge.evaluation_module_error = redact(str(error_message))
 
     # Update optional worker config fields from the OOM auto-retry Lambda
     worker_memory = request.data.get("worker_memory")

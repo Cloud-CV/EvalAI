@@ -6,7 +6,11 @@ from django.conf import settings
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
 
 app = Celery(broker=settings.CELERY_BROKER_URL)
-app.config_from_object("django.conf:settings")
+# Reads every Django setting that starts with CELERY_ as the Celery setting
+# of the same name in lowercase: CELERY_TASK_ACKS_LATE is task_acks_late.
+# Celery ignores a name it does not know, so a setting spelled any other way
+# has no effect.
+app.config_from_object("django.conf:settings", namespace="CELERY")
 
 celery_queue_name = os.environ.get("CELERY_QUEUE_NAME")
 if settings.DEBUG:

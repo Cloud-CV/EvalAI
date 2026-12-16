@@ -2,11 +2,16 @@ version: '3'
 services:
   memcached:
     image: memcached:1.6.15
+    # Start the containers again when Docker starts, so a reboot of the
+    # server does not leave the site down. The deploy starts django,
+    # nodejs, celery and memcached; nothing else would restart them.
+    restart: unless-stopped
     ports:
       - "11211:11211"
 
   django:
     image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/evalai-staging-backend:${COMMIT_ID}
+    restart: unless-stopped
     env_file:
       - docker/prod/docker_staging.env
     build:
@@ -23,6 +28,7 @@ services:
 
   celery:
     image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/evalai-staging-celery:${COMMIT_ID}
+    restart: unless-stopped
     env_file:
       - docker/prod/docker_staging.env
     build:
@@ -70,6 +76,7 @@ services:
 
   nodejs:
     image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/evalai-staging-frontend:${COMMIT_ID}
+    restart: unless-stopped
     build:
       context: ./
       dockerfile: docker/prod/nodejs/Dockerfile

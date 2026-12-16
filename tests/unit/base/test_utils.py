@@ -14,6 +14,7 @@ from base.utils import (
     RandomFileName,
     SubmissionArtifactFileName,
     decode_data,
+    email_rate_cache_key,
     encode_data,
     get_boto3_client,
     get_or_create_sqs_queue,
@@ -697,7 +698,7 @@ class TestSendEmailRateLimit(unittest.TestCase):
         )
 
         mock_cache.set.assert_called_once_with(
-            "email_rate:recipient@example.com", 1, timeout=60
+            email_rate_cache_key("recipient@example.com"), 1, timeout=60
         )
         mock_msg.send.assert_called_once()
 
@@ -765,7 +766,7 @@ class TestSendEmailRateLimit(unittest.TestCase):
         )
 
         mock_cache.set.assert_called_once_with(
-            "email_rate:recipient@example.com", 6, timeout=60
+            email_rate_cache_key("recipient@example.com"), 6, timeout=60
         )
         mock_msg.send.assert_called_once()
 
@@ -807,7 +808,7 @@ class TestSendEmailRateLimit(unittest.TestCase):
 
         mock_msg.send.assert_called_once()
         mock_cache.set.assert_called_once_with(
-            "email_rate:recipient@example.com", 1, timeout=60
+            email_rate_cache_key("recipient@example.com"), 1, timeout=60
         )
 
 
@@ -979,3 +980,25 @@ class TestDataEncoding(unittest.TestCase):
     def test_decode_data_empty_list(self):
         data = []
         self.assertEqual(decode_data(data), [])
+
+
+class TestEmailRateCacheKey(DjangoTestCase):
+    def test_key_fits_memcached_for_the_longest_address(self):
+        # memcached refuses keys over 250 characters or with spaces; an
+        # address can be 254 characters.
+        recipient = "{}@{}.com".format("a" * 64, "b" * 185)
+
+        key = email_rate_cache_key(recipient)
+
+        self.assertLessEqual(len(key), 200)
+        self.assertNotRegex(key, r"\s")
+
+    def test_same_key_whatever_the_case_or_surrounding_spaces(self):
+        self.assertEqual(
+            email_rate_cache_key(" Recipient@Example.COM "),
+            email_rate_cache_key("recipient@example.com"),
+        )
+        self.assertNotEqual(
+            email_rate_cache_key("recipient@example.com"),
+            email_rate_cache_key("other@example.com"),
+        )

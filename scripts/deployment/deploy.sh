@@ -36,20 +36,20 @@ validate_target_environment() {
     fi
 }
 
-resolve_deployment_instance_host() {
-    if [[ -n "${TARGET_INSTANCE_HOST:-}" ]]; then
-        echo "${TARGET_INSTANCE_HOST}"
+resolve_deployment_instance_id() {
+    if [[ -n "${TARGET_INSTANCE_ID:-}" ]]; then
+        echo "${TARGET_INSTANCE_ID}"
         return
     fi
 
     case "${target_environment}" in
         production)
-            require_variable PRODUCTION_INSTANCE
-            echo "${PRODUCTION_INSTANCE}"
+            require_variable PRODUCTION_INSTANCE_ID
+            echo "${PRODUCTION_INSTANCE_ID}"
             ;;
         staging)
-            require_variable STAGING_INSTANCE
-            echo "${STAGING_INSTANCE}"
+            require_variable STAGING_INSTANCE_ID
+            echo "${STAGING_INSTANCE_ID}"
             ;;
         *)
             echo ""
@@ -119,14 +119,20 @@ fetch_all_challenge_queue_names() {
 perform_auto_deploy() {
     validate_target_environment
     require_variable AWS_ACCOUNT_ID
-    require_variable JUMPBOX_INSTANCE
 
-    local deployment_instance_host
-    deployment_instance_host="$(resolve_deployment_instance_host)"
-    if [[ -z "${deployment_instance_host}" ]]; then
-        echo "Deployment target host is empty. Set TARGET_INSTANCE_HOST or STAGING_INSTANCE / PRODUCTION_INSTANCE for '${target_environment}'."
+    local deployment_instance_id
+    deployment_instance_id="$(resolve_deployment_instance_id)"
+    if [[ ! "${deployment_instance_id}" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]]; then
+        echo "Deployment target must be an EC2 instance ID (i-...). Set TARGET_INSTANCE_ID or STAGING_INSTANCE_ID / PRODUCTION_INSTANCE_ID for '${target_environment}'."
         exit 1
     fi
+
+    if ! command -v session-manager-plugin >/dev/null 2>&1; then
+        echo "session-manager-plugin is not installed. The deploy reaches the server through AWS Systems Manager Session Manager and needs it:"
+        echo "https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
+        exit 1
+    fi
+
     local ssh_private_key_path="${SSH_PRIVATE_KEY_PATH:-scripts/deployment/evalai.pem}"
     local deploy_ssh_known_hosts_path="${DEPLOY_SSH_KNOWN_HOSTS_PATH:-$HOME/.ssh/known_hosts}"
 
@@ -143,31 +149,26 @@ perform_auto_deploy() {
 
     chmod 600 "${ssh_private_key_path}"
 
-    # Host names and User ubuntu live only in a short-lived chmod 600 SSH client config so
-    # argv/logs show Host aliases (evalai-deploy-jump / evalai-deploy-target), not IPs/DNS/user.
-    # HostKeyAlias keeps known_hosts entries aligned with those aliases instead of the raw IPs.
+    # The instance ID and User ubuntu live only in a short-lived chmod 600 SSH client config so
+    # the ssh command line shows the Host alias evalai-deploy-target, not the instance or user.
+    # HostKeyAlias keeps the known_hosts entry under that alias, so it does not depend on how
+    # the server is reached.
+    #
+    # SSH runs inside a Session Manager session (AWS-StartSSHSession) instead of hopping
+    # through a jump host: the server needs no inbound SSH rule, and access is granted by
+    # the deploy role's ssm:StartSession permission. SSH still authenticates with the deploy
+    # key and checks the server's host key. ServerAliveInterval keeps quiet stretches of
+    # the deploy (migrations, image pulls) from reaching Session Manager's idle timeout.
     ssh_deploy_client_config="$(mktemp)"
     chmod 600 "${ssh_deploy_client_config}"
     trap 'rm -f "${ssh_deploy_client_config}"' EXIT
 
-    ssh_proxy_via_jump=$(printf 'ssh -F %q -W %%h:%%p evalai-deploy-jump' "${ssh_deploy_client_config}")
+    ssh_proxy_via_session_manager=$(printf 'aws ssm start-session --region %q --target %%h --document-name AWS-StartSSHSession --parameters portNumber=%%p' "${aws_region}")
 
     {
         printf '%s\n' \
-            'Host evalai-deploy-jump' \
-            "    HostName ${JUMPBOX_INSTANCE}" \
-            '    HostKeyAlias evalai-deploy-jump' \
-            '    User ubuntu' \
-            "    IdentityFile ${ssh_private_key_path}" \
-            '    IdentitiesOnly yes' \
-            '    StrictHostKeyChecking yes' \
-            '    CheckHostIP no' \
-            "    UserKnownHostsFile ${deploy_ssh_known_hosts_path}" \
-            '    BatchMode yes' \
-            '    LogLevel ERROR' \
-            '' \
             'Host evalai-deploy-target' \
-            "    HostName ${deployment_instance_host}" \
+            "    HostName ${deployment_instance_id}" \
             '    HostKeyAlias evalai-deploy-target' \
             '    User ubuntu' \
             "    IdentityFile ${ssh_private_key_path}" \
@@ -177,7 +178,8 @@ perform_auto_deploy() {
             "    UserKnownHostsFile ${deploy_ssh_known_hosts_path}" \
             '    BatchMode yes' \
             '    LogLevel ERROR' \
-            "    ProxyCommand ${ssh_proxy_via_jump}"
+            '    ServerAliveInterval 60' \
+            "    ProxyCommand ${ssh_proxy_via_session_manager}"
     } >"${ssh_deploy_client_config}"
 
     ssh -F "${ssh_deploy_client_config}" evalai-deploy-target <<ENDSSH
@@ -191,6 +193,15 @@ export ECR_REGISTRY_REGION="${ecr_registry_region}"
 export TARGET_ENVIRONMENT="${target_environment}"
 export DRY_RUN_DEPLOYMENT="${dry_run_deployment}"
 
+# The deploy moves this copy of the repository to the commit being deployed
+# (see below). Refuse before changing anything on the server, including the
+# image prune, if tracked files have local edits, so they are not discarded.
+if [[ -n "\$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "ERROR: tracked files in ~/Projects/EvalAI on the server have local edits. Commit or discard them, then deploy again:" >&2
+    git status --short --untracked-files=no >&2
+    exit 1
+fi
+
 # Each deploy pulls images tagged with a new commit ID, and nothing removed the
 # old ones, so they piled up until the root disk was full and docker login could
 # not even save its credentials file. Prune before anything below writes to disk.
@@ -203,6 +214,39 @@ if [[ "\${DRY_RUN_DEPLOYMENT}" != "true" ]]; then
 fi
 echo "Root disk usage on the deployment host:"
 df -h /
+
+# Every docker compose command below reads docker-compose-\${TARGET_ENVIRONMENT}.yml
+# from this server's copy of the repository, and nothing else updates that
+# copy, so a merged and deployed change to a compose file never took effect.
+# Move the copy to the commit being deployed, also when that is an older commit
+# on the branch (a rollback). Local edits to tracked files were refused above.
+# Stop instead of overwriting ignored files that an older commit still tracked
+# (the env files were tracked before #5131). Other untracked files are left alone.
+git fetch --quiet origin "\${TARGET_ENVIRONMENT}"
+deploy_branch_tip="\$(git rev-parse FETCH_HEAD)"
+deploy_checkout_target="\${COMMIT_ID}"
+if [[ "\${deploy_checkout_target}" == "latest" ]]; then
+    deploy_checkout_target="\${deploy_branch_tip}"
+fi
+if ! deploy_checkout_commit="\$(git rev-parse --verify --quiet "\${deploy_checkout_target}^{commit}")"; then
+    echo "ERROR: commit \${deploy_checkout_target} is not in the server's copy of the repository, even after fetching origin/\${TARGET_ENVIRONMENT}." >&2
+    exit 1
+fi
+if ! git merge-base --is-ancestor "\${deploy_checkout_commit}" "\${deploy_branch_tip}"; then
+    echo "ERROR: commit \${deploy_checkout_commit} is not on origin/\${TARGET_ENVIRONMENT}." >&2
+    exit 1
+fi
+# The image pulls and the worker refresh below select images by COMMIT_ID. Pin
+# it to the commit the copy moves to, so that a deploy run without a commit ID
+# (COMMIT_ID=latest) cannot pair one commit's compose file with another
+# commit's images. If that commit has no images, the pull fails.
+export COMMIT_ID="\${deploy_checkout_commit}"
+if [[ "\${DRY_RUN_DEPLOYMENT}" == "true" ]]; then
+    echo "Dry run: would move ~/Projects/EvalAI from \$(git rev-parse --short HEAD) to \${deploy_checkout_commit:0:8}."
+else
+    git checkout --quiet --no-overwrite-ignore -B "\${TARGET_ENVIRONMENT}" "\${deploy_checkout_commit}"
+    echo "~/Projects/EvalAI is now at \$(git log -1 --format='%h %s')."
+fi
 
 # Authenticate against the registry region the compose files actually pin, not
 # AWS_DEFAULT_REGION -- see ecr_registry_region in scripts/deployment/deploy.sh.

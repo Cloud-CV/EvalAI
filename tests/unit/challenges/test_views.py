@@ -40,7 +40,10 @@ from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from jobs.models import Submission
-from jobs.serializers import ChallengeSubmissionManagementSerializer
+from jobs.serializers import (
+    ChallengeSubmissionManagementSerializer,
+    SubmissionSerializer,
+)
 from moto import mock_s3
 from participants.models import Participant, ParticipantTeam
 from rest_framework import status
@@ -114,6 +117,52 @@ class BaseAPITestClass(APITestCase):
         )
 
         self.client.force_authenticate(user=self.user)
+
+
+class GetWorkerLogsTest(BaseAPITestClass):
+    def setUp(self):
+        super().setUp()
+        self.url = reverse_lazy(
+            "challenges:get_worker_logs",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_host_receives_filtered_uncached_logs(self, client):
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.save()
+        client.return_value.filter_log_events.return_value = {
+            "events": [
+                {"message": "Scored submission"},
+                {"message": "old\nRDS_PASSWORD=old-value"},
+                {"message": "failed using fake-host-value"},
+            ],
+        }
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(
+            response.data["logs"],
+            [
+                "Scored submission",
+                "old\n[REDACTED]",
+                "failed using [REDACTED]",
+            ],
+        )
+
+    @mock.patch("challenges.views.get_logs_from_cloudwatch")
+    def test_participant_cannot_read_logs(self, fetch):
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        fetch.assert_not_called()
+
+    @mock.patch("challenges.views.get_logs_from_cloudwatch")
+    def test_anonymous_viewer_cannot_read_logs(self, fetch):
+        self.client.force_authenticate(user=None)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        fetch.assert_not_called()
 
 
 class GetChallengeTest(BaseAPITestClass):
@@ -566,6 +615,29 @@ class CreateChallengeTest(BaseAPITestClass):
         response = self.client.post(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
+    def test_deactivated_member_cannot_create_a_challenge(self):
+        member = ChallengeHost.objects.create(
+            user=self.participant_user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.WRITE,
+        )
+        url = reverse_lazy(
+            "hosts:get_challenge_host_details",
+            kwargs={
+                "challenge_host_team_pk": self.challenge_host_team.pk,
+                "pk": member.pk,
+            },
+        )
+        response = self.client.patch(url, {"status": ChallengeHost.DENIED})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.post(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(
+            Challenge.objects.filter(title=self.data["title"]).exists()
+        )
+
 
 class GetParticularChallenge(BaseAPITestClass):
     def setUp(self):
@@ -826,6 +898,30 @@ class UpdateParticularChallenge(BaseAPITestClass):
             "title": self.update_challenge_title,
             "submission_guidelines": self.update_submission_guidelines,
         }
+
+    def test_deactivated_founder_cannot_edit_the_challenge(self):
+        self.challenge_host.status = ChallengeHost.DENIED
+        self.challenge_host.save()
+        response = self.client.patch(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.title, "Test Challenge")
+
+    def test_cannot_move_challenge_to_another_host_team_by_editing(self):
+        other = ChallengeHostTeam.objects.create(
+            team_name="Other team", created_by=self.participant_user
+        )
+        url = reverse_lazy(
+            "challenges:get_challenge_detail",
+            kwargs={
+                "challenge_host_team_pk": other.pk,
+                "challenge_pk": self.challenge.pk,
+            },
+        )
+        response = self.client.patch(url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.creator, self.challenge_host_team)
 
     def test_particular_challenge_partial_update(self):
         # pylint: disable=attribute-defined-outside-init
@@ -5967,6 +6063,42 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
         self.assertEqual(response_phase2.data["results"], [])
         self.assertEqual(response_phase2.status_code, status.HTTP_200_OK)
 
+    def test_public_submission_does_not_publish_its_log_links(self):
+        self.challenge5.participant_teams.add(self.participant_team6)
+        submission = self.submission1
+        submission.is_public = True
+        submission.stdout_file = "stdout.txt"
+        submission.stderr_file = "stderr.txt"
+        submission.environment_log_file = "environment.txt"
+        submission.save()
+        self.assertNotIn(
+            "environment_log_file", SubmissionSerializer(submission).data
+        )
+        url = reverse_lazy(
+            "challenges:get_all_submissions_of_challenge",
+            kwargs={
+                "challenge_pk": self.challenge5.pk,
+                "challenge_phase_pk": self.challenge5_phase3.pk,
+            },
+        )
+        self.client.force_authenticate(user=self.user5)
+        host = self.client.get(url).data["results"][0]
+        self.assertTrue(
+            host["environment_log_file"].endswith("environment.txt")
+        )
+
+        self.client.force_authenticate(user=self.user6)
+        participant = self.client.get(url).data["results"][0]
+        self.assertNotIn("environment_log_file", participant)
+        for field in ("stdout_file", "stderr_file"):
+            self.assertTrue(participant[field])
+            self.assertEqual(participant[field], host[field])
+
+        self.client.force_authenticate(user=self.user7)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertNotIn("results", response.data)
+
     def test_get_all_submissions_when_user_is_participant_of_challenge(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init
             reverse_lazy(
@@ -7912,6 +8044,12 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         self.challenge_host_team = ChallengeHostTeam.objects.create(
             team_name="Test Challenge Host Team", created_by=self.user
         )
+        self.challenge_host = ChallengeHost.objects.create(
+            user=self.user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.SELF,
+            permissions=ChallengeHost.ADMIN,
+        )
 
         with open(
             join(
@@ -7968,6 +8106,28 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         response = self.client.post(self.url, {})
         self.assertEqual(list(response.data.values())[0], expected["error"])
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_inactive_host_cannot_create_a_challenge_using_github(self):
+        self.challenge_host.status = ChallengeHost.DENIED
+        self.challenge_host.save()
+        url = reverse_lazy(
+            "challenges:create_or_update_github_challenge",
+            kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
+        )
+        with mock.patch("challenges.views.requests.get") as download:
+            download.return_value.status_code = 200
+            download.return_value.content = self.test_zip_file.read()
+            response = self.client.post(
+                url,
+                {
+                    "GITHUB_REPOSITORY": "https://github.com/example/benchmark",
+                    "zip_configuration": self.input_zip_file,
+                },
+                format="multipart",
+            )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        download.assert_not_called()
+        self.assertFalse(ChallengeConfiguration.objects.exists())
 
     def test_create_challenge_using_github_success(self):
         self.url = reverse_lazy(
@@ -8043,15 +8203,6 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         self.assertEqual(initial_challenge_configs.count(), 1)
         initial_challenge_config = initial_challenge_configs.first()
         initial_challenge_config_pk = initial_challenge_config.pk
-
-        # Create ChallengeHost so user is recognized as a host of the challenge
-        # This is needed for the update request to pass the permission check
-        ChallengeHost.objects.create(
-            user=self.user,
-            team_name=self.challenge_host_team,
-            status=ChallengeHost.ACCEPTED,
-            permissions=ChallengeHost.ADMIN,
-        )
 
         # Second push - update challenge
         # Create fresh zip files for second request
@@ -8158,13 +8309,6 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             response.status_code,
             201,
             f"Create failed: {response.data if hasattr(response, 'data') else response.content}",
-        )
-
-        ChallengeHost.objects.create(
-            user=self.user,
-            team_name=self.challenge_host_team,
-            status=ChallengeHost.ACCEPTED,
-            permissions=ChallengeHost.ADMIN,
         )
 
         # Second push - update challenge, capture query count
@@ -8957,6 +9101,8 @@ class ChallengeAutoscaleInternalAPITest(BaseAPITestClass):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_pending_submission_count_success(self):
+        # A live worker, so resuming submissions can still be picked up.
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=1)
         with self.settings(MEDIA_ROOT="/tmp/evalai"):
             phase = ChallengePhase.objects.create(
                 name="Phase 1",
@@ -9012,6 +9158,203 @@ class ChallengeAutoscaleInternalAPITest(BaseAPITestClass):
         self.assertEqual(response.data["status_counts"]["running"], 1)
         self.assertEqual(response.data["status_counts"]["queued"], 1)
         self.assertEqual(response.data["status_counts"]["resuming"], 1)
+        self.assertEqual(
+            response.data["excluded"],
+            {"awaiting_scoring": 0, "stale": 0, "waiting_for_worker": 0},
+        )
+        self.assertTrue(response.data["has_worker"])
+
+    def test_pending_submission_count_leaves_out_work_with_no_worker(self):
+        # With the worker deleted, nothing can start a submitted submission,
+        # so it must not keep a GPU node up.
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=None)
+        with self.settings(MEDIA_ROOT="/tmp/evalai"):
+            phase = ChallengePhase.objects.create(
+                name="Phase 1",
+                description="Description for Phase 1",
+                leaderboard_public=False,
+                is_public=True,
+                start_date=timezone.now() - timedelta(days=2),
+                end_date=timezone.now() + timedelta(days=1),
+                challenge=self.challenge,
+                codename="phase_1_codename_no_worker",
+                test_annotation=SimpleUploadedFile(
+                    "test_annotation_no_worker.txt",
+                    b"Dummy file content",
+                    content_type="text/plain",
+                ),
+            )
+            Submission.objects.create(
+                participant_team=self.participant_team,
+                challenge_phase=phase,
+                created_by=self.user,
+                status=Submission.SUBMITTED,
+                input_file=SimpleUploadedFile(
+                    "test_file_no_worker.txt",
+                    b"Dummy file content",
+                    content_type="text/plain",
+                ),
+            )
+
+        with mock.patch.dict(
+            os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}
+        ):
+            response = self._client_with_auth().get(
+                self.pending_url, format="json"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["pending_submissions"], 0)
+        self.assertEqual(response.data["status_counts"]["submitted"], 1)
+        self.assertEqual(response.data["excluded"]["waiting_for_worker"], 1)
+        self.assertFalse(response.data["has_worker"])
+
+
+class OnDemandFallbackAPITest(BaseAPITestClass):
+    """EvalAI tells the autoscale Lambda which nodegroup is a Spot
+    challenge's On-Demand fallback, and the worker whether there is one."""
+
+    def setUp(self):
+        super().setUp()
+        self.auth_token = "test-lambda-secret-token"
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_docker_based=True, queue="fallback-queue"
+        )
+        self.cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="fallback-cluster",
+            nodegroup_name="test-ng",
+            fallback_nodegroup_name="test-ng-on-demand",
+            fallback_nodegroup_ready=True,
+        )
+
+    def _get(self, url, capacity_type, lambda_name="autoscale-lambda"):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type=capacity_type
+        )
+        client = self.client
+        if url == "meta":
+            url = reverse_lazy(
+                "challenges:get_challenge_autoscale_meta",
+                kwargs={"challenge_pk": self.challenge.pk},
+            )
+            client = APIClient()
+            client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.auth_token}")
+        else:
+            url = reverse_lazy(
+                "challenges:get_challenge_by_queue_name",
+                kwargs={"queue_name": "fallback-queue"},
+            )
+        with mock.patch.dict(
+            os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}
+        ), mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value=lambda_name,
+        ):
+            response = client.get(url, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.data
+
+    def test_meta_names_the_fallback_nodegroup_of_a_spot_challenge(self):
+        data = self._get("meta", "SPOT")
+        self.assertEqual(data["fallback_nodegroup_name"], "test-ng-on-demand")
+
+    def test_meta_names_a_fallback_until_it_is_deleted(self):
+        """A challenge that left Spot keeps its fallback nodegroup until EKS
+        takes its deletion, and the Lambda must still scale it down."""
+        for capacity_type, lambda_name in (
+            ("ON_DEMAND", "autoscale-lambda"),
+            ("SPOT", ""),
+        ):
+            with self.subTest(capacity_type=capacity_type):
+                data = self._get("meta", capacity_type, lambda_name)
+                self.assertEqual(
+                    data["fallback_nodegroup_name"], "test-ng-on-demand"
+                )
+                data = self._get("queue", capacity_type, lambda_name)
+                self.assertIs(data["on_demand_fallback"], False)
+
+    def test_worker_learns_whether_it_falls_back_to_on_demand(self):
+        for capacity_type, expected in (("SPOT", True), ("ON_DEMAND", False)):
+            with self.subTest(capacity_type=capacity_type):
+                data = self._get("queue", capacity_type)
+                self.assertIs(data["on_demand_fallback"], expected)
+                self.assertEqual(data["worker_capacity_type"], capacity_type)
+
+    def test_spot_challenge_without_a_created_fallback_has_none(self):
+        """A Spot challenge whose fallback was never created, or could not
+        be, keeps its submissions on Spot, and the Lambda scales no
+        fallback."""
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).update(
+            fallback_nodegroup_name=None
+        )
+        self.assertIsNone(self._get("meta", "SPOT")["fallback_nodegroup_name"])
+        self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
+
+    def test_fallback_being_replaced_is_scaled_but_takes_no_moves(self):
+        """A fallback whose deletion EKS may or may not have taken."""
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).update(
+            fallback_nodegroup_ready=False
+        )
+        self.assertEqual(
+            self._get("meta", "SPOT")["fallback_nodegroup_name"],
+            "test-ng-on-demand",
+        )
+        self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
+
+    def test_one_fallback_sync_runs_at_a_time(self):
+        """The claim, its release and the writes made under it, against
+        the database."""
+        import uuid
+
+        from challenges import aws_utils
+        from django.utils import timezone
+
+        first, second = uuid.uuid4(), uuid.uuid4()
+        self.assertTrue(
+            aws_utils._claim_fallback_sync(self.challenge.pk, first)
+        )
+        self.cluster.refresh_from_db()
+        self.assertFalse(self.cluster.fallback_nodegroup_ready)
+        with self.assertRaises(aws_utils.FallbackSyncBusy):
+            aws_utils._claim_fallback_sync(self.challenge.pk, second)
+        # Only the holder's writes land.
+        self.assertFalse(
+            aws_utils._record_fallback_nodegroup(
+                self.challenge.pk,
+                only_for_sync=second,
+                fallback_nodegroup_ready=True,
+            )
+        )
+        self.assertTrue(
+            aws_utils._record_fallback_nodegroup(
+                self.challenge.pk,
+                only_for_sync=first,
+                fallback_nodegroup_ready=True,
+            )
+        )
+        # A release by another sync does not end the claim; the holder's
+        # does.
+        aws_utils._release_fallback_sync(self.challenge.pk, second)
+        with self.assertRaises(aws_utils.FallbackSyncBusy):
+            aws_utils._claim_fallback_sync(self.challenge.pk, second)
+        aws_utils._release_fallback_sync(self.challenge.pk, first)
+        self.assertTrue(
+            aws_utils._claim_fallback_sync(self.challenge.pk, second)
+        )
+        # A claim left by a sync that was stopped expires.
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).update(
+            fallback_sync_expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        self.assertTrue(
+            aws_utils._claim_fallback_sync(self.challenge.pk, first)
+        )
+
+    def test_challenge_without_a_cluster_has_no_fallback(self):
+        ChallengeEvaluationCluster.objects.filter(pk=self.cluster.pk).delete()
+        self.assertIsNone(self._get("meta", "SPOT")["fallback_nodegroup_name"])
+        self.assertIs(self._get("queue", "SPOT")["on_demand_fallback"], False)
 
 
 class AutoscaleEligibleChallengesAPITest(BaseAPITestClass):

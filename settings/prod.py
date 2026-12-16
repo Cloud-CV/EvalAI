@@ -1,4 +1,6 @@
 import os
+import re
+from urllib.parse import unquote
 
 import sentry_sdk
 from django.core.exceptions import ImproperlyConfigured
@@ -39,7 +41,103 @@ def _sentry_before_send(event, hint):
             message = str(exc_value).lower()
             if "write error" in message or "broken pipe" in message:
                 return None
-    return event
+    return _without_url_secrets(event)
+
+
+def _sentry_before_send_transaction(event, hint):
+    return _without_url_secrets(event)
+
+
+# The parts of a URL that hold a secret: the key in an email verification
+# link, and the user ID and token in a password reset link. Sentry's own
+# scrubbing filters fields by name, not parts of a URL. A URL can also appear
+# encoded inside another one, so a slash can be %2F (or %252F).
+_URL_SLASH = r"(?:/|%(?:25)?2F)"
+_URL_PART = r"(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\s\"'<>])+"
+
+
+def _route(path):
+    """A route's path as a pattern that also matches each character
+    percent-encoded (%61 for "a"): Django decodes them before routing, but
+    a URL in a breadcrumb or message keeps them."""
+    return "".join(
+        _URL_SLASH
+        if c == "/"
+        else "(?:%s|%%(?:25)?%02x)" % (re.escape(c), ord(c))
+        for c in path
+    )
+
+
+# The app's verification link (account-confirm-email/<key>) and allauth's
+# (accounts/confirm-email/<key>).
+_VERIFICATION_URL = re.compile(
+    "(" + _route("confirm-email/") + ")(" + _URL_PART + ")", re.IGNORECASE
+)
+# The app's reset link (password/reset/confirm/<uid>/<token>).
+_RESET_URL = re.compile(
+    "(" + _route("password/reset/confirm/") + ")"
+    "(" + _URL_PART + ")(" + _URL_SLASH + ")(" + _URL_PART + ")",
+    re.IGNORECASE,
+)
+# allauth's reset link (password/reset/key/<uid>-<token>).
+_RESET_KEY_URL = re.compile(
+    "(" + _route("password/reset/key/") + ")(" + _URL_PART + ")", re.IGNORECASE
+)
+# Keys and tokens are longer; a shorter match, such as the "dist" of a
+# relative template URL, is not filtered wherever else it appears.
+_MIN_SECRET_LENGTH = 8
+
+
+def _without_url_secrets(event):
+    """Filter the secrets of verification and reset URLs out of a Sentry
+    event. They are filtered in the URLs themselves, such as the request's
+    URL and Django's "Not Found" log lines, and wherever the same key or
+    token appears on its own, such as a stack frame's local variables:
+    allauth looks the key up as `key`, and again as `key.lower()`."""
+    found = set()
+
+    def collect(text):
+        found.update(m.group(2) for m in _VERIFICATION_URL.finditer(text))
+        found.update(m.group(4) for m in _RESET_URL.finditer(text))
+        for m in _RESET_KEY_URL.finditer(text):
+            # allauth's view gets the token on its own, as `key`.
+            found.update((m.group(2), m.group(2).partition("-")[2]))
+        return text
+
+    _map_strings(event, collect)
+    secrets = set()
+    for secret in found:
+        for form in (secret, unquote(secret), unquote(unquote(secret))):
+            secrets.update((form, form.lower()))
+    secrets = sorted(
+        (s for s in secrets if len(s) >= _MIN_SECRET_LENGTH),
+        key=len,
+        reverse=True,
+    )
+
+    def filter_secrets(text):
+        text = _VERIFICATION_URL.sub(r"\1[Filtered]", text)
+        text = _RESET_URL.sub(r"\1[Filtered]\3[Filtered]", text)
+        text = _RESET_KEY_URL.sub(r"\1[Filtered]", text)
+        for secret in secrets:
+            text = text.replace(secret, "[Filtered]")
+        return text
+
+    return _map_strings(event, filter_secrets)
+
+
+def _map_strings(value, function, depth=0):
+    """Replace every string in a Sentry event with function(string)."""
+    if isinstance(value, str):
+        return function(value)
+    if depth < 20:
+        if isinstance(value, dict):
+            for key in value:
+                value[key] = _map_strings(value[key], function, depth + 1)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                value[index] = _map_strings(item, function, depth + 1)
+    return value
 
 
 DEBUG = False
@@ -116,9 +214,44 @@ EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS")
 # Hide API Docs on production environment
 REST_FRAMEWORK_DOCS = {"HIDE_DOCS": True}
 
-# Port number for the python-memcached cache backend.
-CACHES["default"]["LOCATION"] = os.environ.get(  # noqa: F405
-    "MEMCACHED_LOCATION"
+# The memcached service that docker-compose-production.yml and
+# docker-compose-staging.yml run beside django and celery. The deployed env
+# files set MEMCACHED_LOCATION to "None", which python-memcached took as a
+# host it could not reach, failing silently: the cache held nothing, so the
+# rate limits and alerts built on it never took effect.
+DEFAULT_MEMCACHED_LOCATION = "memcached:11211"
+_memcached_location = os.environ.get("MEMCACHED_LOCATION", "").strip()
+if _memcached_location in ("", "None"):
+    _memcached_location = DEFAULT_MEMCACHED_LOCATION
+CACHES["default"]["LOCATION"] = _memcached_location  # noqa: F405
+
+# Requests reach Django through the load balancer and then nginx, and each
+# appends to X-Forwarded-For. Use the address the load balancer saw, so a
+# client cannot choose its own identity for the per-IP rate limits by
+# sending an X-Forwarded-For header of its own.
+REST_FRAMEWORK = {**REST_FRAMEWORK, "NUM_PROXIES": 2}  # noqa: F405
+
+
+def _sentry_release():
+    """Return the commit being run, so each Sentry event names its deploy.
+
+    SENTRY_RELEASE wins if set. Otherwise use the commit every image is
+    built with (EVALAI_GIT_REVISION, see the Dockerfiles), which the SDK
+    does not read by itself.
+    """
+    for name in ("SENTRY_RELEASE", "EVALAI_GIT_REVISION"):
+        value = os.environ.get(name, "").strip()
+        if value and value != "unknown":
+            return value
+    return None
+
+
+# Trace a tenth of requests and Celery tasks everywhere but staging, which
+# has little traffic and is where a change is checked first. Production
+# traced every request, sending Sentry one near-identical trace per request;
+# a tenth still shows the slow endpoints and their N+1 queries.
+SENTRY_TRACES_SAMPLE_RATE = (
+    1.0 if os.environ.get("ENVIRONMENT") == "staging" else 0.1
 )
 
 # Initialize Sentry SDK
@@ -126,13 +259,13 @@ sentry_sdk.init(
     dsn=os.environ.get("SENTRY_URL"),
     integrations=[DjangoIntegration()],
     before_send=_sentry_before_send,
-    # Set traces_sample_rate to 1.0 to capture 100% of transactions for
-    # performance monitoring.
-    traces_sample_rate=1.0,
-    # Set profiles_sample_rate to 1.0 to profile 100% of sampled transactions.
+    before_send_transaction=_sentry_before_send_transaction,
+    traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE,
+    # Relative to traces_sample_rate: profile every traced request.
     profiles_sample_rate=1.0,
     send_default_pii=True,
     environment=os.environ.get("ENVIRONMENT"),
+    release=_sentry_release(),
 )
 
 # https://docs.djangoproject.com/en/1.10/ref/settings/#secure-proxy-ssl-header
@@ -144,6 +277,6 @@ LOGGING["root"] = {  # noqa
 }
 
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 200
-CELERYD_PREFETCH_MULTIPLIER = 1
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_TASK_SOFT_TIME_LIMIT = 50 * 60  # 50 minutes
 CELERY_TASK_TIME_LIMIT = 60 * 60  # 60 minutes

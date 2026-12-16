@@ -473,6 +473,37 @@ class TestHandleSubmissionResume(unittest.TestCase):
         self.assertTrue(message["is_static_dataset_code_upload_submission"])
 
     @mock.patch("jobs.utils.SubmissionSerializer")
+    def test_resuming_a_static_submission_clears_its_predictions(
+        self, mock_SubmissionSerializer
+    ):
+        """The resumed run uploads its own, and only a run's first upload
+        is scored."""
+        mock_serializer = mock_SubmissionSerializer.return_value
+        mock_serializer.is_valid.return_value = True
+        reset = {"job_time_limit": None, "job_deadline_at": None}
+        for static, expected in (
+            (
+                True,
+                dict(
+                    reset,
+                    submission_input_file=None,
+                    scoring_publish_pending_since=None,
+                ),
+            ),
+            (False, reset),
+        ):
+            with self.subTest(static=static):
+                mock_serializer.save.reset_mock()
+                submission = mock.Mock()
+                challenge = submission.challenge_phase.challenge
+                challenge.is_static_dataset_code_upload = static
+                challenge.is_docker_based = False
+
+                handle_submission_resume(submission, "resuming")
+
+                mock_serializer.save.assert_called_once_with(**expected)
+
+    @mock.patch("jobs.utils.SubmissionSerializer")
     @mock.patch("jobs.utils.timezone.now")
     @mock.patch("jobs.utils.requests.get")
     def test_handle_submission_rerun(
@@ -500,6 +531,10 @@ class TestHandleSubmissionResume(unittest.TestCase):
         }
 
         message = handle_submission_rerun(mock_submission, "resumed")
+        # The re-run has no Job yet, so no deadline, and no predictions.
+        self.assertIsNone(mock_submission.job_deadline_at)
+        self.assertIsNone(mock_submission.submission_input_file)
+        self.assertIsNone(mock_submission.scoring_publish_pending_since)
         self.assertEqual(message["challenge_pk"], 3)
         self.assertEqual(message["phase_pk"], 2)
         self.assertIsNone(

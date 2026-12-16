@@ -67,20 +67,31 @@ def _call_evalai_api(path):
     return json.loads(payload)
 
 
-def _get_nodegroup_name(eks_client, cluster_name, configured_nodegroup=None):
+def _get_nodegroup_name(
+    eks_client,
+    cluster_name,
+    configured_nodegroup=None,
+    fallback_nodegroup=None,
+):
     """
     Resolve the nodegroup to scale.
 
     Prefers the name recorded on the challenge at nodegroup creation. Falling
     back to the first entry of list_nodegroups is non-deterministic once a
-    cluster has more than one nodegroup, so it is only a last resort.
+    cluster has more than one nodegroup, so it is only a last resort. A Spot
+    challenge's On-Demand fallback nodegroup, which EvalAI reports by name,
+    is never the main one.
     """
     if configured_nodegroup:
         return configured_nodegroup
 
-    nodegroups = eks_client.list_nodegroups(clusterName=cluster_name).get(
-        "nodegroups", []
-    )
+    nodegroups = [
+        name
+        for name in eks_client.list_nodegroups(clusterName=cluster_name).get(
+            "nodegroups", []
+        )
+        if name != fallback_nodegroup
+    ]
     if not nodegroups:
         raise ValueError(
             "No nodegroups found for cluster '{0}'".format(cluster_name)
@@ -179,7 +190,10 @@ def _build_eks_client(aws_region, challenge_meta):
 
 def _scale_challenge(challenge_pk):
     """
-    Reconcile one challenge's nodegroup against its pending submission count.
+    Reconcile one challenge's nodegroups against its pending submissions.
+
+    The main nodegroup is scaled for the submissions that run on it, and a
+    Spot challenge's On-Demand fallback nodegroup for those moved there.
 
     Raises:
         AutoscaleError: on failures that should be retried and alarmed on.
@@ -224,31 +238,176 @@ def _scale_challenge(challenge_pk):
         return {"statusCode": 200, "body": "No cluster configured"}
 
     pending_submissions = int(pending_data.get("pending_submissions", 0))
+    # EvalAI leaves out submissions that no longer need a node (stuck ones,
+    # static ones waiting only for scoring, and ones waiting for a worker
+    # that does not exist). Log them, so a scale-down with submissions still
+    # pending in EvalAI can be explained from this log alone.
+    excluded = pending_data.get("excluded") or {}
+    if any(excluded.values()):
+        logger.info(
+            "Challenge %s: %s pending submissions need a node; not counted: "
+            "%s (worker present: %s)",
+            challenge_pk,
+            pending_submissions,
+            excluded,
+            pending_data.get("has_worker"),
+        )
     scale_up_cap = int(challenge_meta.get("scale_up_cap", 1))
     aws_region = challenge_meta.get("aws_region") or AWS_REGION
     force_scale_down = _should_force_scale_down(challenge_meta)
+    # A Spot challenge's submissions that the worker moved to On-Demand run
+    # only on its fallback nodegroup, so they are scaled for there and not on
+    # the main nodegroup. A challenge without one (an On-Demand challenge, or
+    # one whose fallback was deleted when it left Spot) runs them on its main
+    # nodegroup.
+    fallback_nodegroup_name = challenge_meta.get("fallback_nodegroup_name")
+    on_demand_pending = 0
+    if fallback_nodegroup_name:
+        on_demand_pending = min(
+            int(pending_data.get("pending_on_demand_submissions", 0)),
+            pending_submissions,
+        )
+    main_pending = pending_submissions - on_demand_pending
 
     try:
         eks_client = _build_eks_client(aws_region, challenge_meta)
+    except (ClientError, ValueError) as err:
+        raise _fetch_error(challenge_pk, err) from err
+
+    # The two nodegroups are scaled independently: the submissions on one
+    # do not wait for the other, so a failure on the main nodegroup is
+    # raised only once the fallback has been scaled too.
+    update = None
+    main_error = None
+    try:
+        update = _reconcile_main_nodegroup(
+            eks_client,
+            challenge_pk,
+            cluster_name,
+            challenge_meta.get("nodegroup_name"),
+            fallback_nodegroup_name,
+            main_pending,
+            scale_up_cap,
+            force_scale_down,
+        )
+    except AutoscaleError as err:
+        if not fallback_nodegroup_name:
+            raise
+        main_error = err
+    fallback_update = None
+    if fallback_nodegroup_name:
+        try:
+            fallback_update = _reconcile_fallback_nodegroup(
+                eks_client,
+                challenge_pk,
+                cluster_name,
+                fallback_nodegroup_name,
+                on_demand_pending,
+                scale_up_cap,
+                force_scale_down,
+            )
+        except AutoscaleError:
+            # Both failed, and both are logged: report the main one.
+            if main_error is None:
+                raise
+    if main_error is not None:
+        raise main_error
+
+    if update is None and fallback_update is None:
+        return {"statusCode": 200, "body": "No change"}
+
+    body = {
+        "challenge_pk": challenge_pk,
+        "cluster_name": cluster_name,
+        "aws_region": aws_region,
+        "pending_submissions": main_pending,
+    }
+    if update is not None:
+        body.update(update)
+    if fallback_update is not None:
+        body["on_demand_fallback"] = dict(
+            fallback_update, pending_submissions=on_demand_pending
+        )
+    return {"statusCode": 200, "body": json.dumps(body)}
+
+
+def _fetch_error(challenge_pk, err):
+    """Log a failure to read a challenge's nodegroup, and return the error
+    to raise for it."""
+    logger.error(
+        "Failed to fetch EKS nodegroup details for challenge %s: %s",
+        challenge_pk,
+        err,
+    )
+    return AutoscaleError(
+        "Failed to fetch EKS nodegroup for challenge {0}".format(challenge_pk)
+    )
+
+
+def _reconcile_main_nodegroup(
+    eks_client,
+    challenge_pk,
+    cluster_name,
+    configured_nodegroup,
+    fallback_nodegroup,
+    pending_submissions,
+    scale_up_cap,
+    force_scale_down,
+):
+    """
+    Scale a challenge's main nodegroup for the submissions that run on it.
+
+    Returns:
+        {dict or None} -- the update made, or None when nothing changed
+    Raises:
+        AutoscaleError: when the nodegroup cannot be read or updated.
+    """
+    try:
         nodegroup_name = _get_nodegroup_name(
             eks_client,
             cluster_name,
-            challenge_meta.get("nodegroup_name"),
+            configured_nodegroup,
+            fallback_nodegroup,
         )
         current = _get_scaling_config(eks_client, cluster_name, nodegroup_name)
-        current_desired = int(current.get("desiredSize", 0))
     except (ClientError, ValueError) as err:
-        logger.error(
-            "Failed to fetch EKS nodegroup details for challenge %s: %s",
-            challenge_pk,
-            err,
-        )
-        raise AutoscaleError(
-            "Failed to fetch EKS nodegroup for challenge {0}".format(
-                challenge_pk
-            )
-        ) from err
+        raise _fetch_error(challenge_pk, err) from err
+    return _reconcile_nodegroup(
+        eks_client,
+        challenge_pk,
+        cluster_name,
+        nodegroup_name,
+        current,
+        pending_submissions,
+        scale_up_cap,
+        force_scale_down,
+    )
 
+
+def _reconcile_nodegroup(
+    eks_client,
+    challenge_pk,
+    cluster_name,
+    nodegroup_name,
+    current,
+    pending_submissions,
+    scale_up_cap,
+    force_scale_down,
+    label="nodegroup",
+):
+    """
+    Scale one nodegroup for its pending submissions.
+
+    Scales up to min(pending, scale_up_cap) nodes, and down to zero once
+    nothing is pending. It never scales down to a non-zero size, which could
+    remove a node that is running a submission.
+
+    Returns:
+        {dict or None} -- the update made, or None when nothing changed
+    Raises:
+        AutoscaleError: when the update fails.
+    """
+    current_desired = int(current.get("desiredSize", 0))
     if force_scale_down or pending_submissions == 0:
         target_desired_size = 0
     elif pending_submissions > current_desired:
@@ -257,21 +416,27 @@ def _scale_challenge(challenge_pk):
         )
         if target_desired_size <= current_desired:
             logger.info(
-                "No scale-up needed for challenge %s (current=%s pending=%s cap=%s)",
+                "No scale-up needed for challenge %s %s %s (current=%s "
+                "pending=%s cap=%s)",
                 challenge_pk,
+                label,
+                nodegroup_name,
                 current_desired,
                 pending_submissions,
                 scale_up_cap,
             )
-            return {"statusCode": 200, "body": "No change"}
+            return None
     else:
         logger.info(
-            "No scale-up needed for challenge %s (current=%s pending=%s)",
+            "No scale-up needed for challenge %s %s %s (current=%s "
+            "pending=%s)",
             challenge_pk,
+            label,
+            nodegroup_name,
             current_desired,
             pending_submissions,
         )
-        return {"statusCode": 200, "body": "No change"}
+        return None
 
     if target_desired_size == 0:
         scaling_config = {"minSize": 0, "desiredSize": 0, "maxSize": 1}
@@ -291,11 +456,13 @@ def _scale_challenge(challenge_pk):
         and current.get("maxSize") == scaling_config["maxSize"]
     ):
         logger.info(
-            "No scaling change needed for challenge %s (desired=%s)",
+            "No scaling change needed for challenge %s %s %s (desired=%s)",
             challenge_pk,
+            label,
+            nodegroup_name,
             current_desired,
         )
-        return {"statusCode": 200, "body": "No change"}
+        return None
 
     try:
         response = eks_client.update_nodegroup_config(
@@ -305,7 +472,9 @@ def _scale_challenge(challenge_pk):
         )
     except ClientError as err:
         logger.error(
-            "Failed to update EKS nodegroup for challenge %s: %s",
+            "Failed to update EKS %s %s for challenge %s: %s",
+            label,
+            nodegroup_name,
             challenge_pk,
             err,
         )
@@ -316,25 +485,85 @@ def _scale_challenge(challenge_pk):
         ) from err
 
     logger.info(
-        "Updated nodegroup scaling for challenge %s from %s to %s",
+        "Updated %s %s scaling for challenge %s from %s to %s",
+        label,
+        nodegroup_name,
         challenge_pk,
         current_desired,
         scaling_config["desiredSize"],
     )
     return {
-        "statusCode": 200,
-        "body": json.dumps(
-            {
-                "challenge_pk": challenge_pk,
-                "cluster_name": cluster_name,
-                "nodegroup_name": nodegroup_name,
-                "aws_region": aws_region,
-                "pending_submissions": pending_submissions,
-                "scaling_config": scaling_config,
-                "update_id": response.get("update", {}).get("id"),
-            }
-        ),
+        "nodegroup_name": nodegroup_name,
+        "scaling_config": scaling_config,
+        "update_id": response.get("update", {}).get("id"),
     }
+
+
+def _reconcile_fallback_nodegroup(
+    eks_client,
+    challenge_pk,
+    cluster_name,
+    nodegroup_name,
+    pending_submissions,
+    scale_up_cap,
+    force_scale_down,
+):
+    """
+    Scale a Spot challenge's On-Demand fallback nodegroup.
+
+    Runs after the main nodegroup was reconciled, whether or not that
+    worked, so a problem on either one never holds up the other's
+    submissions. A missing fallback nodegroup only matters while a
+    submission waits for it.
+
+    Returns:
+        {dict or None} -- the update made, or None when nothing changed
+    Raises:
+        AutoscaleError: when the nodegroup cannot be read or updated while a
+            submission needs it, or cannot be updated at all.
+    """
+    label = "On-Demand fallback nodegroup"
+    try:
+        current = _get_scaling_config(eks_client, cluster_name, nodegroup_name)
+    except ClientError as err:
+        not_found = (
+            err.response.get("Error", {}).get("Code")
+            == "ResourceNotFoundException"
+        )
+        if not_found and pending_submissions == 0:
+            logger.info(
+                "Challenge %s has no %s %s, and no submission needs it.",
+                challenge_pk,
+                label,
+                nodegroup_name,
+            )
+            return None
+        logger.error(
+            "Failed to fetch EKS %s %s for challenge %s with %s submissions "
+            "waiting for it: %s",
+            label,
+            nodegroup_name,
+            challenge_pk,
+            pending_submissions,
+            err,
+        )
+        raise AutoscaleError(
+            "Failed to fetch EKS fallback nodegroup for challenge {0}".format(
+                challenge_pk
+            )
+        ) from err
+
+    return _reconcile_nodegroup(
+        eks_client,
+        challenge_pk,
+        cluster_name,
+        nodegroup_name,
+        current,
+        pending_submissions,
+        scale_up_cap,
+        force_scale_down,
+        label=label,
+    )
 
 
 def _sweep():

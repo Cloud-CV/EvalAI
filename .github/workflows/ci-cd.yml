@@ -256,8 +256,7 @@ jobs:
           AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           AWS_OIDC_DEPLOYMENT_ROLE_ARN: ${{ secrets.AWS_OIDC_DEPLOYMENT_ROLE_ARN }}
-          JUMPBOX_INSTANCE: ${{ secrets.JUMPBOX_INSTANCE }}
-          DEPLOYMENT_INSTANCE_HOST: ${{ secrets.DEPLOYMENT_INSTANCE_HOST }}
+          DEPLOYMENT_INSTANCE_ID: ${{ secrets.DEPLOYMENT_INSTANCE_ID }}
           DEPLOYMENT_SSH_PRIVATE_KEY: ${{ secrets.DEPLOYMENT_SSH_PRIVATE_KEY }}
           DEPLOYMENT_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOYMENT_SSH_KNOWN_HOSTS }}
         run: |
@@ -265,8 +264,7 @@ jobs:
             AWS_ACCOUNT_ID
             AWS_REGION
             AWS_OIDC_DEPLOYMENT_ROLE_ARN
-            JUMPBOX_INSTANCE
-            DEPLOYMENT_INSTANCE_HOST
+            DEPLOYMENT_INSTANCE_ID
             DEPLOYMENT_SSH_PRIVATE_KEY
             DEPLOYMENT_SSH_KNOWN_HOSTS
           )
@@ -294,6 +292,18 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install awscli=="${AWS_COMMAND_LINE_INTERFACE_VERSION}"
+
+      # deploy.sh tunnels SSH through Session Manager, which the AWS CLI drives
+      # through this plugin.
+      - name: Install Session Manager plugin
+        run: |
+          if ! command -v session-manager-plugin >/dev/null 2>&1; then
+            curl --fail --silent --show-error --location \
+              "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" \
+              --output "$RUNNER_TEMP/session-manager-plugin.deb"
+            sudo dpkg -i "$RUNNER_TEMP/session-manager-plugin.deb"
+          fi
+          session-manager-plugin --version
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -335,8 +345,7 @@ jobs:
           CI_EVENT_NAME: ${{ github.event_name }}
           IS_PULL_REQUEST_BUILD: "false"
           DRY_RUN_DEPLOYMENT: ${{ steps.deployment_context.outputs.run_deployment_in_dry_mode }}
-          JUMPBOX_INSTANCE: ${{ secrets.JUMPBOX_INSTANCE }}
-          TARGET_INSTANCE_HOST: ${{ secrets.DEPLOYMENT_INSTANCE_HOST }}
+          TARGET_INSTANCE_ID: ${{ secrets.DEPLOYMENT_INSTANCE_ID }}
           SSH_PRIVATE_KEY_PATH: ${{ steps.ssh_materials.outputs.ssh_private_key_path }}
           DEPLOY_SSH_KNOWN_HOSTS_PATH: ${{ steps.ssh_materials.outputs.known_hosts_path }}
           COMPOSE_BAKE: true

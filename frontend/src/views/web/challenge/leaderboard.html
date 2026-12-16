@@ -173,7 +173,7 @@
                                 <span class="w-300 fs-16" ng-if="challenge.leaderboard[0].leaderboard__schema.labels[i] != challenge.orderLeaderboardBy">{{score | number : challenge.selectedPhaseSplit.leaderboard_decimal_precision}}</span>
                                 <span class="new badge orange-background fs-16 w-300 partial-evaluation"
                                       data-badge-caption="E" ng-if="score === '#'"></span>
-                                <span ng-if="key.error != nil"> ±
+                                <span ng-if="key.error[i] != null"> ±
                                     {{key.error[i] | number : challenge.selectedPhaseSplit.leaderboard_decimal_precision}}</span>
                             </td>
                             <td ng-if="challenge.selectedPhaseSplit.show_execution_time">{{ key.submission__execution_time | format_execution_time }}</td>

@@ -50,6 +50,14 @@
     <toaster-container></toaster-container>
     <!-- render all view here -->
     <div ui-view></div>
+    <!-- Sentry's browser SDK, before the app's scripts so that it sees their
+    errors. The app turns it on where its config has a SENTRY_DSN (see
+    frontend/src/js/services/sentry.js). To upgrade, take the tag of the same
+    bundle, with its integrity hash, from
+    https://docs.sentry.io/platforms/javascript/install/loader/#cdn -->
+    <script src="https://browser.sentry-cdn.com/11.27.0/bundle.tracing.replay.min.js"
+        integrity="sha384-1KLx/NHu5eRlFbkF0SPpxgCJWtNfRLdz242BXpvR5uvWdlLTMlSQ2in4TNXCn0PC"
+        crossorigin="anonymous"></script>
     <!-- html5shiv for IE8 -->
     <script type="text/javascript" src="https://cdnjs.cloudflare.com/ajax/libs/html5shiv/3.7.3/html5shiv-printshiv.min.js"></script>
     <!-- inject:js -->

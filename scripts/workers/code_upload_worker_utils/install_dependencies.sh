@@ -1,15 +1,16 @@
 #!/bin/bash
 
+# Filter both streams from bootstrap tools before they reach container logs.
+exec > >(python -u -m evalai.worker_logs) 2>&1
+
 # installing AWS CLI
 curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
 unzip awscliv2.zip
 ./aws/install
 echo "### AWS CLI Installed"
 
-aws configure set aws_access_key_id $AWS_ACCESS_KEY_ID
-aws configure set aws_secret_access $AWS_SECRET_ACCESS_KEY
-aws configure set default.region $AWS_DEFAULT_REGION
-echo "### AWS CLI Configured"
+# Let the CLI use its credential providers. Never copy worker keys into
+# command arguments or a shared credentials file.
 
 # Install iam-authenticator
 curl -o aws-iam-authenticator https://amazon-eks.s3.us-west-2.amazonaws.com/1.17.7/2020-07-08/bin/linux/amd64/aws-iam-authenticator
@@ -54,6 +55,14 @@ echo "### Container Insights Installed"
 # Setup EFS as persistent volume
 kubectl apply -k "github.com/kubernetes-sigs/aws-efs-csi-driver/deploy/kubernetes/overlays/stable/ecr/?ref=release-1.7"
 kubectl apply -k "github.com/kubernetes-sigs/aws-ebs-csi-driver/deploy/kubernetes/overlays/stable/?ref=release-1.25"
+# The apply above brings back the EBS controller's disruption budget, which
+# makes every scale-down of a one-node cluster wait 15 minutes with the node
+# billed. See delete_ebs_controller_budget.sh for why. Failing to delete it is
+# reported but must not stop the worker from starting, for the same reason as
+# the Cilium wait below.
+if ! bash /code/scripts/workers/code_upload_worker_utils/delete_ebs_controller_budget.sh; then
+  echo "### WARNING: the EBS controller's disruption budget is still in place; scale-downs will wait out the 15-minute drain limit until the next worker start." >&2
+fi
 cat /code/scripts/workers/code_upload_worker_utils/persistent_volume.yaml | sed "s/{{EFS_ID}}/$EFS_ID/" | kubectl apply -f -
 kubectl apply -f /code/scripts/workers/code_upload_worker_utils/persistent_volume_claim.yaml
 kubectl apply -f /code/scripts/workers/code_upload_worker_utils/persistent_volume_storage_class.yaml

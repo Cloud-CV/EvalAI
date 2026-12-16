@@ -10,18 +10,33 @@ import requests
 from allauth.account.models import EmailAddress
 from challenges.models import (
     Challenge,
+    ChallengeEvaluationCluster,
     ChallengePhase,
     ChallengePhaseSplit,
     DatasetSplit,
     Leaderboard,
     LeaderboardData,
 )
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.db.models.query import QuerySet
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
+from jobs.code_upload_pending import (
+    ON_DEMAND_JOB_NAME_SUFFIX,
+    UNKNOWN_TIME_LIMIT_MARGIN,
+    get_stale_pending_submissions,
+)
 from jobs.models import Submission
+from jobs.scoring_outbox import SCORING_PUBLISH_GRACE, queue_pending_scoring
+from jobs.utils import (
+    reorder_submissions_comparator,
+    reorder_submissions_comparator_to_key,
+)
 from moto import mock_s3
 from participants.models import Participant, ParticipantTeam
 from rest_framework import status
@@ -857,6 +872,147 @@ class GetChallengeSubmissionTest(BaseAPITestClass):
         response = self.client.get(self.url, {})
         self.assertEqual(response.data["results"], expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def _add_submissions(self, count):
+        """Add submissions with mixed statuses and distinct times."""
+        statuses = ["finished", "submitted", "running", "failed", "queued"]
+        Submission.objects.bulk_create(
+            Submission(
+                participant_team=self.participant_team,
+                challenge_phase=self.challenge_phase,
+                created_by=self.challenge_host_team.created_by,
+                status=statuses[i % len(statuses)],
+            )
+            for i in range(count)
+        )
+        start = timezone.now() - timedelta(days=1)
+        for i, pk in enumerate(
+            Submission.objects.order_by("pk").values_list("pk", flat=True)
+        ):
+            Submission.objects.filter(pk=pk).update(
+                submitted_at=start + timedelta(minutes=(i * 37) % 1000)
+            )
+
+    def test_get_challenge_submissions_keeps_the_order_across_pages(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        page_size = settings.REST_FRAMEWORK["PAGE_SIZE"]
+        self._add_submissions(page_size + 5)
+
+        # The order the view produced when it sorted the full rows
+        expected = [
+            s.pk
+            for s in sorted(
+                Submission.objects.filter(
+                    participant_team=self.participant_team,
+                    challenge_phase=self.challenge_phase,
+                    ignore_submission=False,
+                ).order_by("-submitted_at"),
+                key=reorder_submissions_comparator_to_key(
+                    reorder_submissions_comparator
+                ),
+            )
+        ]
+
+        page_1 = self.client.get(self.url, {"page": 1})
+        page_2 = self.client.get(self.url, {"page": 2})
+
+        self.assertEqual(page_1.status_code, status.HTTP_200_OK)
+        self.assertEqual(page_1.data["count"], len(expected))
+        received = [s["id"] for s in page_1.data["results"]] + [
+            s["id"] for s in page_2.data["results"]
+        ]
+        self.assertEqual(received, expected)
+
+    def test_get_challenge_submissions_reads_one_page_of_full_rows(self):
+        self.challenge.participant_teams.add(self.participant_team)
+
+        def get_with_queries():
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(self.url, {})
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            return [q["sql"] for q in queries]
+
+        page_size = settings.REST_FRAMEWORK["PAGE_SIZE"]
+        few = get_with_queries()
+        self._add_submissions(page_size + 5)
+        many = get_with_queries()
+
+        # The number of queries doesn't grow with the team's submissions
+        self.assertEqual(len(many), len(few))
+        submission_queries = [
+            sql for sql in many if 'FROM "submission"' in sql
+        ]
+        # The challenge is read once, never joined onto each submission row
+        for sql in submission_queries:
+            self.assertNotIn('"challenge"."description"', sql)
+        # Ranking reads only the columns the comparator uses, for every
+        # submission of the team
+        (ranking,) = [
+            sql
+            for sql in submission_queries
+            if '"submission"."ignore_submission" = false' in sql
+        ]
+        columns = ranking[len("SELECT ") : ranking.index(" FROM ")]
+        self.assertEqual(
+            {column.strip() for column in columns.split(",")},
+            {
+                '"submission"."id"',
+                '"submission"."status"',
+                '"submission"."submitted_at"',
+            },
+        )
+        # Full rows are read for one page only
+        (full_rows,) = [
+            sql
+            for sql in submission_queries
+            if '"submission"."id" IN (' in sql
+        ]
+        ids = full_rows.split('"submission"."id" IN (')[1].split(")")[0]
+        self.assertEqual(len(ids.split(",")), page_size)
+
+    def test_get_challenge_submissions_shows_the_status_it_ranked_by(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        newer = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.challenge_host_team.created_by,
+        )
+        # Saving a new submission resets its status, so set it afterwards
+        Submission.objects.filter(pk=newer.pk).update(
+            status="running",
+            submitted_at=self.submission.submitted_at + timedelta(minutes=1),
+        )
+        # Submissions in progress are listed oldest first
+        before = self.client.get(self.url, {})
+        self.assertEqual(
+            [(s["id"], s["status"]) for s in before.data["results"]],
+            [(self.submission.pk, "submitted"), (newer.pk, "running")],
+        )
+
+        in_bulk = QuerySet.in_bulk
+
+        def finish_older_then_read(queryset, *args, **kwargs):
+            # The worker finishes the older submission between the view's
+            # ranking read and its read of the page's full rows.
+            Submission.objects.filter(pk=self.submission.pk).update(
+                status="finished"
+            )
+            return in_bulk(queryset, *args, **kwargs)
+
+        with mock.patch.object(
+            QuerySet,
+            "in_bulk",
+            autospec=True,
+            side_effect=finish_older_then_read,
+        ):
+            response = self.client.get(self.url, {})
+
+        # Listed by the status it was ranked by; the next request shows
+        # the finished status, in the place that status gives it.
+        self.assertEqual(
+            [(s["id"], s["status"]) for s in response.data["results"]],
+            [(self.submission.pk, "submitted"), (newer.pk, "running")],
+        )
 
 
 class GetRemainingSubmissionTest(BaseAPITestClass):
@@ -1998,6 +2154,41 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_inactive_host_cannot_read_or_ignore_another_users_submission(
+        self,
+    ):
+        member = ChallengeHost.objects.create(
+            user=self.user1,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.DENIED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+        self.client.force_authenticate(user=member.user)
+        for method in (self.client.get, self.client.delete):
+            with self.subTest(method=method.__name__):
+                response = method(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+        self.submission.refresh_from_db()
+        self.assertFalse(self.submission.ignore_submission)
+
+    def test_inactive_host_can_read_own_submission_without_host_logs(self):
+        self.challenge_host.status = ChallengeHost.PENDING
+        self.challenge_host.save()
+        self.client.force_authenticate(user=self.submission.created_by)
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("environment_log_file", response.data)
+
     def test_get_submission_by_pk_when_user_is_neither_challenge_host_nor_submission_owner(
         self,
     ):
@@ -2253,6 +2444,83 @@ class ChallengeLeaderboardTest(BaseAPITestClass):
         self.assertEqual(response.data["previous"], expected["previous"])
         self.assertEqual(response.data["results"], expected["results"])
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_a_score_that_is_not_a_number_counts_as_no_score(self):
+        """A host's script can write any JSON as the score: an object, a
+        list, true or text. Such an entry ranks as one without that score,
+        instead of failing the whole leaderboard."""
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        for score in ({"value": 50.0}, [50.0, 1.0], True, "N/A"):
+            with self.subTest(score=score):
+                self.leaderboard_data.result = {
+                    "score": score,
+                    "test-score": 75.0,
+                }
+                self.leaderboard_data.save()
+
+                response = self.client.get(self.url, {})
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                # The team's other entry, scoring 10, now ranks first.
+                entry = response.data["results"][0]
+                self.assertEqual(entry["id"], self.leaderboard_data_2.id)
+                self.assertEqual(entry["filtering_score"], 10.0)
+
+    def test_a_score_written_as_text_still_ranks_by_its_value(self):
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        self.leaderboard_data_2.result = {"score": "60.5", "test-score": 20.0}
+        self.leaderboard_data_2.save()
+
+        response = self.client.get(self.url, {})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        entry = response.data["results"][0]
+        self.assertEqual(entry["id"], self.leaderboard_data_2.id)
+        self.assertEqual(entry["filtering_score"], 60.5)
+
+    def test_an_error_without_a_value_for_each_label_is_still_served(self):
+        """A host's script writes the errors as it likes: they can leave
+        out a label, or not be an object of a value per label at all."""
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        cases = [
+            ({"error_score": 0.5}, [0.5, None]),
+            ([0.5, 0.25], None),
+            ("0.5", None),
+        ]
+        for error, shown in cases:
+            with self.subTest(error=error):
+                self.leaderboard_data.error = error
+                self.leaderboard_data.save()
+
+                response = self.client.get(self.url, {})
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                entry = response.data["results"][0]
+                self.assertEqual(entry["id"], self.leaderboard_data.id)
+                self.assertEqual(entry["error"], shown)
+
+    def test_a_result_that_is_not_an_object_has_no_scores(self):
+        self.url = reverse_lazy(
+            "jobs:leaderboard",
+            kwargs={"challenge_phase_split_id": self.challenge_phase_split.id},
+        )
+        for data in (self.leaderboard_data, self.leaderboard_data_2):
+            data.result = [50.0, 75.0]
+            data.save()
+
+        response = self.client.get(self.url, {})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["results"][0]["result"], ["#", "#"])
 
     def test_get_leaderboard_with_baseline_entry(self):
         self.url = reverse_lazy(
@@ -2600,6 +2868,812 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def report_job_status(self, submission_status, **extra):
+        """PATCH a status as the worker does; return the time window."""
+        self.client.force_authenticate(user=self.challenge_host.user)
+        before = timezone.now()
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_status": submission_status,
+                "job_name": "submission-{}".format(self.submission.id),
+                **extra,
+            },
+        )
+        after = timezone.now()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, submission_status)
+        return before, after
+
+    def assert_job_deadline(self, window, time_limit, until):
+        """The Job's recorded limit, and a deadline ``until`` after the
+        report."""
+        before, after = window
+        self.assertEqual(self.submission.job_time_limit, time_limit)
+        self.assertGreaterEqual(
+            self.submission.job_deadline_at, before + until
+        )
+        self.assertLessEqual(self.submission.job_deadline_at, after + until)
+
+    def set_challenge_time_limit(self, seconds):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            submission_time_limit=seconds
+        )
+
+    def make_fallback_ready(self, ready=True):
+        """Put the challenge on Spot, with an On-Demand fallback nodegroup
+        that is ready or not, and the autoscale Lambda configured."""
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type="SPOT"
+        )
+        ChallengeEvaluationCluster.objects.update_or_create(
+            challenge=self.challenge,
+            defaults={
+                "name": "fallback-cluster",
+                "nodegroup_name": "ng",
+                "fallback_nodegroup_name": "ng-on-demand",
+                "fallback_nodegroup_ready": ready,
+            },
+        )
+        patcher = mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def request_move(self, job_name):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        return self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_status": "queued",
+                "job_name": job_name,
+            },
+        )
+
+    def assert_move_refused(self, response, mock_autoscale, spot_job, status_):
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, status_)
+        self.assertEqual(self.submission.job_name, [spot_job])
+        mock_autoscale.assert_not_called()
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_status_report_for_another_challenge_is_refused(
+        self, mock_autoscale
+    ):
+        """The host is authorized for the URL's challenge: it must not
+        change, or move to On-Demand, another challenge's submission."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        other_challenge = Challenge.objects.create(
+            title="Other Challenge",
+            description="Description for other challenge",
+            terms_and_conditions="Terms and conditions",
+            submission_guidelines="Submission guidelines",
+            creator=self.challenge_host_team,
+            start_date=timezone.now() - timedelta(days=2),
+            end_date=timezone.now() + timedelta(days=1),
+        )
+        mock_autoscale.reset_mock()
+
+        self.client.force_authenticate(user=self.challenge_host.user)
+        for job_name in (spot_job, spot_job + "-on-demand"):
+            with self.subTest(job_name=job_name):
+                response = self.client.patch(
+                    reverse_lazy(
+                        "jobs:update_submission",
+                        kwargs={"challenge_pk": other_challenge.pk},
+                    ),
+                    {
+                        "submission": self.submission.id,
+                        "submission_status": "queued",
+                        "job_name": job_name,
+                    },
+                )
+
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, Submission.RUNNING)
+                self.assertEqual(self.submission.job_name, [spot_job])
+                mock_autoscale.assert_not_called()
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_to_on_demand_triggers_autoscaling(self, mock_autoscale):
+        """The submission stays pending, which a status change would not
+        report, but its new Job needs a node in the On-Demand fallback
+        nodegroup."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        on_demand_job = spot_job + "-on-demand"
+        self.report_job_status("queued", job_name=spot_job)
+        self.report_job_status("running", job_name=spot_job)
+        self.report_job_status("queued", job_name=on_demand_job)
+        self.report_job_status("running", job_name=on_demand_job)
+
+        self.assertEqual(
+            [
+                call.kwargs["trigger_source"]
+                for call in mock_autoscale.call_args_list
+            ],
+            [
+                "submission_status_changed",
+                "submission_status_changed",
+                "submission_moved_to_on_demand",
+                "submission_status_changed",
+            ],
+        )
+        self.assertEqual(
+            self.submission.job_name,
+            [spot_job, spot_job, on_demand_job, on_demand_job],
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_of_a_submission_that_moved_on_is_refused(
+        self, mock_autoscale
+    ):
+        """A host's rerun cancels the original after the worker decided to
+        move it: the move must not make it queued again."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.CANCELLED
+        )
+        mock_autoscale.reset_mock()
+
+        response = self.request_move(spot_job + "-on-demand")
+
+        self.assert_move_refused(
+            response, mock_autoscale, spot_job, Submission.CANCELLED
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_reads_the_submission_again_under_its_lock(
+        self, mock_autoscale
+    ):
+        """The handler first reads the submission before the rerun's
+        cancellation commits: the locked read sees it."""
+        self.make_fallback_ready()
+        spot_job = "submission-{}".format(self.submission.id)
+        self.report_job_status("running", job_name=spot_job)
+        stale = Submission.objects.get(pk=self.submission.pk)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.CANCELLED
+        )
+        mock_autoscale.reset_mock()
+
+        with mock.patch("jobs.views.get_submission_model", return_value=stale):
+            response = self.request_move(spot_job + "-on-demand")
+
+        self.assertEqual(stale.status, Submission.RUNNING)
+        self.assert_move_refused(
+            response, mock_autoscale, spot_job, Submission.CANCELLED
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_a_move_to_a_fallback_that_is_not_ready_is_refused(
+        self, mock_autoscale
+    ):
+        """The worker's copy of the challenge can be minutes old: a sync may
+        have started deleting the fallback since."""
+        spot_job = "submission-{}".format(self.submission.id)
+        for ready, capacity_type in ((False, "SPOT"), (True, "ON_DEMAND")):
+            with self.subTest(ready=ready, capacity_type=capacity_type):
+                self.make_fallback_ready(ready)
+                Challenge.objects.filter(pk=self.challenge.pk).update(
+                    worker_capacity_type=capacity_type
+                )
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=Submission.RUNNING, job_name=[spot_job]
+                )
+                mock_autoscale.reset_mock()
+
+                response = self.request_move(spot_job + "-on-demand")
+
+                self.assert_move_refused(
+                    response, mock_autoscale, spot_job, Submission.RUNNING
+                )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_reporting_queued_or_running_records_the_job_deadline(
+        self, _mock_autoscale
+    ):
+        self.set_challenge_time_limit(3600)
+        wait = timedelta(hours=48)
+
+        # The worker's own limit wins over the challenge's.
+        window = self.report_job_status("queued", submission_time_limit=7200)
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200) + wait)
+
+        # Running without a limit reuses the one reported for the same Job.
+        window = self.report_job_status("running")
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200))
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_an_older_workers_unknown_limit_is_padded(self, _mock_autoscale):
+        """The host lowered the limit to 1 hour after an older worker started
+        with 24: its reports send no limit, and its Job must not be judged
+        stuck at 1 hour."""
+        self.set_challenge_time_limit(3600)
+        pad = UNKNOWN_TIME_LIMIT_MARGIN
+        wait = timedelta(hours=48)
+
+        window = self.report_job_status("queued")
+        self.assert_job_deadline(
+            window, None, timedelta(seconds=3600) + pad + wait
+        )
+        queued_deadline = self.submission.job_deadline_at
+        self.assertFalse(
+            get_stale_pending_submissions(
+                self.challenge, now=timezone.now() + timedelta(hours=3)
+            )
+            .filter(pk=self.submission.pk)
+            .exists()
+        )
+
+        # Lowered again before the Job runs: the deadline does not move
+        # earlier than the one recorded at queued.
+        self.set_challenge_time_limit(60)
+        self.report_job_status("running")
+        self.assertIsNone(self.submission.job_time_limit)
+        self.assertEqual(self.submission.job_deadline_at, queued_deadline)
+
+    def set_job(self, submission_status, time_limit, deadline):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=submission_status,
+            job_time_limit=time_limit,
+            job_deadline_at=deadline,
+        )
+        self.submission.refresh_from_db()
+
+    def report_pod_started(self, user=None):
+        """PATCH update_started_at as a Job's init container does."""
+        self.client.force_authenticate(user=user or self.challenge_host.user)
+        before = timezone.now()
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission_started_at",
+                kwargs={"submission_pk": self.submission.pk},
+            )
+        )
+        after = timezone.now()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission.refresh_from_db()
+        self.assertGreaterEqual(self.submission.started_at, before)
+        self.assertLessEqual(self.submission.started_at, after)
+        return before, after
+
+    def test_a_running_jobs_new_pod_moves_its_deadline(self):
+        """The Job replaced a Pod that Kubernetes ended: the new Pod has the
+        whole time limit from its start."""
+        self.set_job(
+            Submission.RUNNING, 7200, timezone.now() - timedelta(hours=1)
+        )
+
+        window = self.report_pod_started()
+
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200))
+        self.assertGreaterEqual(self.submission.modified_at, window[0])
+
+    def test_the_first_pod_leaves_the_queued_deadline(self):
+        deadline = timezone.now() + timedelta(hours=50)
+        self.set_job(Submission.QUEUED, 7200, deadline)
+
+        self.report_pod_started()
+
+        self.assertEqual(self.submission.status, Submission.QUEUED)
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    def test_only_hosts_and_staff_move_the_deadline(self):
+        deadline = timezone.now() - timedelta(hours=1)
+        self.set_job(Submission.RUNNING, 7200, deadline)
+
+        self.report_pod_started(user=self.user1)
+
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    def test_an_unknown_limit_never_moves_the_deadline_earlier(self):
+        self.set_challenge_time_limit(3600)
+        deadline = timezone.now() + timedelta(hours=100)
+        self.set_job(Submission.RUNNING, None, deadline)
+
+        self.report_pod_started()
+
+        self.assertIsNone(self.submission.job_time_limit)
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    def test_a_submission_without_a_deadline_gets_none(self):
+        self.set_job(Submission.RUNNING, None, None)
+
+        self.report_pod_started()
+
+        self.assertIsNone(self.submission.job_deadline_at)
+
+    def test_a_cancellation_meanwhile_is_not_written_over(self):
+        """The host cancels after the endpoint read the submission."""
+        deadline = timezone.now() - timedelta(hours=1)
+        self.set_job(Submission.RUNNING, 7200, deadline)
+        stale = Submission.objects.get(pk=self.submission.pk)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.CANCELLED
+        )
+
+        with mock.patch.object(Submission.objects, "get", return_value=stale):
+            self.report_pod_started()
+
+        self.assertEqual(self.submission.status, Submission.CANCELLED)
+        self.assertEqual(self.submission.job_deadline_at, deadline)
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_only_the_first_upload_of_a_static_run_is_scored(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """A replacement Pod, or a retried upload, sends the predictions
+        again."""
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_static_dataset_code_upload=True
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        url = reverse_lazy(
+            "jobs:update_submission",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+        def upload(content):
+            response = self.client.patch(
+                url,
+                {
+                    "submission": self.submission.id,
+                    "submission_input_file": SimpleUploadedFile(
+                        "predictions.json",
+                        content,
+                        content_type="application/json",
+                    ),
+                },
+                format="multipart",
+            )
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.submission.refresh_from_db()
+
+        upload(b"[1]")
+        first = self.submission.submission_input_file.name
+        self.assertTrue(first)
+        mock_publish.assert_called_once()
+
+        upload(b"[2]")
+        self.assertEqual(self.submission.submission_input_file.name, first)
+        mock_publish.assert_called_once()
+
+    def test_the_start_and_deadline_are_written_in_one_update(self):
+        """The stale-submission task cannot fail the submission between
+        the two."""
+        self.set_job(
+            Submission.RUNNING, 7200, timezone.now() - timedelta(hours=2)
+        )
+
+        with CaptureQueriesContext(connection) as queries:
+            window = self.report_pod_started()
+
+        updates = [
+            q["sql"]
+            for q in queries.captured_queries
+            if q["sql"].startswith('UPDATE "submission" ')
+        ]
+        self.assertEqual(len(updates), 1)
+        self.assert_job_deadline(window, 7200, timedelta(seconds=7200))
+
+    def make_static(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_static_dataset_code_upload=True
+        )
+
+    def upload_predictions(self, content=b"[1]"):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_input_file": SimpleUploadedFile(
+                    "predictions.json",
+                    content,
+                    content_type="application/json",
+                ),
+            },
+            format="multipart",
+        )
+        self.submission.refresh_from_db()
+        return response
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_an_upload_is_queued_for_scoring(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        self.make_static()
+
+        response = self.upload_predictions()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(self.submission.submission_input_file)
+        self.assertIsNone(self.submission.scoring_publish_pending_since)
+        mock_publish.assert_called_once_with(
+            {
+                "challenge_pk": self.challenge.pk,
+                "phase_pk": self.challenge_phase.pk,
+                "submission_pk": self.submission.pk,
+                "is_static_dataset_code_upload_submission": False,
+            }
+        )
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_an_upload_whose_message_was_lost_is_queued_later(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """The predictions are accepted, a retried upload is still
+        ignored, and the outbox queues them."""
+        self.make_static()
+        mock_publish.side_effect = [Exception("SQS unavailable"), None]
+
+        with mock.patch("jobs.views.logger"):
+            response = self.upload_predictions()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        first = self.submission.submission_input_file.name
+        self.assertTrue(first)
+        self.assertIsNotNone(self.submission.scoring_publish_pending_since)
+
+        response = self.upload_predictions(b"[2]")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.submission.submission_input_file.name, first)
+        self.assertEqual(mock_publish.call_count, 1)
+
+        later = timezone.now() + SCORING_PUBLISH_GRACE
+        self.assertEqual(
+            queue_pending_scoring(now=later), [self.submission.pk]
+        )
+        self.assertEqual(mock_publish.call_count, 2)
+        self.submission.refresh_from_db()
+        self.assertIsNone(self.submission.scoring_publish_pending_since)
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_a_job_failure_reported_while_the_message_is_lost_is_ignored(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """The worker deletes the Job, so no retry can come from it: the
+        outbox still queues the predictions."""
+        self.make_static()
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING
+        )
+        mock_publish.side_effect = [Exception("SQS unavailable"), None]
+        with mock.patch("jobs.views.logger"):
+            self.upload_predictions()
+
+        self.report_job_failure(job_failure="true")
+
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        later = timezone.now() + SCORING_PUBLISH_GRACE
+        self.assertEqual(
+            queue_pending_scoring(now=later), [self.submission.pk]
+        )
+
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_predictions_are_saved_only_on_the_urls_challenge(
+        self, mock_publish
+    ):
+        """The host of another challenge cannot have them scored."""
+        self.make_static()
+        other_team = ChallengeHostTeam.objects.create(
+            team_name="Other Host Team", created_by=self.user1
+        )
+        other = Challenge.objects.get(pk=self.challenge.pk)
+        other.pk = None
+        other.title = "Other Challenge"
+        other.creator = other_team
+        other.save()
+        ChallengeHost.objects.create(
+            user=self.user1,
+            team_name=other_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        self.client.force_authenticate(user=self.user1)
+
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission", kwargs={"challenge_pk": other.pk}
+            ),
+            {
+                "submission": self.submission.id,
+                "submission_input_file": SimpleUploadedFile(
+                    "predictions.json", b"[1]", content_type="application/json"
+                ),
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.submission.refresh_from_db()
+        self.assertFalse(self.submission.submission_input_file)
+        mock_publish.assert_not_called()
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    @mock.patch("jobs.views.enqueue_submission_artifact_retention_tagging")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    def test_an_upload_changes_nothing_but_the_predictions(
+        self, mock_publish, _mock_tagging, _mock_autoscale
+    ):
+        """Another challenge's phase in the upload would route its scoring
+        to that challenge's queue."""
+        self.make_static()
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING
+        )
+        other_team = ChallengeHostTeam.objects.create(
+            team_name="Other Host Team", created_by=self.user1
+        )
+        other = Challenge.objects.get(pk=self.challenge.pk)
+        other.pk = None
+        other.title = "Other Challenge"
+        other.creator = other_team
+        other.save()
+        other_phase = ChallengePhase.objects.get(pk=self.challenge_phase.pk)
+        other_phase.pk = None
+        other_phase.challenge = other
+        other_phase.save()
+        self.client.force_authenticate(user=self.challenge_host.user)
+
+        response = self.client.patch(
+            reverse_lazy(
+                "jobs:update_submission",
+                kwargs={"challenge_pk": self.challenge.pk},
+            ),
+            {
+                "submission": self.submission.id,
+                "challenge_phase": other_phase.pk,
+                "status": Submission.FINISHED,
+                "submission_input_file": SimpleUploadedFile(
+                    "predictions.json", b"[1]", content_type="application/json"
+                ),
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission.refresh_from_db()
+        self.assertTrue(self.submission.submission_input_file)
+        self.assertEqual(
+            self.submission.challenge_phase_id, self.challenge_phase.pk
+        )
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        ((message,), _) = mock_publish.call_args
+        self.assertEqual(message["challenge_pk"], self.challenge.pk)
+        self.assertEqual(message["phase_pk"], self.challenge_phase.pk)
+
+    def report_job_failure(self, expected_status=status.HTTP_200_OK, **extra):
+        """PUT FAILED as the code-upload worker does when a Job failed."""
+        self.client.force_authenticate(user=self.challenge_host.user)
+        with mock.patch("jobs.views.trigger_eks_node_autoscale"), mock.patch(
+            "jobs.views.enqueue_submission_artifact_retention_tagging"
+        ):
+            response = self.client.put(
+                reverse_lazy(
+                    "jobs:update_submission",
+                    kwargs={"challenge_pk": self.challenge.pk},
+                ),
+                {
+                    "challenge_phase": self.challenge_phase.pk,
+                    "submission": self.submission.pk,
+                    "stdout": "",
+                    "stderr": "Submission Job Failed.",
+                    "environment_log": "",
+                    "submission_status": "FAILED",
+                    "result": "[]",
+                    "metadata": "",
+                    **extra,
+                },
+            )
+        self.assertEqual(response.status_code, expected_status)
+        self.submission.refresh_from_db()
+        return response
+
+    def set_predictions(self, status_):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=status_, submission_input_file="predictions.json"
+        )
+
+    def test_a_jobs_failure_fails_a_submission_that_has_not_moved_on(self):
+        for status_ in (Submission.RUNNING, Submission.FAILED):
+            with self.subTest(status=status_):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=status_, stderr_file=""
+                )
+
+                self.report_job_failure(job_failure="true")
+
+                self.assertEqual(self.submission.status, Submission.FAILED)
+                self.assertTrue(self.submission.stderr_file)
+
+    def test_a_jobs_failure_leaves_a_handoff_or_an_outcome(self):
+        """The worker read the submission before it moved on."""
+        self.make_static()
+        cases = (
+            (Submission.RUNNING, True),
+            (Submission.FAILED, True),
+            (Submission.FINISHED, False),
+            (Submission.CANCELLED, False),
+        )
+        for status_, handed_off in cases:
+            with self.subTest(status=status_, handed_off=handed_off):
+                if handed_off:
+                    self.set_predictions(status_)
+                else:
+                    Submission.objects.filter(pk=self.submission.pk).update(
+                        status=status_, submission_input_file=None
+                    )
+
+                self.report_job_failure(job_failure="true")
+
+                self.assertEqual(self.submission.status, status_)
+                self.assertFalse(self.submission.stderr_file)
+
+    def test_a_jobs_failure_is_refused_once_the_submission_runs_as_another(
+        self,
+    ):
+        """A worker read the submission on its Spot Job, another worker then
+        moved it to On-Demand and deleted the Spot Job, and the first worker
+        found that Job gone."""
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.QUEUED,
+            job_name=["submission-1", "submission-1-on-demand"],
+            stderr_file="",
+        )
+
+        response = self.report_job_failure(
+            expected_status=status.HTTP_409_CONFLICT,
+            job_failure="true",
+            job_name="submission-1",
+        )
+
+        self.assertIn("submission-1-on-demand", response.data["error"])
+        self.assertEqual(self.submission.status, Submission.QUEUED)
+        self.assertFalse(self.submission.stderr_file)
+
+    def test_a_failure_of_the_submissions_latest_job_is_applied(self):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+
+        self.report_job_failure(
+            job_failure="true", job_name="submission-1-on-demand"
+        )
+
+        self.assertEqual(self.submission.status, Submission.FAILED)
+
+    def test_a_stale_jobs_failure_is_refused_whatever_the_outcome(self):
+        """The submission's On-Demand Job decided its outcome, or is
+        deciding it, as by handing predictions over for scoring. A report
+        about its old Spot Job is refused, not ignored: the worker would
+        otherwise clean up as if the Spot Job were the latest, and delete
+        the On-Demand Job beside it. It leaves both to the next poll."""
+        self.make_static()
+        for status_, predictions in (
+            (Submission.FINISHED, None),
+            (Submission.RUNNING, "predictions.json"),
+        ):
+            with self.subTest(status=status_):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=status_,
+                    submission_input_file=predictions,
+                    job_name=["submission-1", "submission-1-on-demand"],
+                    stderr_file="",
+                )
+
+                self.report_job_failure(
+                    expected_status=status.HTTP_409_CONFLICT,
+                    job_failure="true",
+                    job_name="submission-1",
+                )
+
+                self.assertEqual(self.submission.status, status_)
+                self.assertFalse(self.submission.stderr_file)
+
+    def test_an_outcome_wins_over_its_latest_jobs_failure(self):
+        """The failure is ignored, not refused, so the worker can let go of
+        the message."""
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.FINISHED,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+
+        self.report_job_failure(
+            job_failure="true", job_name="submission-1-on-demand"
+        )
+
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+
+    def test_a_failure_report_for_another_challenge_is_refused(self):
+        """The host is authorized for the URL's challenge only: it must not
+        change another challenge's submission, or learn its Jobs."""
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING,
+            job_name=["submission-1", "submission-1-on-demand"],
+        )
+        other_challenge = Challenge.objects.create(
+            title="Other Challenge",
+            description="Description for other challenge",
+            terms_and_conditions="Terms and conditions",
+            submission_guidelines="Submission guidelines",
+            creator=self.challenge_host_team,
+            start_date=timezone.now() - timedelta(days=2),
+            end_date=timezone.now() + timedelta(days=1),
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        for job_name in ("submission-1", "submission-1-on-demand"):
+            with self.subTest(job_name=job_name):
+                response = self.client.put(
+                    reverse_lazy(
+                        "jobs:update_submission",
+                        kwargs={"challenge_pk": other_challenge.pk},
+                    ),
+                    {
+                        "challenge_phase": self.challenge_phase.pk,
+                        "submission": self.submission.pk,
+                        "stdout": "",
+                        "stderr": "Submission Job Failed.",
+                        "environment_log": "",
+                        "submission_status": "FAILED",
+                        "result": "[]",
+                        "metadata": "",
+                        "job_failure": "true",
+                        "job_name": job_name,
+                    },
+                )
+
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                self.assertNotIn("on-demand", str(response.data))
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, Submission.RUNNING)
+
+    def test_other_failure_reports_are_applied_as_before(self):
+        """The scoring worker fails a submission whose predictions it was
+        handed."""
+        self.make_static()
+        self.set_predictions(Submission.RUNNING)
+
+        self.report_job_failure()
+
+        self.assertEqual(self.submission.status, Submission.FAILED)
+        self.assertTrue(self.submission.stderr_file)
+
     def test_update_submission_for_invalid_submission_status(self):
         self.url = reverse_lazy(
             "jobs:update_submission",
@@ -2715,6 +3789,137 @@ class UpdateSubmissionTest(BaseAPITestClass):
         response = self.client.put(self.url, self.data)
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def _report_a_finished_submission(self, url_name):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        data = {
+            "challenge_phase": self.challenge_phase.id,
+            "submission": self.submission.id,
+            "submission_status": "FINISHED",
+            "stdout": "the output",
+            "stderr": "the errors",
+            "environment_log": "the environment",
+            "result": json.dumps(
+                [
+                    {
+                        "split": self.datasetSplit.codename,
+                        "show_to_participant": True,
+                        "accuracies": {"metric1": 60, "metric2": 30},
+                    }
+                ]
+            ),
+        }
+        url = reverse_lazy(
+            url_name, kwargs={"challenge_pk": self.challenge.pk}
+        )
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.put(url, data)
+        updates = [
+            q["sql"]
+            for q in queries.captured_queries
+            if q["sql"].startswith('UPDATE "submission" ')
+        ]
+        self.submission.refresh_from_db()
+        return response, updates
+
+    def test_worker_log_artifacts_are_filtered_on_upload(self):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.save()
+        for endpoint in (
+            "update_submission",
+            "update_partially_evaluated_submission",
+        ):
+            with self.subTest(endpoint=endpoint):
+                response = self.client.put(
+                    reverse_lazy(
+                        f"jobs:{endpoint}",
+                        kwargs={"challenge_pk": self.challenge.pk},
+                    ),
+                    {
+                        "challenge_phase": self.challenge_phase.id,
+                        "submission": self.submission.id,
+                        "submission_status": "FAILED",
+                        "stdout": f"{endpoint}\nAWS_SECRET_ACCESS_KEY=old-value",
+                        "stderr": f"{endpoint} failed with fake-host-value",
+                        "environment_log": "ran with fake-worker-value",
+                    },
+                    HTTP_AUTHORIZATION="Bearer fake-worker-value",
+                )
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.submission.refresh_from_db()
+                self.assertEqual(
+                    self.submission.stdout_file.read(),
+                    f"{endpoint}\n[REDACTED]".encode(),
+                )
+                self.assertEqual(
+                    self.submission.stderr_file.read(),
+                    f"{endpoint} failed with [REDACTED]".encode(),
+                )
+                if endpoint == "update_submission":
+                    self.assertEqual(
+                        self.submission.environment_log_file.read(),
+                        b"ran with [REDACTED]",
+                    )
+
+    def test_a_result_is_written_to_the_submission_in_one_update(self):
+        """Its files are saved along with the row, not each on its own."""
+        response, updates = self._report_a_finished_submission(
+            "jobs:update_submission"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        files = {
+            "stdout_file": b"the output",
+            "stderr_file": b"the errors",
+            "environment_log_file": b"the environment",
+        }
+        for field, content in files.items():
+            with self.subTest(field=field):
+                stored = getattr(self.submission, field)
+                stored.open("rb")
+                self.assertEqual(stored.read(), content)
+                stored.close()
+        self.assertTrue(self.submission.submission_result_file.name)
+        self.assertTrue(self.submission.submission_metadata_file.name)
+
+    def test_a_result_keeps_a_job_the_submission_moved_to_meanwhile(self):
+        """The worker can move the submission to an On-Demand Job while its
+        result is reported: the result's locked read sees the move, and its
+        save keeps it."""
+        spot_job = "submission-{}".format(self.submission.id)
+        on_demand_job = spot_job + ON_DEMAND_JOB_NAME_SUFFIX
+        self.submission.job_name = [spot_job]
+        self.submission.save()
+        stale = Submission.objects.get(pk=self.submission.pk)
+        Submission.objects.filter(pk=self.submission.pk).update(
+            job_name=[spot_job, on_demand_job]
+        )
+
+        with mock.patch("jobs.views.get_submission_model", return_value=stale):
+            response, _ = self._report_a_finished_submission(
+                "jobs:update_submission"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.assertEqual(self.submission.job_name, [spot_job, on_demand_job])
+
+    def test_a_partial_result_is_written_to_the_submission_in_one_update(
+        self,
+    ):
+        response, updates = self._report_a_finished_submission(
+            "jobs:update_partially_evaluated_submission"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.submission.stdout_file.open("rb")
+        self.assertEqual(self.submission.stdout_file.read(), b"the output")
+        self.submission.stdout_file.close()
 
     def test_update_submission_for_invalid_data_in_result_key(self):
         self.url = reverse_lazy(

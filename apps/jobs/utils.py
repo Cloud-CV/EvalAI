@@ -10,7 +10,7 @@ from challenges.models import ChallengePhaseSplit, LeaderboardData
 from challenges.utils import get_challenge_phase_model
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db.models import ExpressionWrapper, F, FloatField, Q, fields
+from django.db.models import ExpressionWrapper, F, Q, TextField, fields
 from django.db.models.expressions import RawSQL
 from django.utils import timezone
 from hosts.utils import is_user_a_staff_or_host
@@ -235,9 +235,12 @@ def handle_submission_rerun(submission, updated_status):
     submission.stdout_file = None
     submission.stderr_file = None
     submission.submission_input_file = None
+    submission.scoring_publish_pending_since = None
     submission.environment_log_file = None
     submission.submission_result_file = None
     submission.submission_metadata_file = None
+    submission.job_time_limit = None
+    submission.job_deadline_at = None
     with suppress_autotime(submission, ["submitted_at"]):
         submission.submitted_at = submission.submitted_at
         submission.rerun_resumed_at = timezone.now()
@@ -267,6 +270,42 @@ def handle_submission_rerun(submission, updated_status):
     return message
 
 
+def is_job_failure_superseded(submission):
+    """Return True if a code-upload Job's failure no longer decides the outcome.
+
+    The worker reads a submission, then its Job, then reports the failure,
+    and the submission can move on in between. A finished, partially
+    evaluated or cancelled submission keeps that status. A static
+    code-upload submission whose predictions were accepted belongs to the
+    scoring worker, which reports the outcome, failures included. A failed
+    submission is failed again, which adds the Job's logs.
+    """
+    if submission.status in (
+        Submission.FINISHED,
+        Submission.PARTIALLY_EVALUATED,
+        Submission.CANCELLED,
+    ):
+        return True
+    return bool(
+        submission.challenge_phase.challenge.is_static_dataset_code_upload
+        and submission.submission_input_file
+    )
+
+
+def get_job_that_superseded(submission, job_name):
+    """Return the submission's latest Job if it is not job_name, else None.
+
+    The code-upload worker names the Job whose failure it reports. A
+    worker that read the submission before another worker moved it to
+    On-Demand can find the Spot Job gone and report it failed: that
+    report is about a Job the submission no longer runs as.
+    """
+    jobs = submission.job_name or []
+    if job_name and jobs and jobs[-1] != job_name:
+        return jobs[-1]
+    return None
+
+
 def handle_submission_resume(submission, updated_status):
     """
     Function to handle the submission resuming. It is handled in the following way -
@@ -281,7 +320,14 @@ def handle_submission_resume(submission, updated_status):
     serializer = SubmissionSerializer(submission, data=data, partial=True)
     if serializer.is_valid():
         submission.rerun_resumed_at = timezone.now()
-        serializer.save()
+        # The resumed submission gets a new Job, reported queued afresh.
+        reset = {"job_time_limit": None, "job_deadline_at": None}
+        if submission.challenge_phase.challenge.is_static_dataset_code_upload:
+            # The new run uploads its own predictions, and update_submission
+            # scores only the first upload while the file is set.
+            reset["submission_input_file"] = None
+            reset["scoring_publish_pending_since"] = None
+        serializer.save(**reset)
 
     message = {
         "challenge_pk": submission.challenge_phase.challenge.pk,
@@ -305,6 +351,28 @@ def handle_submission_resume(submission, updated_status):
                 message["is_static_dataset_code_upload_submission"] = True
 
     return message
+
+
+def leaderboard_number(value):
+    """
+    Return a score read from a submission's results as a float, or None.
+
+    The score is whatever JSON the host's evaluation script wrote, read as
+    text: usually a number, sometimes a number written as a string, and
+    sometimes an object, a list, true or other text, which are not scores.
+
+    Arguments:
+        value {[str]} -- The score as text, or None if there is none
+
+    Returns:
+        [float] -- The score, or None if it is missing or not a number
+    """
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def calculate_distinct_sorted_leaderboard_data(
@@ -427,12 +495,12 @@ def calculate_distinct_sorted_leaderboard_data(
         )
         leaderboard_data = leaderboard_data.annotate(
             filtering_score=RawSQL(
-                "result->>%s", (default_order_by,), output_field=FloatField()
+                "result->>%s", (default_order_by,), output_field=TextField()
             ),
             filtering_error=RawSQL(
                 "error->>%s",
                 ("error_{0}".format(default_order_by),),
-                output_field=FloatField(),
+                output_field=TextField(),
             ),
             submission__execution_time=time_diff_expression,
         ).values(
@@ -458,12 +526,12 @@ def calculate_distinct_sorted_leaderboard_data(
     else:
         leaderboard_data = leaderboard_data.annotate(
             filtering_score=RawSQL(
-                "result->>%s", (default_order_by,), output_field=FloatField()
+                "result->>%s", (default_order_by,), output_field=TextField()
             ),
             filtering_error=RawSQL(
                 "error->>%s",
                 ("error_{0}".format(default_order_by),),
-                output_field=FloatField(),
+                output_field=TextField(),
             ),
         ).values(
             "id",
@@ -520,10 +588,10 @@ def calculate_distinct_sorted_leaderboard_data(
             if participant_email in all_banned_email_ids_set:
                 all_banned_participant_team.add(participant_team_id)
                 break
-        if leaderboard_item["error"] is None:
-            leaderboard_item.update(filtering_error=0)
-        if leaderboard_item["filtering_score"] is None:
-            leaderboard_item.update(filtering_score=0)
+        # A missing score, or one that is not a number, counts as 0.
+        for key in ("filtering_score", "filtering_error"):
+            number = leaderboard_number(leaderboard_item.get(key))
+            leaderboard_item[key] = 0 if number is None else number
     if challenge_phase_split.show_leaderboard_by_latest_submission:
         sorted_leaderboard_data = leaderboard_data
     else:
@@ -553,20 +621,23 @@ def calculate_distinct_sorted_leaderboard_data(
     leaderboard_labels = challenge_phase_split.leaderboard.schema["labels"]
     show_scores = challenge_phase_split.show_scores_on_leaderboard
     for item in distinct_sorted_leaderboard_data:
-        item_result = []
-        for index in leaderboard_labels:
-            # Handle case for partially evaluated submissions
-            if index in item["result"].keys():
-                item_result.append(item["result"][index])
-            else:
-                item_result.append("#")
-        item["result"] = item_result
+        # A host's script can write any JSON as an entry's scores and errors,
+        # not only an object of a value per label.
+        scores = item["result"] if isinstance(item["result"], dict) else {}
+        # "#" marks a label without a score, as for a partially evaluated
+        # submission.
+        item["result"] = [
+            scores.get(label, "#") for label in leaderboard_labels
+        ]
 
-        if item["error"] is not None:
+        if isinstance(item["error"], dict):
+            # A label without an error is shown without one.
             item["error"] = [
-                item["error"]["error_{0}".format(index)]
-                for index in leaderboard_labels
+                item["error"].get("error_{0}".format(label))
+                for label in leaderboard_labels
             ]
+        else:
+            item["error"] = None
 
         if not show_scores:
             item["result"] = []

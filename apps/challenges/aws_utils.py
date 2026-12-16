@@ -6,20 +6,27 @@ import os
 import random
 import re
 import string
+import time
 import uuid
+from datetime import timedelta
 from http import HTTPStatus
 
+import botocore
 import yaml
 from accounts.models import JwtToken
 from base.utils import get_boto3_client
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.model import OperationNotFoundError
 from celery.exceptions import MaxRetriesExceededError
 from django.conf import settings
 from django.core import serializers
 from django.core.files.temp import NamedTemporaryFile
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
+from django.db.models import Q
 
 from evalai.celery import app
+from evalai.worker_logs import WorkerLogRedactor
 
 from .challenge_notification_util import (
     construct_and_send_eks_cluster_creation_mail,
@@ -1049,10 +1056,15 @@ def trigger_eks_node_autoscale(
         else None
     )
 
-    # This event only republishes a message for static code-upload second-stage
-    # evaluation and does not change queue pressure by itself.
-    if trigger_source == "submission_message_republished":
-        return
+    # "submission_message_republished" fires when a static code-upload
+    # submission's sidecar uploads its predictions. The status stays running,
+    # but the GPU run is over and the submission no longer counts towards the
+    # nodegroup's size, so it is not debounced: reconciling now lets the
+    # nodegroup scale down without waiting for the next sweep.
+    # "submission_moved_to_on_demand" fires when the worker moves a Spot
+    # submission to an On-Demand Job. It stays pending, so a status change
+    # would be debounced, but it now needs a node in the On-Demand fallback
+    # nodegroup, which has none until the Lambda adds one.
 
     # Debounce status updates: invoke autoscale only when a submission crosses
     # pending/non-pending boundary or reaches terminal states.
@@ -1165,6 +1177,9 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
     )
     if error_response:
         return error_response
+
+    for log_group_name, region in get_task_definition_log_groups(definition):
+        set_log_group_retention(log_group_name, region)
 
     try:
         response = client.register_task_definition(**definition)
@@ -2534,52 +2549,106 @@ def restart_workers_signal_callback(sender, instance, field_name, **kwargs):
 
 
 def get_logs_from_cloudwatch(
-    log_group_name, log_stream_prefix, start_time, end_time, pattern, limit
+    log_group_name,
+    log_stream_prefix,
+    start_time,
+    end_time,
+    pattern,
+    limit,
+    *,
+    extra_secrets=(),
 ):
     """
     To fetch logs of a container from cloudwatch within a specific time frame.
     """
-    client = get_boto3_client("logs", aws_keys)
-    logs = []
     if settings.DEBUG:
-        logs = [
+        return [
             "The worker logs in the development environment are available on the terminal. Please use docker-compose logs -f worker to view the logs."
         ]
-    else:
-        try:
-            response = client.filter_log_events(
-                logGroupName=log_group_name,
-                logStreamNamePrefix=log_stream_prefix,
-                startTime=start_time,
-                endTime=end_time,
-                filterPattern=pattern,
-                limit=limit,
+    redact = WorkerLogRedactor(extra_secrets)
+    params = {
+        "logGroupName": log_group_name,
+        "logStreamNamePrefix": log_stream_prefix,
+        "startTime": start_time,
+        "endTime": end_time,
+        "filterPattern": pattern,
+        "limit": limit,
+    }
+    logs = []
+    try:
+        client = get_boto3_client("logs", aws_keys)
+        while True:
+            response = client.filter_log_events(**params)
+            logs.extend(
+                redact(event["message"]) for event in response["events"]
             )
-            for event in response["events"]:
-                logs.append(event["message"])
-            nextToken = response.get("nextToken", None)
-            while nextToken is not None:
-                response = client.filter_log_events(
-                    logGroupName=log_group_name,
-                    logStreamNamePrefix=log_stream_prefix,
-                    startTime=start_time,
-                    endTime=end_time,
-                    filterPattern=pattern,
-                    limit=limit,
-                    nextToken=nextToken,
-                )
-                nextToken = response.get("nextToken", None)
-                for event in response["events"]:
-                    logs.append(event["message"])
-        except Exception as e:
-            if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            if not response.get("nextToken"):
                 return logs
+            params["nextToken"] = response["nextToken"]
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        error = response.get("Error") if isinstance(response, dict) else None
+        if (
+            isinstance(error, dict)
+            and error.get("Code") == "ResourceNotFoundException"
+        ):
+            return logs
+        # SDK exceptions can include credentials or signed request details.
+        logger.error("Worker log retrieval failed (%s)", type(exc).__name__)
+        return ["Unable to retrieve worker logs."]
 
-            logger.exception(e)
-            return [
-                f"There is an error in displaying logs. Please find the full error traceback here {e}"
-            ]
-    return logs
+
+def get_task_definition_log_groups(definition):
+    """
+    Return the (log group, region) pairs a task definition's containers log to.
+
+    The awslogs driver writes to the group and region named in each
+    container's log configuration, which need not be the region EvalAI's own
+    AWS clients use, so retention has to be set there.
+    """
+    log_groups = []
+    for container in definition.get("containerDefinitions", []):
+        log_configuration = container.get("logConfiguration") or {}
+        if log_configuration.get("logDriver") != "awslogs":
+            continue
+        options = log_configuration.get("options") or {}
+        log_group = (
+            options.get("awslogs-group"),
+            options.get("awslogs-region"),
+        )
+        if all(log_group) and log_group not in log_groups:
+            log_groups.append(log_group)
+    return log_groups
+
+
+def set_log_group_retention(log_group_name, region):
+    """
+    Create a worker log group if it does not exist, and set its retention.
+
+    The ECS awslogs driver creates the group when the first task starts, with
+    no retention, so its logs would otherwise be kept and billed forever.
+    Creating it first means it has a retention period from the start.
+
+    Errors are logged, not raised: a log group without retention must never
+    stop a challenge's workers from being set up.
+    """
+    if settings.DEBUG:
+        return
+    client = get_boto3_client("logs", {**aws_keys, "AWS_REGION": region})
+    if client is None:
+        return
+    try:
+        try:
+            client.create_log_group(logGroupName=log_group_name)
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ResourceAlreadyExistsException":
+                raise
+        client.put_retention_policy(
+            logGroupName=log_group_name,
+            retentionInDays=settings.CHALLENGE_WORKER_LOG_RETENTION_DAYS,
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
 
 
 def delete_log_group(log_group_name):
@@ -2612,8 +2681,340 @@ def get_nodegroup_name_for_challenge(challenge_obj):
     )
 
 
+# A Spot challenge also gets an On-Demand nodegroup, held at zero nodes, for
+# the submissions Spot cannot run: the worker moves a submission there when
+# its Job has used up its Spot disruptions, or has waited too long with no
+# Spot node up. The autoscale Lambda scales it like the main nodegroup.
+ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX = "-on-demand"
+EKS_NODEGROUP_NAME_MAX_LENGTH = 63
+# A fallback sync's calls to EKS, including its waits to delete the old
+# fallback (under up to two names) and for the new one to become ACTIVE,
+# end by one deadline: its task's soft time limit, less a margin for its
+# calls to the database. Its EKS client gives up on a request, retries
+# included, within FALLBACK_EKS_REQUEST_MAX_SECONDS, and no request starts
+# with less time than that left.
+FALLBACK_SYNC_MARGIN_SECONDS = 5 * 60
+FALLBACK_NODEGROUP_POLL_SECONDS = 30
+FALLBACK_EKS_CLIENT_CONFIG = Config(
+    connect_timeout=10,
+    read_timeout=30,
+    retries={"total_max_attempts": 3, "mode": "standard"},
+)
+FALLBACK_EKS_REQUEST_MAX_SECONDS = 3 * 60
+
+
+# A fallback sync that finds another one running for the same challenge
+# tries again this often, for longer than one can hold it.
+FALLBACK_SYNC_RETRY_SECONDS = 60
+FALLBACK_SYNC_MAX_RETRIES = 60
+
+
+class FallbackSyncBusy(Exception):
+    """Another fallback sync of the same challenge is running."""
+
+
+def _get_fallback_sync_soft_time_limit():
+    """Return a fallback sync task's soft time limit, in seconds."""
+    soft_time_limit = getattr(settings, "CELERY_TASK_SOFT_TIME_LIMIT", None)
+    return soft_time_limit or 25 * 60
+
+
+def get_fallback_sync_deadline():
+    """Return the time.monotonic() by which a fallback sync's calls end."""
+    budget = (
+        _get_fallback_sync_soft_time_limit() - FALLBACK_SYNC_MARGIN_SECONDS
+    )
+    return time.monotonic() + max(budget, 0)
+
+
+def _has_time_for_request(deadline):
+    """Return True if an EKS request started now ends by deadline."""
+    return deadline - time.monotonic() >= FALLBACK_EKS_REQUEST_MAX_SECONDS
+
+
+def _get_nodegroup_status(client, cluster_name, nodegroup_name):
+    """
+    Return a nodegroup's status, such as ACTIVE, or None if it is gone.
+
+    Raises:
+        ClientError, BotoCoreError: when EKS cannot be asked
+    """
+    try:
+        return client.describe_nodegroup(
+            clusterName=cluster_name, nodegroupName=nodegroup_name
+        )["nodegroup"]["status"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return None
+        raise
+
+
+def _wait_for_nodegroup(
+    client, cluster_name, nodegroup_name, wanted, deadline
+):
+    """
+    Poll a nodegroup until its status is wanted, or it is gone if wanted is
+    None, ending by deadline.
+
+    Returns:
+        {str or None} -- None once it is as wanted, or why not: a status it
+            does not leave by itself, such as CREATE_FAILED or
+            DELETE_FAILED, an error from EKS, or running out of time
+    """
+    while True:
+        if not _has_time_for_request(deadline):
+            return "no time was left to check it"
+        try:
+            status = _get_nodegroup_status(
+                client, cluster_name, nodegroup_name
+            )
+        except (ClientError, BotoCoreError, KeyError) as e:
+            logger.exception(e)
+            return "could not check it: {}".format(e)
+        if status == wanted:
+            return None
+        if status is None:
+            return "it no longer exists"
+        if status.endswith("_FAILED") or status == "DEGRADED":
+            return "it is {}".format(status)
+        remaining = deadline - time.monotonic()
+        if remaining < (
+            FALLBACK_NODEGROUP_POLL_SECONDS + FALLBACK_EKS_REQUEST_MAX_SECONDS
+        ):
+            return "it was still {} when time ran out".format(status)
+        time.sleep(FALLBACK_NODEGROUP_POLL_SECONDS)
+
+
+def get_on_demand_fallback_nodegroup_name(nodegroup_name):
+    """
+    Return the name of the On-Demand fallback nodegroup for a nodegroup.
+
+    Arguments:
+        nodegroup_name {str} -- name of the challenge's main nodegroup
+    Returns:
+        {str} -- the main name, shortened if needed, plus the suffix. It is
+            never the main name itself.
+    """
+    suffix = ON_DEMAND_FALLBACK_NODEGROUP_SUFFIX
+    keep = EKS_NODEGROUP_NAME_MAX_LENGTH - len(suffix)
+    fallback_name = nodegroup_name[:keep] + suffix
+    if fallback_name == nodegroup_name:
+        # A main name of the full length that already ends in the suffix:
+        # change the character before the suffix instead.
+        other = "1" if nodegroup_name[keep - 1] == "0" else "0"
+        fallback_name = nodegroup_name[: keep - 1] + other + suffix
+    return fallback_name
+
+
+def is_on_demand_fallback_enabled(challenge_obj):
+    """
+    Return True if a challenge should have an On-Demand fallback nodegroup.
+
+    That is a challenge on Spot. The fallback nodegroup starts with no
+    nodes, and only the node autoscale Lambda adds them, so without the
+    Lambda a submission moved there would never run: the fallback is then
+    off and Spot works as before.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        {bool}
+    """
+    return challenge_obj.worker_capacity_type == "SPOT" and bool(
+        _resolve_eks_node_autoscale_lambda_function_name()
+    )
+
+
+def get_on_demand_fallback_nodegroup(challenge_obj, lock=False):
+    """
+    Return the name of the On-Demand fallback nodegroup a challenge's
+    submissions can move to, or None.
+
+    A challenge has one only while it should (see
+    is_on_demand_fallback_enabled) and EvalAI has created it and marked it
+    ready. Until then, as when creating it failed, or for a challenge that
+    was on Spot before the fallback existed, its submissions stay on Spot.
+    It stops being ready as soon as it is to be replaced or deleted, even if
+    that then fails. The autoscale Lambda scales every recorded fallback, so
+    the worker moves submissions only to a nodegroup the Lambda scales.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        lock {bool} -- lock the challenge's cluster row, in the transaction
+            that records a move: a sync stops moves by updating that row,
+            so it waits for the move to commit, and a move after it sees
+            that the fallback is not ready
+    Returns:
+        {str or None}
+    """
+    if not is_on_demand_fallback_enabled(challenge_obj):
+        return None
+    name, ready = get_fallback_nodegroup_state(challenge_obj.pk, lock=lock)
+    return name if ready else None
+
+
+def get_fallback_nodegroup_state(challenge_pk, lock=False):
+    """
+    Return a challenge's recorded On-Demand fallback nodegroup and whether
+    it is ready, from one read of its cluster row.
+
+    Arguments:
+        challenge_pk {int} -- challenge primary key
+        lock {bool} -- see get_on_demand_fallback_nodegroup
+    Returns:
+        {tuple} -- (name or None, ready)
+    """
+    from .models import ChallengeEvaluationCluster
+
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+    if lock:
+        rows = rows.select_for_update()
+    return (
+        rows.values_list(
+            "fallback_nodegroup_name", "fallback_nodegroup_ready"
+        ).first()
+    ) or (None, False)
+
+
+def get_recorded_fallback_nodegroup_name(challenge_pk):
+    """
+    Return the On-Demand fallback nodegroup recorded for a challenge, or None.
+
+    It is recorded once created and until EKS takes its deletion, whether
+    or not the challenge is still on Spot or the fallback is ready, so that
+    the autoscale Lambda can still scale it down.
+    """
+    from .models import ChallengeEvaluationCluster
+
+    return (
+        ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+        .values_list("fallback_nodegroup_name", flat=True)
+        .first()
+    )
+
+
+def _record_fallback_nodegroup(challenge_pk, only_for_sync=None, **fields):
+    """Record fallback fields, such as fallback_nodegroup_name or
+    fallback_nodegroup_ready, for a challenge's On-Demand fallback nodegroup.
+
+    Arguments:
+        only_for_sync {uuid.UUID} -- record only if this sync still holds
+            the challenge's fallback (see _claim_fallback_sync)
+    Returns:
+        {bool} -- False if the database could not be updated, the challenge
+            has no evaluation cluster to record it on, or the sync no longer
+            holds its fallback
+    """
+    from .models import ChallengeEvaluationCluster
+
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+    if only_for_sync is not None:
+        rows = rows.filter(fallback_sync_id=only_for_sync)
+    try:
+        updated = rows.update(**fields)
+    except DatabaseError as e:
+        logger.exception(e)
+        return False
+    if updated == 0:
+        logger.error(
+            "Challenge %s has no evaluation cluster to record %s on%s.",
+            challenge_pk,
+            fields,
+            ", or the sync no longer holds its fallback"
+            if only_for_sync
+            else "",
+        )
+        return False
+    return True
+
+
+def get_worker_instance_types(challenge_obj):
+    """
+    Return the instance types for a challenge's EKS nodegroup.
+
+    worker_instance_type comes first, then worker_extra_instance_types in
+    order, without blanks or duplicates.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        {list} -- instance type names
+    """
+    candidates = [challenge_obj.worker_instance_type]
+    extra = challenge_obj.worker_extra_instance_types
+    if isinstance(extra, str):
+        candidates.extend(extra.split(","))
+    instance_types = []
+    for instance_type in candidates:
+        if isinstance(instance_type, str):
+            instance_type = instance_type.strip()
+        if instance_type and instance_type not in instance_types:
+            instance_types.append(instance_type)
+    return instance_types
+
+
+def get_initial_nodegroup_scaling_config(challenge_obj):
+    """
+    Return the scalingConfig for a challenge's new EKS nodegroup.
+
+    With the node autoscale Lambda configured, the nodegroup starts with no
+    nodes. The Lambda adds a node as soon as a submission arrives and removes
+    it once no submission needs it, so starting at the challenge's minimum and
+    desired sizes only kept a GPU node running, idle, until the first
+    submission. Without the Lambda nothing would ever add a node, so the
+    challenge's own sizes are used.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        {dict} -- minSize, maxSize and desiredSize
+    """
+    max_size = challenge_obj.max_worker_instance
+    if _resolve_eks_node_autoscale_lambda_function_name():
+        return {"minSize": 0, "maxSize": max_size, "desiredSize": 0}
+    return {
+        "minSize": challenge_obj.min_worker_instance,
+        "maxSize": max_size,
+        "desiredSize": challenge_obj.desired_worker_instance,
+    }
+
+
+# Cilium's operator removes this taint from a node once the Cilium agent on
+# it is ready. See settings.EKS_NODEGROUP_CILIUM_NOT_READY_TAINT.
+CILIUM_NOT_READY_TAINT = {
+    "key": "node.cilium.io/agent-not-ready",
+    "value": "true",
+    "effect": "NO_EXECUTE",
+}
+
+
+def _client_accepts_parameter(client, operation_name, parameter):
+    """
+    Return whether the installed botocore knows an API parameter.
+
+    botocore rejects parameters missing from its service model before sending
+    the request, so a feature newer than the pinned botocore must be left out
+    rather than fail the whole call.
+    """
+    try:
+        input_shape = client.meta.service_model.operation_model(
+            operation_name
+        ).input_shape
+    except (BotoCoreError, OperationNotFoundError, AttributeError):
+        return False
+    members = getattr(input_shape, "members", None)
+    return isinstance(members, dict) and parameter in members
+
+
 def create_nodegroup_for_challenge(
-    client, challenge_obj, cluster_name, nodegroup_name
+    client,
+    challenge_obj,
+    cluster_name,
+    nodegroup_name,
+    instance_types=None,
+    on_demand_fallback=False,
+    wait=True,
+    deadline=None,
 ):
     """
     Issue the create_nodegroup call for a challenge and record the name.
@@ -2626,6 +3027,15 @@ def create_nodegroup_for_challenge(
         challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
         cluster_name {str} -- name of eks cluster
         nodegroup_name {str} -- name of the nodegroup to create
+        instance_types {list} -- the instance types to use, if not all of the
+            challenge's (see get_usable_worker_instance_types)
+        on_demand_fallback {bool} -- create the challenge's On-Demand
+            fallback nodegroup instead: On-Demand capacity, and no nodes
+            until the autoscale Lambda adds them. Its name is recorded by
+            sync_on_demand_fallback_nodegroup, not here
+        wait {bool} -- wait for it to become ACTIVE before returning
+        deadline {float} -- a time.monotonic() by which the create request
+            must end, if any (see get_fallback_sync_deadline)
     Returns:
         {dict or None} -- the create_nodegroup response, or None when the
             nodegroup was not created. A nodegroup that was created but did
@@ -2635,33 +3045,66 @@ def create_nodegroup_for_challenge(
     from .models import ChallengeEvaluationCluster
 
     cluster_meta = get_code_upload_setup_meta_for_challenge(challenge_obj.pk)
-    try:
-        response = client.create_nodegroup(
-            clusterName=cluster_name,
-            nodegroupName=nodegroup_name,
-            scalingConfig={
-                "minSize": challenge_obj.min_worker_instance,
-                "maxSize": challenge_obj.max_worker_instance,
-                "desiredSize": challenge_obj.desired_worker_instance,
-            },
-            diskSize=challenge_obj.worker_disk_size,
-            subnets=[cluster_meta["SUBNET_1"], cluster_meta["SUBNET_2"]],
-            instanceTypes=[challenge_obj.worker_instance_type],
-            amiType=challenge_obj.worker_ami_type,
-            nodeRole=cluster_meta["EKS_NODEGROUP_ROLE_ARN"],
+    create_kwargs = {
+        "clusterName": cluster_name,
+        "nodegroupName": nodegroup_name,
+        "scalingConfig": get_initial_nodegroup_scaling_config(challenge_obj),
+        "diskSize": challenge_obj.worker_disk_size,
+        "subnets": [cluster_meta["SUBNET_1"], cluster_meta["SUBNET_2"]],
+        "instanceTypes": instance_types
+        or get_worker_instance_types(challenge_obj),
+        "amiType": challenge_obj.worker_ami_type,
+        "nodeRole": cluster_meta["EKS_NODEGROUP_ROLE_ARN"],
+        "capacityType": challenge_obj.worker_capacity_type or "ON_DEMAND",
+    }
+    if on_demand_fallback:
+        create_kwargs["capacityType"] = "ON_DEMAND"
+        create_kwargs["scalingConfig"] = {
+            "minSize": 0,
+            "maxSize": max(1, challenge_obj.max_worker_instance or 1),
+            "desiredSize": 0,
+        }
+    if settings.EKS_NODEGROUP_CILIUM_NOT_READY_TAINT:
+        create_kwargs["taints"] = [CILIUM_NOT_READY_TAINT]
+    if settings.EKS_NODEGROUP_NODE_REPAIR:
+        if _client_accepts_parameter(
+            client, "CreateNodegroup", "nodeRepairConfig"
+        ):
+            create_kwargs["nodeRepairConfig"] = {"enabled": True}
+        else:
+            logger.warning(
+                "botocore %s does not support nodeRepairConfig, so nodegroup "
+                "%s for challenge %s is created without node auto repair. "
+                "Upgrade boto3 and botocore to turn it on.",
+                botocore.__version__,
+                nodegroup_name,
+                challenge_obj.pk,
+            )
+    if deadline is not None and not _has_time_for_request(deadline):
+        logger.error(
+            "No time was left to create nodegroup %s for challenge %s.",
+            nodegroup_name,
+            challenge_obj.pk,
         )
+        return None
+    try:
+        response = client.create_nodegroup(**create_kwargs)
         logger.info("Nodegroup create: {}".format(response))
     except ClientError as e:
         logger.exception(e)
         return None
 
     # Record the name so autoscaling targets this nodegroup explicitly.
-    try:
-        ChallengeEvaluationCluster.objects.filter(
-            challenge_id=challenge_obj.pk
-        ).update(nodegroup_name=nodegroup_name)
-    except DatabaseError as e:
-        logger.exception(e)
+    if not on_demand_fallback:
+        try:
+            ChallengeEvaluationCluster.objects.filter(
+                challenge_id=challenge_obj.pk
+            ).update(nodegroup_name=nodegroup_name)
+        except DatabaseError as e:
+            logger.exception(e)
+
+    if not wait:
+        return response
 
     try:
         waiter = client.get_waiter("nodegroup_active")
@@ -2680,6 +3123,492 @@ def create_nodegroup_for_challenge(
         )
 
     return response
+
+
+def _delete_fallback_nodegroup(client, cluster_name, fallback_name, deadline):
+    """
+    Delete an On-Demand fallback nodegroup and wait until it is gone.
+
+    Returns:
+        {tuple} -- whether it is known to be gone, and what went wrong, or
+            None once it is gone. A deletion that EKS took but that has not
+            finished, or that failed (DELETE_FAILED), is not gone.
+    """
+    if not _has_time_for_request(deadline):
+        return False, "No time was left to delete nodegroup {}.".format(
+            fallback_name
+        )
+    try:
+        client.delete_nodegroup(
+            clusterName=cluster_name, nodegroupName=fallback_name
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return True, None
+        logger.exception(e)
+        return False, "Could not delete nodegroup {}: {}".format(
+            fallback_name, e
+        )
+    except BotoCoreError as e:
+        logger.exception(e)
+        return False, "Could not delete nodegroup {}: {}".format(
+            fallback_name, e
+        )
+    error = _wait_for_nodegroup(
+        client, cluster_name, fallback_name, None, deadline
+    )
+    if error:
+        return False, (
+            "Nodegroup {} was not deleted in time, or its deletion "
+            "failed: {}".format(fallback_name, error)
+        )
+    return True, None
+
+
+def _claim_fallback_sync(challenge_pk, sync_id):
+    """
+    Make sync_id the one fallback sync running for a challenge, and stop
+    moves to its fallback.
+
+    The claim lasts until the sync releases it, or for the task's soft time
+    limit, by which a sync that was stopped has certainly ended.
+
+    Returns:
+        {bool} -- False if the challenge has no evaluation cluster, or the
+            database could not be updated
+    Raises:
+        FallbackSyncBusy: when another sync holds the claim
+    """
+    from django.utils import timezone
+
+    from .models import ChallengeEvaluationCluster
+
+    now = timezone.now()
+    rows = ChallengeEvaluationCluster.objects.filter(challenge_id=challenge_pk)
+    try:
+        claimed = rows.filter(
+            Q(fallback_sync_expires_at__isnull=True)
+            | Q(fallback_sync_expires_at__lte=now)
+        ).update(
+            fallback_sync_id=sync_id,
+            fallback_sync_expires_at=now
+            + timedelta(seconds=_get_fallback_sync_soft_time_limit()),
+            fallback_nodegroup_ready=False,
+        )
+        if claimed:
+            return True
+        exists = rows.exists()
+    except DatabaseError as e:
+        logger.exception(e)
+        return False
+    if exists:
+        raise FallbackSyncBusy(
+            "Another sync of challenge {}'s fallback is running.".format(
+                challenge_pk
+            )
+        )
+    logger.error("Challenge %s has no evaluation cluster.", challenge_pk)
+    return False
+
+
+def _release_fallback_sync(challenge_pk, sync_id):
+    """End sync_id's claim on a challenge's fallback, if it still holds it."""
+    from .models import ChallengeEvaluationCluster
+
+    try:
+        ChallengeEvaluationCluster.objects.filter(
+            challenge_id=challenge_pk, fallback_sync_id=sync_id
+        ).update(fallback_sync_expires_at=None)
+    except DatabaseError as e:
+        logger.exception(e)
+
+
+def sync_on_demand_fallback_nodegroup(
+    client,
+    challenge_obj,
+    cluster_name,
+    nodegroup_name,
+    instance_types=None,
+    configured_instance_types=None,
+    ec2_client=None,
+    deadline=None,
+):
+    """
+    Give a challenge an On-Demand fallback nodegroup if, and only if, it
+    needs one.
+
+    Called after the main nodegroup is created or recreated. An existing
+    fallback nodegroup is deleted first: it was built from the challenge's
+    old instance types, AMI and disk size, which cannot be changed in place.
+    A new one is created when the challenge runs on Spot (see
+    is_on_demand_fallback_enabled). Deleting it terminates any submission
+    running on it, as recreating the main nodegroup does.
+
+    The fallback's name is recorded on the challenge's cluster once created,
+    and cleared once EKS takes its deletion, which also terminates its
+    nodes. The autoscale Lambda scales it while it is recorded, so one that
+    could not be deleted is still scaled down. Submissions move to it only
+    while it is also ready (see get_on_demand_fallback_nodegroup): from its
+    creation, once EKS reports it ACTIVE, until the next sync starts, so
+    that none moves to a fallback that is being deleted, or may be, and a
+    fallback that could not be created leaves them on Spot.
+
+    Its calls to EKS, waits included, end by one deadline within its task's
+    soft time limit (see get_fallback_sync_deadline), given a client built
+    with FALLBACK_EKS_CLIENT_CONFIG. The new fallback is recorded as soon
+    as EKS takes its creation, before waiting for it. Run it with
+    sync_on_demand_fallback_nodegroup_task, so that it does not hold up the
+    main nodegroup's setup or recreation.
+
+    Arguments:
+        client -- boto3 EKS client authenticated for the challenge
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        cluster_name {str} -- name of eks cluster
+        nodegroup_name {str} -- name of the challenge's main nodegroup
+        instance_types {list} -- the instance types to use, if not all of the
+            challenge's (see _choose_fallback_instance_types)
+        configured_instance_types {list} -- the challenge's instance types
+            that instance_types was chosen from
+        ec2_client -- boto3 EC2 client authenticated for the challenge, to
+            choose instance_types again from the challenge's current types
+        deadline {float} -- the time.monotonic() by which its calls end;
+            by default, its task's soft time limit from now
+    Returns:
+        {str or None} -- what went wrong, or None on success
+    Raises:
+        FallbackSyncBusy: when another sync of the challenge's fallback is
+            running, so that this one is to be tried again later
+    """
+    if deadline is None:
+        deadline = get_fallback_sync_deadline()
+    challenge_pk = challenge_obj.pk
+    # One sync of a challenge's fallback at a time: one that started
+    # earlier would otherwise delete, or mark ready, the fallback that this
+    # one replaces.
+    sync_id = uuid.uuid4()
+    if not _claim_fallback_sync(challenge_pk, sync_id):
+        return "Could not stop moves to the fallback of challenge {}.".format(
+            challenge_pk
+        )
+    try:
+        # Read the challenge, and choose the instance types, only now: the
+        # sync that held the claim before may have followed a change made
+        # after this one was queued, or after it last read the challenge.
+        challenge_obj = _read_challenge_for_fallback_sync(challenge_pk)
+        if challenge_obj is None:
+            return "Could not read challenge {}.".format(challenge_pk)
+        instance_types = _choose_fallback_instance_types(
+            challenge_obj,
+            instance_types,
+            configured_instance_types,
+            ec2_client,
+            deadline,
+        )
+        return _replace_fallback_nodegroup(
+            client,
+            challenge_obj,
+            cluster_name,
+            nodegroup_name,
+            instance_types,
+            sync_id,
+            deadline,
+        )
+    finally:
+        _release_fallback_sync(challenge_pk, sync_id)
+
+
+def _read_challenge_for_fallback_sync(challenge_pk):
+    """Return the challenge as it is now, or None if it cannot be read."""
+    from .models import Challenge
+
+    try:
+        return Challenge.objects.get(pk=challenge_pk)
+    except (Challenge.DoesNotExist, DatabaseError) as e:
+        logger.exception(e)
+        return None
+
+
+def _choose_fallback_instance_types(
+    challenge_obj,
+    instance_types,
+    configured_instance_types,
+    ec2_client,
+    deadline,
+):
+    """
+    Return the instance types a fallback sync uses, or None for all of the
+    challenge's.
+
+    The challenge's setup chooses the usable ones among its types, and
+    queues the sync with them. Those stay while the challenge's types are
+    the ones they were chosen from. If the host has changed them since, or
+    the sync was queued without saying what they were chosen from, they are
+    chosen again from the current ones, as the setup does, so that a sync
+    queued before a change cannot bring back the old hardware.
+    """
+    if instance_types is None:
+        return None
+    if configured_instance_types is not None and get_worker_instance_types(
+        challenge_obj
+    ) == list(configured_instance_types):
+        return instance_types
+    logger.info(
+        "Choosing the On-Demand fallback's instance types of challenge %s "
+        "again from its current ones: they may have changed since its sync "
+        "was queued.",
+        challenge_obj.pk,
+    )
+    return get_usable_worker_instance_types(
+        challenge_obj, ec2_client, deadline=deadline
+    )
+
+
+def _replace_fallback_nodegroup(
+    client,
+    challenge_obj,
+    cluster_name,
+    nodegroup_name,
+    instance_types,
+    sync_id,
+    deadline,
+):
+    """
+    The body of sync_on_demand_fallback_nodegroup, run while sync_id holds
+    the challenge's fallback. Every write is conditional on that claim.
+
+    Returns:
+        {str or None} -- what went wrong, or None on success
+    """
+    fallback_name = get_on_demand_fallback_nodegroup_name(nodegroup_name)
+    try:
+        recorded = get_recorded_fallback_nodegroup_name(challenge_obj.pk)
+    except DatabaseError as e:
+        logger.exception(e)
+        return (
+            "Could not read the fallback nodegroup of challenge {}: {}".format(
+                challenge_obj.pk, e
+            )
+        )
+    if not _has_time_for_request(deadline):
+        return "No time was left to list the nodegroups of cluster {}.".format(
+            cluster_name
+        )
+    try:
+        existing = client.list_nodegroups(clusterName=cluster_name).get(
+            "nodegroups", []
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
+        return "Could not list nodegroups: {}".format(e)
+
+    # The recorded fallback was named after the main nodegroup it was made
+    # with, which may since have been replaced under another name. The name
+    # for this main nodegroup is deleted too, in case one was made but not
+    # recorded.
+    for name in dict.fromkeys((recorded, fallback_name)):
+        # Never the main nodegroup, even if a fallback was recorded under
+        # its name.
+        if not name or name not in existing or name == nodegroup_name:
+            continue
+        gone, error = _delete_fallback_nodegroup(
+            client, cluster_name, name, deadline
+        )
+        if gone and name == recorded:
+            if not _record_fallback_nodegroup(
+                challenge_obj.pk,
+                only_for_sync=sync_id,
+                fallback_nodegroup_name=None,
+            ):
+                return (
+                    "Deleting nodegroup {}, but could not record it.".format(
+                        name
+                    )
+                )
+            recorded = None
+        if error:
+            return error
+        logger.info(
+            "Deleted On-Demand fallback nodegroup %s of challenge %s.",
+            name,
+            challenge_obj.pk,
+        )
+    if recorded and not _record_fallback_nodegroup(
+        challenge_obj.pk, only_for_sync=sync_id, fallback_nodegroup_name=None
+    ):
+        # Recorded, but no longer on the cluster, or the main nodegroup.
+        return "Could not record that nodegroup {} is gone.".format(recorded)
+
+    if not is_on_demand_fallback_enabled(challenge_obj):
+        return None
+
+    if not _has_time_for_request(deadline):
+        return "No time was left to create nodegroup {}.".format(fallback_name)
+    try:
+        response = create_nodegroup_for_challenge(
+            client,
+            challenge_obj,
+            cluster_name,
+            fallback_name,
+            instance_types=instance_types,
+            on_demand_fallback=True,
+            wait=False,
+            deadline=deadline,
+        )
+    except BotoCoreError as e:
+        # The request did not reach EKS, or its answer was lost. If EKS did
+        # create the nodegroup, recreating deletes it before trying again.
+        logger.exception(e)
+        return "Could not create nodegroup {}: {}".format(fallback_name, e)
+    if response is None:
+        return "Could not create nodegroup {}.".format(fallback_name)
+    # It exists, so the autoscale Lambda scales it from now on, but no
+    # submission moves to it until EKS reports it ACTIVE: one that failed
+    # to be created (CREATE_FAILED) could never run them.
+    if not _record_fallback_nodegroup(
+        challenge_obj.pk,
+        only_for_sync=sync_id,
+        fallback_nodegroup_name=fallback_name,
+    ):
+        return "Created nodegroup {}, but could not record it.".format(
+            fallback_name
+        )
+    wait_error = _wait_for_nodegroup(
+        client, cluster_name, fallback_name, "ACTIVE", deadline
+    )
+    if wait_error:
+        return "Nodegroup {} is not ACTIVE: {}.".format(
+            fallback_name, wait_error
+        )
+    if not _record_fallback_nodegroup(
+        challenge_obj.pk, only_for_sync=sync_id, fallback_nodegroup_ready=True
+    ):
+        return "Could not record that nodegroup {} is ready.".format(
+            fallback_name
+        )
+    logger.info(
+        "Created On-Demand fallback nodegroup %s for challenge %s.",
+        fallback_name,
+        challenge_obj.pk,
+    )
+    return None
+
+
+@app.task(bind=True, max_retries=FALLBACK_SYNC_MAX_RETRIES)
+def sync_on_demand_fallback_nodegroup_task(
+    self,
+    challenge_pk,
+    nodegroup_name,
+    instance_types=None,
+    configured_instance_types=None,
+):
+    """
+    Run sync_on_demand_fallback_nodegroup for a challenge in its own task.
+
+    The main nodegroup's setup and recreation queue it once the main
+    nodegroup is there, so that neither waits for the fallback, and each has
+    its own task time limit. While another sync of the challenge's fallback
+    runs, it tries again every FALLBACK_SYNC_RETRY_SECONDS.
+
+    Arguments:
+        challenge_pk {int} -- challenge primary key
+        nodegroup_name {str} -- name of the challenge's main nodegroup
+        instance_types {list} -- the instance types to use, if not all of the
+            challenge's
+        configured_instance_types {list} -- the challenge's instance types
+            (see get_worker_instance_types) that instance_types was chosen
+            from
+    Returns:
+        {dict} -- {"message": ...} on success, {"error": ...} otherwise
+    """
+    from .utils import get_aws_credentials_for_challenge
+
+    # One deadline for everything the task does, from its start.
+    deadline = get_fallback_sync_deadline()
+    challenge, cluster = _get_challenge_cluster(challenge_pk)
+    if challenge is None:
+        return {
+            "error": "Challenge {} has no evaluation cluster.".format(
+                challenge_pk
+            )
+        }
+    credentials = get_aws_credentials_for_challenge(challenge_pk)
+    client = get_boto3_client(
+        "eks", credentials, config=FALLBACK_EKS_CLIENT_CONFIG
+    )
+    if client is None:
+        message = "Could not build an EKS client for challenge {}.".format(
+            challenge_pk
+        )
+        logger.error(message)
+        return {"error": message}
+    # For choosing instance_types again, if the challenge's have changed
+    # (see _choose_fallback_instance_types), with the EKS client's bounds.
+    ec2_client = (
+        get_boto3_client("ec2", credentials, config=FALLBACK_EKS_CLIENT_CONFIG)
+        if instance_types is not None
+        else None
+    )
+    try:
+        error = sync_on_demand_fallback_nodegroup(
+            client,
+            challenge,
+            cluster.name,
+            nodegroup_name,
+            instance_types=instance_types,
+            configured_instance_types=configured_instance_types,
+            ec2_client=ec2_client,
+            deadline=deadline,
+        )
+    except FallbackSyncBusy as e:
+        logger.info("%s Trying again later.", e)
+        try:
+            raise self.retry(countdown=FALLBACK_SYNC_RETRY_SECONDS)
+        except MaxRetriesExceededError:
+            # Out of retries: the sync holding the claim never ended, so
+            # this one ends here and reports that.
+            error = "{} It did not end in time.".format(e)
+    if error:
+        message = (
+            "Challenge {} has no ready On-Demand fallback nodegroup: {} Its "
+            "Spot submissions cannot move to On-Demand until the 'Recreate "
+            "EKS nodegroup' admin action succeeds.".format(challenge_pk, error)
+        )
+        logger.error(message)
+        return {"error": message}
+    message = (
+        "Synced the On-Demand fallback nodegroup of challenge {}.".format(
+            challenge_pk
+        )
+    )
+    logger.info(message)
+    return {"message": message}
+
+
+def start_on_demand_fallback_sync(
+    challenge_pk,
+    nodegroup_name,
+    instance_types=None,
+    configured_instance_types=None,
+):
+    """
+    Queue sync_on_demand_fallback_nodegroup_task.
+
+    Returns:
+        {str or None} -- what went wrong, or None once it is queued
+    """
+    try:
+        sync_on_demand_fallback_nodegroup_task.delay(
+            challenge_pk,
+            nodegroup_name,
+            instance_types,
+            configured_instance_types,
+        )
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        # Whatever the broker raises: the main nodegroup is in place, and
+        # only the fallback is missing.
+        logger.exception(e)
+        return "Could not queue the On-Demand fallback sync: {}".format(e)
+    return None
 
 
 @app.task
@@ -2709,11 +3638,38 @@ def create_eks_nodegroup(challenge, cluster_name):
     nodegroup_name = get_nodegroup_name_for_challenge(challenge_obj)
     challenge_aws_keys = get_aws_credentials_for_challenge(challenge_obj.pk)
     client = get_boto3_client("eks", challenge_aws_keys)
+    configured_instance_types = get_worker_instance_types(challenge_obj)
+    instance_types = configured_instance_types
+    if len(instance_types) > 1:
+        instance_types = get_usable_worker_instance_types(
+            challenge_obj, get_boto3_client("ec2", challenge_aws_keys)
+        )
     response = create_nodegroup_for_challenge(
-        client, challenge_obj, cluster_name, nodegroup_name
+        client,
+        challenge_obj,
+        cluster_name,
+        nodegroup_name,
+        instance_types=instance_types,
     )
     if response is None:
         return
+
+    # The main nodegroup works, so setup carries on whatever happens to
+    # the fallback: Spot submissions still run, and none moves to On-Demand
+    # until the fallback is ready.
+    fallback_error = start_on_demand_fallback_sync(
+        challenge_obj.pk,
+        nodegroup_name,
+        instance_types=instance_types,
+        configured_instance_types=configured_instance_types,
+    )
+    if fallback_error:
+        logger.error(
+            "Challenge %s has no On-Demand fallback nodegroup: %s Use the "
+            "'Recreate EKS nodegroup' admin action to retry.",
+            challenge_obj.pk,
+            fallback_error,
+        )
 
     construct_and_send_eks_cluster_creation_mail(challenge_obj)
     # starting the code-upload-worker
@@ -2741,31 +3697,36 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
 
     errors = []
 
-    instance_type = challenge_obj.worker_instance_type
-    if not instance_type:
+    if not challenge_obj.worker_instance_type:
         errors.append("worker_instance_type is empty.")
     else:
-        try:
-            ec2_client = get_boto3_client(
-                "ec2", get_aws_credentials_for_challenge(challenge_obj.pk)
-            )
-            offerings = ec2_client.describe_instance_type_offerings(
-                LocationType="region",
-                Filters=[{"Name": "instance-type", "Values": [instance_type]}],
-            )
-            if not offerings.get("InstanceTypeOfferings"):
-                errors.append(
-                    "Instance type {} is not offered in this region.".format(
-                        instance_type
-                    )
-                )
-        except (ClientError, BotoCoreError) as e:
-            logger.exception(e)
-            errors.append(
-                "Could not verify instance type {}: {}".format(
-                    instance_type, e
+        instance_types = get_worker_instance_types(challenge_obj)
+        credentials = get_aws_credentials_for_challenge(challenge_obj.pk)
+        ec2_client = get_boto3_client("ec2", credentials)
+        for instance_type in instance_types:
+            error = _instance_type_offering_error(ec2_client, instance_type)
+            if error:
+                errors.append(error)
+        if len(instance_types) > 1:
+            errors.extend(
+                _validate_extra_instance_types(
+                    challenge_obj, ec2_client, instance_types[1:]
                 )
             )
+        errors.extend(
+            _worker_quota_errors(
+                challenge_obj,
+                ec2_client,
+                get_boto3_client("service-quotas", credentials),
+            )
+        )
+
+    if challenge_obj.worker_capacity_type not in ("ON_DEMAND", "SPOT"):
+        errors.append(
+            "worker_capacity_type must be ON_DEMAND or SPOT, not {}.".format(
+                challenge_obj.worker_capacity_type
+            )
+        )
 
     ami_type = challenge_obj.worker_ami_type
     if ami_type not in settings.EKS_SUPPORTED_AMI_TYPES:
@@ -2802,6 +3763,351 @@ def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
 
     errors.extend(_validate_nodegroup_scaling(challenge_obj))
 
+    return errors
+
+
+def _instance_type_offering_error(ec2_client, instance_type):
+    """Return why an instance type can't be used in the region, or None."""
+    try:
+        offerings = ec2_client.describe_instance_type_offerings(
+            LocationType="region",
+            Filters=[{"Name": "instance-type", "Values": [instance_type]}],
+        )
+    except (ClientError, BotoCoreError) as e:
+        logger.exception(e)
+        return "Could not verify instance type {}: {}".format(instance_type, e)
+    if not offerings.get("InstanceTypeOfferings"):
+        return "Instance type {} is not offered in this region.".format(
+            instance_type
+        )
+    return None
+
+
+def get_usable_worker_instance_types(challenge_obj, ec2_client, deadline=None):
+    """
+    Return the challenge's instance types, leaving out unusable extra types.
+
+    Used when a challenge's first nodegroup is created. Unlike a recreate,
+    there is no existing nodegroup to protect, and refusing would leave the
+    challenge without capacity or a worker. So an extra type that the region
+    does not offer, that does not match the AMI type's architecture, or that
+    has no NVIDIA GPU while cpu_only_jobs is off, is left out with an error
+    logged, as is one that could not be checked. worker_instance_type is
+    always kept, as before extra types existed.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        ec2_client -- boto3 EC2 client authenticated for the challenge, or
+            None if get_boto3_client could not create one
+        deadline {float} -- for a fallback sync, the time.monotonic() by
+            which its calls end: a type that there is no time left to check
+            is left out, as one that could not be checked
+    Returns:
+        {list} -- worker_instance_type, then the usable extra types
+    """
+    instance_types = get_worker_instance_types(challenge_obj)
+    usable = instance_types[:1]
+    if len(instance_types) > 1 and ec2_client is None:
+        logger.error(
+            "Leaving instance types %s out of the new nodegroup of challenge "
+            "%s: there is no EC2 client to check them with.",
+            ", ".join(instance_types[1:]),
+            challenge_obj.pk,
+        )
+        return usable
+    for instance_type in instance_types[1:]:
+        # Each type takes two EC2 requests.
+        if (
+            deadline is not None
+            and deadline - time.monotonic()
+            < 2 * FALLBACK_EKS_REQUEST_MAX_SECONDS
+        ):
+            logger.error(
+                "Leaving instance type %s out of the new nodegroup of "
+                "challenge %s: no time was left to check it.",
+                instance_type,
+                challenge_obj.pk,
+            )
+            continue
+        problems = [
+            error
+            for error in [
+                _instance_type_offering_error(ec2_client, instance_type)
+            ]
+            if error
+        ]
+        problems.extend(
+            _validate_extra_instance_types(
+                challenge_obj, ec2_client, [instance_type]
+            )
+        )
+        if problems:
+            logger.error(
+                "Leaving instance type %s out of the new nodegroup of "
+                "challenge %s: %s",
+                instance_type,
+                challenge_obj.pk,
+                " ".join(problems),
+            )
+        else:
+            usable.append(instance_type)
+    return usable
+
+
+# Service Quotas codes of the EC2 vCPU quotas. AWS counts Spot and On-Demand
+# vCPUs against separate quotas, one per class of instance families, and the
+# codes are the same in every account.
+EC2_VCPU_QUOTA_CODES = {
+    "SPOT": {
+        "Standard": "L-34B43A08",
+        "G": "L-3819A6DF",
+        "P": "L-7212CCBC",
+        "F": "L-88CF9481",
+        "Inf": "L-B5D1601B",
+        "X": "L-E3A00192",
+        "DL": "L-85EED4F7",
+        "Trn": "L-6B0D517C",
+    },
+    "ON_DEMAND": {
+        "Standard": "L-1216C47A",
+        "G": "L-DB2E81BA",
+        "P": "L-417A185B",
+        "F": "L-74FC7D96",
+        "Inf": "L-1945791B",
+        "X": "L-7295265B",
+        "DL": "L-6E869C2A",
+        "Trn": "L-2C3B7624",
+        "HPC": "L-F7808C92",
+        "HighMem": "L-43DA4232",
+    },
+}
+
+# Family prefixes longer than one letter, matched before the first letter
+# alone decides: dl1 is DL but d3 is Standard, inf2 is Inf but i4i is
+# Standard. Mac instances run only on dedicated hosts and have no quota here.
+_LONG_FAMILY_PREFIX_QUOTA_CLASSES = (
+    ("dl", "DL"),
+    ("inf", "Inf"),
+    ("trn", "Trn"),
+    ("hpc", "HPC"),
+    ("vt", "G"),
+    ("mac", None),
+)
+_FIRST_LETTER_QUOTA_CLASSES = {
+    "g": "G",
+    "p": "P",
+    "f": "F",
+    "x": "X",
+    "u": "HighMem",
+}
+_STANDARD_FAMILY_LETTERS = "acdhimrtz"
+
+
+def _instance_quota_class(instance_type):
+    """
+    Return the class of EC2 vCPU quota an instance type counts against.
+
+    Arguments:
+        instance_type {str} -- e.g. g4dn.xlarge
+    Returns:
+        {str or None} -- a key of EC2_VCPU_QUOTA_CODES' inner dicts, or None
+            for a family this does not know
+    """
+    family = (instance_type or "").split(".", 1)[0].lower()
+    prefix = re.match(r"[a-z]*", family).group(0)
+    for long_prefix, quota_class in _LONG_FAMILY_PREFIX_QUOTA_CLASSES:
+        if prefix.startswith(long_prefix):
+            return quota_class
+    first_letter = prefix[:1]
+    if first_letter and first_letter in _STANDARD_FAMILY_LETTERS:
+        return "Standard"
+    return _FIRST_LETTER_QUOTA_CLASSES.get(first_letter)
+
+
+def _read_ec2_quota(quotas_client, quota_code):
+    """
+    Return an EC2 quota's (name, value), or None when it cannot be read.
+
+    A quota whose applied value Service Quotas does not hold is read from its
+    default instead.
+    """
+    try:
+        try:
+            quota = quotas_client.get_service_quota(
+                ServiceCode="ec2", QuotaCode=quota_code
+            )["Quota"]
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "NoSuchResourceException":
+                raise
+            quota = quotas_client.get_aws_default_service_quota(
+                ServiceCode="ec2", QuotaCode=quota_code
+            )["Quota"]
+    except (ClientError, BotoCoreError, KeyError, TypeError) as e:
+        logger.warning(
+            "Could not read EC2 quota %s, so it was not checked: %s",
+            quota_code,
+            e,
+        )
+        return None
+    value = quota.get("Value")
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return quota.get("QuotaName") or quota_code, value
+
+
+def _worker_quota_errors(challenge_obj, ec2_client, quotas_client):
+    """
+    Check that the AWS account's vCPU quota lets a node of each type start.
+
+    A nodegroup whose instance type the account's quota does not cover is
+    created without error, but none of its nodes ever start: on a Spot
+    challenge whose Spot GPU quota was 0, every submission waited for a node
+    until it moved to On-Demand. Only a definite shortfall is reported. A
+    quota or instance type this cannot read, for instance because the
+    challenge's credentials may not read quotas, is logged and passed.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        ec2_client -- boto3 EC2 client authenticated for the challenge
+        quotas_client -- boto3 Service Quotas client, the same
+    Returns:
+        {list} -- human readable problems, empty when none were found
+    """
+    capacity_type = challenge_obj.worker_capacity_type or "ON_DEMAND"
+    quota_codes = EC2_VCPU_QUOTA_CODES.get(capacity_type, {})
+    instance_types = get_worker_instance_types(challenge_obj)
+    if not instance_types or ec2_client is None or quotas_client is None:
+        return []
+    try:
+        described = ec2_client.describe_instance_types(
+            InstanceTypes=instance_types
+        )["InstanceTypes"]
+        vcpus = {}
+        for details in described:
+            count = (details.get("VCpuInfo") or {}).get("DefaultVCpus")
+            if isinstance(count, int) and not isinstance(count, bool):
+                vcpus[details.get("InstanceType")] = count
+    except (ClientError, BotoCoreError, KeyError, TypeError) as e:
+        logger.warning(
+            "Could not read the vCPUs of %s, so their quota was not "
+            "checked: %s",
+            ", ".join(instance_types),
+            e,
+        )
+        return []
+
+    capacity_label = "Spot" if capacity_type == "SPOT" else "On-Demand"
+    quotas = {}
+    errors = []
+    for instance_type in instance_types:
+        quota_code = quota_codes.get(_instance_quota_class(instance_type))
+        needed = vcpus.get(instance_type)
+        if not quota_code or not needed:
+            continue
+        if quota_code not in quotas:
+            quotas[quota_code] = _read_ec2_quota(quotas_client, quota_code)
+        if quotas[quota_code] is None:
+            continue
+        quota_name, quota_value = quotas[quota_code]
+        if quota_value < needed:
+            errors.append(
+                "No {} {} node can start: it needs {} vCPUs, and this AWS "
+                'account\'s quota "{}" ({}) in {} allows {:g}. Request an '
+                "increase in Service Quotas first.".format(
+                    capacity_label,
+                    instance_type,
+                    needed,
+                    quota_name,
+                    quota_code,
+                    quotas_client.meta.region_name,
+                    quota_value,
+                )
+            )
+    return errors
+
+
+def get_worker_quota_errors(challenge_obj):
+    """
+    Check a challenge's worker settings against its AWS account's quotas.
+
+    For a form to call before the settings are saved: see
+    _worker_quota_errors. The credentials, and so the account and region,
+    are the ones challenge_obj carries, which may not be saved yet either.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge
+            instance carrying the settings to check
+    Returns:
+        {list} -- human readable problems, empty when none were found
+    """
+    from .utils import get_aws_credentials_from_challenge
+
+    credentials = get_aws_credentials_from_challenge(challenge_obj)
+    return _worker_quota_errors(
+        challenge_obj,
+        get_boto3_client("ec2", credentials),
+        get_boto3_client("service-quotas", credentials),
+    )
+
+
+def _validate_extra_instance_types(challenge_obj, ec2_client, instance_types):
+    """
+    Check that extra instance types can run on the nodegroup's AMI.
+
+    CreateNodegroup rejects instance types whose architecture does not match
+    the AMI type, and recreating a nodegroup deletes the old one first, so the
+    mismatch must be caught here. A type without an NVIDIA GPU would also
+    start nodes that GPU submissions can never be scheduled on.
+
+    Arguments:
+        challenge_obj {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+        ec2_client -- boto3 EC2 client authenticated for the challenge
+        instance_types {list} -- the extra instance types to check
+    Returns:
+        {list} -- human readable problems, empty when the types are usable
+    """
+    ami_type = challenge_obj.worker_ami_type or ""
+    architecture = "arm64" if "ARM_64" in ami_type else "x86_64"
+    try:
+        described = ec2_client.describe_instance_types(
+            InstanceTypes=instance_types
+        )["InstanceTypes"]
+    except (ClientError, BotoCoreError, KeyError) as e:
+        logger.exception(e)
+        return [
+            "Could not verify worker_extra_instance_types {}: {}".format(
+                ", ".join(instance_types), e
+            )
+        ]
+
+    errors = []
+    by_name = {item.get("InstanceType"): item for item in described}
+    for instance_type in instance_types:
+        details = by_name.get(instance_type)
+        if details is None:
+            errors.append(
+                "Instance type {} was not found.".format(instance_type)
+            )
+            continue
+        architectures = details.get("ProcessorInfo", {}).get(
+            "SupportedArchitectures", []
+        )
+        if architecture not in architectures:
+            errors.append(
+                "Instance type {} does not support {}, which AMI type {} "
+                "needs.".format(instance_type, architecture, ami_type)
+            )
+        # Submissions request nvidia.com/gpu, which only an NVIDIA GPU
+        # provides: an AMD one, as on g4ad, would never run them.
+        gpus = (details.get("GpuInfo") or {}).get("Gpus") or []
+        has_nvidia_gpu = any(
+            (gpu.get("Manufacturer") or "").upper() == "NVIDIA" for gpu in gpus
+        )
+        if not challenge_obj.cpu_only_jobs and not has_nvidia_gpu:
+            errors.append(
+                "Instance type {} has no NVIDIA GPU, but cpu_only_jobs is "
+                "disabled.".format(instance_type)
+            )
     return errors
 
 
@@ -2955,6 +4261,13 @@ def _resolve_nodegroup_name(client, challenge_pk, cluster):
     except (ClientError, BotoCoreError) as e:
         logger.exception(e)
         return None
+    # A Spot challenge's On-Demand fallback nodegroup is never the main one.
+    if cluster.fallback_nodegroup_name:
+        nodegroups = [
+            name
+            for name in nodegroups
+            if name != cluster.fallback_nodegroup_name
+        ]
 
     if not nodegroups:
         # Also the state during initial cluster setup, before
@@ -3101,8 +4414,23 @@ def recreate_eks_nodegroup(self, challenge_pk):
         logger.error(message)
         return {"error": message}
 
-    message = "Recreated nodegroup {} for challenge {}.".format(
-        nodegroup_name, challenge_pk
+    fallback_error = start_on_demand_fallback_sync(
+        challenge_pk, nodegroup_name
+    )
+    if fallback_error:
+        message = (
+            "Recreated nodegroup {} for challenge {}, but not its On-Demand "
+            "fallback nodegroup: {} Spot submissions cannot move to "
+            "On-Demand until the nodegroup is recreated again.".format(
+                nodegroup_name, challenge_pk, fallback_error
+            )
+        )
+        logger.error(message)
+        return {"error": message}
+
+    message = (
+        "Recreated nodegroup {} for challenge {}. Its On-Demand fallback "
+        "nodegroup is synced separately.".format(nodegroup_name, challenge_pk)
     )
     logger.info(message)
     return {"message": message}
@@ -3201,6 +4529,24 @@ def update_eks_nodegroup_scaling(self, challenge_pk):
     return {"message": message}
 
 
+def _queue_after_commit(task, challenge_pk):
+    """
+    Queue a nodegroup task once the save that called for it is committed.
+
+    The task reads the challenge back from the database. Queued from inside
+    the save's transaction (the admin wraps every change in one), it can
+    start before the commit and read the row as it was: a challenge just
+    saved as Spot then had its nodegroup recreated On-Demand. A save that
+    rolls back queues nothing. With no transaction open, the task is queued
+    at once.
+
+    Arguments:
+        task -- the Celery task to queue
+        challenge_pk {int} -- challenge primary key, its only argument
+    """
+    transaction.on_commit(lambda: task.delay(challenge_pk))
+
+
 def eks_nodegroup_config_change_callback(instance):
     """
     Dispatch nodegroup work when a challenge's worker configuration changes.
@@ -3250,7 +4596,7 @@ def eks_nodegroup_config_change_callback(instance):
             instance.pk,
             ", ".join(immutable_changed),
         )
-        recreate_eks_nodegroup.delay(instance.pk)
+        _queue_after_commit(recreate_eks_nodegroup, instance.pk)
         return "recreate"
 
     logger.info(
@@ -3258,7 +4604,7 @@ def eks_nodegroup_config_change_callback(instance):
         instance.pk,
         ", ".join(scaling_changed),
     )
-    update_eks_nodegroup_scaling.delay(instance.pk)
+    _queue_after_commit(update_eks_nodegroup_scaling, instance.pk)
     return "scale"
 
 

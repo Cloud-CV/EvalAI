@@ -1227,17 +1227,48 @@
             });
         };
 
+        // Statuses of a submission that is still being evaluated
+        var SUBMISSION_IN_PROGRESS_STATUSES = ["submitting", "submitted", "queued", "running", "resuming"];
+        // While nothing on the page is being evaluated, refresh on every
+        // sixth tick of the 10s poller, i.e. once a minute.
+        var IDLE_SUBMISSION_POLL_TICKS = 6;
+
+        vm.hasSubmissionInProgress = function(submissions) {
+            return (submissions || []).some(function(submission) {
+                return SUBMISSION_IN_PROGRESS_STATUSES.indexOf(submission.status) !== -1;
+            });
+        };
+
         vm.getResults = function(phaseId) {
-            // long polling (5s) for leaderboard
+            // poll (10s) for status changes of the listed submissions
             vm.start = function() {
                 vm.stopFetchingSubmissions();
+                var ticksSinceLastFetch = 0;
+                // Statuses from the last refresh, and the list on screen when it
+                // was sent; paging or a manual refresh replaces that list.
+                var latestSubmissions = null;
+                var latestSubmissionsFor = null;
                 vm.poller = $interval(function() {
+                    ticksSinceLastFetch++;
+                    // Nobody is looking at a hidden tab
+                    if (document.hidden) {
+                        return;
+                    }
+                    var shownResult = vm.submissionResult;
+                    var submissions = latestSubmissionsFor === shownResult ?
+                        latestSubmissions : (shownResult && shownResult.results);
+                    if (!vm.hasSubmissionInProgress(submissions) && ticksSinceLastFetch < IDLE_SUBMISSION_POLL_TICKS) {
+                        return;
+                    }
+                    ticksSinceLastFetch = 0;
                     parameters.url = "jobs/challenge/" + vm.challengeId + "/challenge_phase/" + vm.phaseId + "/submission/?page=" + Math.ceil(vm.currentPage);
                     parameters.method = 'GET';
                     parameters.data = {};
                     parameters.callback = {
                         onSuccess: function(response) {
                             var details = response.data;
+                            latestSubmissions = details.results;
+                            latestSubmissionsFor = shownResult;
 
                             // Set the is_public flag corresponding to each submission
                             for (var i = 0; i < details.results.length; i++) {
@@ -1760,7 +1791,9 @@
                 },
                 onError: function(response) {
                     var error = response.data;
-                    vm.team.error = error.team_name[0];
+                    // Otherwise the API's error, or that the request got no
+                    // response (see utilities.sendRequest).
+                    vm.team.error = error.team_name ? error.team_name[0] : error.error;
                     vm.stopLoader();
                     $rootScope.notify("error", "New team couldn't be created.");
                 }

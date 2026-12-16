@@ -11,6 +11,8 @@ from hosts.serializers import ChallengeHostTeamSerializer
 from hosts.utils import get_challenge_host_teams_for_user
 from rest_framework import serializers
 
+from evalai.worker_logs import WorkerLogRedactor
+
 from .models import (
     Challenge,
     ChallengeConfiguration,
@@ -70,6 +72,13 @@ class ChallengeSerializer(serializers.ModelSerializer):
         if not self._can_read_host_only_fields(instance):
             for field in HOST_ONLY_CHALLENGE_FIELDS:
                 data.pop(field, None)
+        elif data.get("evaluation_module_error"):
+            redact = WorkerLogRedactor(
+                (instance.aws_access_key_id, instance.aws_secret_access_key)
+            )
+            data["evaluation_module_error"] = redact(
+                data["evaluation_module_error"]
+            )
         return data
 
     def _can_read_host_only_fields(self, challenge):
@@ -454,6 +463,8 @@ class ZipChallengeSerializer(ChallengeSerializer):
             "worker_instance_type",
             "worker_ami_type",
             "worker_disk_size",
+            "worker_capacity_type",
+            "worker_extra_instance_types",
             "max_worker_instance",
             "min_worker_instance",
             "desired_worker_instance",

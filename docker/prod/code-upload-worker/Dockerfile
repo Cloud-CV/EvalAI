@@ -83,8 +83,11 @@ ENV EVALAI_GIT_REVISION=${EVALAI_GIT_REVISION}
 COPY --from=builder /usr/local/lib/python3.9/site-packages /usr/local/lib/python3.9/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 
-# Copy application code
-COPY . /code/
+# Keep deployment env files, certificates and local credentials out of workers.
+COPY scripts/__init__.py /code/scripts/
+COPY scripts/workers/*.py /code/scripts/workers/
+COPY evalai/__init__.py evalai/worker_logs.py /code/evalai/
+COPY scripts/workers/code_upload_worker_utils/ /code/scripts/workers/code_upload_worker_utils/
 
 # Set execute permission for install script
 RUN chmod +x scripts/workers/code_upload_worker_utils/install_dependencies.sh

@@ -91,15 +91,11 @@ def get_challenge_host_team_membership_error(request, challenge_host_team_pk):
     """
     Return a 401 Response if the user is not a member of the host team.
     """
-    from hosts.models import ChallengeHost
+    from hosts.utils import is_user_part_of_host_team
     from rest_framework import status
     from rest_framework.response import Response
 
-    if not ChallengeHost.objects.filter(
-        user=request.user,
-        team_name_id=challenge_host_team_pk,
-        status__in=[ChallengeHost.ACCEPTED, ChallengeHost.SELF],
-    ).exists():
+    if not is_user_part_of_host_team(request.user, challenge_host_team_pk):
         return Response(
             {"error": "Sorry, you do not belong to this Host Team!"},
             status=status.HTTP_401_UNAUTHORIZED,
@@ -264,7 +260,23 @@ def get_aws_credentials_for_challenge(challenge_pk):
     Returns:
         aws_key {dict} -- Dict containing aws keys for a challenge
     """
-    challenge = get_challenge_model(challenge_pk)
+    return get_aws_credentials_from_challenge(
+        get_challenge_model(challenge_pk)
+    )
+
+
+def get_aws_credentials_from_challenge(challenge):
+    """
+    Return the AWS credentials a challenge object's own fields select.
+
+    Unlike get_aws_credentials_for_challenge, the challenge is not read from
+    the database, so settings not saved yet can be checked.
+
+    Arguments:
+        challenge {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        aws_key {dict} -- Dict containing aws keys for a challenge
+    """
     if challenge.use_host_credentials:
         # TODO - Add storage bucket name field in django models
         aws_keys = {

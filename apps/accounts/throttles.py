@@ -1,3 +1,5 @@
+import hashlib
+
 from django.conf import settings
 from django.core.cache import caches
 from rest_framework.throttling import SimpleRateThrottle
@@ -38,7 +40,10 @@ class PasswordResetEmailThrottle(_ThrottlingCacheMixin, SimpleRateThrottle):
         email = (request.data.get("email") or "").strip().lower()
         if not email:
             return None
-        return self.cache_format % {"scope": self.scope, "ident": email}
+        # The address is whatever the client sent, and memcached refuses
+        # keys with spaces or over 250 characters, so key on its digest.
+        ident = hashlib.sha256(email.encode("utf-8")).hexdigest()
+        return self.cache_format % {"scope": self.scope, "ident": ident}
 
 
 class PasswordResetIPThrottle(_ThrottlingCacheMixin, SimpleRateThrottle):
@@ -47,6 +52,21 @@ class PasswordResetIPThrottle(_ThrottlingCacheMixin, SimpleRateThrottle):
     """
 
     scope = "password_reset_ip"
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": self.get_ident(request),
+        }
+
+
+class RegistrationIPThrottle(_ThrottlingCacheMixin, SimpleRateThrottle):
+    """
+    Limit sign-up requests to 20/hour per client IP address: enough for a
+    class signing up together behind one address, far below a script.
+    """
+
+    scope = "registration_ip"
 
     def get_cache_key(self, request, view):
         return self.cache_format % {

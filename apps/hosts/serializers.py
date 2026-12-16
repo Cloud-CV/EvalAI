@@ -1,5 +1,6 @@
 from base.utils import get_user_by_email
 from django.contrib.auth.models import User
+from django.db.models import Prefetch
 from rest_framework import serializers
 
 from .models import ChallengeHost, ChallengeHostTeam
@@ -7,15 +8,8 @@ from .models import ChallengeHost, ChallengeHostTeam
 
 class ChallengeHostTeamSerializer(serializers.ModelSerializer):
     created_by = serializers.SlugRelatedField(
-        slug_field="username", queryset=User.objects.all()
+        slug_field="username", read_only=True
     )
-
-    def __init__(self, *args, **kwargs):
-        super(ChallengeHostTeamSerializer, self).__init__(*args, **kwargs)
-        context = kwargs.get("context")
-        if context:
-            request = context.get("request")
-            kwargs["data"]["created_by"] = request.user.username
 
     class Meta:
         model = ChallengeHostTeam
@@ -27,22 +21,12 @@ class ChallengeHostSerializer(serializers.ModelSerializer):
     permissions = serializers.ChoiceField(
         choices=ChallengeHost.PERMISSION_OPTIONS
     )
-    user = serializers.SlugRelatedField(
-        slug_field="username", queryset=User.objects.all()
-    )
-
-    def __init__(self, *args, **kwargs):
-        super(ChallengeHostSerializer, self).__init__(*args, **kwargs)
-        context = kwargs.get("context")
-        if context:
-            challenge_host_team = context.get("challenge_host_team")
-            request = context.get("request")
-            kwargs["data"]["team_name"] = challenge_host_team.pk
-            kwargs["data"]["user"] = request.user.username
+    user = serializers.SlugRelatedField(slug_field="username", read_only=True)
 
     class Meta:
         model = ChallengeHost
         fields = ("id", "user", "team_name", "status", "permissions")
+        read_only_fields = ("team_name",)
 
 
 class InviteHostToTeamSerializer(serializers.Serializer):
@@ -74,10 +58,28 @@ class InviteHostToTeamSerializer(serializers.Serializer):
         )
 
 
+def with_members(host_teams):
+    """
+    Load what HostTeamDetailSerializer shows with the teams themselves: each
+    team's creator, and its members with their users, oldest first. Without
+    it, the serializer reads these once per team and once per member.
+    """
+    return host_teams.select_related("created_by").prefetch_related(
+        Prefetch(
+            "challengehost_set",
+            queryset=ChallengeHost.objects.select_related("user").order_by(
+                "id"
+            ),
+        )
+    )
+
+
 class HostTeamDetailSerializer(serializers.ModelSerializer):
+    """Serialize teams loaded with with_members()."""
+
     members = serializers.SerializerMethodField()
     created_by = serializers.SlugRelatedField(
-        slug_field="username", queryset=User.objects.all()
+        slug_field="username", read_only=True
     )
 
     class Meta:
@@ -85,6 +87,7 @@ class HostTeamDetailSerializer(serializers.ModelSerializer):
         fields = ("id", "team_name", "created_by", "members", "team_url")
 
     def get_members(self, obj):
-        hosts = ChallengeHost.objects.filter(team_name_id=obj.id)
-        serializer = ChallengeHostSerializer(hosts, many=True)
+        serializer = ChallengeHostSerializer(
+            obj.challengehost_set.all(), many=True
+        )
         return serializer.data
