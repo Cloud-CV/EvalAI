@@ -2,6 +2,7 @@
 
 import atexit
 import json
+import logging
 import os
 import selectors
 import signal
@@ -18,6 +19,8 @@ from evalai.worker_logs import MAX_LOG_BYTES, WorkerLogRedactor
 _RUNNER = Path(__file__).with_name("_evaluation_runner.py").resolve()
 _LOG_LIMIT = MAX_LOG_BYTES
 _REPLY_LIMIT = 64 * 1024 * 1024
+_EVALUATOR_PIP_CONFIG = Path("/etc/evalai/evaluator-pip.conf")
+logger = logging.getLogger(__name__)
 
 
 def _python_command(worker_dir, home):
@@ -39,6 +42,42 @@ def _python_command(worker_dir, home):
     ]
 
 
+def _pip_sources():
+    """Keep worker-only indexes private without silently enabling PyPI."""
+    settings = {}
+    no_index = os.environ.get("PIP_NO_INDEX", "").strip().lower()
+    if no_index not in ("", "0", "false", "no", "off", "n", "f"):
+        settings["PIP_NO_INDEX"] = "1"
+
+    # An explicit, credential-free evaluator config is usable by both the
+    # requirements installer and pip invoked by the challenge itself.
+    if _EVALUATOR_PIP_CONFIG.is_file():
+        settings["PIP_CONFIG_FILE"] = str(_EVALUATOR_PIP_CONFIG)
+        return settings
+
+    worker_config = os.environ.get("PIP_CONFIG_FILE")
+    if worker_config == os.devnull:
+        settings["PIP_CONFIG_FILE"] = os.devnull
+    config_home = Path(
+        os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    )
+    private_config = worker_config != os.devnull and (
+        worker_config
+        or (config_home / "pip/pip.conf").is_file()
+        or (Path.home() / ".pip/pip.conf").is_file()
+    )
+    if private_config or any(
+        os.environ.get(name)
+        for name in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS")
+    ):
+        settings["PIP_NO_INDEX"] = "1"
+        logger.warning(
+            "Evaluator package indexes disabled. Configure a separate "
+            "credential-free evaluator pip.conf for challenge dependencies."
+        )
+    return settings
+
+
 def _environment(home, constraints):
     # Build from scratch. A blocklist would miss new application secrets,
     # credential provider settings, and environment variables used at startup.
@@ -55,6 +94,7 @@ def _environment(home, constraints):
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         "PIP_NO_CACHE_DIR": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        **_pip_sources(),
     }
     if constraints:
         env["PIP_CONSTRAINT"] = constraints
@@ -78,7 +118,7 @@ def _filtered_log(data, redact):
 
 
 class ChallengeEvaluator:
-    """Keep the model loaded across submissions, with only JSON crossing back.
+    """Reuse a single-threaded scorer, with only JSON crossing back.
 
     Each call gets its own output pipes, separate from the control channel.
     Native writes and grandchildren cannot bypass capture via sys.stdout.
@@ -100,12 +140,34 @@ class ChallengeEvaluator:
                 "stdin": subprocess.DEVNULL,
             }
             self._redact = WorkerLogRedactor(self._options["env"].values())
+            self._check_pip_config()
             if requirements:
                 self._install(requirements, constraints)
             self._runner = stack.enter_context(ExitStack())
             self._start(sys.stdout, sys.stderr)
             self._resources = stack.pop_all()
         atexit.register(self.close)
+
+    def _check_pip_config(self):
+        # pip may ignore an unreadable config. Check it under the evaluator's
+        # actual uid before a package can fall back to the default index.
+        config = self._options["env"].get("PIP_CONFIG_FILE")
+        if not config or config == os.devnull:
+            return
+        check = subprocess.run(
+            self._python
+            + [
+                "-I",
+                "-S",
+                "-c",
+                "import os; open(os.environ['PIP_CONFIG_FILE'], 'rb').close()",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **self._options,
+        )
+        if check.returncode:
+            raise RuntimeError("Evaluator cannot read its pip configuration")
 
     def _install(self, requirements, constraints):
         command = self._python + [
@@ -160,6 +222,7 @@ class ChallengeEvaluator:
             # A failed restart must leave the evaluator ready to retry on
             # the next submission, never pointing at a closed socket.
             self._channel = parent
+            self._scored = False
             self._exchange(None, stdout, stderr)
             self._runner.enter_context(stack.pop_all())
 
@@ -174,6 +237,44 @@ class ChallengeEvaluator:
     def close(self):
         atexit.unregister(self.close)
         self._resources.close()
+
+    def _single_threaded(self):
+        # dup2 changes the file descriptors of every thread in a process,
+        # including threads created by native libraries. Only reuse a scorer
+        # between submissions if its main thread is the sole survivor.
+        pid = self._process.pid
+        try:
+            return os.listdir(f"/proc/{pid}/task") == [str(pid)]
+        except OSError:
+            return False
+
+    def _send_request(self, request, handles):
+        # A descendant can retain the other socket after the runner dies.
+        # Poll while sending the descriptor marker AND the potentially large
+        # JSON body, without imposing a time limit on a healthy evaluator.
+        message = b"\x00"
+        if request is not None:
+            message += request.encode("ascii") + b"\n"
+        pending = memoryview(message)
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, handles)]
+        with selectors.DefaultSelector() as selector:
+            selector.register(self._channel, selectors.EVENT_WRITE)
+            while pending:
+                if self._process.poll() is not None:
+                    raise ConnectionError("Evaluator exited")
+                if not selector.select(0.5):
+                    continue
+                try:
+                    count = self._channel.sendmsg(
+                        [pending], ancillary, socket.MSG_DONTWAIT
+                    )
+                except BlockingIOError:
+                    continue
+                if not count:
+                    raise ConnectionError("Evaluator socket closed")
+                # Only the first byte carries descriptors, even for a short write.
+                ancillary = []
+                pending = pending[count:]
 
     def _read_reply(self, selector):
         reply = bytearray()
@@ -221,12 +322,7 @@ class ChallengeEvaluator:
                     data = bytearray()
                     logs.append((reader, data, target))
                     selector.register(reader, selectors.EVENT_READ, data)
-                self._channel.sendmsg(
-                    [b"\x00"],
-                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, handles)],
-                )
-            if request is not None:
-                self._channel.sendall(request.encode("ascii") + b"\n")
+                self._send_request(request, handles)
             try:
                 line = self._read_reply(selector)
             finally:
@@ -257,14 +353,36 @@ class ChallengeEvaluator:
             )
         return response["result"]
 
-    def evaluate(self, *args, submission_metadata, stdout=None, stderr=None):
+    def evaluate(
+        self,
+        *args,
+        submission_metadata,
+        stdout=None,
+        stderr=None,
+        acknowledge_only=False,
+    ):
         # Output destinations stay in the coordinator. Never redirect the
         # coordinator's global streams into a submission artifact.
+        if (
+            self._channel is not None
+            and self._scored
+            and not self._single_threaded()
+        ):
+            self._runner.close()
         if self._channel is None:
-            self._start(stdout, stderr)
+            self._start(
+                sys.stdout if stdout is not None else None,
+                sys.stderr if stderr is not None else None,
+            )
         request = json.dumps(
-            {"args": args, "metadata": submission_metadata}, default=str
+            {
+                "args": args,
+                "metadata": submission_metadata,
+                "acknowledge_only": acknowledge_only,
+            },
+            default=str,
         )
+        self._scored = True
         try:
             return self._exchange(request, stdout, stderr)
         except ConnectionError:

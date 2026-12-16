@@ -71,6 +71,10 @@ def main():
                     result = module.evaluate(
                         *args["args"], submission_metadata=args["metadata"]
                     )
+                    # A remote handoff is complete once dispatch returns.
+                    # Never serialize an unused (potentially huge) result.
+                    if args["acknowledge_only"]:
+                        result = None
                     _reply(channel, result=result)
                 except BaseException:
                     _reply(channel, error=traceback.format_exc())

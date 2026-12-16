@@ -29,7 +29,7 @@ docker compose --profile worker_py3_9 restart worker_py3_9
 ## Worker startup behavior
 
 1. The worker creates a temporary working directory.
-2. It starts a fresh evaluator process for each active challenge. That process keeps the model loaded across submissions.
+2. It starts a fresh evaluator process for each active challenge. A single-threaded evaluator can keep its model loaded between submissions.
 3. It connects to the submission queue and listens for messages.
 
 ## Keep worker credentials out of scoring code
@@ -53,8 +53,27 @@ discards scoring output when the phase disables logs. Subprocesses that
 outlive a submission keep their old pipes. The coordinator caps capture and
 filtered output at 1 MiB per stream per call, including any truncation marker
 in the output limit. It accepts a JSON response of up to 64 MiB.
-The evaluator stays loaded between submissions. Challenge code should join
-background threads before returning.
+Before reusing an evaluator, the worker checks the Linux task list for
+remaining threads. If any other thread is alive or the list cannot be read,
+the worker starts a new interpreter. Join background threads before returning.
+Models with persistent native thread pools may need to reload on every call.
+Remote dispatch returns an acknowledgement on success. Only the worker that
+scores a submission sends the full result back to its coordinator.
+
+### Configure evaluator package sources
+
+The worker preserves offline installs and does not pass coordinator index
+URLs, credentials or private pip config files to the evaluator. If the
+coordinator has custom package sources or a private config, the evaluator
+disables package indexes by default. To use an approved mirror or local
+wheel directory, mount a **credential-free** [pip configuration file](https://pip.pypa.io/en/stable/topics/configuration/)
+at `/etc/evalai/evaluator-pip.conf` that the evaluator user can read.
+Both the requirements installer and import-time pip use this file.
+An explicit `PIP_NO_INDEX=1` still takes precedence. This setting disables
+[index lookup](https://pip.pypa.io/en/stable/cli/pip_install/#cmdoption-no-index).
+Use network controls to restrict direct downloads and other outbound traffic.
+
+### Log access and isolation limits
 
 The workers filter environment assignments, known values and common credential
 formats before forwarding diagnostics. Filtering can hide ordinary output and

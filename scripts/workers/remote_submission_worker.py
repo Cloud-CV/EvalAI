@@ -515,6 +515,7 @@ def run_submission(
             user_annotation_file_path,
             challenge_phase.get("codename"),
             submission_metadata=metadata,
+            acknowledge_only=remote_evaluation,
             stdout=stdout if not challenge_phase.get("disable_logs") else None,
             stderr=stderr if not challenge_phase.get("disable_logs") else None,
         )

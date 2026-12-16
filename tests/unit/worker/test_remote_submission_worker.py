@@ -1,6 +1,7 @@
 import logging
 import os
 import signal
+import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
 
@@ -522,6 +523,26 @@ class TestMakeRequestPatchHttpError(unittest.TestCase):
 
 
 class TestRunSubmission(unittest.TestCase):
+    @patch.object(worker_mod, "update_submission_status")
+    @patch.object(worker_mod, "update_submission_data")
+    def test_remote_dispatch_only_waits_for_acknowledgement(
+        self, update_data, update_status
+    ):
+        dispatcher = Mock()
+        dispatcher.evaluate.return_value = None
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            worker_mod, "SUBMISSION_DATA_DIR", folder
+        ), patch.dict(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP, {1: {2: "ann.txt"}}
+        ), patch.dict(worker_mod.EVALUATION_SCRIPTS, {1: dispatcher}):
+            run_submission(
+                1, {"id": 2, "codename": "phase"}, {"id": 3}, "input.txt", True
+            )
+
+        self.assertTrue(dispatcher.evaluate.call_args[1]["acknowledge_only"])
+        update_status.assert_called_once()
+        update_data.assert_not_called()
+
     @patch("scripts.workers.remote_submission_worker.read_file_content")
     @patch("scripts.workers.remote_submission_worker.update_submission_data")
     @patch("scripts.workers.remote_submission_worker.update_submission_status")
@@ -584,6 +605,7 @@ class TestRunSubmission(unittest.TestCase):
             {"id": submission_pk},
         )
         self.assertEqual(submission["environment_log_file"], "private-link")
+        self.assertFalse(mock_eval.evaluate.call_args[1]["acknowledge_only"])
         self.assertIs(
             mock_eval.evaluate.call_args[1]["stdout"],
             mock_open_func.return_value,
