@@ -757,6 +757,27 @@ describe('Unit tests for challenge controller', function () {
             };
         });
 
+        it('accepts a direct download with a query after the extension', function () {
+            success = true;
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'https://files.example.org/submission.zip?version=two';
+            vm.currentPhaseAllowedSubmissionFileTypes = ['zip'];
+            vm.makeSubmission();
+            expect($rootScope.notify).toHaveBeenCalledWith('success', 'Your submission has been recorded succesfully!');
+        });
+
+        it('asks for HTTP or HTTPS when the URL scheme is unsupported', function () {
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'ftp://files.example.org/submission.zip';
+            vm.currentPhaseAllowedSubmissionFileTypes = ['zip'];
+            expect(vm.makeSubmission()).toBe(false);
+            expect(vm.subErrors.msg).toContain('HTTP or HTTPS');
+        });
+
         it('succesfully submission', function () {
             success = true;
             vm.isParticipated = true;

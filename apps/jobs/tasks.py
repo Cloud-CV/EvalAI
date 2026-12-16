@@ -1,6 +1,4 @@
 import logging
-import os
-import shutil
 
 from base.utils import send_slack_notification
 from challenges.aws_utils import trigger_eks_node_autoscale
@@ -8,7 +6,6 @@ from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.base import ContentFile
-from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import HttpRequest
 from django.utils import timezone
 from participants.models import ParticipantTeam
@@ -23,11 +20,11 @@ from .code_upload_pending import (
     get_stale_pending_submissions,
     has_live_worker,
 )
+from .downloads import get_file_from_url
 from .models import Submission
 from .scoring_outbox import queue_pending_scoring
 from .sender import publish_submission_message
 from .serializers import SubmissionSerializer
-from .utils import get_file_from_url
 
 logger = logging.getLogger(__name__)
 
@@ -59,71 +56,55 @@ def download_file_and_publish_submission_message(
     request = HttpRequest()
     request.method = request_method
     request.user = user
-    file_download_temp_dir_path = ""
     try:
-        downloaded_file = get_file_from_url(request_data["file_url"])
-        file_path = os.path.join(
-            downloaded_file["temp_dir_path"], downloaded_file["name"]
-        )
-        file_download_temp_dir_path = downloaded_file["temp_dir_path"]
-
-        with open(file_path, "rb") as f:
-            input_file = SimpleUploadedFile(
-                downloaded_file["name"],
-                f.read(),
-                content_type="multipart/form-data",
+        with get_file_from_url(request_data["file_url"]) as input_file:
+            data = {
+                "input_file": input_file,
+                "method_name": request_data["method_name"],
+                "method_description": request_data["method_description"],
+                "project_url": request_data["project_url"],
+                "publication_url": request_data["publication_url"],
+                "status": Submission.SUBMITTED,
+            }
+            serializer = SubmissionSerializer(
+                data=data,
+                context={
+                    "participant_team": participant_team,
+                    "challenge_phase": challenge_phase,
+                    "request": request,
+                },
             )
-        data = {
-            "input_file": input_file,
-            "method_name": request_data["method_name"],
-            "method_description": request_data["method_description"],
-            "project_url": request_data["project_url"],
-            "publication_url": request_data["publication_url"],
-            "status": Submission.SUBMITTED,
-        }
-        serializer = SubmissionSerializer(
-            data=data,
-            context={
-                "participant_team": participant_team,
-                "challenge_phase": challenge_phase,
-                "request": request,
-            },
-        )
-        if serializer.is_valid():
+            if not serializer.is_valid():
+                logger.warning("URL submission did not pass validation")
+                return
             serializer.save()
             submission = serializer.instance
-            from .s3_retention import (
-                enqueue_submission_artifact_retention_tagging,
-            )
-
-            enqueue_submission_artifact_retention_tagging(
-                submission, [submission.input_file.name]
-            )
-
-            # publish messages in the submission worker queue
-            publish_submission_message(
-                {
-                    "challenge_pk": challenge_phase.challenge.pk,
-                    "phase_pk": challenge_phase.pk,
-                    "submission_pk": submission.pk,
-                }
-            )
-            trigger_eks_node_autoscale(
-                challenge_phase.challenge.pk,
-                trigger_source="submission_created",
-                submission_pk=submission.pk,
-                submission_status=Submission.SUBMITTED,
-            )
-            logger.info("Message published to submission worker successfully!")
-        shutil.rmtree(file_download_temp_dir_path)
-    except Exception as e:
-        if len(file_download_temp_dir_path) > 0:
-            shutil.rmtree(file_download_temp_dir_path)
-        logger.exception(
-            "Exception while downloading and sending submission for evaluation {}".format(
-                e
-            )
+        from .s3_retention import (
+            enqueue_submission_artifact_retention_tagging,
         )
+
+        enqueue_submission_artifact_retention_tagging(
+            submission, [submission.input_file.name]
+        )
+
+        # publish messages in the submission worker queue
+        publish_submission_message(
+            {
+                "challenge_pk": challenge_phase.challenge.pk,
+                "phase_pk": challenge_phase.pk,
+                "submission_pk": submission.pk,
+            }
+        )
+        trigger_eks_node_autoscale(
+            challenge_phase.challenge.pk,
+            trigger_source="submission_created",
+            submission_pk=submission.pk,
+            submission_status=Submission.SUBMITTED,
+        )
+        logger.info("Message published to submission worker successfully!")
+    except Exception as exc:
+        # HTTP exceptions and tracebacks can include a signed URL.
+        logger.error("URL submission failed (%s)", type(exc).__name__)
 
 
 @app.task
