@@ -109,15 +109,25 @@ RUN rm -rf /root/.npm && \
     rm -rf /root/.cache/bower && \
     rm -rf /tmp/*
 
-# Stage 2: Nginx stage (already minimal with alpine). nginx 1.25.1 removed the
-# "ssl on;" directive; TLS is enabled per listener ("listen 443 ssl;") instead,
-# so the nginx_*.conf copies kept in S3 for deploys must not use it either.
+# Stage 2: Nginx
 FROM nginx:1.30.8-alpine
 
 ARG NODE_ENV=production
 
 # Copy nginx configuration
 COPY docker/prod/nodejs/nginx_${NODE_ENV}.conf /etc/nginx/conf.d/default.conf
+
+# Deploys can supply an older copy of the config. nginx 1.25.1 removed the
+# standalone ssl directive. Only drop "ssl on" after enabling TLS in that
+# server block, so an unexpected config fails the build rather than losing TLS.
+RUN awk ' \
+    /^[[:space:]]*server[[:space:]]*\{/ { tls = 0 } \
+    /^[[:space:]]*listen[[:space:]]+443[[:space:]]*;/ { sub(/443[[:space:]]*;/, "443 ssl;") } \
+    /^[[:space:]]*listen[[:space:]]+443[[:space:]]+ssl[[:space:]]*;/ { tls = 1 } \
+    /^[[:space:]]*ssl[[:space:]]+on[[:space:]]*;[[:space:]]*(#.*)?$/ { if (!tls) exit 1; next } \
+    /^[[:space:]]*ssl[[:space:]]+off[[:space:]]*;[[:space:]]*(#.*)?$/ { next } \
+    { print }' /etc/nginx/conf.d/default.conf > /tmp/nginx.conf && \
+    mv /tmp/nginx.conf /etc/nginx/conf.d/default.conf
 
 # Copy built frontend assets from builder stage
 COPY --from=builder /code /code
