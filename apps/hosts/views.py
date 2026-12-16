@@ -9,7 +9,12 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.exceptions import (
+    NotAcceptable,
+    NotFound,
+    PermissionDenied,
+    ValidationError,
+)
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 from rest_framework_simplejwt.authentication import JWTAuthentication
@@ -26,16 +31,37 @@ from .serializers import (
     with_members,
 )
 from .utils import (
-    get_active_host_memberships,
+    ACTIVE_HOST_STATUSES,
     get_challenge_host_teams_for_user,
     is_user_part_of_host_team,
 )
 
 
-def _admin_memberships(user, team):
-    return get_active_host_memberships(user).filter(
-        team_name=team, permissions=ChallengeHost.ADMIN
+def _membership_team(request, pk, missing="ChallengeHostTeam does not exist"):
+    # Serialize changes on a team so concurrent requests cannot both remove
+    # the last admin or invite a new member while the last admin leaves.
+    teams = ChallengeHostTeam.objects
+    if request.method not in permissions.SAFE_METHODS:
+        teams = teams.select_for_update()
+    try:
+        return teams.get(pk=pk)
+    except ChallengeHostTeam.DoesNotExist as exc:
+        raise NotAcceptable({"error": missing}) from exc
+
+
+def _team_admins(team):
+    return team.challengehost_set.filter(
+        status__in=ACTIVE_HOST_STATUSES, permissions=ChallengeHost.ADMIN
     )
+
+
+def _require_admin_if_nonempty(team):
+    # Called inside the membership transaction. Raising rolls back the change.
+    # The creator can still initialize an empty team through the legacy API.
+    if not _team_admins(team).exists() and team.challengehost_set.exists():
+        raise ValidationError(
+            {"error": "Make another active team member an admin first."}
+        )
 
 
 def _create_founding_host(team):
@@ -125,15 +151,7 @@ def challenge_host_team_detail(request, pk):
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 @transaction.atomic
 def challenge_host_list(request, challenge_host_team_pk):
-
-    teams = ChallengeHostTeam.objects
-    if request.method == "POST":
-        teams = teams.select_for_update()
-    try:
-        challenge_host_team = teams.get(pk=challenge_host_team_pk)
-    except ChallengeHostTeam.DoesNotExist:
-        response_data = {"error": "ChallengeHostTeam does not exist"}
-        return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+    challenge_host_team = _membership_team(request, challenge_host_team_pk)
 
     if request.method == "GET":
         challenge_host_status = request.query_params.get("status", None)
@@ -158,7 +176,9 @@ def challenge_host_list(request, challenge_host_team_pk):
     elif request.method == "POST":
         # The legacy two-step flow lets the creator initialize an empty team.
         # Once it has members, new hosts must be added through an invitation.
-        admin = _admin_memberships(request.user, challenge_host_team).first()
+        admin = (
+            _team_admins(challenge_host_team).filter(user=request.user).first()
+        )
         if admin is None and (
             challenge_host_team.created_by_id != request.user.pk
             or challenge_host_team.challengehost_set.exists()
@@ -181,20 +201,16 @@ def challenge_host_list(request, challenge_host_team_pk):
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def challenge_host_detail(request, challenge_host_team_pk, pk):
-    try:
-        challenge_host_team = ChallengeHostTeam.objects.get(
-            pk=challenge_host_team_pk
-        )
-    except ChallengeHostTeam.DoesNotExist:
-        response_data = {"error": "ChallengeHostTeam does not exist"}
-        return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+    challenge_host_team = _membership_team(request, challenge_host_team_pk)
 
-    if (
-        request.method != "GET"
-        and not _admin_memberships(request.user, challenge_host_team).exists()
-    ):
-        raise PermissionDenied("Only team admins can manage host memberships.")
+    if request.method not in permissions.SAFE_METHODS:
+        admins = _team_admins(challenge_host_team)
+        if not admins.filter(user=request.user).exists():
+            raise PermissionDenied(
+                "Only team admins can manage host memberships."
+            )
 
     try:
         challenge_host = challenge_host_team.challengehost_set.get(pk=pk)
@@ -212,17 +228,14 @@ def challenge_host_detail(request, challenge_host_team_pk, pk):
             data=request.data,
             partial=request.method == "PATCH",
         )
-        if serializer.is_valid():
-            serializer.save()
-            response_data = serializer.data
-            return Response(response_data, status=status.HTTP_200_OK)
-        else:
-            return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
-            )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        _require_admin_if_nonempty(challenge_host_team)
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
     elif request.method == "DELETE":
         challenge_host.delete()
+        _require_admin_if_nonempty(challenge_host_team)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -243,37 +256,26 @@ def create_challenge_host_team(request):
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def remove_self_from_challenge_host_team(request, challenge_host_team_pk):
-    """
-    A user can remove himself from the challenge host team.
-    """
-    try:
-        ChallengeHostTeam.objects.get(pk=challenge_host_team_pk)
-    except ChallengeHostTeam.DoesNotExist:
-        response_data = {"error": "ChallengeHostTeam does not exist"}
-        return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
-    try:
-        challenge_host = ChallengeHost.objects.filter(
-            user=request.user.id, team_name__pk=challenge_host_team_pk
-        )
-        challenge_host.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
-    except:  # noqa E722
-        response_data = {"error": "Sorry, you do not belong to this team."}
-        return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
+    """Leave the team while preserving admin access for remaining members."""
+    team = _membership_team(request, challenge_host_team_pk)
+    was_admin = _team_admins(team).filter(user=request.user).exists()
+    team.challengehost_set.filter(user=request.user).delete()
+    if was_admin:
+        _require_admin_if_nonempty(team)
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @api_view(["POST"])
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def invite_host_to_team(request, pk):
-
-    try:
-        challenge_host_team = ChallengeHostTeam.objects.get(pk=pk)
-    except ChallengeHostTeam.DoesNotExist:
-        response_data = {"error": "Host Team does not exist"}
-        return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+    challenge_host_team = _membership_team(
+        request, pk, "Host Team does not exist"
+    )
 
     if not is_user_part_of_host_team(request.user, challenge_host_team):
         response_data = {"error": "You are not a member of this team!"}

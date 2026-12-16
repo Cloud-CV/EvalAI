@@ -522,6 +522,64 @@ class HostMembershipAuthorizationTest(BaseAPITestClass):
             self.challenge_host_team.challengehost_set.get(), member
         )
 
+    def test_last_admin_must_hand_over_before_leaving_a_team_with_members(
+        self,
+    ):
+        member = self.add_member()
+        self.client.force_authenticate(user=self.user)
+        detail = self.member_url(self.challenge_host)
+        leave = reverse_lazy(
+            "hosts:remove_self_from_challenge_host_team",
+            kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
+        )
+        for method, url, data in (
+            (self.client.patch, detail, {"status": ChallengeHost.DENIED}),
+            (
+                self.client.put,
+                detail,
+                {
+                    "status": ChallengeHost.ACCEPTED,
+                    "permissions": ChallengeHost.WRITE,
+                },
+            ),
+            (self.client.delete, detail, {}),
+            (self.client.delete, leave, {}),
+        ):
+            with self.subTest(method=method.__name__, url=str(url)):
+                response = method(url, data)
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                self.challenge_host.refresh_from_db()
+                self.assertEqual(
+                    self.challenge_host.status, ChallengeHost.ACCEPTED
+                )
+                self.assertEqual(
+                    self.challenge_host.permissions, ChallengeHost.ADMIN
+                )
+
+        response = self.client.patch(
+            self.member_url(member), {"permissions": ChallengeHost.ADMIN}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.client.delete(leave).status_code, status.HTTP_204_NO_CONTENT
+        )
+        member.refresh_from_db()
+        self.assertEqual(member.permissions, ChallengeHost.ADMIN)
+        self.assertEqual(
+            self.challenge_host_team.challengehost_set.get(), member
+        )
+
+    def test_inactive_admin_cannot_take_over_for_last_active_admin(self):
+        inactive = self.add_member(ChallengeHost.ADMIN)
+        inactive.status = ChallengeHost.PENDING
+        inactive.save()
+        self.client.force_authenticate(user=self.user)
+        response = self.client.delete(self.member_url(self.challenge_host))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.challenge_host.refresh_from_db()
+
     def test_invited_member_cannot_promote_self_or_become_creator(self):
         member = self.add_member()
         response = self.client.patch(
@@ -669,6 +727,13 @@ class GetParticularChallengeHost(BaseAPITestClass):
 class UpdateParticularChallengeHost(BaseAPITestClass):
     def setUp(self):
         super(UpdateParticularChallengeHost, self).setUp()
+        # These tests change the caller's own admin status.
+        ChallengeHost.objects.create(
+            user=self.invite_user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
         self.url = reverse_lazy(
             "hosts:get_challenge_host_details",
             kwargs={

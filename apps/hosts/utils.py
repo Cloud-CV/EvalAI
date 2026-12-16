@@ -3,11 +3,13 @@ from challenges.models import Challenge
 
 from .models import ChallengeHost, ChallengeHostTeam
 
+ACTIVE_HOST_STATUSES = (ChallengeHost.SELF, ChallengeHost.ACCEPTED)
+
 
 def get_active_host_memberships(user):
     """Only the founding host and accepted members have team privileges."""
     return ChallengeHost.objects.filter(
-        user=user, status__in=(ChallengeHost.SELF, ChallengeHost.ACCEPTED)
+        user=user, status__in=ACTIVE_HOST_STATUSES
     )
 
 
