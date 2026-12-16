@@ -2209,6 +2209,38 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
             candidate.participant_team_id, self.participant_team.pk
         )
 
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.sender.get_or_create_sqs_queue")
+    def test_new_upload_always_starts_on_the_initial_attempt(
+        self, queue, ensure
+    ):
+        self.challenge.participant_teams.add(self.participant_team)
+        response = self.client.post(
+            reverse_lazy(
+                "jobs:challenge_submission",
+                kwargs={
+                    "challenge_id": self.challenge.pk,
+                    "challenge_phase_id": self.challenge_phase.pk,
+                },
+            ),
+            {
+                "status": "submitting",
+                "input_file": SimpleUploadedFile("file.txt", b"data"),
+                "rerun_resumed_at": timezone.now().isoformat(),
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        sent = queue.return_value.send_message
+        sent.assert_called_once()
+        message = json.loads(sent.call_args.kwargs["MessageBody"])
+        saved = Submission.objects.get(pk=message["submission_pk"])
+        self.assertIsNone(saved.rerun_resumed_at)
+        self.assertEqual(saved.evaluation_attempt, 0)
+        self.assertEqual(
+            message["evaluation_attempt"], saved.evaluation_attempt
+        )
+
     @mock.patch("jobs.views.publish_submission_message")
     @mock.patch("jobs.views.ensure_workers_for_submission")
     def test_restricted_upload_needs_an_explicit_selection(

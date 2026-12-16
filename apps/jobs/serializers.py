@@ -58,6 +58,8 @@ class SubmissionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Submission
+        # Only the server can start a new evaluation attempt.
+        read_only_fields = ("rerun_resumed_at",)
         fields = (
             "id",
             "participant_team",
