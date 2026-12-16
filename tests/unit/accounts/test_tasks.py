@@ -1,8 +1,10 @@
 from datetime import timedelta
+from unittest.mock import patch
 
 from accounts.tasks import deactivate_stale_bounced_accounts
 from allauth.account.models import EmailAddress
 from django.contrib.auth.models import User
+from django.db import DatabaseError
 from django.test import TestCase
 from django.utils import timezone
 
@@ -16,6 +18,33 @@ class TestDeactivateStaleBounced(TestCase):
             user=user, email=email, primary=True, verified=verified
         )
         return user
+
+    def test_failure_for_one_account_does_not_skip_other_accounts(self):
+        users = [
+            self._create_user(name, name + "@example.invalid")
+            for name in ("first", "second")
+        ]
+        for user in users:
+            user.profile.email_bounced = True
+            user.profile.email_bounced_at = timezone.now() - timedelta(
+                hours=25
+            )
+            user.profile.save()
+
+        def revoke(user):
+            if user.pk == users[0].pk:
+                raise DatabaseError
+
+        with patch(
+            "accounts.token_revocation.revoke_all_user_tokens",
+            side_effect=revoke,
+        ), self.assertLogs("accounts.tasks", level="ERROR") as logged:
+            self.assertEqual(deactivate_stale_bounced_accounts(), 1)
+        for user in users:
+            user.refresh_from_db()
+            self.assertNotIn(user.email, str(logged.output))
+        self.assertTrue(users[0].is_active)
+        self.assertFalse(users[1].is_active)
 
     def test_deactivates_account_after_24_hours(self):
         user = self._create_user("stale", "stale@test.com")

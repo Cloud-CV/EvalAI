@@ -25,15 +25,21 @@ def deactivate_stale_bounced_accounts():
 
     count = 0
     for profile in stale_profiles:
-        serializer = UserDeactivateSerializer(profile.user)
-        serializer.deactivate()
+        try:
+            UserDeactivateSerializer(profile.user).deactivate()
+        except Exception as exc:
+            # A token store failure rolls back just this account. Do not log
+            # the database error text or the account's email address.
+            logger.error(
+                "Could not deactivate account %s (%s).",
+                profile.user_id,
+                type(exc).__name__,
+            )
+            continue
         count += 1
         logger.warning(
-            "Auto-deactivated user %s (%s) — email bounced at %s, "
-            "grace period expired.",
-            profile.user.username,
-            profile.user.email,
-            profile.email_bounced_at,
+            "Auto-deactivated account %s after the bounce grace period.",
+            profile.user_id,
         )
 
     if count:

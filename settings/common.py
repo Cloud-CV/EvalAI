@@ -53,7 +53,6 @@ DEFAULT_APPS = [
 ]
 
 OUR_APPS = [
-    "accounts",
     "analytics",
     "base",
     "challenges",
@@ -81,7 +80,9 @@ THIRD_PARTY_APPS = [
     "rest_framework_simplejwt.token_blacklist",
 ]
 
-INSTALLED_APPS = DEFAULT_APPS + OUR_APPS + THIRD_PARTY_APPS
+# Django finds management commands in app order. The transactional
+# changepassword command must take precedence over django.contrib.auth.
+INSTALLED_APPS = ["accounts"] + DEFAULT_APPS + OUR_APPS + THIRD_PARTY_APPS
 
 MIDDLEWARE = [
     # Must stay first. It answers the load balancer health check on path

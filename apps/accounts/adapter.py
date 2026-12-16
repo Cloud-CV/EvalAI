@@ -6,6 +6,7 @@ from disposable_email_domains import blocklist
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
+from django.db import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,13 @@ class EvalAIAccountAdapter(DefaultAccountAdapter):
     3. Suppresses outgoing allauth emails to addresses flagged as bounced.
     4. Clears the email_bounced flag when a new email address is confirmed.
     """
+
+    @transaction.atomic
+    def set_password(self, user, password):
+        if user._state.adding:
+            return super().set_password(user, password)
+        user.set_password(password)
+        user.save(update_fields=["password"])
 
     def clean_email(self, email):
         email = super().clean_email(email)

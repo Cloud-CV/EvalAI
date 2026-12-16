@@ -66,6 +66,7 @@ def _lock_token_owner(user, credential=None):
             raise AuthenticationFailed("Please sign in again.")
     elif isinstance(credential, RefreshToken):
         try:
+            credential.check_exp()
             credential.check_blacklist()
         except TokenError as exc:
             raise AuthenticationFailed("Please sign in again.") from exc
@@ -141,8 +142,9 @@ class SafeRegisterView(RegisterView):
 @permission_classes((permissions.IsAuthenticated,))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def disable_user(request):
-
-    UserDeactivateSerializer(request.user).deactivate()
+    with transaction.atomic():
+        current = _lock_token_owner(request.user, request.auth)
+        UserDeactivateSerializer(current).deactivate()
     logout(request)
     return Response(status=status.HTTP_200_OK)
 

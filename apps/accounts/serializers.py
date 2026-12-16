@@ -40,7 +40,6 @@ class UserDetailsSerializer(serializers.ModelSerializer):
             "username",
             "first_name",
             "last_name",
-            "password",
         )
         read_only_fields = ("email", "username")
 
@@ -195,6 +194,7 @@ class ProfileSerializer(UserDetailsSerializer):
             raise ValidationError(errors)
         return attrs
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         profile_data = validated_data.pop("profile", {})
         fields_locked = self._is_profile_fields_locked()
@@ -205,36 +205,19 @@ class ProfileSerializer(UserDetailsSerializer):
                 validated_data.pop(field, None)
                 profile_data.pop(field, None)
 
-        instance = super(ProfileSerializer, self).update(
-            instance, validated_data
-        )
+        # A profile edit can overlap password recovery or email confirmation.
+        # Restrict each update to the fields owned by this request.
+        user_fields = validated_data.keys() & {"first_name", "last_name"}
+        for field in user_fields:
+            setattr(instance, field, validated_data[field])
+        if user_fields:
+            instance.save(update_fields=user_fields)
 
         profile, _ = Profile.objects.get_or_create(user=instance)
         if profile_data:
-            profile.affiliation = profile_data.get(
-                "affiliation", profile.affiliation
-            )
-            profile.github_url = profile_data.get(
-                "github_url", profile.github_url
-            )
-            profile.google_scholar_url = profile_data.get(
-                "google_scholar_url", profile.google_scholar_url
-            )
-            profile.linkedin_url = profile_data.get(
-                "linkedin_url", profile.linkedin_url
-            )
-            if not fields_locked:
-                if profile_data.get("address_street") is not None:
-                    profile.address_street = profile_data["address_street"]
-                if profile_data.get("address_city") is not None:
-                    profile.address_city = profile_data["address_city"]
-                if profile_data.get("address_state") is not None:
-                    profile.address_state = profile_data["address_state"]
-                if profile_data.get("address_country") is not None:
-                    profile.address_country = profile_data["address_country"]
-                if profile_data.get("university") is not None:
-                    profile.university = profile_data["university"]
-            profile.save()
+            for field, value in profile_data.items():
+                setattr(profile, field, value)
+            profile.save(update_fields=profile_data.keys())
         return instance
 
 
