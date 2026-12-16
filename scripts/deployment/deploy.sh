@@ -269,7 +269,7 @@ docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
   django python manage.py collectstatic --noinput \
   </dev/null
-docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --wait --wait-timeout 90 --force-recreate --remove-orphans django nodejs celery memcached
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --force-recreate --remove-orphans django nodejs celery memcached
 
 # Refresh challenge workers only after the core application has been deployed.
 # A stale or missing ECS service is challenge-specific and must not prevent the
@@ -279,6 +279,10 @@ if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
   </dev/null; then
     echo "WARNING: Core services deployed, but one or more worker task definitions failed to refresh." >&2
 fi
+
+# A failed web readiness check must fail the release without skipping the
+# independent worker refresh or replacing the containers a second time.
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --no-recreate --wait --wait-timeout 90 django nodejs celery memcached
 ENDSSH
 }
 

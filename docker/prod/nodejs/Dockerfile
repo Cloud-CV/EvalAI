@@ -117,14 +117,15 @@ ARG NODE_ENV=production
 # Copy nginx configuration
 COPY docker/prod/nodejs/nginx_${NODE_ENV}.conf /etc/nginx/conf.d/default.conf
 
-# Deploys can supply an older copy of the config. nginx 1.25.1 removed the
-# standalone ssl directive. Only drop "ssl on" after enabling TLS in that
-# server block, so an unexpected config fails the build rather than losing TLS.
+# Translate the legacy config only when all listeners under "ssl on"
+# explicitly use TLS. Reject unfamiliar listeners on either side of the
+# directive, including listener settings supplied by an include.
 RUN awk ' \
-    /^[[:space:]]*server[[:space:]]*\{/ { tls = 0 } \
-    /^[[:space:]]*listen[[:space:]]+443[[:space:]]*;/ { sub(/443[[:space:]]*;/, "443 ssl;") } \
-    /^[[:space:]]*listen[[:space:]]+443[[:space:]]+ssl[[:space:]]*;/ { tls = 1 } \
-    /^[[:space:]]*ssl[[:space:]]+on[[:space:]]*;[[:space:]]*(#.*)?$/ { if (!tls) exit 1; next } \
+    /^[[:space:]]*server[[:space:]]*\{/ { tls = legacy = unknown = 0 } \
+    /^[[:space:]]*listen[[:space:]]+443[[:space:]]*;[[:space:]]*(#.*)?$/ { sub(/443[[:space:]]*;/, "443 ssl;") } \
+    /^[[:space:]]*listen[[:space:]]+443[[:space:]]+ssl[[:space:]]*;[[:space:]]*(#.*)?$/ { tls = 1; print; next } \
+    /(^|[;{}])[[:space:]]*(listen|include)([[:space:]]|$)/ { unknown = 1; if (legacy) exit 1 } \
+    /^[[:space:]]*ssl[[:space:]]+on[[:space:]]*;[[:space:]]*(#.*)?$/ { if (!tls || unknown) exit 1; legacy = 1; next } \
     /^[[:space:]]*ssl[[:space:]]+off[[:space:]]*;[[:space:]]*(#.*)?$/ { next } \
     { print }' /etc/nginx/conf.d/default.conf > /tmp/nginx.conf && \
     mv /tmp/nginx.conf /etc/nginx/conf.d/default.conf
