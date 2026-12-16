@@ -217,7 +217,7 @@ class ProfileSerializer(UserDetailsSerializer):
         if profile_data:
             for field, value in profile_data.items():
                 setattr(profile, field, value)
-            profile.save(update_fields=profile_data.keys())
+            profile.save(update_fields=[*profile_data, "modified_at"])
         return instance
 
 
@@ -266,7 +266,9 @@ class EmailBounceSerializer(serializers.ModelSerializer):
         """Reset bounce fields after the user confirms a new email."""
         self.instance.email_bounced = False
         self.instance.email_bounced_at = None
-        self.instance.save(update_fields=["email_bounced", "email_bounced_at"])
+        self.instance.save(
+            update_fields=["email_bounced", "email_bounced_at", "modified_at"]
+        )
         return self.instance
 
 

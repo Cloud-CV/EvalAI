@@ -2,7 +2,7 @@ from __future__ import unicode_literals
 
 from base.models import TimeStampedModel
 from django.contrib.auth.models import User
-from django.db import models
+from django.db import models, transaction
 from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 
@@ -112,7 +112,9 @@ def create_user_profile(sender, instance, created, **kwargs):
 
 
 @receiver(pre_save, sender=User)
-def mark_credential_change(sender, instance, raw, update_fields, **kwargs):
+def mark_credential_change(
+    sender, instance, raw, update_fields, using, **kwargs
+):
     """Cover password writers outside the REST API, including Django admin."""
     instance._revoke_evalai_tokens = False
     if raw or instance._state.adding:
@@ -130,6 +132,17 @@ def mark_credential_change(sender, instance, raw, update_fields, **kwargs):
         instance._revoke_evalai_tokens = (
             previous is not None and previous != instance.password
         )
+    if (
+        instance._revoke_evalai_tokens
+        and not transaction.get_connection(using).in_atomic_block
+    ):
+        # Django can upgrade a password hash directly from check_password().
+        # In autocommit a post_save error cannot undo the write. Retire the
+        # credentials first so a cleanup error prevents the save entirely.
+        from .token_revocation import revoke_all_user_tokens
+
+        revoke_all_user_tokens(instance)
+        instance._revoke_evalai_tokens = False
 
 
 @receiver(post_save, sender=User)

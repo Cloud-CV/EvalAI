@@ -5,7 +5,7 @@ from allauth.account.adapter import DefaultAccountAdapter
 from disposable_email_domains import blocklist
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 
 logger = logging.getLogger(__name__)
@@ -82,6 +82,13 @@ class EvalAIAccountAdapter(DefaultAccountAdapter):
     def set_password(self, user, password):
         if user._state.adding:
             return super().set_password(user, password)
+        current = (
+            User.objects.select_for_update()
+            .filter(pk=user.pk, is_active=True)
+            .first()
+        )
+        if current is None or current.password != user.password:
+            raise PermissionDenied("Account changed. Please try again.")
         user.set_password(password)
         user.save(update_fields=["password"])
 
@@ -146,7 +153,13 @@ class EvalAIAccountAdapter(DefaultAccountAdapter):
             )
         super().send_mail(template_prefix, email, context)
 
+    @transaction.atomic
     def confirm_email(self, request, email_address):
+        # Use the same lock order as bounce processing. The address may have
+        # been loaded before a newer profile or credential update.
+        email_address.user = User.objects.select_for_update().get(
+            pk=email_address.user_id
+        )
         super().confirm_email(request, email_address)
         user = email_address.user
         if hasattr(user, "profile") and user.profile.email_bounced:
@@ -154,15 +167,11 @@ class EvalAIAccountAdapter(DefaultAccountAdapter):
             # "apps.accounts.adapter" path.  A top-level import of
             # .serializers would re-import models under that path and
             # conflict with the already-registered "accounts.models".
-            from .serializers import EmailBounceSerializer
+            from accounts.serializers import EmailBounceSerializer
 
             serializer = EmailBounceSerializer(user.profile)
             serializer.clear_bounce()
-            logger.info(
-                "Cleared email_bounced flag for user %s after confirming %s.",
-                user.username,
-                email_address.email,
-            )
+            logger.info("Cleared bounce flag after email confirmation.")
 
     def _domain_has_mx_records(self, domain):
         try:

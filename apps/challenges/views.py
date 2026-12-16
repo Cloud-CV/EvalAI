@@ -61,7 +61,6 @@ from challenges.utils import (
     parse_submission_meta_attributes,
 )
 from django.conf import settings
-from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -69,6 +68,7 @@ from django.db import transaction
 from django.db.models import Count, Prefetch
 from django.http import HttpResponse
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from drf_spectacular.utils import (
     OpenApiParameter,
     OpenApiResponse,
@@ -113,7 +113,10 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from yaml.scanner import ScannerError
 
-from apps.accounts.authentication import ExpiringTokenAuthentication
+from apps.accounts.authentication import (
+    ExpiringTokenAuthentication,
+    lock_token_owner,
+)
 from evalai.worker_logs import WorkerLogRedactor
 
 from .aws_utils import (
@@ -3468,77 +3471,98 @@ def invite_users_to_challenge(request, challenge_pk):
     return Response(response_data, status=status.HTTP_200_OK)
 
 
+def _invitation_can_register(invitation, address):
+    """Only initialize an untouched placeholder created by the invitation flow."""
+    user = invitation.user
+    return (
+        invitation.status == UserInvitation.PENDING
+        and address is not None
+        and not address.verified
+        and user.is_active
+        and not user.is_staff
+        and not user.is_superuser
+        and user.password == ""
+        and user.last_login is None
+        and user.username == user.email == invitation.email
+    )
+
+
+@never_cache
 @api_view(["GET", "PATCH"])
-@throttle_classes([AnonRateThrottle])
+@throttle_classes([AnonRateThrottle, UserRateThrottle])
 @permission_classes(())
+@authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def accept_challenge_invitation(request, invitation_key):
+    invitations = UserInvitation.objects.select_related("user")
+    addresses = EmailAddress.objects.all()
+    if request.method == "PATCH":
+        invitations = invitations.select_for_update()
+        addresses = addresses.select_for_update()
     try:
-        invitation = UserInvitation.objects.get(invitation_key=invitation_key)
-    except UserInvitation.DoesNotExist:
-        response_data = {
-            "error": "The invitation with key {} doesn't exist".format(
-                invitation_key
-            )
-        }
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    if request.method == "GET":
-        serializer = ChallengeInvitationAcceptSerializer(invitation)
-        return Response(serializer.data, status=status.HTTP_200_OK)
-
-    elif request.method == "PATCH":
-        serializer = ChallengeInvitationRegisterSerializer(
-            data=request.data,
-            context={"user": invitation.user},
+        invitation = invitations.get(invitation_key=invitation_key)
+    except (
+        UserInvitation.DoesNotExist,
+        UserInvitation.MultipleObjectsReturned,
+    ):
+        return Response(
+            {"error": "Invalid invitation."},
+            status=status.HTTP_400_BAD_REQUEST,
         )
-        if not serializer.is_valid():
+
+    if invitation.status != UserInvitation.PENDING:
+        return Response(
+            {"error": "This invitation has already been accepted."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    user = invitation.user
+    address = addresses.filter(
+        user=user, email__iexact=invitation.email, primary=True
+    ).first()
+    register = _invitation_can_register(invitation, address)
+    if request.method == "GET":
+        data = ChallengeInvitationAcceptSerializer(invitation).data
+        data["requires_login"] = not register
+        if not register:
+            data.pop("email", None)
+            data.pop("user_details", None)
+        return Response(data)
+
+    if register:
+        serializer = ChallengeInvitationRegisterSerializer(
+            data=request.data, context={"user": user}
+        )
+        serializer.is_valid(raise_exception=True)
+        user.first_name = serializer.validated_data.get(
+            "first_name", user.first_name
+        )
+        user.last_name = serializer.validated_data.get(
+            "last_name", user.last_name
+        )
+        user.set_password(serializer.validated_data["password"])
+        user.save(update_fields=["first_name", "last_name", "password"])
+        address.verified = True
+        address.save(update_fields=["verified"])
+    else:
+        if (
+            request.user.pk != user.pk
+            or not user.is_active
+            or user.email.casefold() != invitation.email.casefold()
+            or not address
+            or not address.verified
+        ):
             return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
+                {
+                    "error": "Sign in with the verified account that received this invitation."
+                },
+                status=status.HTTP_403_FORBIDDEN,
             )
+        lock_token_owner(request.user, request.auth)
 
-        with transaction.atomic():
-            locked_invitation = (
-                UserInvitation.objects.select_for_update()
-                .select_related("user")
-                .get(pk=invitation.pk)
-            )
-            if locked_invitation.status != UserInvitation.PENDING:
-                response_data = {
-                    "error": "This invitation has already been accepted."
-                }
-                return Response(
-                    response_data, status=status.HTTP_400_BAD_REQUEST
-                )
-
-            user = locked_invitation.user
-            user.first_name = serializer.validated_data.get(
-                "first_name", user.first_name
-            )
-            user.last_name = serializer.validated_data.get(
-                "last_name", user.last_name
-            )
-            user.password = make_password(
-                serializer.validated_data["password"]
-            )
-            user.save()
-
-            updated_count = EmailAddress.objects.filter(
-                user=user, email=locked_invitation.email
-            ).update(verified=True)
-            if updated_count == 0:
-                EmailAddress.objects.create(
-                    user=user,
-                    email=locked_invitation.email,
-                    primary=True,
-                    verified=True,
-                )
-
-            locked_invitation.status = UserInvitation.ACCEPTED
-            locked_invitation.save()
-            invitation = locked_invitation
-
-        response_serializer = ChallengeInvitationAcceptSerializer(invitation)
-        return Response(response_serializer.data, status=status.HTTP_200_OK)
+    invitation.status = UserInvitation.ACCEPTED
+    invitation.save(update_fields=["status", "modified_at"])
+    return Response(ChallengeInvitationAcceptSerializer(invitation).data)
 
 
 @api_view(["GET"])

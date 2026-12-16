@@ -2,7 +2,6 @@ import logging
 
 from allauth.account.utils import send_email_confirmation
 from django.contrib.auth import logout
-from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
 from rest_auth.registration.views import RegisterView
 from rest_auth.views import PasswordResetView
@@ -13,7 +12,6 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
-from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 from rest_framework_expiring_authtoken.models import ExpiringToken
@@ -23,7 +21,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .authentication import ExpiringTokenAuthentication
+from .authentication import ExpiringTokenAuthentication, lock_token_owner
 from .models import JwtToken
 from .permissions import HasVerifiedEmail
 from .serializers import (
@@ -47,32 +45,6 @@ PASSWORD_RESET_GENERIC_MESSAGE = (
 )
 
 
-def _lock_token_owner(user, credential=None):
-    """Serialize issuance with changes to the credentials just checked."""
-    current = (
-        User.objects.select_for_update()
-        .filter(pk=user.pk, is_active=True)
-        .first()
-    )
-    if current is None or current.password != user.password:
-        raise AuthenticationFailed("Please sign in again.")
-    if isinstance(credential, ExpiringToken):
-        if (
-            credential.expired()
-            or not ExpiringToken.objects.filter(
-                user=current, pk=credential.pk
-            ).exists()
-        ):
-            raise AuthenticationFailed("Please sign in again.")
-    elif isinstance(credential, RefreshToken):
-        try:
-            credential.check_exp()
-            credential.check_blacklist()
-        except TokenError as exc:
-            raise AuthenticationFailed("Please sign in again.") from exc
-    return current
-
-
 class AccountTokenLogin(ObtainExpiringAuthToken):
     """Preserve the login response while guarding the issue-after-reset race."""
 
@@ -82,7 +54,7 @@ class AccountTokenLogin(ObtainExpiringAuthToken):
         )
         serializer.is_valid(raise_exception=True)
         with transaction.atomic():
-            user = _lock_token_owner(serializer.validated_data["user"])
+            user = lock_token_owner(serializer.validated_data["user"])
             token, _ = ExpiringToken.objects.get_or_create(user=user)
             if token.expired():
                 token.delete()
@@ -143,7 +115,7 @@ class SafeRegisterView(RegisterView):
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def disable_user(request):
     with transaction.atomic():
-        current = _lock_token_owner(request.user, request.auth)
+        current = lock_token_owner(request.user, request.auth)
         UserDeactivateSerializer(current).deactivate()
     logout(request)
     return Response(status=status.HTTP_200_OK)
@@ -155,7 +127,7 @@ def disable_user(request):
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 @transaction.atomic
 def get_auth_token(request):
-    user = _lock_token_owner(request.user, request.auth)
+    user = lock_token_owner(request.user, request.auth)
     try:
         token = JwtToken.objects.get(user=user)
     except JwtToken.DoesNotExist:
@@ -202,7 +174,7 @@ def resend_email_confirmation(request):
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 @transaction.atomic
 def refresh_auth_token(request):
-    user = _lock_token_owner(request.user, request.auth)
+    user = lock_token_owner(request.user, request.auth)
     token = None
     try:
         token = JwtToken.objects.get(user=user)

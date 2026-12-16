@@ -1,10 +1,11 @@
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from accounts.models import JwtToken
+from accounts.models import JwtToken, Profile
 from accounts.serializers import (
     CustomPasswordChangeSerializer,
     ProfileSerializer,
@@ -14,10 +15,12 @@ from accounts.token_revocation import revoke_all_user_tokens
 from allauth.account.adapter import get_adapter
 from allauth.account.models import EmailAddress
 from django.contrib.auth import SESSION_KEY
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
+from django.core.exceptions import PermissionDenied
 from django.core.management import call_command
-from django.db import DatabaseError
+from django.db import DatabaseError, connection, transaction
 from django.test import TransactionTestCase
 from django.urls import reverse_lazy
 from django.utils import timezone
@@ -38,11 +41,13 @@ from rest_framework_simplejwt.tokens import RefreshToken
 class BaseAPITestClass(APITestCase):
     def setUp(self):
         self.client = APIClient(enforce_csrf_checks=True)
+        self.original_password = secrets.token_urlsafe(24)
+        self.new_password = secrets.token_urlsafe(24)
 
         self.user = User.objects.create_user(
             username="someuser",
             email="user@test.com",
-            password="secret_password",
+            password=self.original_password,
         )
 
         EmailAddress.objects.create(
@@ -81,6 +86,18 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
                 ).exists()
             )
 
+    def test_profile_update_advances_its_modification_time(self):
+        before = timezone.now() - timedelta(days=1)
+        Profile.objects.filter(user=self.user).update(modified_at=before)
+        serializer = ProfileSerializer(
+            self.user, data={"affiliation": "Research group"}, partial=True
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        profile = Profile.objects.get(user=self.user)
+        self.assertEqual(profile.affiliation, "Research group")
+        self.assertGreater(profile.modified_at, before)
+
     def test_stale_profile_edit_preserves_replacement_credentials(self):
         serializer = ProfileSerializer(
             self.user, data={"first_name": "Updated"}, partial=True
@@ -104,7 +121,10 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
     def test_login_preserves_existing_token_and_rotates_expired_token(self):
         token = ExpiringToken.objects.create(user=self.user)
         login = reverse_lazy("obtain_expiring_auth_token")
-        data = {"username": self.user.username, "password": "secret_password"}
+        data = {
+            "username": self.user.username,
+            "password": self.original_password,
+        }
         self.assertEqual(
             self.client.post(login, data).data["token"], token.key
         )
@@ -132,7 +152,7 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
 
     def test_completed_password_change_blocks_in_flight_token_issuance(self):
         changed = User.objects.get(pk=self.user.pk)
-        changed.set_password("replacement-for-test")
+        changed.set_password(self.new_password)
         changed.save(update_fields=["password"])
         # The first request finished validating with the earlier user state.
         with patch(
@@ -143,7 +163,7 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
                 reverse_lazy("obtain_expiring_auth_token"),
                 {
                     "username": self.user.username,
-                    "password": "secret_password",
+                    "password": self.original_password,
                 },
             )
         self.assertEqual(response.status_code, 401)
@@ -158,13 +178,13 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
 
     def test_new_login_after_change_issues_a_fresh_token(self):
         previous = ExpiringToken.objects.create(user=self.user)
-        self.user.set_password("replacement-for-test")
+        self.user.set_password(self.new_password)
         self.user.save(update_fields=["password"])
         response = self.client.post(
             reverse_lazy("obtain_expiring_auth_token"),
             {
                 "username": self.user.username,
-                "password": "replacement-for-test",
+                "password": self.new_password,
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -204,7 +224,7 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
             token = ExpiringToken.objects.create(user=self.user)
             refresh = RefreshToken.for_user(self.user)
             if field == "password":
-                self.user.set_password("another-test-password")
+                self.user.set_password(self.new_password)
             else:
                 self.user.is_active = False
             self.user.save(update_fields=[field])
@@ -291,6 +311,57 @@ class OtherPasswordWritersTest(TransactionTestCase):
             lambda: get_adapter().set_password(self.user, self.replacement)
         )
 
+    def test_allauth_rejects_a_password_validated_before_another_change(self):
+        current = User.objects.get(pk=self.user.pk)
+        current.set_password(secrets.token_urlsafe(24))
+        current.save(update_fields=["password"])
+        replacement = ExpiringToken.objects.create(user=current)
+        with self.assertRaises(PermissionDenied):
+            get_adapter().set_password(self.user, self.replacement)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.password == current.password)
+        self.assertTrue(
+            ExpiringToken.objects.filter(pk=replacement.pk).exists()
+        )
+
+    def test_password_writer_waits_for_the_current_user_row(self):
+        def update_on_another_connection():
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '500ms'")
+                    get_adapter().set_password(self.user, self.replacement)
+            except DatabaseError as exc:
+                return exc.__cause__.pgcode
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with transaction.atomic():
+                User.objects.select_for_update().get(pk=self.user.pk)
+                result = executor.submit(update_on_another_connection)
+                self.assertEqual(result.result(timeout=10), "55P03")
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.password == self.original)
+        self.assertTrue(
+            ExpiringToken.objects.filter(pk=self.token.pk).exists()
+        )
+
+    def test_failed_revocation_prevents_an_automatic_hash_upgrade(self):
+        with self.settings(
+            PASSWORD_HASHERS=[
+                "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+                "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
+            ]
+        ):
+            value = secrets.token_urlsafe(24)
+            self.original = make_password(value, hasher="pbkdf2_sha1")
+            User.objects.filter(pk=self.user.pk).update(password=self.original)
+            self.user.refresh_from_db()
+            self.assert_failed_save_preserves_account(
+                lambda: self.user.check_password(value)
+            )
+
     def change_from_command(self):
         with patch("getpass.getpass", return_value=self.replacement):
             call_command(
@@ -337,9 +408,9 @@ class PasswordChangeTokenRevocationTest(BaseAPITestClass):
         response = self.client.post(
             self.url,
             {
-                "old_password": "secret_password",
-                "new_password1": "new_secret_password",
-                "new_password2": "new_secret_password",
+                "old_password": self.original_password,
+                "new_password1": self.new_password,
+                "new_password2": self.new_password,
             },
             format="json",
         )
@@ -349,7 +420,7 @@ class PasswordChangeTokenRevocationTest(BaseAPITestClass):
             ExpiringToken.objects.filter(pk=self.api_token.pk).exists()
         )
         self.user.refresh_from_db()
-        self.assertTrue(self.user.check_password("new_secret_password"))
+        self.assertTrue(self.user.check_password(self.new_password))
         self.assert_credentials_rejected(self.api_token.key, first, second)
         RefreshToken(str(other))
         session.get(reverse_lazy("admin:index"))
@@ -359,28 +430,29 @@ class PasswordChangeTokenRevocationTest(BaseAPITestClass):
         serializer = CustomPasswordChangeSerializer(
             context={"request": SimpleNamespace(user=self.user)},
             data={
-                "old_password": "secret_password",
-                "new_password1": "superseded-test-value",
-                "new_password2": "superseded-test-value",
+                "old_password": self.original_password,
+                "new_password1": self.new_password,
+                "new_password2": self.new_password,
             },
         )
         serializer.is_valid(raise_exception=True)
         current = User.objects.get(pk=self.user.pk)
-        current.set_password("first-completed-change")
+        completed_password = secrets.token_urlsafe(24)
+        current.set_password(completed_password)
         current.save(update_fields=["password"])
         with self.assertRaises(ValidationError):
             serializer.save()
         current.refresh_from_db()
-        self.assertTrue(current.check_password("first-completed-change"))
+        self.assertTrue(current.check_password(completed_password))
 
     def test_wrong_old_password_keeps_existing_access(self):
         refresh = RefreshToken.for_user(self.user)
         response = self.client.post(
             self.url,
             {
-                "old_password": "unrelated",
-                "new_password1": "another-test-password",
-                "new_password2": "another-test-password",
+                "old_password": secrets.token_urlsafe(24),
+                "new_password1": self.new_password,
+                "new_password2": self.new_password,
             },
         )
         self.assertEqual(response.status_code, 400)
@@ -399,13 +471,13 @@ class PasswordChangeTokenRevocationTest(BaseAPITestClass):
             self.client.post(
                 self.url,
                 {
-                    "old_password": "secret_password",
-                    "new_password1": "another-test-password",
-                    "new_password2": "another-test-password",
+                    "old_password": self.original_password,
+                    "new_password1": self.new_password,
+                    "new_password2": self.new_password,
                 },
             )
         self.user.refresh_from_db()
-        self.assertTrue(self.user.check_password("secret_password"))
+        self.assertTrue(self.user.check_password(self.original_password))
         self.assertTrue(ExpiringToken.objects.filter(user=self.user).exists())
         RefreshToken(str(refresh))
 
@@ -423,9 +495,9 @@ class PasswordChangeTokenRevocationTest(BaseAPITestClass):
         response = self.client.post(
             self.url,
             {
-                "old_password": "secret_password",
-                "new_password1": "new_secret_password",
-                "new_password2": "new_secret_password",
+                "old_password": self.original_password,
+                "new_password1": self.new_password,
+                "new_password2": self.new_password,
             },
             format="json",
         )
@@ -462,8 +534,8 @@ class PasswordResetConfirmTokenRevocationTest(BaseAPITestClass):
             {
                 "uid": self.uid,
                 "token": self.token,
-                "new_password1": "reset_secret_password",
-                "new_password2": "reset_secret_password",
+                "new_password1": self.new_password,
+                "new_password2": self.new_password,
             },
             format="json",
         )
@@ -477,7 +549,7 @@ class PasswordResetConfirmTokenRevocationTest(BaseAPITestClass):
             BlacklistedToken.objects.filter(token=outstanding_token).exists()
         )
         self.user.refresh_from_db()
-        self.assertTrue(self.user.check_password("reset_secret_password"))
+        self.assertTrue(self.user.check_password(self.new_password))
         self.assert_credentials_rejected(self.api_token.key, refresh)
 
     def test_invalid_confirmation_does_not_retire_active_credentials(self):
@@ -487,8 +559,8 @@ class PasswordResetConfirmTokenRevocationTest(BaseAPITestClass):
             {
                 "uid": self.uid,
                 "token": "invalid",
-                "new_password1": "another-test-password",
-                "new_password2": "another-test-password",
+                "new_password1": self.new_password,
+                "new_password2": self.new_password,
             },
         )
         self.assertEqual(response.status_code, 400)

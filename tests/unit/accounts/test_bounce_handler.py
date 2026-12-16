@@ -1,7 +1,10 @@
+from unittest.mock import patch
+
 from accounts.bounce_handler import handle_bounce, handle_complaint
 from accounts.models import Profile
 from allauth.account.models import EmailAddress
 from django.contrib.auth.models import User
+from django.db import DatabaseError
 from django.test import TestCase
 
 
@@ -44,6 +47,46 @@ class BounceHandlerTestBase(TestCase):
 
 
 class TestHandleBounce(BounceHandlerTestBase):
+    def test_a_failed_recipient_does_not_skip_later_recipients(self):
+        other = User.objects.create(
+            username="later", email="later@example.invalid"
+        )
+
+        def revoke(user):
+            if user.pk == self.unverified_user.pk:
+                raise DatabaseError
+
+        emails = [self.unverified_user.email, other.email]
+        with patch(
+            "accounts.token_revocation.revoke_all_user_tokens",
+            side_effect=revoke,
+        ), self.assertLogs("accounts.bounce_handler", level="ERROR") as log:
+            handle_bounce(
+                sender=None,
+                mail_obj={},
+                bounce_obj=self._make_bounce_obj("Permanent", emails),
+                raw_message={},
+            )
+        self.unverified_user.refresh_from_db()
+        other.refresh_from_db()
+        self.assertTrue(self.unverified_user.is_active)
+        self.assertFalse(other.is_active)
+        for email in emails:
+            self.assertNotIn(email, str(log.output))
+
+    def test_replaced_address_does_not_deactivate_the_account(self):
+        old = self.unverified_user.email
+        self.unverified_user.email = "updated@example.invalid"
+        self.unverified_user.save(update_fields=["email"])
+        handle_complaint(
+            sender=None,
+            mail_obj={},
+            complaint_obj=self._make_complaint_obj([old]),
+            raw_message={},
+        )
+        self.unverified_user.refresh_from_db()
+        self.assertTrue(self.unverified_user.is_active)
+
     def test_permanent_bounce_verified_user_sets_flag(self):
         bounce_obj = self._make_bounce_obj("Permanent", ["verified@test.com"])
         handle_bounce(
