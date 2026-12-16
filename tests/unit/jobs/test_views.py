@@ -2105,6 +2105,8 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.assertEqual(response.status_code, 201)
         submission = Submission.objects.get(pk=response.data["submission_pk"])
         self.assertFalse(submission.is_public)
+        self.assertFalse(response.data["is_public"])
+        self.assertIn("private", response.data["visibility_message"])
         self.assertIsNone(submission.when_made_public)
 
     def edit_candidate(self, candidate, data, form="json"):
@@ -2197,6 +2199,79 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.assertFalse(candidate.is_public)
         self.assertEqual(
             candidate.participant_team_id, self.participant_team.pk
+        )
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_restricted_upload_needs_an_explicit_selection(
+        self, ensure, publish
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.is_submission_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        response = self.client.post(
+            reverse_lazy(
+                "jobs:challenge_submission",
+                kwargs={
+                    "challenge_id": self.challenge.pk,
+                    "challenge_phase_id": phase.pk,
+                },
+            ),
+            {
+                "status": "submitting",
+                "input_file": SimpleUploadedFile("file.txt", b"data"),
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertFalse(response.data["is_public"])
+        self.assertIsNone(response.data["when_made_public"])
+        original.refresh_from_db()
+        self.assertTrue(original.is_public)
+        publish.assert_called_once()
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_direct_upload_waits_for_dispatch_before_replacing_a_selection(
+        self, ensure, publish
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        publish.side_effect = RuntimeError("queue unavailable")
+        with self.assertRaisesRegex(RuntimeError, "queue unavailable"):
+            self.client.post(
+                url,
+                {
+                    "status": "submitting",
+                    "is_public": "true",
+                    "input_file": SimpleUploadedFile("file.txt", b"data"),
+                },
+                format="multipart",
+            )
+        original.refresh_from_db()
+        self.assertTrue(original.is_public)
+        self.assertEqual(
+            list(
+                Submission.objects.filter(
+                    challenge_phase=phase,
+                    participant_team=self.participant_team,
+                    is_public=True,
+                ).values_list("pk", flat=True)
+            ),
+            [original.pk],
         )
 
     @mock.patch("jobs.views.publish_submission_message")

@@ -397,7 +397,8 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 challenge_phase_id,
             )
             response_data = {
-                "message": "Please wait while your submission being evaluated!"
+                "message": "Please wait while your submission being evaluated!",
+                **deferred_visibility(challenge_phase),
             }
             return Response(response_data, status=status.HTTP_200_OK)
 
@@ -415,7 +416,11 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             request.data.get("is_public") is None
             or not challenge_phase.leaderboard_public
         ):
-            request.data["is_public"] = challenge_phase.is_submission_public
+            # An upload default must never displace a team's explicit choice.
+            request.data["is_public"] = (
+                challenge_phase.is_submission_public
+                and not challenge_phase.is_restricted_to_select_one_submission
+            )
 
         serializer = SubmissionSerializer(
             data=request.data,
@@ -449,16 +454,38 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 )
 
         if serializer.is_valid():
-            submission = save_submission_selection(
-                serializer, participant_team, challenge_phase
+            select_after_dispatch = (
+                challenge_phase.is_restricted_to_select_one_submission
+                and serializer.validated_data.get("is_public") is True
             )
-            response_data = serializer.data
+            if select_after_dispatch:
+                # The worker needs a committed input, but a failed dispatch
+                # must leave the team's previous result selected.
+                submission = serializer.save(is_public=False)
+            else:
+                submission = save_submission_selection(
+                    serializer, participant_team, challenge_phase
+                )
             enqueue_submission_artifact_retention_tagging(
                 submission, [submission.input_file.name]
             )
             message["submission_pk"] = submission.id
             # publish message in the queue
             publish_submission_message(message)
+            if select_after_dispatch:
+                selection = SubmissionEditSerializer(
+                    submission, data={"is_public": True}, partial=True
+                )
+                selection.is_valid(raise_exception=True)
+                submission = save_submission_selection(
+                    selection,
+                    participant_team,
+                    challenge_phase,
+                    submission.pk,
+                    after_upload=True,
+                )
+                serializer.instance = submission
+            response_data = serializer.data
             trigger_eks_node_autoscale(
                 challenge_id,
                 trigger_source="submission_created",
@@ -534,6 +561,18 @@ def change_submission_data_and_visibility(
     )
 
 
+def deferred_visibility(phase):
+    """Explain the separate selection step for deferred uploads."""
+    if not phase.is_restricted_to_select_one_submission:
+        return {}
+    message = "This submission starts private."
+    if phase.leaderboard_public:
+        message += (
+            " After evaluation, select it in My Submissions to publish it."
+        )
+    return {"is_public": False, "visibility_message": message}
+
+
 def active_submission_teams(user, challenge_pk):
     return ParticipantTeam.objects.filter(
         challenge=challenge_pk,
@@ -543,7 +582,9 @@ def active_submission_teams(user, challenge_pk):
 
 
 @transaction.atomic
-def save_submission_selection(serializer, team, phase, submission_pk=None):
+def save_submission_selection(
+    serializer, team, phase, submission_pk=None, *, after_upload=False
+):
     """Apply a validated submission edit or upload and its visibility together."""
     publish = serializer.validated_data.get("is_public") is True
     single = publish and phase.is_restricted_to_select_one_submission
@@ -556,6 +597,17 @@ def save_submission_selection(serializer, team, phase, submission_pk=None):
         current = Submission.objects.select_for_update().get(
             participant_team=team, challenge_phase=phase, pk=submission_pk
         )
+        if after_upload and (
+            current.status in (Submission.CANCELLED, Submission.FAILED)
+            or current.ignore_submission
+            or Submission.objects.filter(
+                participant_team=team,
+                challenge_phase=phase,
+                when_made_public__gte=current.submitted_at,
+            ).exists()
+        ):
+            # Someone has already chosen a result during the queue request.
+            return current
         serializer.instance = current
     extra = {}
     if publish and (current is None or not current.is_public):
@@ -3290,6 +3342,8 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
                 "upload_id": response.get("upload_id"),
                 "submission_pk": submission.pk,
             }
+            if not submission.is_public:
+                response_data.update(deferred_visibility(challenge_phase))
             response = Response(response_data, status=status.HTTP_201_CREATED)
         return response
     response_data = {"error": serializer.errors}
@@ -3433,6 +3487,8 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
                 "upload_id": upload_id,
                 "submission_pk": submission.pk,
             }
+            if not submission.is_public:
+                response_data.update(deferred_visibility(challenge_phase))
             response = Response(response_data, status=status.HTTP_201_CREATED)
     except Submission.DoesNotExist:
         response_data = {"error": "Submission does not exist"}

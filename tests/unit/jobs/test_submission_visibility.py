@@ -80,6 +80,18 @@ class SubmissionSelectionTests(TransactionTestCase):
         self.assertFalse(second.is_public)
         self.assertIsNone(second.when_made_public)
 
+    def test_queued_upload_cannot_replace_a_newer_team_choice(self):
+        upload, selected = self.candidates
+        self.select(selected)
+        edit = SubmissionEditSerializer(data={"is_public": True}, partial=True)
+        edit.is_valid(raise_exception=True)
+        result = save_submission_selection(
+            edit, self.team, self.phase, upload.pk, after_upload=True
+        )
+        self.assertFalse(result.is_public)
+        selected.refresh_from_db()
+        self.assertTrue(selected.is_public)
+
     @skipUnlessDBFeature("has_select_for_update")
     def test_simultaneous_first_picks_leave_one_public_submission(self):
         ready = Barrier(2)
