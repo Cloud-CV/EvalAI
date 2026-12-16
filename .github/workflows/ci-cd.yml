@@ -73,7 +73,7 @@ jobs:
             echo "=== Running ruff lint check ==="
             ruff check --no-fix --output-format=concise ./
             echo "=== Running ruff format check ==="
-            ruff format --check ./
+            ruff format --check --output-format=concise ./
             echo "=== Running pylint check ==="
             # Duplicate-code messages include source excerpts. Report rule IDs and locations only.
             pylint --rcfile=.pylintrc --output-format=text --msg-template="{path}:{line}:{column}: {msg_id} ({symbol})" --score=y --fail-under=7.5 ./
