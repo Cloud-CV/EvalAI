@@ -24,6 +24,7 @@ from .code_upload_pending import (
 )
 from .downloads import DOWNLOAD_TIMEOUT, get_file_from_url
 from .models import Submission
+from .s3_retention import attach_input_retention_tags
 from .scoring_outbox import queue_downloaded_submission, queue_pending_scoring
 from .serializers import SubmissionSerializer
 
@@ -80,13 +81,21 @@ def download_file_and_publish_submission_message(
             if not serializer.is_valid():
                 logger.warning("URL submission did not pass validation")
                 return
-            # The model saves its file in a second write. Commit both writes
-            # and the recovery marker together, after the network download.
             with transaction.atomic():
-                submission = serializer.save()
+                # The primary key is part of the storage path and tags.
+                # Allocate it before writing the file. An interrupted PUT
+                # must not leave an untagged object outside the transaction.
+                submission = serializer.save(input_file="")
+                submission.input_file = input_file
+                attach_input_retention_tags(submission)
                 pending_since = timezone.now()
-                Submission.objects.filter(pk=submission.pk).update(
-                    scoring_publish_pending_since=pending_since
+                submission.scoring_publish_pending_since = pending_since
+                submission.save(
+                    update_fields=[
+                        "input_file",
+                        "scoring_publish_pending_since",
+                        "modified_at",
+                    ]
                 )
 
         queue_downloaded_submission(submission, pending_since)

@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 
 import urllib3
 from django.conf import settings
+from django.core.exceptions import SuspiciousFileOperation
 from django.core.files.uploadedfile import TemporaryUploadedFile
 from django.utils.text import get_valid_filename
 
@@ -44,7 +45,11 @@ def _destination(url):
         or parsed.path.startswith("//")
     ):
         raise ValueError("Invalid submission origin")
-    filename = get_valid_filename(os.path.basename(unquote(parsed.path)))
+    try:
+        filename = get_valid_filename(os.path.basename(unquote(parsed.path)))
+    except SuspiciousFileOperation:
+        # Newer Django patch releases raise for unusable names.
+        raise ValueError("Missing filename") from None
     if filename in ("", ".", ".."):
         raise ValueError("Missing filename")
 

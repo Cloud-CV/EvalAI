@@ -2,7 +2,7 @@
 
 Both producers save a file with scoring_publish_pending_since in a single
 transaction. Static predictions populate submission_input_file. URL downloads
-save input_file and enqueue retention tagging before dispatch. No source URL
+save input_file with retention tags at upload time. No source URL
 is required for recovery.
 
 A scheduled task claims stale marks and retries the handoff for the same
@@ -34,12 +34,7 @@ SCORABLE_STATUSES = (
 
 
 def queue_downloaded_submission(submission, pending_since):
-    """Retry both handoffs without downloading or creating a second submission."""
-    from .s3_retention import enqueue_submission_artifact_retention_tagging
-
-    enqueue_submission_artifact_retention_tagging(
-        submission, [submission.input_file.name], require_handoff=True
-    )
+    """Dispatch an existing URL input without a second download."""
     queue_for_scoring(submission, pending_since)
     trigger_eks_node_autoscale(
         submission.challenge_phase.challenge_id,

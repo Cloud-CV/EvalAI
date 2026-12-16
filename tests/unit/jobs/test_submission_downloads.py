@@ -81,10 +81,15 @@ class SubmissionDownloadTests(SimpleTestCase):
             "not a URL",
             "ftp://files.example.org/entry.zip",
             "https://files.example.org/",
+            "https://files.example.org/entries/.",
+            "https://files.example.org/entries/..",
+            "https://files.example.org/entries/%20",
             "https://files.example.org:9443/input",
         ):
             with self.subTest(url=url):
                 self.assertFalse(is_url_valid(url))
+                with self.assertRaises(ValueError), get_file_from_url(url):
+                    self.fail("An invalid URL must not yield a file")
         self.resolve.assert_not_called()
         self.https.assert_not_called()
 

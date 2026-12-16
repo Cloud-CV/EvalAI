@@ -638,6 +638,13 @@ def load_challenge(challenge):
     extract_challenge_data(challenge, phases)
 
 
+PENDING_EVALUATIONS = (
+    Submission.SUBMITTED,
+    Submission.QUEUED,
+    Submission.RESUMING,
+)
+
+
 def extract_submission_data(submission_id):
     """
     * Expects submission id and extracts input file for it.
@@ -675,6 +682,8 @@ def extract_submission_data(submission_id):
     if submission.challenge_phase.challenge.is_static_dataset_code_upload:
         input_file = submission.submission_input_file
     else:
+        if submission.status not in PENDING_EVALUATIONS:
+            return None
         input_file = submission.input_file
     submission_input_file = input_file.url
     submission_input_file = return_file_url_per_environment(
@@ -726,9 +735,13 @@ def run_submission(
         submission_id=submission.id
     )
 
-    submission.status = Submission.RUNNING
-    submission.started_at = timezone.now()
-    submission.save()
+    if (
+        submission.status != Submission.RUNNING
+        or challenge_phase.challenge.is_static_dataset_code_upload
+    ):
+        submission.status = Submission.RUNNING
+        submission.started_at = timezone.now()
+        submission.save(update_fields=["status", "started_at", "modified_at"])
 
     # create a temporary run directory under submission directory, so that
     # main directory does not gets polluted
@@ -1047,6 +1060,21 @@ def process_submission_message(message):
     if submission_instance.challenge_phase.challenge.is_static_dataset_code_upload:
         input_file_name = submission_instance.submission_input_file.name
     else:
+        # A recovery send can race the original delivery. Only the consumer
+        # that transitions the pending row may run or clean up its files.
+        # Static predictions arrive while the code job is already running.
+        started = timezone.now()
+        claimed = Submission.objects.filter(
+            pk=submission_id,
+            status__in=PENDING_EVALUATIONS,
+            rerun_resumed_at=submission_instance.rerun_resumed_at,
+        ).update(
+            status=Submission.RUNNING, started_at=started, modified_at=started
+        )
+        if not claimed:
+            return
+        submission_instance.status = Submission.RUNNING
+        submission_instance.started_at = started
         input_file_name = submission_instance.input_file.name
     user_annotation_file_path = join(
         SUBMISSION_DATA_DIR.format(submission_id=submission_id),

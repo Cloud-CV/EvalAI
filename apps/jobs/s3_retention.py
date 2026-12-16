@@ -1,5 +1,6 @@
 import logging
 import os
+from copy import copy
 from urllib.parse import urlencode
 
 import boto3
@@ -121,6 +122,23 @@ def should_tag_submission_artifacts(submission):
     return True
 
 
+def attach_input_retention_tags(submission):
+    """Include managed retention tags in the URL input's first S3 write."""
+    if not should_tag_submission_artifacts(submission):
+        return
+    # The configured S3 backend reads headers from the storage instance.
+    # Isolate this FieldFile so concurrent uploads never share their tags.
+    field = submission.input_file
+    storage = copy(field.storage)
+    storage.headers = {
+        **storage.headers,
+        "x-amz-tagging": encode_s3_tagging(
+            build_submission_artifact_s3_tags(submission)
+        ),
+    }
+    field.storage = storage
+
+
 def get_celery_queue_for_retention_tagging():
     """Return the Celery queue name when async tagging is available."""
     celery_queue = os.environ.get("CELERY_QUEUE_NAME")
@@ -133,7 +151,7 @@ def get_celery_queue_for_retention_tagging():
 
 
 def enqueue_submission_artifact_retention_tagging(
-    submission, artifact_paths=None, *, require_handoff=False
+    submission, artifact_paths=None
 ):
     artifact_paths = [
         path
@@ -146,7 +164,7 @@ def enqueue_submission_artifact_retention_tagging(
         return
 
     celery_queue = get_celery_queue_for_retention_tagging()
-    if celery_queue or require_handoff:
+    if celery_queue:
         from jobs.tasks import tag_submission_artifact_retention_tags
 
         try:
@@ -156,10 +174,6 @@ def enqueue_submission_artifact_retention_tagging(
             )
             return
         except Exception:
-            # A durable producer can replay the handoff. Do not acknowledge
-            # it via the best-effort fallback if the broker is unavailable.
-            if require_handoff:
-                raise
             logger.exception(
                 "Failed to enqueue retention tagging, falling back to sync: "
                 "submission_id=%s",

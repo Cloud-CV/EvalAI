@@ -1,8 +1,10 @@
 from datetime import timedelta
 from unittest import mock
+from urllib.parse import parse_qs
 
 from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
+from django.core.files.storage import Storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from jobs.models import Submission
 from jobs.scoring_outbox import (
@@ -47,45 +49,48 @@ class ScoringOutboxTest(CodeUploadPendingTestCase):
 
     @mock.patch(PUBLISH)
     @mock.patch(
-        "jobs.s3_retention.enqueue_submission_artifact_retention_tagging"
+        "jobs.s3_retention.should_tag_submission_artifacts", return_value=True
     )
-    def test_interrupted_url_submission_recovers_tagging_and_dispatch(
-        self, tag, publish
+    def test_managed_input_carries_retention_even_if_upload_is_interrupted(
+        self, should_tag, publish
     ):
-        tag.side_effect = SoftTimeLimitExceeded
-        with self.assertRaises(SoftTimeLimitExceeded):
+        writes = []
+
+        class InterruptedStorage(Storage):
+            headers = {"existing": "preserved"}
+
+            def exists(self, name):
+                return False
+
+            def _save(self, name, content):
+                writes.append((name, self.headers))
+                raise SoftTimeLimitExceeded
+
+        storage = InterruptedStorage()
+        field = Submission._meta.get_field("input_file")
+        with mock.patch.object(field, "storage", storage), self.assertRaises(
+            SoftTimeLimitExceeded
+        ):
             self.submit_url()
         publish.assert_not_called()
-        submission = Submission.objects.get(challenge_phase=self.phase)
-        self.assertTrue(submission.input_file.name)
-        self.assertIsNotNone(submission.scoring_publish_pending_since)
-        self.assertFalse(submission.input_file_url)
-        tag.side_effect = None
-        recover_at = (
-            submission.scoring_publish_pending_since + SCORING_PUBLISH_GRACE
+        self.assertFalse(
+            Submission.objects.filter(challenge_phase=self.phase).exists()
         )
+        self.assertEqual(len(writes), 1)
+        name, headers = writes[0]
+        tags = parse_qs(headers["x-amz-tagging"])
+        self.assertEqual(tags["challenge-phase-id"], [str(self.phase.pk)])
         self.assertEqual(
-            queue_pending_scoring(now=recover_at), [submission.pk]
+            tags["retention-tier"],
+            [self.phase.submission_artifact_retention_policy],
         )
-        tag.assert_called_with(
-            submission, [submission.input_file.name], require_handoff=True
-        )
-        self.assertEqual(tag.call_count, 2)
-        self.assertEqual(
-            publish.call_args.args[0]["submission_pk"], submission.pk
-        )
-        self.assertIsNone(self.pending_since(submission))
-        self.assertEqual(queue_pending_scoring(now=recover_at), [])
-        self.assertEqual(
-            Submission.objects.filter(challenge_phase=self.phase).count(), 1
-        )
+        self.assertIn("submission_" + tags["submission-id"][0] + "/", name)
+        self.assertEqual(headers["existing"], "preserved")
+        self.assertEqual(storage.headers, {"existing": "preserved"})
 
     @mock.patch(PUBLISH)
-    @mock.patch(
-        "jobs.s3_retention.enqueue_submission_artifact_retention_tagging"
-    )
     def test_url_dispatch_that_times_out_replays_only_the_saved_submission(
-        self, tag, publish
+        self, publish
     ):
         publish.side_effect = SoftTimeLimitExceeded
         with self.assertRaises(SoftTimeLimitExceeded):

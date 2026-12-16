@@ -1425,6 +1425,89 @@ class DeleteOldTempDirectoriesTest(BaseAPITestClass):
 
 
 class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
+    @mock.patch("scripts.workers.submission_worker.extract_submission_data")
+    @mock.patch("scripts.workers.submission_worker.run_submission")
+    def test_a_delivery_cannot_claim_a_completed_or_resumed_run(
+        self, run, extract
+    ):
+        extract.return_value = self.submission
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+        }
+        rows = Submission.objects.filter(pk=self.submission.pk)
+        rows.update(status=Submission.FINISHED)
+        process_submission_message(message)
+        run.assert_not_called()
+        self.assertEqual(rows.get().status, Submission.FINISHED)
+        rows.update(
+            status=Submission.RESUMING, rerun_resumed_at=timezone.now()
+        )
+        process_submission_message(message)
+        run.assert_not_called()
+        self.assertEqual(rows.get().status, Submission.RESUMING)
+
+    @mock.patch("scripts.workers.submission_worker.download_and_extract_file")
+    @mock.patch("scripts.workers.submission_worker.run_submission")
+    def test_replayed_evaluation_does_not_change_terminal_or_running_rows(
+        self, run, download
+    ):
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+        }
+        for status in (
+            Submission.FINISHED,
+            Submission.FAILED,
+            Submission.CANCELLED,
+            Submission.PARTIALLY_EVALUATED,
+            Submission.ARCHIVED,
+            Submission.RUNNING,
+        ):
+            with self.subTest(status=status):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=status
+                )
+                process_submission_message(message)
+                run.assert_not_called()
+                download.assert_not_called()
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, status)
+
+    @mock.patch(
+        "scripts.workers.submission_worker.delete_submission_data_directory"
+    )
+    @mock.patch("scripts.workers.submission_worker.trigger_eks_node_autoscale")
+    @mock.patch("scripts.workers.submission_worker.extract_submission_data")
+    @mock.patch("scripts.workers.submission_worker.run_submission")
+    def test_only_one_delivery_can_claim_a_downloaded_input(
+        self, run, extract, scale, cleanup
+    ):
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+        }
+        rows = Submission.objects.filter(pk=self.submission.pk)
+        for status in (
+            Submission.SUBMITTED,
+            Submission.QUEUED,
+            Submission.RESUMING,
+        ):
+            with self.subTest(status=status):
+                rows.update(status=status)
+                # Two consumers each read a pending row before evaluation.
+                extract.side_effect = [rows.get(), rows.get()]
+                process_submission_message(message)
+                process_submission_message(message)
+                run.assert_called_once()
+                cleanup.assert_called_once()
+                self.assertEqual(rows.get().status, Submission.RUNNING)
+                run.reset_mock()
+                cleanup.reset_mock()
+
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.Submission.objects")
     def test_extract_submission_data_cancelled(
