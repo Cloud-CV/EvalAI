@@ -70,6 +70,7 @@ class SubmissionSerializer(serializers.ModelSerializer):
             "job_name",
             "submission_metadata",
             "is_verified_by_host",
+            "is_cli",
         )
 
     def to_representation(self, instance):
@@ -170,6 +171,7 @@ class ChallengeSubmissionManagementSerializer(serializers.ModelSerializer):
             "publication_url",
             "project_url",
             "is_verified_by_host",
+            "is_cli",
         )
 
     def get_participant_team(self, obj):
