@@ -114,6 +114,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from yaml.scanner import ScannerError
 
 from apps.accounts.authentication import ExpiringTokenAuthentication
+from evalai.worker_logs import WorkerLogRedactor
 
 from .aws_utils import (
     create_ec2_instance,
@@ -3843,11 +3844,24 @@ def get_worker_logs(request, challenge_pk):
     end_time = current_time
 
     logs = get_logs_from_cloudwatch(
-        log_group_name, log_stream_prefix, start_time, end_time, pattern, limit
+        log_group_name,
+        log_stream_prefix,
+        start_time,
+        end_time,
+        pattern,
+        limit,
+        extra_secrets=(
+            challenge.aws_access_key_id,
+            challenge.aws_secret_access_key,
+        ),
     )
 
     response_data = {"logs": logs}
-    return Response(response_data, status=status.HTTP_200_OK)
+    return Response(
+        response_data,
+        status=status.HTTP_200_OK,
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @api_view(["PUT"])
@@ -5930,7 +5944,10 @@ def update_evaluation_module_error(request, challenge_pk):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    challenge.evaluation_module_error = error_message
+    redact = WorkerLogRedactor(
+        (challenge.aws_access_key_id, challenge.aws_secret_access_key)
+    )
+    challenge.evaluation_module_error = redact(str(error_message))
 
     # Update optional worker config fields from the OOM auto-retry Lambda
     worker_memory = request.data.get("worker_memory")

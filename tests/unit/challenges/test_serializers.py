@@ -216,6 +216,20 @@ class ChallengeSerializerHostOnlyFieldsTest(BaseTestCase):
         for field in HOST_ONLY_CHALLENGE_FIELDS:
             self.assertIn(field, data)
 
+    def test_historical_worker_errors_are_redacted_for_hosts_and_staff(self):
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.evaluation_module_error = (
+            "ModuleNotFoundError: vision\nAWS_SECRET_ACCESS_KEY=old-value\n"
+            "failed using fake-host-value"
+        )
+        for user in (self.user, self.staff_user):
+            error = self.serialize(self.challenge, user)[
+                "evaluation_module_error"
+            ]
+            self.assertIn("ModuleNotFoundError: vision", error)
+            self.assertNotIn("old-value", error)
+            self.assertNotIn("fake-host-value", error)
+
     def test_other_user_does_not_see_host_only_fields(self):
         self.assert_host_only_fields_hidden(
             self.serialize(self.challenge, self.other_user)

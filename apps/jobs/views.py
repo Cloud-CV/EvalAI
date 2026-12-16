@@ -70,6 +70,7 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from apps.accounts.authentication import ExpiringTokenAuthentication
+from evalai.worker_logs import WorkerLogRedactor
 
 from .aws_utils import generate_aws_eks_bearer_token
 from .code_upload_pending import (
@@ -110,6 +111,24 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _save_worker_logs(request, submission, *, include_environment=False):
+    """Filter remote and code-upload diagnostics before writing any artifacts."""
+    challenge = submission.challenge_phase.challenge
+    auth = request.META.get("HTTP_AUTHORIZATION", "").partition(" ")[2]
+    redact = WorkerLogRedactor(
+        (auth, challenge.aws_access_key_id, challenge.aws_secret_access_key)
+    )
+    fields = ["stdout", "stderr"]
+    if include_environment:
+        fields.append("environment_log")
+    for field in fields:
+        content = redact.diagnostic(request.data.get(field, "") or "")
+        target = getattr(submission, f"{field}_file")
+        target.save(
+            f"{field}.txt", ContentFile(content.encode("utf-8")), save=False
+        )
 
 
 @extend_schema(
@@ -1357,11 +1376,6 @@ def update_submission(request, challenge_pk):
         challenge_phase_pk = request.data.get("challenge_phase")
         submission_pk = request.data.get("submission")
         submission_status = request.data.get("submission_status", "").lower()
-        stdout_content = request.data.get("stdout", "").encode("utf-8")
-        stderr_content = request.data.get("stderr", "").encode("utf-8")
-        environment_log_content = request.data.get(
-            "environment_log", ""
-        ).encode("utf-8")
         submission_result = request.data.get("result", "")
         metadata = request.data.get("metadata", "")
         submission = get_submission_model(submission_pk)
@@ -1573,17 +1587,7 @@ def update_submission(request, challenge_pk):
 
             submission.status = submission_status
             submission.completed_at = timezone.now()
-            submission.stdout_file.save(
-                "stdout.txt", ContentFile(stdout_content), save=False
-            )
-            submission.stderr_file.save(
-                "stderr.txt", ContentFile(stderr_content), save=False
-            )
-            submission.environment_log_file.save(
-                "environment_log.txt",
-                ContentFile(environment_log_content),
-                save=False,
-            )
+            _save_worker_logs(request, submission, include_environment=True)
             submission.submission_result_file.save(
                 "submission_result.json",
                 ContentFile(str(public_results)),
@@ -2019,8 +2023,6 @@ def update_partially_evaluated_submission(request, challenge_pk):
         challenge_phase_pk = request.data.get("challenge_phase")
         submission_pk = request.data.get("submission")
         submission_status = request.data.get("submission_status", "").lower()
-        stdout_content = request.data.get("stdout", "")
-        stderr_content = request.data.get("stderr", "")
         submission_result = request.data.get("result", "")
         metadata = request.data.get("metadata", "")
         submission = get_submission_model(submission_pk)
@@ -2177,12 +2179,7 @@ def update_partially_evaluated_submission(request, challenge_pk):
 
         submission.status = submission_status
         submission.completed_at = timezone.now()
-        submission.stdout_file.save(
-            "stdout.txt", ContentFile(stdout_content), save=False
-        )
-        submission.stderr_file.save(
-            "stderr.txt", ContentFile(stderr_content), save=False
-        )
+        _save_worker_logs(request, submission)
         submission.submission_result_file.save(
             "submission_result.json",
             ContentFile(str(public_results)),
@@ -2248,8 +2245,6 @@ def update_partially_evaluated_submission(request, challenge_pk):
             or submission_status == Submission.FINISHED
         ):
             challenge_phase_pk = request.data.get("challenge_phase")
-            stdout_content = request.data.get("stdout", "")
-            stderr_content = request.data.get("stderr", "")
             submission_result = request.data.get("result", "")
 
             try:
@@ -2386,12 +2381,7 @@ def update_partially_evaluated_submission(request, challenge_pk):
 
             submission.status = submission_status
             submission.completed_at = timezone.now()
-            submission.stdout_file.save(
-                "stdout.txt", ContentFile(stdout_content), save=False
-            )
-            submission.stderr_file.save(
-                "stderr.txt", ContentFile(stderr_content), save=False
-            )
+            _save_worker_logs(request, submission)
             submission.submission_result_file.save(
                 "submission_result.json",
                 ContentFile(str(public_results)),

@@ -74,6 +74,11 @@ class SubmissionSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
+        # Requestless serialization also builds metadata for scoring code.
+        # Only a verified host context should include this diagnostic link.
+        if not self.created_by:
+            ret.pop("environment_log_file", None)
+            return ret
         # Use the already-loaded relationship instead of a new query
         challenge_host_team = instance.challenge_phase.challenge.creator
 
@@ -89,7 +94,7 @@ class SubmissionSerializer(serializers.ModelSerializer):
             )
 
         challenge_hosts_pk = self._challenge_hosts_cache[cache_key]
-        if self.created_by and self.created_by.pk not in challenge_hosts_pk:
+        if self.created_by.pk not in challenge_hosts_pk:
             ret.pop("environment_log_file", None)
         return ret
 
