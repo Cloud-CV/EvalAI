@@ -1204,7 +1204,9 @@ class MainFunctionTest(BaseAPITestClass):
         killer.return_value.kill_now = True
         load.return_value = (10, self.challenge)
         failed, succeeded = MagicMock(), MagicMock()
-        failed.body = succeeded.body = '{"submission_pk": 1}'
+        failed.body = succeeded.body = json.dumps(
+            {"submission_pk": self.submission.pk}
+        )
         get_queue.return_value.receive_messages.return_value = [
             failed,
             succeeded,
@@ -1895,6 +1897,109 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         PHASE_ANNOTATION_FILE_NAME_MAP[self.challenge.id] = {
             self.challenge_phase.id: "dummy_annotation.txt"
         }
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_interruption_during_artifact_upload_leaves_recoverable_run(
+        self, scripts
+    ):
+        self._setup_phase_map()
+        self.challenge_phase.disable_logs = True
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        scorer = scripts.__getitem__.return_value.evaluate
+        scorer.return_value = {"result": [], "submission_result": {"score": 1}}
+        with patch.object(
+            self.submission.submission_metadata_file,
+            "save",
+            side_effect=SystemExit,
+        ), self.assertRaises(SystemExit):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assertIsNone(self.submission.completed_at)
+        self.assertTrue(self.submission.submission_result_file)
+        self.assertFalse(self.submission.submission_metadata_file)
+        run_submission(
+            self.challenge.id, self.challenge_phase, self.submission, "example"
+        )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.assertTrue(self.submission.submission_result_file)
+        self.assertTrue(self.submission.submission_metadata_file)
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_partial_artifact_failure_keeps_each_completed_upload(
+        self, scripts
+    ):
+        self._setup_phase_map()
+        self.challenge_phase.disable_logs = False
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        scorer = scripts.__getitem__.return_value.evaluate
+        scorer.return_value = {"result": [], "submission_result": {"score": 1}}
+        with patch.object(
+            self.submission.submission_metadata_file,
+            "save",
+            side_effect=OSError,
+        ):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.assertTrue(self.submission.submission_result_file)
+        self.assertTrue(self.submission.output)
+        self.assertFalse(self.submission.submission_metadata_file)
+
+        self.submission.stdout_file = None
+        self.submission.status = Submission.SUBMITTED
+        self.submission.save()
+        scorer.side_effect = ValueError
+        with patch.object(
+            self.submission.stderr_file, "save", side_effect=OSError
+        ):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FAILED)
+        self.assertTrue(self.submission.stdout_file)
+        self.assertFalse(self.submission.stderr_file)
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_replaced_run_cannot_publish_a_late_result(self, scripts):
+        self._setup_phase_map()
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        self.challenge_phase.disable_logs = True
+        replacement = timezone.now() + timedelta(seconds=1)
+
+        def score(*args, **kwargs):
+            Submission.objects.filter(pk=self.submission.pk).update(
+                started_at=replacement
+            )
+            return {"result": []}
+
+        scripts.__getitem__.return_value.evaluate.side_effect = score
+        with self.assertRaisesRegex(RuntimeError, "changed during evaluation"):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.started_at, replacement)
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assertFalse(self.submission.submission_result_file)
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.shutil.rmtree")

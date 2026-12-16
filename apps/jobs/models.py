@@ -286,3 +286,20 @@ class Submission(TimeStampedModel):
 
         submission_instance = super(Submission, self).save(*args, **kwargs)
         return submission_instance
+
+
+class EvaluationLease(models.Model):
+    """One renewable claim per local evaluation, independent of DB sessions."""
+
+    submission = models.OneToOneField(
+        Submission,
+        primary_key=True,
+        on_delete=models.CASCADE,
+        related_name="+",
+    )
+    owner = models.UUIDField()
+    expires_at = models.DateTimeField()
+    handed_off_for = models.DateTimeField(null=True)
+
+    class Meta:
+        app_label = "jobs"
