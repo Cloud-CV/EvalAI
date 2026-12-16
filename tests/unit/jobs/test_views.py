@@ -3805,8 +3805,8 @@ class UpdateSubmissionTest(BaseAPITestClass):
                         "challenge_phase": self.challenge_phase.id,
                         "submission": self.submission.id,
                         "submission_status": "FAILED",
-                        "stdout": "starting\nAWS_SECRET_ACCESS_KEY=old-value",
-                        "stderr": "failed with fake-host-value",
+                        "stdout": f"{endpoint}\nAWS_SECRET_ACCESS_KEY=old-value",
+                        "stderr": f"{endpoint} failed with fake-host-value",
                         "environment_log": "ran with fake-worker-value",
                     },
                     HTTP_AUTHORIZATION="Bearer fake-worker-value",
@@ -3814,11 +3814,12 @@ class UpdateSubmissionTest(BaseAPITestClass):
                 self.assertEqual(response.status_code, status.HTTP_200_OK)
                 self.submission.refresh_from_db()
                 self.assertEqual(
-                    self.submission.stdout_file.read(), b"starting\n[REDACTED]"
+                    self.submission.stdout_file.read(),
+                    f"{endpoint}\n[REDACTED]".encode(),
                 )
                 self.assertEqual(
                     self.submission.stderr_file.read(),
-                    b"failed with [REDACTED]",
+                    f"{endpoint} failed with [REDACTED]".encode(),
                 )
                 if endpoint == "update_submission":
                     self.assertEqual(

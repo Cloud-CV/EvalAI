@@ -47,11 +47,24 @@ no supplementary groups or privilege gains. The evaluator can write under its
 temporary home. Keep challenge packages and input files readable by that user.
 Local workers launched as a non-root user keep the caller's UID.
 
-Worker output is filtered before it reaches logs and submission artifacts.
-The coordinator forwards up to 1 MiB per output stream per call and accepts a
-JSON response of up to 64 MiB. Assignment-like diagnostics can be masked.
-The log API also filters older messages. It cannot change the original
-CloudWatch records or files already stored in S3.
+The coordinator creates new stdout and stderr pipes for each call and
+discards scoring output when the phase disables logs. Subprocesses that
+outlive a submission keep their old pipes. The coordinator forwards up to
+1 MiB per stream per call and accepts a JSON response of up to 64 MiB.
+The evaluator stays loaded between submissions. Challenge code should join
+background threads before returning.
+
+The workers filter environment assignments, known values and common credential
+formats before forwarding diagnostics. Filtering can hide ordinary output and
+cannot reliably detect arbitrary transformations or past values. Keep secrets
+out of the evaluator even if logs are disabled.
+
+Verified challenge hosts can view three days of worker logs in Manage.
+Participants can see their team's saved stdout and stderr. The separate
+code-upload environment log link is for hosts only. These checks apply to
+EvalAI's API. Keep the stored files private and check object permissions
+separately. The log API also filters older messages, but cannot change the
+original CloudWatch records or files already stored in S3.
 
 The current ECS templates still pass credentials to the coordinator. Anyone
 with [permission to describe a task definition](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/taskdef-envfiles.html)

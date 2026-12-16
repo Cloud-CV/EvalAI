@@ -23,8 +23,11 @@ import django
 import requests
 import yaml
 
-from evalai.worker_logs import WorkerLogRedactor
+from evalai.worker_logs import WorkerLogRedactor, configure_worker_logging
 from scripts.workers.evaluator import ChallengeEvaluator
+
+if __name__ == "__main__":
+    configure_worker_logging()
 
 # fmt: off
 django.setup()  # isort:skip noqa:E402
@@ -202,7 +205,6 @@ def delete_zip_file(download_location):
                 WORKER_LOGS_PREFIX, download_location, e
             )
         )
-        traceback.print_exc()
 
 
 def delete_submission_data_directory(location):
@@ -656,7 +658,6 @@ def extract_submission_data(submission_id):
                 SUBMISSION_LOGS_PREFIX, submission_id
             )
         )
-        traceback.print_exc()
         # return from here so that the message can be acked
         # This also indicates that we don't want to take action
         # for message corresponding to which submission entry
@@ -1136,18 +1137,7 @@ def load_challenge_and_return_max_submissions(q_params):
 
 def main():
     killer = GracefulKiller()
-    logger.info(
-        "{} Submission worker revision {} "
-        "(set EVALAI_GIT_REVISION at image build to match Django API)".format(
-            WORKER_LOGS_PREFIX,
-            os.environ.get("EVALAI_GIT_REVISION", "unknown"),
-        )
-    )
-    logger.info(
-        "{} Using {} as temp directory to store data".format(
-            WORKER_LOGS_PREFIX, BASE_TEMP_DIR
-        )
-    )
+    logger.info("%s Starting submission worker", WORKER_LOGS_PREFIX)
     delete_old_temp_directories()
     create_dir_as_python_package(COMPUTE_DIRECTORY_PATH)
 

@@ -448,13 +448,16 @@ class TestConfigFunctions(unittest.TestCase):
         self.assertEqual(args[0], "curl")
         self.assertEqual(args[args.index("--request") + 1], "PATCH")
         self.assertIn(
-            "http://example.com/api/jobs/submission/123/update_started_at/",
+            "$EVALAI_API_SERVER/api/jobs/submission/123/update_started_at/",
             args,
         )
         self.assertEqual(
             args[args.index("--header") + 1],
-            "Authorization: Bearer test-auth-token",
+            "Authorization: Bearer $AUTH_TOKEN",
         )
+        self.assertNotIn("test-auth-token", " ".join(args))
+        self.assertIn("--silent", args)
+        self.assertEqual(args[args.index("--output") + 1], "/dev/null")
         self.assertEqual(args[args.index("--retry") + 1], "5")
         self.assertEqual(args[args.index("--retry-delay") + 1], "10")
         self.assertEqual(args[args.index("--max-time") + 1], "30")
@@ -520,7 +523,14 @@ class TestConfigFunctions(unittest.TestCase):
         # Assert
         MockGetSubmissionMetaUpdateCurl.assert_called_once_with(submission_pk)
         MockV1Container.assert_called_once_with(
-            name="init-container", image="ubuntu", command=expected_command
+            name="init-container",
+            image="ubuntu",
+            command=expected_command,
+            env=mock.ANY,
+        )
+        self.assertEqual(
+            [item.name for item in MockV1Container.call_args[1]["env"]],
+            ["AUTH_TOKEN", "EVALAI_API_SERVER"],
         )
         self.assertEqual(result, MockV1Container.return_value)
 

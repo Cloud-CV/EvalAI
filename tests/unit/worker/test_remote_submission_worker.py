@@ -181,7 +181,7 @@ class TestLoadChallenge(unittest.TestCase):
         with self.assertLogs(logger, level="ERROR") as log:
             with self.assertRaises(Exception):
                 load_challenge()
-            self.assertIn("Challenge with queue name", log.output[0])
+            self.assertIn("Failed to load the challenge", log.output[0])
 
         mock_create_dir.assert_called_once_with(CHALLENGE_DATA_BASE_DIR)
 
@@ -433,7 +433,7 @@ class TestExtractSubmissionDataNoSubmission(unittest.TestCase):
         mock_logger.critical.assert_called_once_with(
             "Submission {} does not exist".format(123)
         )
-        mock_traceback.print_exc.assert_called_once()
+        mock_traceback.print_exc.assert_not_called()
         assert result is None
 
 
