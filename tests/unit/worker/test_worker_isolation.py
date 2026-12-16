@@ -279,8 +279,14 @@ def test_lost_ownership_stops_active_scorer_before_reuse(
 ):
     marker = None
     output = Mock()
-    if write_failure:
-        output.write.side_effect = OSError("diagnostic unavailable")
+    stopped_at_write = []
+
+    def write_diagnostic(text):
+        stopped_at_write.append(child.poll() is not None)
+        if write_failure:
+            raise OSError("diagnostic unavailable")
+
+    output.write.side_effect = write_diagnostic
     (worker_dir / "claimed.py").write_text(
         """
 from pathlib import Path
@@ -308,6 +314,7 @@ def evaluate(marker, submission_metadata):
                 str(marker), submission_metadata={}, stdout=output
             )
         output.write.assert_called_once()
+        assert stopped_at_write == [True]
         assert child.poll() is not None
         marker.unlink()
         assert evaluator.evaluate("", submission_metadata={}) == "done"
