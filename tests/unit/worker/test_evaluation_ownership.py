@@ -55,6 +55,32 @@ class EvaluationOwnershipTest(TransactionTestCase):
             input_file="example.txt",
         )
 
+    def test_owner_must_still_hold_the_lease_after_downloading(self):
+        row = self.submission
+        message = {
+            "submission_pk": row.pk,
+            "challenge_pk": self.phase.challenge_id,
+            "phase_pk": self.phase.pk,
+        }
+        with evaluation_lock(
+            row.pk
+        ) as acquired, TemporaryDirectory() as folder, patch.multiple(
+            submission_worker,
+            SUBMISSION_DATA_DIR=folder + "/submission_{submission_id}",
+            PHASE_ANNOTATION_FILE_NAME_MAP={
+                self.phase.challenge_id: {self.phase.pk: "test"}
+            },
+        ), patch.object(
+            submission_worker, "extract_submission_data", return_value=row
+        ):
+            self.assertTrue(acquired)
+            EvaluationLease.objects.filter(pk=row.pk).update(owner=uuid4())
+            with self.assertRaises(EvaluationOwnershipLost):
+                submission_worker.process_submission_message(message)
+            row.refresh_from_db()
+            self.assertEqual(row.status, Submission.SUBMITTED)
+            self.assertIsNone(row.started_at)
+
     @patch.object(submission_worker, "trigger_eks_node_autoscale")
     @patch.object(submission_worker, "download_and_extract_file")
     def test_live_evaluator_keeps_ownership_after_disconnect(

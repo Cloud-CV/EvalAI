@@ -3458,13 +3458,31 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(self.submission.status, Submission.QUEUED)
         self.assertEqual(self.submission.job_deadline_at, deadline)
 
-    def test_only_hosts_and_staff_move_the_deadline(self):
-        deadline = timezone.now() - timedelta(hours=1)
-        self.set_job(Submission.RUNNING, 7200, deadline)
+    def test_non_hosts_cannot_update_the_start_or_deadline(self):
+        self.client.force_authenticate(user=self.user1)
+        url = reverse_lazy(
+            "jobs:update_submission_started_at",
+            kwargs={"submission_pk": self.submission.pk},
+        )
+        for deadline in (None, timezone.now() - timedelta(hours=1)):
+            with self.subTest(has_deadline=deadline is not None):
+                self.set_job(Submission.RUNNING, 7200, deadline)
+                started = self.submission.started_at
+                modified = self.submission.modified_at
+                response = self.client.patch(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_403_FORBIDDEN
+                )
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.started_at, started)
+                self.assertEqual(self.submission.modified_at, modified)
+                self.assertEqual(self.submission.job_deadline_at, deadline)
 
+    def test_staff_can_report_a_pod_start(self):
+        self.user1.is_staff = True
+        self.user1.save(update_fields=["is_staff"])
+        self.set_job(Submission.RUNNING, 7200, None)
         self.report_pod_started(user=self.user1)
-
-        self.assertEqual(self.submission.job_deadline_at, deadline)
 
     def test_an_unknown_limit_never_moves_the_deadline_earlier(self):
         self.set_challenge_time_limit(3600)

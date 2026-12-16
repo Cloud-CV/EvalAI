@@ -3590,7 +3590,12 @@ def get_challenge_phases_by_challenge_pk(request, challenge_pk):
         challenge_phases, context={"request": request}, many=True
     )
     response_data = serializer.data
-    if supports_private_files(request):
+    # CLI multipart uploads share the private storage policy. The ordinary
+    # media URL cannot be used to fetch them. Even legacy host clients must
+    # request a single phase explicitly before receiving a download grant.
+    if supports_private_files(request) or getattr(
+        settings, "SUBMISSION_FILE_STORAGE", None
+    ):
         for row in response_data:
             row["test_annotation"] = None
             row["request_annotation"] = True

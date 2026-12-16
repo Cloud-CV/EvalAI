@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from array import array
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from evalai.worker_logs import MAX_LOG_BYTES, WorkerLogRedactor
@@ -276,9 +276,8 @@ class ChallengeEvaluator:
                     logs.append((reader, data, target))
                     selector.register(reader, selectors.EVENT_READ, data)
                 self._send_request(request, handles)
-            try:
-                line = self._read_reply(selector)
-            finally:
+
+            def drain_logs():
                 # Drain buffered bytes without waiting for descendants to
                 # close their descriptors. Never store unbounded raw output.
                 for reader, data, target in logs:
@@ -288,6 +287,16 @@ class ChallengeEvaluator:
                         pass
                     if data:
                         target.write(_filtered_log(data, self._redact))
+
+            try:
+                line = self._read_reply(selector)
+            except BaseException:
+                # The original error drives scorer cleanup, especially if
+                # ownership expired. Diagnostics are best effort on failure.
+                with suppress(Exception):
+                    drain_logs()
+                raise
+            drain_logs()
 
         # The child is untrusted. Never deserialize Python objects or execute
         # any part of its response in the coordinator.

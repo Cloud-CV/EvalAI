@@ -7171,6 +7171,25 @@ class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
             verified=True,
         )
 
+    @override_settings(
+        SUBMISSION_FILE_STORAGE="settings.custom_storages.SubmissionStorage"
+    )
+    @mock.patch("challenges.views.worker_annotation_url")
+    def test_private_phase_list_never_advertises_a_public_annotation(
+        self, url
+    ):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertTrue(response.data)
+        for row in response.data:
+            self.assertIsNone(row["test_annotation"])
+            self.assertTrue(row["request_annotation"])
+        url.assert_not_called()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+        url.assert_not_called()
+
     @mock.patch("challenges.views.worker_annotation_url")
     def test_only_upgraded_host_workers_receive_private_annotations(self, url):
         url.return_value = "https://files.invalid/annotation.json"
