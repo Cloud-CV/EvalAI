@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 EVALUATOR_PIP_CONFIG = Path("/etc/evalai/evaluator-pip.conf")
+SYSTEM_PIP_CONFIG = Path("/etc/pip.conf")
 _CONFIG_LIMIT = 64 * 1024
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ def _worker_has_custom_sources():
     return any(
         path.is_file()
         for path in (
-            Path("/etc/pip.conf"),
+            SYSTEM_PIP_CONFIG,
             Path(sys.prefix) / "pip.conf",
             Path.home() / ".pip/pip.conf",
             home / "pip/pip.conf",
