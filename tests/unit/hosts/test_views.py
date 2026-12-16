@@ -41,6 +41,15 @@ class BaseAPITestClass(APITestCase):
 
         self.client.force_authenticate(user=self.user)
 
+    def authenticate_invitee(self):
+        EmailAddress.objects.create(
+            user=self.invite_user,
+            email=self.invite_user.email,
+            primary=True,
+            verified=True,
+        )
+        self.client.force_authenticate(user=self.invite_user)
+
 
 class GetChallengeHostTeamTest(BaseAPITestClass):
     url = reverse_lazy("hosts:get_challenge_host_team_list")
@@ -350,14 +359,254 @@ class CreateChallengeHostTest(BaseAPITestClass):
             "permissions": ChallengeHost.ADMIN,
         }
 
+    def test_membership_requires_authentication_and_verified_email(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.post(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Use the existing admin so a team check cannot mask a missing
+        # email-verification check.
+        EmailAddress.objects.filter(user=self.user).update(verified=False)
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_verified_user_cannot_join_another_host_team(self):
+        self.authenticate_invitee()
+
+        response = self.client.post(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(
+            ChallengeHost.objects.filter(user=self.invite_user).exists()
+        )
+        teams = self.client.get(
+            reverse_lazy("hosts:get_challenge_host_team_list")
+        )
+        self.assertEqual(teams.data["count"], 0)
+
+    def test_only_creator_can_initialize_empty_team(self):
+        response = self.client.post(
+            reverse_lazy("hosts:get_challenge_host_team_list"),
+            {"team_name": "New team", "created_by": self.invite_user.username},
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        team = ChallengeHostTeam.objects.get(pk=response.data["id"])
+        self.assertEqual(team.created_by, self.user)
+        url = reverse_lazy(
+            "hosts:get_challenge_host_list",
+            kwargs={"challenge_host_team_pk": team.pk},
+        )
+        self.authenticate_invitee()
+        self.assertEqual(
+            self.client.post(url, self.data).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertFalse(team.challengehost_set.exists())
+
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post(
+            url,
+            {
+                **self.data,
+                "user": self.invite_user.username,
+                "team_name": self.challenge_host_team.pk,
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        member = team.challengehost_set.get()
+        self.assertEqual(member.user, self.user)
+        self.assertEqual(member.status, ChallengeHost.SELF)
+        self.assertEqual(member.permissions, ChallengeHost.ADMIN)
+
     def test_create_challenge_host_team_with_all_data(self):
         response = self.client.post(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["id"], self.challenge_host.pk)
+        self.assertEqual(self.challenge_host_team.challengehost_set.count(), 1)
 
     def test_create_challenge_host_team_with_no_data(self):
         del self.data["status"]
         response = self.client.post(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class HostMembershipAuthorizationTest(BaseAPITestClass):
+    def setUp(self):
+        super().setUp()
+        self.authenticate_invitee()
+        self.team_url = reverse_lazy(
+            "hosts:get_challenge_host_team_details",
+            kwargs={"pk": self.challenge_host_team.pk},
+        )
+        self.members_url = reverse_lazy(
+            "hosts:get_challenge_host_list",
+            kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
+        )
+        self.admin_data = {
+            "status": ChallengeHost.ACCEPTED,
+            "permissions": ChallengeHost.ADMIN,
+        }
+        self.other_team = ChallengeHostTeam.objects.create(
+            team_name="Other", created_by=self.invite_user
+        )
+        self.other_host = ChallengeHost.objects.create(
+            user=self.invite_user, team_name=self.other_team, **self.admin_data
+        )
+
+    def add_member(self, permissions=ChallengeHost.WRITE):
+        return ChallengeHost.objects.create(
+            user=self.invite_user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=permissions,
+        )
+
+    def member_url(self, member):
+        return reverse_lazy(
+            "hosts:get_challenge_host_details",
+            kwargs={
+                "challenge_host_team_pk": self.challenge_host_team.pk,
+                "pk": member.pk,
+            },
+        )
+
+    def test_admin_of_another_team_cannot_join_or_take_ownership(self):
+        for method in (self.client.put, self.client.patch):
+            response = method(self.team_url, {"team_name": "Renamed"})
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.challenge_host_team.refresh_from_db()
+        self.assertEqual(self.challenge_host_team.created_by, self.user)
+        response = self.client.post(self.members_url, self.admin_data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(
+            self.challenge_host_team.challengehost_set.get(),
+            self.challenge_host,
+        )
+
+    def test_outsider_cannot_replace_or_remove_a_member(self):
+        url = self.member_url(self.challenge_host)
+        for method in (self.client.put, self.client.patch, self.client.delete):
+            with self.subTest(method=method.__name__):
+                response = method(url, self.admin_data)
+                self.assertEqual(
+                    response.status_code, status.HTTP_403_FORBIDDEN
+                )
+        self.challenge_host.refresh_from_db()
+        self.assertEqual(self.challenge_host.user, self.user)
+
+    def test_member_must_belong_to_the_team_in_the_url(self):
+        self.client.force_authenticate(user=self.user)
+        url = self.member_url(self.other_host)
+        for method in (
+            self.client.get,
+            self.client.put,
+            self.client.patch,
+            self.client.delete,
+        ):
+            with self.subTest(method=method.__name__):
+                response = method(url, self.admin_data)
+                self.assertEqual(
+                    response.status_code, status.HTTP_404_NOT_FOUND
+                )
+        self.other_host.refresh_from_db()
+        self.assertEqual(self.other_host.team_name, self.other_team)
+        self.assertEqual(self.other_host.user, self.invite_user)
+
+    def test_creator_who_left_an_existing_team_needs_an_invitation(self):
+        member = self.add_member()
+        self.challenge_host.delete()
+        self.client.force_authenticate(user=self.user)
+        response = self.client.post(self.members_url, self.admin_data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(
+            self.challenge_host_team.challengehost_set.get(), member
+        )
+
+    def test_invited_member_cannot_promote_self_or_become_creator(self):
+        member = self.add_member()
+        response = self.client.patch(
+            self.team_url,
+            {
+                "created_by": self.invite_user.username,
+                "team_url": "https://example.org",
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.challenge_host_team.refresh_from_db()
+        self.assertEqual(self.challenge_host_team.created_by, self.user)
+        for method, url in (
+            (self.client.post, self.members_url),
+            (self.client.patch, self.member_url(member)),
+        ):
+            response = method(url, self.admin_data)
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        member.refresh_from_db()
+        self.assertEqual(member.permissions, ChallengeHost.WRITE)
+
+    def test_admin_edit_preserves_membership_identity(self):
+        member = self.add_member()
+        self.client.force_authenticate(user=self.user)
+        for method, data in (
+            (self.client.patch, {"permissions": ChallengeHost.READ}),
+            (
+                self.client.put,
+                {
+                    "user": self.user.username,
+                    "team_name": self.other_team.pk,
+                    "permissions": ChallengeHost.WRITE,
+                    "status": ChallengeHost.ACCEPTED,
+                },
+            ),
+        ):
+            with self.subTest(method=method.__name__):
+                response = method(self.member_url(member), data)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                member.refresh_from_db()
+                self.assertEqual(member.user, self.invite_user)
+                self.assertEqual(member.team_name, self.challenge_host_team)
+                self.assertEqual(member.permissions, data["permissions"])
+
+    def test_inactive_membership_cannot_approve_anyone(self):
+        invite_url = reverse_lazy(
+            "hosts:invite_host_to_team",
+            kwargs={"pk": self.challenge_host_team.pk},
+        )
+        guest = User.objects.create(
+            username="guest", email="guest@example.com"
+        )
+        member = self.add_member(ChallengeHost.ADMIN)
+        for state in (
+            ChallengeHost.PENDING,
+            ChallengeHost.DENIED,
+            ChallengeHost.UNKNOWN,
+        ):
+            with self.subTest(state=state):
+                member.status = state
+                member.save()
+                teams = self.client.get(
+                    reverse_lazy("hosts:get_challenge_host_team_list")
+                )
+                self.assertEqual(
+                    [team["id"] for team in teams.data["results"]],
+                    [self.other_team.pk],
+                )
+                response = self.client.post(self.members_url, self.admin_data)
+                self.assertEqual(
+                    response.status_code, status.HTTP_403_FORBIDDEN
+                )
+                response = self.client.patch(
+                    self.member_url(member), self.admin_data
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_403_FORBIDDEN
+                )
+                response = self.client.post(invite_url, {"email": guest.email})
+                self.assertEqual(
+                    response.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                self.assertFalse(
+                    ChallengeHost.objects.filter(user=guest).exists()
+                )
 
 
 class GetParticularChallengeHost(BaseAPITestClass):
@@ -489,6 +738,10 @@ class CreateChallengeHostAndTeam(BaseAPITestClass):
     def test_create_challenge_host_and_team_with_all_data(self):
         response = self.client.post(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        member = ChallengeHost.objects.get(team_name_id=response.data["id"])
+        self.assertEqual(member.user, self.user)
+        self.assertEqual(member.status, ChallengeHost.SELF)
+        self.assertEqual(member.permissions, ChallengeHost.ADMIN)
 
     def test_create_challenge_host_and_team_with_no_data(self):
         del self.data["team_name"]
@@ -551,6 +804,11 @@ class InviteHostToTeamTest(BaseAPITestClass):
         response = self.client.post(self.url, self.data)
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+        member = self.challenge_host_team.challengehost_set.get(
+            user=self.invite_user
+        )
+        self.assertEqual(member.status, ChallengeHost.ACCEPTED)
+        self.assertEqual(member.permissions, ChallengeHost.WRITE)
 
     def test_invite_host_to_team_with_no_data(self):
         del self.data["email"]
