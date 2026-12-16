@@ -767,6 +767,25 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.stopLoader).toHaveBeenCalled();
         });
 
+        it('keeps a restricted URL upload private and explains how to publish it', function () {
+            success = true;
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'https://files.example.org/input.zip';
+            vm.currentPhaseAllowedSubmissionFileTypes = '.zip';
+            vm.isPublicSubmission = true;
+            vm.uploadPhaseRestrictedToOne = true;
+            spyOn(utilities, 'sendRequest').and.callThrough();
+
+            vm.makeSubmission();
+
+            var data = utilities.sendRequest.calls.mostRecent().args[0].data;
+            expect(data.has('is_public')).toBe(false);
+            expect($rootScope.notify).toHaveBeenCalledWith('success',
+                'URL received. After evaluation, select your result in My Submissions to publish it.');
+        });
+
         it('404 backend error', function () {
             success = false;
             status = 404;
@@ -3114,7 +3133,7 @@ describe('Unit tests for challenge controller', function () {
                 { phaseId: 42, defaultAttributes: { bar: true } }
             ];
             vm.phaseLeaderboardPublic = [
-                { phaseId: 42, leaderboardPublic: true }
+                { phaseId: 42, leaderboardPublic: true, restrictedToOne: true }
             ];
             vm.subErrors = { msg: 'previous error' };
 
@@ -3126,6 +3145,7 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.currentPhaseAllowedSubmissionFileTypes).toEqual('.csv');
             expect(vm.currentPhaseMetaAttributesVisibility).toEqual({ bar: true });
             expect(vm.currentPhaseLeaderboardPublic).toBe(true);
+            expect(vm.uploadPhaseRestrictedToOne).toBe(true);
             expect(vm.subErrors.msg).toBe('');
         });
     });

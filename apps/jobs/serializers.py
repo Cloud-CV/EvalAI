@@ -123,6 +123,15 @@ class SubmissionSerializer(serializers.ModelSerializer):
         return obj.execution_time
 
 
+def save_submission_fields(instance, validated_data):
+    """Write only the fields owned by this request, even on a stale instance."""
+    if validated_data:
+        for name, value in validated_data.items():
+            setattr(instance, name, value)
+        instance.save(update_fields=[*validated_data, "modified_at"])
+    return instance
+
+
 class SubmissionEditSerializer(serializers.ModelSerializer):
     """Fields owned by the submission metadata and visibility endpoint."""
 
@@ -143,11 +152,7 @@ class SubmissionEditSerializer(serializers.ModelSerializer):
         return attrs
 
     def update(self, instance, validated_data):
-        if validated_data:
-            for name, value in validated_data.items():
-                setattr(instance, name, value)
-            instance.save(update_fields=[*validated_data, "modified_at"])
-        return instance
+        return save_submission_fields(instance, validated_data)
 
 
 class SubmissionMetadataSerializer(SubmissionEditSerializer):

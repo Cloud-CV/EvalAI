@@ -81,6 +81,7 @@
         vm.currentPhaseMetaAttributesVisibility = {};
         vm.phaseLeaderboardPublic = [];
         vm.currentPhaseLeaderboardPublic = false;
+        vm.uploadPhaseRestrictedToOne = false;
         vm.eligible_to_submit = false;
         vm.evaluation_module_error = null;
 
@@ -710,7 +711,8 @@
                     formData.append("project_url", vm.projectUrl);
                     formData.append("publication_url", vm.publicationUrl);
                     formData.append("submission_metadata", JSON.stringify(vm.metaAttributesforCurrentSubmission));
-                    if (vm.isPublicSubmission !== null) {
+                    var selectAfterUpload = vm.isSubmissionUsingUrl && vm.uploadPhaseRestrictedToOne;
+                    if (vm.isPublicSubmission !== null && !selectAfterUpload) {
                         formData.append("is_public", vm.isPublicSubmission);
                     }
 
@@ -739,7 +741,9 @@
                             vm.projectUrl = "";
                             vm.publicationUrl = "";
                             vm.isPublicSubmission = null;
-                            $rootScope.notify("success", "Your submission has been recorded succesfully!");
+                            $rootScope.notify("success", selectAfterUpload ?
+                                "URL received. After evaluation, select your result in My Submissions to publish it." :
+                                "Your submission has been recorded succesfully!");
                             vm.disableSubmit = true;
                             vm.showSubmissionNumbers = false;
                             vm.metaAttributesforCurrentSubmission = null;
@@ -837,7 +841,8 @@
                     }
                     vm.phaseLeaderboardPublic.push({
                         "phaseId": details.results[k].id,
-                        "leaderboardPublic": details.results[k].leaderboard_public
+                        "leaderboardPublic": details.results[k].leaderboard_public,
+                        "restrictedToOne": details.results[k].is_restricted_to_select_one_submission
                     });
                 }
                 utilities.hideLoader();
@@ -861,9 +866,11 @@
             vm.currentPhaseMetaAttributesVisibility = vm.defaultSubmissionMetaAttributes.find(function(element) {
                 return element["phaseId"] == phaseId;
             }).defaultAttributes;
-            vm.currentPhaseLeaderboardPublic = vm.phaseLeaderboardPublic.find(function(element) {
+            var phase = vm.phaseLeaderboardPublic.find(function(element) {
                 return element["phaseId"] == phaseId;
-            }).leaderboardPublic;
+            });
+            vm.currentPhaseLeaderboardPublic = phase.leaderboardPublic;
+            vm.uploadPhaseRestrictedToOne = !!phase.restrictedToOne;
             vm.subErrors.msg = "";
         };
 

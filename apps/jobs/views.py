@@ -95,6 +95,7 @@ from .serializers import (
     SubmissionEditSerializer,
     SubmissionMetadataSerializer,
     SubmissionSerializer,
+    save_submission_fields,
 )
 from .tasks import download_file_and_publish_submission_message
 from .utils import (
@@ -2144,7 +2145,17 @@ def update_partially_evaluated_submission(request, challenge_pk):
             ContentFile(str(metadata)),
             save=False,
         )
-        submission.save()
+        submission.save(
+            update_fields=[
+                "status",
+                "completed_at",
+                "modified_at",
+                "stdout_file",
+                "stderr_file",
+                "submission_result_file",
+                "submission_metadata_file",
+            ]
+        )
         enqueue_submission_artifact_retention_tagging(
             submission,
             [
@@ -2164,9 +2175,8 @@ def update_partially_evaluated_submission(request, challenge_pk):
         submission_status = request.data.get("submission_status", "").lower()
         job_name = request.data.get("job_name", "").lower()
         submission = get_submission_model(submission_pk)
-        jobs = submission.job_name
         if job_name:
-            jobs.append(job_name)
+            submission.job_name = [*(submission.job_name or []), job_name]
         if submission_status not in [
             Submission.RUNNING,
             Submission.PARTIALLY_EVALUATED,
@@ -2179,8 +2189,9 @@ def update_partially_evaluated_submission(request, challenge_pk):
             data = {
                 "status": submission_status,
                 "started_at": str(timezone.now()),
-                "job_name": jobs,
             }
+            if job_name:
+                data["job_name"] = submission.job_name
             serializer = SubmissionSerializer(
                 submission,
                 data=data,
@@ -2188,7 +2199,7 @@ def update_partially_evaluated_submission(request, challenge_pk):
                 context={"request": request},
             )
             if serializer.is_valid():
-                serializer.save()
+                save_submission_fields(submission, serializer.validated_data)
                 return Response(serializer.data, status=status.HTTP_200_OK)
             else:
                 return Response(
@@ -2341,7 +2352,17 @@ def update_partially_evaluated_submission(request, challenge_pk):
                 ContentFile(str(public_results)),
                 save=False,
             )
-            submission.save()
+            fields = [
+                "status",
+                "completed_at",
+                "modified_at",
+                "stdout_file",
+                "stderr_file",
+                "submission_result_file",
+            ]
+            if job_name:
+                fields.append("job_name")
+            submission.save(update_fields=fields)
             enqueue_submission_artifact_retention_tagging(
                 submission,
                 [

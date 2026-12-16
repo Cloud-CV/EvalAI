@@ -4201,6 +4201,50 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(self.submission.status, Submission.FINISHED)
         self.assertEqual(self.submission.job_name, [spot_job, on_demand_job])
 
+    def test_partial_evaluation_preserves_a_later_team_selection(self):
+        endpoint = "jobs:update_partially_evaluated_submission"
+        url = reverse_lazy(
+            endpoint, kwargs={"challenge_pk": self.challenge.pk}
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        for method, state in (
+            ("PATCH", Submission.RUNNING),
+            ("PUT", Submission.FINISHED),
+            ("PATCH", Submission.PARTIALLY_EVALUATED),
+            ("PATCH", Submission.FINISHED),
+        ):
+            with self.subTest(method=method, state=state):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    is_public=False, when_made_public=None
+                )
+                stale = Submission.objects.get(pk=self.submission.pk)
+                selected_at = timezone.now()
+                Submission.objects.filter(pk=stale.pk).update(
+                    is_public=True, when_made_public=selected_at
+                )
+                with mock.patch(
+                    "jobs.views.get_submission_model", return_value=stale
+                ):
+                    if method == "PUT":
+                        response, _ = self._report_a_finished_submission(
+                            endpoint
+                        )
+                    else:
+                        response = self.client.patch(
+                            url,
+                            {
+                                "submission": stale.pk,
+                                "submission_status": state,
+                                "job_name": "partial-stage",
+                                "result": json.dumps([]),
+                            },
+                        )
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, state)
+                self.assertTrue(self.submission.is_public)
+                self.assertEqual(self.submission.when_made_public, selected_at)
+
     def test_a_partial_result_is_written_to_the_submission_in_one_update(
         self,
     ):

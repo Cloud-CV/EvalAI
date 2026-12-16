@@ -265,7 +265,10 @@
                             <div
                                 ng-show="challenge.isSubmissionUsingUrl || challenge.isSubmissionUsingFile">
                                 
-                                <div ng-show="challenge.currentPhaseLeaderboardPublic">
+                                <p class="fs-14 w-400" ng-if="challenge.isSubmissionUsingUrl && challenge.uploadPhaseRestrictedToOne">
+                                    URL submissions start private. After evaluation, select your result in My Submissions to publish it.
+                                </p>
+                                <div ng-show="challenge.currentPhaseLeaderboardPublic && !(challenge.isSubmissionUsingUrl && challenge.uploadPhaseRestrictedToOne)">
                                     <p class="fs-14 w-400" ng>Select submission visibility:</p>
                                     <li>
                                         <input type="radio" name="submissionVisibility" class="with-gap selectPhase" id="isPublicSubmission"

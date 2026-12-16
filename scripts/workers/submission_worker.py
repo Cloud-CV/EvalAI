@@ -726,9 +726,13 @@ def run_submission(
         submission_id=submission.id
     )
 
-    submission.status = Submission.RUNNING
-    submission.started_at = timezone.now()
-    submission.save()
+    if (
+        submission.status != Submission.RUNNING
+        or challenge_phase.challenge.is_static_dataset_code_upload
+    ):
+        submission.status = Submission.RUNNING
+        submission.started_at = timezone.now()
+        submission.save(update_fields=["status", "started_at", "modified_at"])
 
     # create a temporary run directory under submission directory, so that
     # main directory does not gets polluted
@@ -766,8 +770,12 @@ def run_submission(
         for field, path, filename in streams:
             with open(path, "r", encoding="utf-8") as source:
                 content = redact.diagnostic(source.read()).encode("utf-8")
-            field.save(filename, ContentFile(content))
+            field.save(filename, ContentFile(content), save=False)
             paths.append(field.name)
+        fields = ["stdout_file", "modified_at"]
+        if include_stderr:
+            fields.append("stderr_file")
+        submission.save(update_fields=fields)
         enqueue_submission_artifact_retention_tagging(submission, paths)
 
     def evaluate():
@@ -795,7 +803,9 @@ def run_submission(
             stdout.close()
             submission.status = Submission.FAILED
             submission.completed_at = timezone.now()
-            submission.save()
+            submission.save(
+                update_fields=["status", "completed_at", "modified_at"]
+            )
             if log_enabled:
                 try:
                     log_submission_artifact_upload_context(
@@ -930,7 +940,7 @@ def run_submission(
     )
     submission.status = submission_status
     submission.completed_at = timezone.now()
-    submission.save()
+    submission.save(update_fields=["status", "completed_at", "modified_at"])
 
     # Always close redirected handles before reading temp log files.
     stdout.close()
@@ -979,12 +989,23 @@ def run_submission(
             )
 
             submission.submission_result_file.save(
-                "submission_result.json", ContentFile(submission_result)
+                "submission_result.json",
+                ContentFile(submission_result),
+                save=False,
             )
             submission.submission_metadata_file.save(
-                "submission_metadata.json", ContentFile(submission_metadata)
+                "submission_metadata.json",
+                ContentFile(submission_metadata),
+                save=False,
             )
-            submission.save()
+            submission.save(
+                update_fields=[
+                    "output",
+                    "submission_result_file",
+                    "submission_metadata_file",
+                    "modified_at",
+                ]
+            )
             enqueue_submission_artifact_retention_tagging(
                 submission,
                 [

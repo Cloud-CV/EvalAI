@@ -1777,7 +1777,12 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
 
         evaluator = mock_evaluation_scripts.__getitem__.return_value.evaluate
 
+        selected_at = timezone.now()
+
         def score(*args, stdout, **kwargs):
+            Submission.objects.filter(pk=submission.pk).update(
+                is_public=True, when_made_public=selected_at
+            )
             stdout.write("eval stdout")
             return evaluator.return_value
 
@@ -1792,6 +1797,8 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
 
         submission.refresh_from_db()
         self.assertEqual(submission.status, Submission.FINISHED)
+        self.assertTrue(submission.is_public)
+        self.assertEqual(submission.when_made_public, selected_at)
         self.assertTrue(bool(submission.stdout_file.name))
         self.assertTrue(bool(submission.submission_result_file.name))
         self.assertTrue(bool(submission.submission_metadata_file.name))
