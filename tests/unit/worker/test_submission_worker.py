@@ -1191,6 +1191,35 @@ class RunSubmissionEvaluationExceptionTest(BaseAPITestClass):
 
 class MainFunctionTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.GracefulKiller")
+    @patch("scripts.workers.submission_worker.delete_old_temp_directories")
+    @patch("scripts.workers.submission_worker.create_dir_as_python_package")
+    @patch(
+        "scripts.workers.submission_worker.load_challenge_and_return_max_submissions"
+    )
+    @patch("scripts.workers.submission_worker.get_or_create_sqs_queue")
+    @patch("scripts.workers.submission_worker.process_submission_message")
+    def test_acknowledge_only_after_successful_processing(
+        self, process, get_queue, load, create, clean, killer
+    ):
+        killer.return_value.kill_now = True
+        load.return_value = (10, self.challenge)
+        failed, succeeded = MagicMock(), MagicMock()
+        failed.body = succeeded.body = '{"submission_pk": 1}'
+        get_queue.return_value.receive_messages.return_value = [
+            failed,
+            succeeded,
+        ]
+        process.side_effect = [
+            RuntimeError("Worker file download failed"),
+            None,
+        ]
+        with self.settings(DEBUG=False, TEST=False):
+            main()
+        self.assertEqual(process.call_count, 2)
+        failed.delete.assert_not_called()
+        succeeded.delete.assert_called_once_with()
+
+    @patch("scripts.workers.submission_worker.GracefulKiller")
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.delete_old_temp_directories")
     @patch("scripts.workers.submission_worker.create_dir_as_python_package")
@@ -1244,7 +1273,8 @@ class MainFunctionTest(BaseAPITestClass):
                 )
                 mock_queue.receive_messages.return_value = [mock_message]
                 mock_get_or_create_sqs_queue.return_value = mock_queue
-                mock_Submission.objects.filter.return_value.count.return_value = 0
+                running = mock_Submission.objects.filter.return_value
+                running.exclude.return_value.count.return_value = 0
 
                 main()
 
@@ -1425,10 +1455,52 @@ class DeleteOldTempDirectoriesTest(BaseAPITestClass):
 
 
 class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
+    @patch("scripts.workers.submission_worker.GracefulKiller")
+    @patch("scripts.workers.submission_worker.delete_old_temp_directories")
+    @patch("scripts.workers.submission_worker.create_dir_as_python_package")
+    @patch(
+        "scripts.workers.submission_worker.load_challenge_and_return_max_submissions"
+    )
+    @patch("scripts.workers.submission_worker.get_or_create_sqs_queue")
+    @patch("scripts.workers.submission_worker.download_and_extract_file")
+    @patch("scripts.workers.submission_worker.trigger_eks_node_autoscale")
+    @patch(
+        "scripts.workers.submission_worker.delete_submission_data_directory"
+    )
+    @patch("scripts.workers.submission_worker.run_submission")
+    def test_lost_worker_does_not_occupy_the_only_evaluation_slot(
+        self, run, cleanup, scale, download, queue, load, create, clean, killer
+    ):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING,
+            started_at=timezone.now() - timedelta(minutes=5),
+        )
+        killer.return_value.kill_now = True
+        load.return_value = (1, self.challenge)
+        message = MagicMock()
+        message.body = json.dumps(
+            {
+                "challenge_pk": self.challenge.pk,
+                "phase_pk": self.challenge_phase.pk,
+                "submission_pk": self.submission.pk,
+            }
+        )
+        queue.return_value.receive_messages.return_value = [message]
+        with self.settings(DEBUG=False, TEST=False):
+            main()
+        run.assert_called_once()
+        cleanup.assert_called_once_with(
+            SUBMISSION_DATA_DIR.format(submission_id=self.submission.pk)
+        )
+        message.delete.assert_called_once_with()
+
     @mock.patch("scripts.workers.submission_worker.extract_submission_data")
     @mock.patch("scripts.workers.submission_worker.run_submission")
+    @mock.patch(
+        "scripts.workers.submission_worker.delete_submission_data_directory"
+    )
     def test_a_delivery_cannot_claim_a_completed_or_resumed_run(
-        self, run, extract
+        self, cleanup, run, extract
     ):
         extract.return_value = self.submission
         message = {
@@ -1450,7 +1522,7 @@ class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
 
     @mock.patch("scripts.workers.submission_worker.download_and_extract_file")
     @mock.patch("scripts.workers.submission_worker.run_submission")
-    def test_replayed_evaluation_does_not_change_terminal_or_running_rows(
+    def test_replayed_evaluation_does_not_change_terminal_rows(
         self, run, download
     ):
         message = {
@@ -1464,7 +1536,6 @@ class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
             Submission.CANCELLED,
             Submission.PARTIALLY_EVALUATED,
             Submission.ARCHIVED,
-            Submission.RUNNING,
         ):
             with self.subTest(status=status):
                 Submission.objects.filter(pk=self.submission.pk).update(
@@ -1495,15 +1566,21 @@ class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
             Submission.SUBMITTED,
             Submission.QUEUED,
             Submission.RESUMING,
+            Submission.RUNNING,
         ):
             with self.subTest(status=status):
-                rows.update(status=status)
+                rows.update(status=status, started_at=None)
                 # Two consumers each read a pending row before evaluation.
                 extract.side_effect = [rows.get(), rows.get()]
+                expected = SUBMISSION_DATA_DIR.format(
+                    submission_id=self.submission.pk
+                )
                 process_submission_message(message)
+                cleanup.assert_called_once_with(expected)
+                cleanup.reset_mock()
                 process_submission_message(message)
                 run.assert_called_once()
-                cleanup.assert_called_once()
+                cleanup.assert_called_once_with(expected)
                 self.assertEqual(rows.get().status, Submission.RUNNING)
                 run.reset_mock()
                 cleanup.reset_mock()

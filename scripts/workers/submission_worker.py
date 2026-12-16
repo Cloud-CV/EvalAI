@@ -43,6 +43,7 @@ from challenges.models import (  # noqa:E402
 from django.conf import settings  # noqa:E402
 from django.core.files.base import ContentFile  # noqa:E402
 from django.utils import timezone  # noqa:E402
+from jobs.evaluation import evaluation_lock  # noqa:E402
 from jobs.models import Submission  # noqa:E402
 from jobs.s3_retention import (  # noqa:E402
     enqueue_submission_artifact_retention_tagging,
@@ -92,6 +93,14 @@ EVALUATION_SCRIPTS = {}
 PHASE_ANNOTATION_FILE_NAME_MAP = {}
 WORKER_LOGS_PREFIX = "WORKER_LOG"
 SUBMISSION_LOGS_PREFIX = "SUBMISSION_LOG"
+# Only the worker holding evaluation_lock reaches preparation. A RUNNING
+# row without an owner can therefore be recovered after a disconnect.
+PENDING_EVALUATIONS = (
+    Submission.SUBMITTED,
+    Submission.QUEUED,
+    Submission.RESUMING,
+    Submission.RUNNING,
+)
 
 django.db.close_old_connections()
 
@@ -638,13 +647,6 @@ def load_challenge(challenge):
     extract_challenge_data(challenge, phases)
 
 
-PENDING_EVALUATIONS = (
-    Submission.SUBMITTED,
-    Submission.QUEUED,
-    Submission.RESUMING,
-)
-
-
 def extract_submission_data(submission_id):
     """
     * Expects submission id and extracts input file for it.
@@ -1060,18 +1062,22 @@ def process_submission_message(message):
     if submission_instance.challenge_phase.challenge.is_static_dataset_code_upload:
         input_file_name = submission_instance.submission_input_file.name
     else:
-        # A recovery send can race the original delivery. Only the consumer
-        # that transitions the pending row may run or clean up its files.
-        # Static predictions arrive while the code job is already running.
+        # Recheck the snapshot after downloading. Completion, cancellation
+        # or a newer run can change the row during input preparation.
         started = timezone.now()
         claimed = Submission.objects.filter(
             pk=submission_id,
-            status__in=PENDING_EVALUATIONS,
+            status=previous_submission_status,
+            started_at=submission_instance.started_at,
             rerun_resumed_at=submission_instance.rerun_resumed_at,
         ).update(
             status=Submission.RUNNING, started_at=started, modified_at=started
         )
         if not claimed:
+            # BASE_TEMP_DIR is private to this worker process.
+            delete_submission_data_directory(
+                SUBMISSION_DATA_DIR.format(submission_id=submission_id)
+            )
             return
         submission_instance.status = Submission.RUNNING
         submission_instance.started_at = started
@@ -1121,13 +1127,18 @@ def process_submission_callback(body):
         logger.info("%s Received submission message", SUBMISSION_LOGS_PREFIX)
         body = yaml.safe_load(body)
         body = dict((k, int(v)) for k, v in body.items())
-        process_submission_message(body)
+        with evaluation_lock(body["submission_pk"]) as acquired:
+            if not acquired:
+                return False
+            process_submission_message(body)
+        return True
     except Exception as exc:
         logger.error(
             "%s Failed to process submission message (%s)",
             SUBMISSION_LOGS_PREFIX,
             type(exc).__name__,
         )
+        return False
 
 
 def load_challenge_and_return_max_submissions(q_params):
@@ -1164,28 +1175,25 @@ def main():
     else:
         q_params["end_date__gte"] = timezone.now()
 
-    if settings.DEBUG or settings.TEST:
-        if eval(LIMIT_CONCURRENT_SUBMISSION_PROCESSING):
-            if not challenge_pk:
-                logger.exception(
-                    "{} Please add CHALLENGE_PK for the challenge to be loaded in the docker.env file.".format(
-                        WORKER_LOGS_PREFIX
-                    )
-                )
-                sys.exit(1)
-            (
-                maximum_concurrent_submissions,
-                challenge,
-            ) = load_challenge_and_return_max_submissions(q_params)
-        else:
-            challenges = Challenge.objects.filter(**q_params)
-            for challenge in challenges:
-                load_challenge(challenge)
-    else:
+    local = settings.DEBUG or settings.TEST
+    limit_concurrency = not local or str(
+        LIMIT_CONCURRENT_SUBMISSION_PROCESSING
+    ).lower() in ("1", "true", "yes")
+    if limit_concurrency:
+        if local and not challenge_pk:
+            logger.error(
+                "%s A challenge ID is required for limited concurrency.",
+                WORKER_LOGS_PREFIX,
+            )
+            sys.exit(1)
         (
             maximum_concurrent_submissions,
             challenge,
         ) = load_challenge_and_return_max_submissions(q_params)
+    else:
+        challenges = Challenge.objects.filter(**q_params)
+        for challenge in challenges:
+            load_challenge(challenge)
 
     # create submission base data directory
     create_dir_as_python_package(SUBMISSION_DATA_BASE_DIR)
@@ -1193,44 +1201,26 @@ def main():
     queue = get_or_create_sqs_queue(queue_name, challenge)
     while True:
         for message in queue.receive_messages(WaitTimeSeconds=20):
-            if json.loads(message.body).get(
-                "is_static_dataset_code_upload_submission"
-            ):
+            payload = json.loads(message.body)
+            if payload.get("is_static_dataset_code_upload_submission"):
                 continue
-            if settings.DEBUG or settings.TEST:
-                if eval(LIMIT_CONCURRENT_SUBMISSION_PROCESSING):
-                    current_running_submissions_count = (
-                        Submission.objects.filter(
-                            challenge_phase__challenge=challenge.id,
-                            status="running",
-                        ).count()
+            if limit_concurrency:
+                # The redelivery of a running row does not consume a second
+                # slot. The session lock distinguishes a live owner from a
+                # worker that disappeared without updating its status.
+                running = (
+                    Submission.objects.filter(
+                        challenge_phase__challenge=challenge.id,
+                        status="running",
                     )
-                    if (
-                        current_running_submissions_count
-                        == maximum_concurrent_submissions
-                    ):
-                        pass
-                    else:
-                        process_submission_callback(message.body)
-                        # Let the queue know that the message is processed
-                        message.delete()
-                else:
-                    process_submission_callback(message.body)
-                    # Let the queue know that the message is processed
-                    message.delete()
-            else:
-                current_running_submissions_count = Submission.objects.filter(
-                    challenge_phase__challenge=challenge.id, status="running"
-                ).count()
-                if (
-                    current_running_submissions_count
-                    == maximum_concurrent_submissions
-                ):
-                    pass
-                else:
-                    process_submission_callback(message.body)
-                    # Let the queue know that the message is processed
-                    message.delete()
+                    .exclude(pk=payload.get("submission_pk"))
+                    .count()
+                )
+                if running >= maximum_concurrent_submissions:
+                    continue
+            # An unsuccessful fetch must remain available for redelivery.
+            if process_submission_callback(message.body):
+                message.delete()
         if killer.kill_now:
             break
         time.sleep(60)
