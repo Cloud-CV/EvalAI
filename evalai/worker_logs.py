@@ -8,6 +8,8 @@ import traceback
 from urllib.parse import quote, quote_plus
 
 REDACTED = "[REDACTED]"
+MAX_LOG_BYTES = 1024 * 1024
+_TRUNCATED = b"\n[log truncated]\n"
 
 # An environment dump may be one event per line, a Python dict, JSON, or
 # embedded in a traceback. Do not depend on the old value still being in use.
@@ -26,6 +28,17 @@ _CREDENTIAL = re.compile(
     r"(?:AKIA|ASIA)[A-Z0-9]{16}|"
     r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/])"
 )
+
+
+def _limit_lines(text, limit):
+    """Keep complete lines only. A partial line could split a credential."""
+    data = text[: limit + 1].encode("utf-8", errors="replace")
+    if len(data) <= limit:
+        return text
+    if limit < len(_TRUNCATED):
+        return ""
+    prefix = data[: limit - len(_TRUNCATED)].rpartition(b"\n")[0]
+    return (prefix + _TRUNCATED).decode("utf-8")
 
 
 class WorkerLogRedactor:
@@ -83,6 +96,10 @@ class WorkerLogRedactor:
             else line
             for line in text.splitlines(keepends=True)
         )
+
+    def diagnostic(self, text, limit=MAX_LOG_BYTES):
+        """Bound work on long tracebacks and account for expanding masks."""
+        return _limit_lines(self(_limit_lines(text, limit)), limit)
 
 
 def configure_worker_logging():

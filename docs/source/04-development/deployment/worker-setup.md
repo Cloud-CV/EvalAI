@@ -37,8 +37,9 @@ docker compose --profile worker_py3_9 restart worker_py3_9
 The submission and remote workers keep service credentials in the coordinator.
 The coordinator downloads inputs and handles API, queue and storage operations.
 It passes file paths, phase information and submission metadata to an evaluator
-over a local socket. Only JSON crosses this channel. Avoid putting secrets in
-challenge files, dependency URLs or submission metadata.
+over a local socket. Requests and replies use JSON. The coordinator also
+sends the evaluator two write-only file descriptors for output. Avoid putting
+secrets in challenge files, dependency URLs or submission metadata.
 
 The evaluator and the dependency installer start with a fresh home and an
 explicit set of environment variables for Python, pip, the locale and paths.
@@ -49,8 +50,9 @@ Local workers launched as a non-root user keep the caller's UID.
 
 The coordinator creates new stdout and stderr pipes for each call and
 discards scoring output when the phase disables logs. Subprocesses that
-outlive a submission keep their old pipes. The coordinator forwards up to
-1 MiB per stream per call and accepts a JSON response of up to 64 MiB.
+outlive a submission keep their old pipes. The coordinator caps capture and
+filtered output at 1 MiB per stream per call, including any truncation marker
+in the output limit. It accepts a JSON response of up to 64 MiB.
 The evaluator stays loaded between submissions. Challenge code should join
 background threads before returning.
 

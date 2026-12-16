@@ -446,7 +446,7 @@ def read_file_content(file_path):
         file_content = obj.read()
         if not file_content:
             file_content = " "
-        return WorkerLogRedactor()(file_content)
+        return WorkerLogRedactor().diagnostic(file_content)
 
 
 def run_submission(
@@ -506,18 +506,24 @@ def run_submission(
         logger.info(
             "Sending submission {} for evaluation".format(submission_pk)
         )
+        # The API request runs with host credentials. Do not forward the
+        # host-only environment log link to the evaluator on retries.
+        metadata = submission.copy()
+        metadata.pop("environment_log_file", None)
         submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
             annotation_file_path,
             user_annotation_file_path,
             challenge_phase.get("codename"),
-            submission_metadata=submission,
+            submission_metadata=metadata,
             stdout=stdout if not challenge_phase.get("disable_logs") else None,
             stderr=stderr if not challenge_phase.get("disable_logs") else None,
         )
     except Exception:
         status = "failed"
         if not challenge_phase.get("disable_logs"):
-            stderr.write(WorkerLogRedactor()(traceback.format_exc()))
+            stderr.write(
+                WorkerLogRedactor().diagnostic(traceback.format_exc())
+            )
         stdout.close()
         stderr.close()
 

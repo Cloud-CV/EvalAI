@@ -13,10 +13,10 @@ from array import array
 from contextlib import ExitStack
 from pathlib import Path
 
-from evalai.worker_logs import WorkerLogRedactor
+from evalai.worker_logs import MAX_LOG_BYTES, WorkerLogRedactor
 
 _RUNNER = Path(__file__).with_name("_evaluation_runner.py").resolve()
-_LOG_LIMIT = 1024 * 1024
+_LOG_LIMIT = MAX_LOG_BYTES
 _REPLY_LIMIT = 64 * 1024 * 1024
 
 
@@ -72,10 +72,9 @@ def _read_chunk(source, data):
 
 
 def _filtered_log(data, redact):
-    if len(data) > _LOG_LIMIT:
-        # Don't publish a partial line that might split a credential.
-        data = data[:_LOG_LIMIT].rpartition(b"\n")[0] + b"\n[log truncated]\n"
-    return redact(data.decode("utf-8", errors="replace"))
+    return redact.diagnostic(
+        data.decode("utf-8", errors="replace"), _LOG_LIMIT
+    )
 
 
 class ChallengeEvaluator:
@@ -139,7 +138,7 @@ class ChallengeEvaluator:
     def _start(self, stdout, stderr):
         with ExitStack() as stack:
             parent, child = socket.socketpair()
-            self._channel = stack.enter_context(parent)
+            stack.enter_context(parent)
             with child:
                 fd = child.fileno()
                 self._process = subprocess.Popen(
@@ -158,6 +157,9 @@ class ChallengeEvaluator:
                     **self._options,
                 )
             stack.callback(self._stop)
+            # A failed restart must leave the evaluator ready to retry on
+            # the next submission, never pointing at a closed socket.
+            self._channel = parent
             self._exchange(None, stdout, stderr)
             self._runner.enter_context(stack.pop_all())
 
@@ -250,7 +252,9 @@ class ChallengeEvaluator:
         ):
             raise ConnectionError("Invalid response from evaluator")
         if "error" in response:
-            raise RuntimeError(self._redact(str(response["error"])))
+            raise RuntimeError(
+                self._redact.diagnostic(str(response["error"]), _LOG_LIMIT)
+            )
         return response["result"]
 
     def evaluate(self, *args, submission_metadata, stdout=None, stderr=None):

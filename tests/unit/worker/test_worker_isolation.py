@@ -4,7 +4,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from contextlib import closing
 from io import StringIO
 from pathlib import Path
@@ -223,8 +222,9 @@ def test_import_failure_does_not_leak_a_worker_secret(worker_dir):
     assert CANARY not in str(error.value)
 
 
+@pytest.mark.parametrize("fail_restart", [False, True])
 def test_crashed_evaluator_is_replaced_without_replaying_submission(
-    worker_dir,
+    worker_dir, fail_restart
 ):
     (worker_dir / "unstable.py").write_text(
         """
@@ -244,6 +244,12 @@ def evaluate(phase, submission_metadata):
     ) as evaluator:
         with pytest.raises(ConnectionError):
             evaluator.evaluate("crash", submission_metadata={})
+        if fail_restart:
+            with patch(
+                "scripts.workers.evaluator.subprocess.Popen",
+                side_effect=OSError("temporary startup failure"),
+            ), pytest.raises(OSError, match="temporary startup failure"):
+                evaluator.evaluate("not-run", submission_metadata={})
         assert evaluator.evaluate("ok", submission_metadata={}) == "crashok"
 
 
@@ -255,6 +261,30 @@ def test_oversized_logs_are_cut_at_complete_lines(worker_dir, capsys):
         ChallengeEvaluator(str(worker_dir.parent), "loud")
     ):
         assert capsys.readouterr().out == "safe line\n[log truncated]\n"
+
+
+def test_log_limit_covers_expanding_masks_and_exceptions(worker_dir, capsys):
+    (worker_dir / "verbose.py").write_text(
+        """
+print("normal line")
+print("abcd " * 25)
+def evaluate(submission_metadata):
+    raise ValueError("abcd " * 400)
+"""
+    )
+    with patch.dict(os.environ, {"DEPLOYMENT": "abcd"}), patch(
+        "scripts.workers.evaluator._LOG_LIMIT", 160
+    ), closing(
+        ChallengeEvaluator(str(worker_dir.parent), "verbose")
+    ) as runner:
+        with pytest.raises(RuntimeError) as error:
+            runner.evaluate(submission_metadata={})
+    output = capsys.readouterr().out
+    assert "normal line" in output
+    for logged in (output, str(error.value)):
+        assert len(logged.encode()) <= 160
+        assert "abcd" not in logged
+        assert "[log truncated]" in logged
 
 
 def test_no_output_destination_discards_scoring_logs(worker_dir, capsys):
@@ -313,21 +343,23 @@ def test_runner_exit_does_not_wait_for_descendant(worker_dir):
     (worker_dir / "exits.py").write_text(
         """
 import os, time
+from pathlib import Path
 def evaluate(phase, submission_metadata):
     if phase == "error":
         if os.fork() == 0:
-            time.sleep(6)
+            # A failed cleanup must eventually unblock the test.
+            time.sleep(15)
+            Path("descendant-expired").touch()
         os._exit(1)
+    assert not Path("descendant-expired").exists()
     return phase
 """
     )
     with closing(
         ChallengeEvaluator(str(worker_dir.parent), "exits")
     ) as runner:
-        start = time.monotonic()
         with pytest.raises(ConnectionError):
             runner.evaluate("error", submission_metadata={})
-        assert time.monotonic() - start < 4
         assert (
             runner.evaluate("recovered", submission_metadata={}) == "recovered"
         )

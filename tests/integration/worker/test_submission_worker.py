@@ -389,7 +389,9 @@ def evaluate(annotation, submission, phase, submission_metadata):
     "mocked/dir/challenge_data/challenge_{challenge_id}/phase_data/phase_{phase_id}/test_annotation_file.txt",
 )
 @mock.patch("scripts.workers.submission_worker.ContentFile")
-@mock.patch("scripts.workers.submission_worker.open")
+@mock.patch(
+    "scripts.workers.submission_worker.open", new_callable=mock.mock_open
+)
 @mock.patch("scripts.workers.submission_worker.timezone")
 @mock.patch("scripts.workers.submission_worker.shutil")
 @mock.patch(

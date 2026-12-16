@@ -117,7 +117,7 @@ class MultiOut(object):
         self.redact = WorkerLogRedactor()
 
     def write(self, s):
-        s = self.redact(s)
+        s = self.redact.diagnostic(s)
         for f in self.handles:
             f.write(s)
 
@@ -748,8 +748,29 @@ def run_submission(
         submission, "submission_worker.run_submission.before_eval"
     )
 
+    log_enabled = not challenge_phase.disable_logs
+
+    def write_failure(message=""):
+        if log_enabled:
+            if message:
+                stderr.write(redact(message))
+            stderr.write(redact.diagnostic(traceback.format_exc()))
+
+    def save_logs(include_stderr):
+        # A single artifact can contain both evaluator output and a worker
+        # traceback. Apply the limit to their combined, filtered bytes.
+        streams = [(submission.stdout_file, stdout_file, "stdout.txt")]
+        if include_stderr:
+            streams.append((submission.stderr_file, stderr_file, "stderr.txt"))
+        paths = []
+        for field, path, filename in streams:
+            with open(path, "r", encoding="utf-8") as source:
+                content = redact.diagnostic(source.read()).encode("utf-8")
+            field.save(filename, ContentFile(content))
+            paths.append(field.name)
+        enqueue_submission_artifact_retention_tagging(submission, paths)
+
     def evaluate():
-        log_enabled = not challenge_phase.disable_logs
         return EVALUATION_SCRIPTS[challenge_id].evaluate(
             annotation_file_path,
             user_annotation_file_path,
@@ -768,39 +789,19 @@ def run_submission(
             )
             evaluate()
         except Exception:
-            stderr.write(redact(traceback.format_exc()))
+            write_failure()
             stderr.close()
             stdout.close()
             submission.status = Submission.FAILED
             submission.completed_at = timezone.now()
             submission.save()
-            if not challenge_phase.disable_logs:
+            if log_enabled:
                 try:
                     log_submission_artifact_upload_context(
                         submission,
                         "submission_worker.run_submission.remote_eval_failed_logs",
                     )
-                    with open(stdout_file, "r") as stdout_fh:
-                        stdout_content = redact(stdout_fh.read()).encode(
-                            "utf-8"
-                        )
-                        submission.stdout_file.save(
-                            "stdout.txt", ContentFile(stdout_content)
-                        )
-                    with open(stderr_file, "r") as stderr_fh:
-                        stderr_content = redact(stderr_fh.read()).encode(
-                            "utf-8"
-                        )
-                        submission.stderr_file.save(
-                            "stderr.txt", ContentFile(stderr_content)
-                        )
-                    enqueue_submission_artifact_retention_tagging(
-                        submission,
-                        [
-                            submission.stdout_file.name,
-                            submission.stderr_file.name,
-                        ],
-                    )
+                    save_logs(include_stderr=True)
                 except Exception:
                     logger.exception(
                         "{} Failed to persist remote-eval logs for submission {}".format(
@@ -865,11 +866,10 @@ def run_submission(
                         dataset_split__codename=split_code_name,
                     )
                 except Exception:
-                    stderr.write(
+                    write_failure(
                         "ORGINIAL EXCEPTION: No such relation between Challenge Phase and DatasetSplit"
                         " specified by Challenge Host \n"
                     )
-                    stderr.write(redact(traceback.format_exc()))
                     successful_submission_flag = False
                     break
 
@@ -878,11 +878,10 @@ def run_submission(
                 try:
                     dataset_split = challenge_phase_split.dataset_split
                 except Exception:
-                    stderr.write(
+                    write_failure(
                         "ORGINIAL EXCEPTION: The codename specified by your Challenge Host doesn't match"
                         " with that in the evaluation Script.\n"
                     )
-                    stderr.write(redact(traceback.format_exc()))
                     successful_submission_flag = False
                     break
 
@@ -916,7 +915,7 @@ def run_submission(
             successful_submission_flag = False
 
     except Exception:
-        stderr.write(redact(traceback.format_exc()))
+        write_failure()
         successful_submission_flag = False
         # Set submission_output to None to handle case when evaluation script throws exception
         # In case of exception from evaluation script submission_output is
@@ -940,29 +939,13 @@ def run_submission(
     # evaluate() return values (dict metadata without dumps, numpy scalars,
     # etc.) or retention-tagging failures used to raise here and skip logs,
     # leaving users with finished/failed submissions and empty file fields.
-    if not challenge_phase.disable_logs:
+    if log_enabled:
         try:
             log_submission_artifact_upload_context(
                 submission,
                 "submission_worker.run_submission.before_stdout_stderr",
             )
-            with open(stdout_file, "r") as stdout_fh:
-                stdout_content = redact(stdout_fh.read()).encode("utf-8")
-                submission.stdout_file.save(
-                    "stdout.txt", ContentFile(stdout_content)
-                )
-            if submission_status == Submission.FAILED:
-                with open(stderr_file, "r") as stderr_fh:
-                    stderr_content = redact(stderr_fh.read()).encode("utf-8")
-                    submission.stderr_file.save(
-                        "stderr.txt", ContentFile(stderr_content)
-                    )
-            artifact_paths = [submission.stdout_file.name]
-            if submission.stderr_file.name:
-                artifact_paths.append(submission.stderr_file.name)
-            enqueue_submission_artifact_retention_tagging(
-                submission, artifact_paths
-            )
+            save_logs(include_stderr=submission_status == Submission.FAILED)
         except Exception:
             logger.exception(
                 "{} Failed to persist stdout/stderr for submission {}".format(
