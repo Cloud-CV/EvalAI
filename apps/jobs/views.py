@@ -87,7 +87,8 @@ from .s3_retention import (
     log_submission_artifact_upload_context,
 )
 from .scoring_outbox import queue_for_scoring
-from .sender import publish_submission_message
+from .selection import reserve_upload_selection, save_submission_selection
+from .sender import notify_submission, publish_submission_message
 from .serializers import (
     CreateLeaderboardDataSerializer,
     LeaderboardDataSerializer,
@@ -461,6 +462,9 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             if select_after_dispatch:
                 # The worker needs a committed input, but a failed dispatch
                 # must leave the team's previous result selected.
+                upload_version = reserve_upload_selection(
+                    participant_team, challenge_phase
+                )
                 submission = serializer.save(is_public=False)
             else:
                 submission = save_submission_selection(
@@ -470,9 +474,12 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 submission, [submission.input_file.name]
             )
             message["submission_pk"] = submission.id
-            # publish message in the queue
-            publish_submission_message(message)
             if select_after_dispatch:
+                if not publish_submission_message(message, notify=False):
+                    return Response(
+                        {"error": "Could not queue submission."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
                 selection = SubmissionEditSerializer(
                     submission, data={"is_public": True}, partial=True
                 )
@@ -482,9 +489,12 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     participant_team,
                     challenge_phase,
                     submission.pk,
-                    after_upload=True,
+                    upload_version=upload_version,
                 )
                 serializer.instance = submission
+                notify_submission(challenge, submission)
+            else:
+                publish_submission_message(message)
             response_data = serializer.data
             trigger_eks_node_autoscale(
                 challenge_id,
@@ -568,7 +578,8 @@ def deferred_visibility(phase):
     message = "This submission starts private."
     if phase.leaderboard_public:
         message += (
-            " After evaluation, select it in My Submissions to publish it."
+            " To publish, select this submission in My Submissions before"
+            " the challenge closes. If it appears later, it stays private."
         )
     return {"is_public": False, "visibility_message": message}
 
@@ -579,47 +590,6 @@ def active_submission_teams(user, challenge_pk):
         participants__user=user,
         participants__status__in=(Participant.SELF, Participant.ACCEPTED),
     ).distinct()
-
-
-@transaction.atomic
-def save_submission_selection(
-    serializer, team, phase, submission_pk=None, *, after_upload=False
-):
-    """Apply a validated submission edit or upload and its visibility together."""
-    publish = serializer.validated_data.get("is_public") is True
-    single = publish and phase.is_restricted_to_select_one_submission
-    if single:
-        # The previously public set may be empty. Competing picks for the
-        # same team must lock a stable row before either locks its target.
-        ParticipantTeam.objects.select_for_update().only("pk").get(pk=team.pk)
-    current = None
-    if submission_pk is not None:
-        current = Submission.objects.select_for_update().get(
-            participant_team=team, challenge_phase=phase, pk=submission_pk
-        )
-        if after_upload and (
-            current.status in (Submission.CANCELLED, Submission.FAILED)
-            or current.ignore_submission
-            or Submission.objects.filter(
-                participant_team=team,
-                challenge_phase=phase,
-                when_made_public__gte=current.submitted_at,
-            ).exists()
-        ):
-            # Someone has already chosen a result during the queue request.
-            return current
-        serializer.instance = current
-    extra = {}
-    if publish and (current is None or not current.is_public):
-        extra["when_made_public"] = timezone.now()
-    saved = serializer.save(**extra)
-    if single:
-        Submission.objects.filter(
-            participant_team=team, challenge_phase=phase, is_public=True
-        ).exclude(pk=saved.pk).update(
-            is_public=False, modified_at=timezone.now()
-        )
-    return saved
 
 
 @extend_schema(
@@ -3658,16 +3628,23 @@ def update_submission_started_at(request, submission_pk):
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    now = timezone.now()
     challenge = submission.challenge_phase.challenge
+    if not (
+        is_user_a_staff(request.user)
+        or is_user_a_host_of_challenge(request.user, challenge.pk)
+    ):
+        # The start time identifies the active evaluation, even for jobs
+        # without a deadline. Apply the same check to both update paths.
+        return Response(
+            {"error": "Submission does not exist"},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    now = timezone.now()
     refreshed = 0
     if (
         submission.status == Submission.RUNNING
         and submission.job_deadline_at is not None
-        and (
-            is_user_a_staff(request.user)
-            or is_user_a_host_of_challenge(request.user, challenge.pk)
-        )
     ):
         job_time_limit, job_deadline_at = get_code_upload_job_timing(
             Submission.RUNNING,

@@ -745,7 +745,7 @@
                             var notice = "Your submission has been recorded succesfully!";
                             if (selectAfterUpload) {
                                 notice = canSelectAfterUpload ?
-                                    "URL received. After evaluation, select your result in My Submissions to publish it." :
+                                    "URL received. To publish, select this submission in My Submissions before the challenge closes. If it appears later, it stays private." :
                                     "URL received. This submission will remain private.";
                             }
                             $rootScope.notify("success", notice);

@@ -784,7 +784,7 @@ describe('Unit tests for challenge controller', function () {
             var data = utilities.sendRequest.calls.mostRecent().args[0].data;
             expect(data.has('is_public')).toBe(false);
             expect($rootScope.notify).toHaveBeenCalledWith('success',
-                'URL received. After evaluation, select your result in My Submissions to publish it.');
+                'URL received. To publish, select this submission in My Submissions before the challenge closes. If it appears later, it stays private.');
         });
 
         it('does not offer a hidden publication action', function () {

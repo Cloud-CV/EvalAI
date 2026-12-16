@@ -2088,6 +2088,8 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.challenge.participant_teams.add(self.participant_team)
         self.client.force_authenticate(user=self.challenge_host.user)
         phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save(update_fields=["leaderboard_public"])
         presign.return_value = {"upload_id": "pending", "presigned_urls": []}
         url = reverse_lazy(
             "jobs:get_submission_file_presigned_url",
@@ -2107,6 +2109,12 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.assertFalse(submission.is_public)
         self.assertFalse(response.data["is_public"])
         self.assertIn("private", response.data["visibility_message"])
+        self.assertIn(
+            "before the challenge closes", response.data["visibility_message"]
+        )
+        self.assertNotIn(
+            "After evaluation", response.data["visibility_message"]
+        )
         self.assertIsNone(submission.when_made_public)
 
     def edit_candidate(self, candidate, data, form="json"):
@@ -2232,6 +2240,47 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         original.refresh_from_db()
         self.assertTrue(original.is_public)
         publish.assert_called_once()
+
+    @mock.patch("jobs.sender.send_slack_notification")
+    @mock.patch("jobs.sender.get_or_create_sqs_queue")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_direct_selection_is_visible_before_notification(
+        self, ensure, queue, notify
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        self.challenge.slack_webhook_url = "https://notify.example.invalid/"
+        self.challenge.save(update_fields=["slack_webhook_url"])
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        previous = self.submission_restricted_to_one_for_leaderboard
+        seen = []
+
+        def record(_, payload):
+            queue.return_value.send_message.assert_called_once()
+            previous.refresh_from_db()
+            seen.append(previous.is_public)
+
+        notify.side_effect = record
+        response = self.client.post(
+            url,
+            {
+                "status": "submitting",
+                "is_public": "true",
+                "input_file": SimpleUploadedFile("data.txt", b"data"),
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(seen, [False])
+        self.assertTrue(response.data["is_public"])
 
     @mock.patch("jobs.views.publish_submission_message")
     @mock.patch("jobs.views.ensure_workers_for_submission")
@@ -3549,13 +3598,31 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(self.submission.status, Submission.QUEUED)
         self.assertEqual(self.submission.job_deadline_at, deadline)
 
-    def test_only_hosts_and_staff_move_the_deadline(self):
-        deadline = timezone.now() - timedelta(hours=1)
-        self.set_job(Submission.RUNNING, 7200, deadline)
+    def test_non_hosts_cannot_update_the_start_or_deadline(self):
+        self.client.force_authenticate(user=self.user1)
+        url = reverse_lazy(
+            "jobs:update_submission_started_at",
+            kwargs={"submission_pk": self.submission.pk},
+        )
+        for deadline in (None, timezone.now() - timedelta(hours=1)):
+            with self.subTest(has_deadline=deadline is not None):
+                self.set_job(Submission.RUNNING, 7200, deadline)
+                started = self.submission.started_at
+                modified = self.submission.modified_at
+                response = self.client.patch(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_403_FORBIDDEN
+                )
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.started_at, started)
+                self.assertEqual(self.submission.modified_at, modified)
+                self.assertEqual(self.submission.job_deadline_at, deadline)
 
+    def test_staff_can_report_a_pod_start(self):
+        self.user1.is_staff = True
+        self.user1.save(update_fields=["is_staff"])
+        self.set_job(Submission.RUNNING, 7200, None)
         self.report_pod_started(user=self.user1)
-
-        self.assertEqual(self.submission.job_deadline_at, deadline)
 
     def test_an_unknown_limit_never_moves_the_deadline_earlier(self):
         self.set_challenge_time_limit(3600)

@@ -60,3 +60,19 @@ class ParticipantTeam(TimeStampedModel):
     class Meta:
         app_label = "participants"
         db_table = "participant_team"
+
+
+class TeamSelectionVersion(models.Model):
+    """Order explicit leaderboard choices independently of scoring and uploads."""
+
+    team = models.ForeignKey(
+        ParticipantTeam, on_delete=models.CASCADE, related_name="+"
+    )
+    phase = models.ForeignKey(
+        "challenges.ChallengePhase", on_delete=models.CASCADE, related_name="+"
+    )
+    version = models.BigIntegerField(default=0)
+
+    class Meta:
+        app_label = "participants"
+        unique_together = (("team", "phase"),)

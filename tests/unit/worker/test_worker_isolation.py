@@ -273,6 +273,46 @@ def evaluate(phase, submission_metadata):
         assert evaluator.evaluate("ok", submission_metadata={}) == "crashok"
 
 
+@pytest.mark.parametrize("write_failure", [False, True])
+def test_lost_ownership_stops_active_scorer_before_reuse(
+    worker_dir, write_failure
+):
+    marker = None
+    output = Mock()
+    if write_failure:
+        output.write.side_effect = OSError("diagnostic unavailable")
+    (worker_dir / "claimed.py").write_text(
+        """
+from pathlib import Path
+import time
+
+def evaluate(marker, submission_metadata):
+    if marker:
+        print("scoring", flush=True)
+        Path(marker).touch()
+        time.sleep(10)
+    return "done"
+"""
+    )
+    with closing(
+        ChallengeEvaluator(
+            str(worker_dir.parent),
+            "claimed",
+            is_current=lambda: marker is None or not marker.exists(),
+        )
+    ) as evaluator:
+        child = evaluator._process
+        marker = Path(evaluator._options["cwd"]) / "scoring"
+        with pytest.raises(ConnectionError, match="ownership"):
+            evaluator.evaluate(
+                str(marker), submission_metadata={}, stdout=output
+            )
+        output.write.assert_called_once()
+        assert child.poll() is not None
+        marker.unlink()
+        assert evaluator.evaluate("", submission_metadata={}) == "done"
+
+
 def test_oversized_logs_are_cut_at_complete_lines(worker_dir, capsys):
     (worker_dir / "loud.py").write_text(
         'print("safe line")\nprint("RDS_PASSWORD=" + "x" * 2000000)\n'
