@@ -1555,9 +1555,13 @@ def is_awaiting_scoring(challenge, submission):
     worker's: the Job may still fail, or be gone, without failing the
     submission. Matches awaiting_scoring_filter on the server.
     """
+    # Older APIs only supplied the file. Prefer the explicit handoff flag so
+    # deployments can stop returning file URLs to this worker.
     return bool(
         challenge.get("is_static_dataset_code_upload")
-        and submission.get("submission_input_file")
+        and submission.get(
+            "awaiting_scoring", submission.get("submission_input_file")
+        )
     )
 
 

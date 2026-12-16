@@ -7,7 +7,7 @@ import jobs.fields
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("jobs", "0030_submission_scoring_publish_pending_since"),
+        ("jobs", "0031_evaluation_lease"),
     ]
 
     operations = [

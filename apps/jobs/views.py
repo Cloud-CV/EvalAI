@@ -76,6 +76,7 @@ from .artifacts import (
     ArtifactDownloads,
     filtered_log,
     multipart_signer,
+    requests_code_upload_metadata,
     resolve_artifact,
     supports_private_files,
 )
@@ -1134,10 +1135,14 @@ def get_submission_by_pk(request, submission_id):
     is_host = is_user_part_of_host_team(request.user, host_team)
     if request.user.id == submission.created_by_id or is_host:
         if request.method == "GET":
+            challenge = submission.challenge_phase.challenge
+            metadata_only = is_host and requests_code_upload_metadata(
+                request, challenge
+            )
             # Older remote workers forward all fields to the evaluator.
-            omit_downloads = (
+            omit_downloads = metadata_only or (
                 is_host
-                and submission.challenge_phase.challenge.remote_evaluation
+                and challenge.remote_evaluation
                 and not supports_private_files(request)
             )
             serializer = SubmissionSerializer(
@@ -1145,7 +1150,13 @@ def get_submission_by_pk(request, submission_id):
                 context={"request": request, "omit_downloads": omit_downloads},
             )
             response_data = serializer.data
-            if is_host and supports_private_files(request):
+            if metadata_only:
+                response_data["awaiting_scoring"] = bool(
+                    challenge.is_static_dataset_code_upload
+                    and submission.status == Submission.RUNNING
+                    and submission.submission_input_file
+                )
+            elif is_host and supports_private_files(request):
                 response_data["evaluation_attempt"] = (
                     submission.evaluation_attempt
                 )
@@ -2722,7 +2733,11 @@ def get_submission_message_from_queue(request, queue_name):
         }
         return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
 
-    if challenge.remote_evaluation and not supports_private_files(request):
+    if (
+        challenge.remote_evaluation
+        and not supports_private_files(request)
+        and not requests_code_upload_metadata(request, challenge)
+    ):
         # Leave jobs available for an upgraded worker during rolling deploys.
         return Response(
             {"error": "Upgrade the remote worker before fetching jobs."},

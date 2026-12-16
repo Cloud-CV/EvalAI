@@ -173,7 +173,7 @@ class ProcessSubmissionCallbackTestClass(BaseTestClass):
 
     @mock.patch("scripts.workers.submission_worker.run_submission")
     def test_process_submission_message_succesfully(self, mock_rs):
-        def check_input(challenge_id, phase, submission, file_path):
+        def check_input(challenge_id, phase, submission, file_path, **hooks):
             self.assertEqual(Path(file_path).read_bytes(), b"test input")
 
         mock_rs.side_effect = check_input
@@ -190,7 +190,8 @@ class ProcessSubmissionCallbackTestClass(BaseTestClass):
                 SUBMISSION_DATA_DIR=directory,
                 SUBMISSION_INPUT_FILE_PATH=path,
             ), mock.patch.object(submission_worker.requests, "get") as get:
-                response = get.return_value.__enter__.return_value
+                response = get.return_value
+                response.__enter__.return_value = response
                 response.status_code = 200
                 response.iter_content.return_value = [b"test input"]
                 submission_worker.process_submission_message(message)
@@ -204,6 +205,8 @@ class ProcessSubmissionCallbackTestClass(BaseTestClass):
                 self.challenge_phase,
                 self.submission,
                 target,
+                verify_owner=submission_worker.check_evaluation_owner,
+                on_remote_handoff=submission_worker.record_remote_handoff,
             )
 
     @mock.patch("scripts.workers.submission_worker.extract_submission_data")

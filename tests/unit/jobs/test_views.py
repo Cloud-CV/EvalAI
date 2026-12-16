@@ -2282,6 +2282,43 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         )
         queue.return_value.receive_messages.assert_called_once()
 
+    @mock.patch("jobs.views.get_or_create_sqs_queue")
+    def test_remote_code_upload_polls_without_download_grants(self, queue):
+        self.challenge.remote_evaluation = True
+        self.challenge.queue = "code-upload"
+        self.challenge.save()
+        url = reverse_lazy(
+            "jobs:get_submission_message_from_queue",
+            kwargs={"queue_name": self.challenge.queue},
+        )
+        headers = {"HTTP_X_EVALAI_WORKER": "code-upload"}
+        self.client.force_authenticate(user=self.user)
+        self.assertEqual(self.client.get(url, **headers).status_code, 409)
+        self.challenge.is_docker_based = True
+        self.challenge.is_static_dataset_code_upload = True
+        self.challenge.save()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(self.client.get(url, **headers).status_code, 401)
+        queue.assert_not_called()
+        self.client.force_authenticate(user=self.user)
+        queue.return_value.receive_messages.return_value = []
+        self.assertEqual(self.client.get(url, **headers).status_code, 200)
+        queue.return_value.receive_messages.assert_called_once()
+        before = self.client.get(self.url, **headers)
+        self.assertFalse(before.data["awaiting_scoring"])
+        self.submission.submission_input_file = "example.txt"
+        self.submission.status = Submission.RUNNING
+        self.submission.save()
+        after = self.client.get(self.url, **headers)
+        self.assertTrue(after.data["awaiting_scoring"])
+        self.assertIsNone(after.data["submission_input_file"])
+        self.assertIsNone(after.data["input_file"])
+        self.assertNotIn("evaluation_attempt", after.data)
+        self.client.force_authenticate(user=self.user1)
+        self.assertNotIn(
+            "awaiting_scoring", self.client.get(self.url, **headers).data
+        )
+
     def test_legacy_diagnostic_clients_must_request_filtered_delivery(self):
         self.client.force_authenticate(user=self.user1)
         self.submission.stdout_file.save(

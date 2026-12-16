@@ -87,9 +87,16 @@ class ChallengeEvaluator:
     """
 
     def __init__(
-        self, worker_dir, module_name, requirements=None, constraints=None
+        self,
+        worker_dir,
+        module_name,
+        requirements=None,
+        constraints=None,
+        *,
+        is_current=None,
     ):
         self._module = module_name
+        self._is_current = is_current
         self._compute = os.path.join(worker_dir, "compute")
         with ExitStack() as stack:
             home = stack.enter_context(
@@ -188,6 +195,10 @@ class ChallengeEvaluator:
         except OSError:
             return False
 
+    def _check_ownership(self):
+        if self._is_current is not None and not self._is_current():
+            raise ConnectionError("Evaluation ownership expired")
+
     def _send_request(self, request, handles):
         # A descendant can retain the other socket after the runner dies.
         # Poll while sending the descriptor marker AND the potentially large
@@ -200,6 +211,7 @@ class ChallengeEvaluator:
         with selectors.DefaultSelector() as selector:
             selector.register(self._channel, selectors.EVENT_WRITE)
             while pending:
+                self._check_ownership()
                 if self._process.poll() is not None:
                     raise ConnectionError("Evaluator exited")
                 if not selector.select(0.5):
@@ -219,6 +231,7 @@ class ChallengeEvaluator:
     def _read_reply(self, selector):
         reply = bytearray()
         while True:
+            self._check_ownership()
             # A forked descendant can hold the control socket open after
             # the evaluator dies. Consume any pending reply before failing.
             exited = self._process.poll() is not None

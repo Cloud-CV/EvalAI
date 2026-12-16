@@ -26,6 +26,14 @@ def supports_private_files(request):
     return request.headers.get("X-EvalAI-Worker-Files") == "1"
 
 
+def requests_code_upload_metadata(request, challenge):
+    """A code-upload worker needs dispatch state without any file access."""
+    return (
+        challenge.is_docker_based
+        and request.headers.get("X-EvalAI-Worker") == "code-upload"
+    )
+
+
 def multipart_signer(submission):
     """Only complete uploads started under the private submission policy."""
     return Signer(
