@@ -286,6 +286,12 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.queue_pending_scoring_messages",
         "schedule": datetime.timedelta(minutes=5),
     },
+    "notify-remote-stuck-submissions": {
+        "task": (
+            "jobs.tasks.notify_remote_challenge_hosts_of_stale_submissions_task"
+        ),
+        "schedule": datetime.timedelta(minutes=30),
+    },
 }
 
 # CORS Settings
@@ -441,6 +447,14 @@ OUTREACH_FROM_EMAIL = os.environ.get(
     "EvalAI Team <team@eval.ai>",
 )
 
+# Remote challenges: alert hosts when submissions stay in ``submitted``.
+REMOTE_STUCK_SUBMISSION_THRESHOLD_MINUTES = int(
+    os.environ.get("REMOTE_STUCK_SUBMISSION_THRESHOLD_MINUTES", "120")
+)
+REMOTE_STUCK_SUBMISSION_ALERT_COOLDOWN_HOURS = int(
+    os.environ.get("REMOTE_STUCK_SUBMISSION_ALERT_COOLDOWN_HOURS", "6")
+)
+
 SENDGRID_SETTINGS = {
     "TEMPLATES": {
         "CHALLENGE_INVITATION": os.environ.get(
@@ -463,6 +477,9 @@ SENDGRID_SETTINGS = {
         ),
         "OUTREACH_BENCHMARK_HOSTING": os.environ.get(
             "SENDGRID_OUTREACH_BENCHMARK_HOSTING_TEMPLATE_ID"
+        ),
+        "STUCK_REMOTE_SUBMISSIONS_EMAIL": os.environ.get(
+            "SENDGRID_STUCK_REMOTE_SUBMISSIONS_TEMPLATE_ID"
         ),
     }
 }
