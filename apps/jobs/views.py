@@ -40,6 +40,7 @@ from django.core.signing import BadSignature
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Prefetch, Q
 from django.http import HttpResponse
+from django.urls import reverse
 from django.utils import dateparse, timezone
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -3461,8 +3462,23 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
                 raise BadSignature
             original_id = multipart_signer(submission).unsign(upload_id)
         except BadSignature:
+            recovery = {"error": "Invalid or outdated upload."}
+            if submission.status in (
+                Submission.SUBMITTED,
+                Submission.SUBMITTING,
+            ):
+                recovery.update(
+                    error="Invalid or outdated upload. Cancel this pending submission before starting a new upload.",
+                    cancel_url=reverse(
+                        "jobs:update_submission_meta",
+                        kwargs={
+                            "challenge_pk": challenge.pk,
+                            "submission_pk": submission.pk,
+                        },
+                    ),
+                )
             return Response(
-                {"error": "Invalid or outdated upload. Start a new upload."},
+                recovery,
                 status=status.HTTP_400_BAD_REQUEST,
             )
         data = complete_s3_multipart_file_upload(

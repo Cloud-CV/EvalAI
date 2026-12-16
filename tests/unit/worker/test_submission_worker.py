@@ -1204,6 +1204,35 @@ class RunSubmissionEvaluationExceptionTest(BaseAPITestClass):
 
 class MainFunctionTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.GracefulKiller")
+    @patch("scripts.workers.submission_worker.delete_old_temp_directories")
+    @patch("scripts.workers.submission_worker.create_dir_as_python_package")
+    @patch(
+        "scripts.workers.submission_worker.load_challenge_and_return_max_submissions"
+    )
+    @patch("scripts.workers.submission_worker.get_or_create_sqs_queue")
+    @patch("scripts.workers.submission_worker.process_submission_message")
+    def test_acknowledge_only_after_successful_processing(
+        self, process, get_queue, load, create, clean, killer
+    ):
+        killer.return_value.kill_now = True
+        load.return_value = (10, self.challenge)
+        failed, succeeded = MagicMock(), MagicMock()
+        failed.body = succeeded.body = '{"submission_pk": 1}'
+        get_queue.return_value.receive_messages.return_value = [
+            failed,
+            succeeded,
+        ]
+        process.side_effect = [
+            RuntimeError("Worker file download failed"),
+            None,
+        ]
+        with self.settings(DEBUG=False, TEST=False):
+            main()
+        self.assertEqual(process.call_count, 2)
+        failed.delete.assert_not_called()
+        succeeded.delete.assert_called_once_with()
+
+    @patch("scripts.workers.submission_worker.GracefulKiller")
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.delete_old_temp_directories")
     @patch("scripts.workers.submission_worker.create_dir_as_python_package")

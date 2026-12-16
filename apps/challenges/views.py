@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -3572,13 +3573,27 @@ def get_challenge_phases_by_challenge_pk(request, challenge_pk):
         return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
 
     challenge_phases = ChallengePhase.objects.filter(challenge=challenge_pk)
+    annotation_for = request.query_params.get("annotation_for")
+    if annotation_for is not None:
+        if not supports_private_files(request):
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        if not re.fullmatch(r"[0-9]{1,10}", annotation_for):
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        phase = challenge_phases.filter(pk=annotation_for).first()
+        if phase is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        return Response(
+            {"test_annotation": worker_annotation_url(phase)},
+            headers={"Cache-Control": "private, no-store"},
+        )
     serializer = ChallengePhaseCreateSerializer(
         challenge_phases, context={"request": request}, many=True
     )
     response_data = serializer.data
     if supports_private_files(request):
-        for phase, row in zip(challenge_phases, response_data):
-            row["test_annotation"] = worker_annotation_url(phase)
+        for row in response_data:
+            row["test_annotation"] = None
+            row["request_annotation"] = True
     return Response(
         response_data, headers={"Cache-Control": "private, no-store"}
     )

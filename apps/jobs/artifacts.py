@@ -3,7 +3,6 @@
 import re
 from urllib.parse import urlencode
 
-from base.utils import get_url_from_hostname
 from django.conf import settings
 from django.core.signing import Signer
 from django.urls import reverse
@@ -104,14 +103,13 @@ class ArtifactDownloads:
             submission, field
         ):
             return ""
-        hostname = settings.HOSTNAME
-        if not hostname:
-            hostname = (
-                "localhost:8888"
-                if settings.DEBUG or settings.TEST
-                else settings.ALLOWED_HOSTS[0]
-            )
-        origin = get_url_from_hostname(hostname)
+        # The container hostname is not a browser-facing address.
+        origin = settings.FRONTEND_ORIGIN or (
+            "http://localhost:8888"
+            if settings.DEBUG or settings.TEST
+            else f"https://{settings.ALLOWED_HOSTS[0]}"
+        )
+        origin = origin.rstrip("/")
         query = urlencode({"submission": submission.pk, "field": field})
         return f"{origin}/web/submission-files?{query}"
 

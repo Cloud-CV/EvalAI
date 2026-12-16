@@ -4290,6 +4290,59 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
         super(PresignedURLSubmissionTest, self).setUp()
 
     @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    @mock.patch("jobs.views.complete_s3_multipart_file_upload")
+    def test_replace_outdated_upload_with_one_available_slot(
+        self, complete, presign, ensure_workers
+    ):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            approved_by_admin=True, published=True
+        )
+        self.challenge.participant_teams.add(self.participant_team)
+        self.challenge_phase.max_concurrent_submissions_allowed = 1
+        self.challenge_phase.is_public = True
+        self.challenge_phase.save()
+        presign.return_value = {
+            "upload_id": "new-upload",
+            "presigned_urls": [],
+        }
+        start = reverse_lazy(
+            "jobs:get_submission_file_presigned_url",
+            kwargs={"challenge_phase_pk": self.challenge_phase.pk},
+        )
+        data = {
+            "status": "submitting",
+            "num_file_chunks": 1,
+            "file_name": "input.txt",
+        }
+        initial = self.client.post(start, data)
+        self.assertEqual(initial.status_code, 201)
+        pk = initial.data["submission_pk"]
+        finish = reverse_lazy(
+            "jobs:finish_submission_file_upload",
+            kwargs={
+                "challenge_phase_pk": self.challenge_phase.pk,
+                "submission_pk": pk,
+            },
+        )
+        response = self.client.post(
+            finish, {"parts": "[]", "upload_id": "previous-upload"}
+        )
+        self.assertEqual(response.status_code, 400)
+        complete.assert_not_called()
+        self.assertEqual(self.client.post(start, data).status_code, 406)
+        cancel = self.client.patch(
+            response.data["cancel_url"], {"status": "cancelled"}
+        )
+        self.assertEqual(cancel.status_code, 200)
+        self.assertEqual(
+            Submission.objects.get(pk=pk).status, Submission.CANCELLED
+        )
+        replacement = self.client.post(start, data)
+        self.assertEqual(replacement.status_code, 201)
+        self.assertNotEqual(replacement.data["submission_pk"], pk)
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
     @mock.patch("challenges.utils.get_aws_credentials_for_challenge")
     def test_get_submission_presigned_url(
         self, mock_get_aws_creds, mock_ensure_workers

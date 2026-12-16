@@ -426,6 +426,7 @@ DJANGO_SERVER = os.environ.get("DJANGO_SERVER")
 DJANGO_SERVER_PORT = os.environ.get("DJANGO_SERVER_PORT")
 
 HOSTNAME = os.environ.get("HOSTNAME")
+FRONTEND_ORIGIN = os.environ.get("EVALAI_FRONTEND_ORIGIN")
 
 # Yutori scout integration
 YUTORI_API_KEY = os.environ.get("YUTORI_API_KEY", "")

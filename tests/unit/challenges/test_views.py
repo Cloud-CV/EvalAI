@@ -6376,7 +6376,7 @@ class DownloadAllSubmissionsFileTest(BaseAPITestClass):  # pylint: disable=too-m
                 },
             )
         )
-        with self.settings(HOSTNAME="example.com"):
+        with self.settings(FRONTEND_ORIGIN="http://example.com/"):
             response = self.client.get(self.url, {})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn(
@@ -6386,11 +6386,12 @@ class DownloadAllSubmissionsFileTest(BaseAPITestClass):  # pylint: disable=too-m
         self.assertNotIn(
             self.submission.input_file.name.encode(), response.content
         )
-        with self.settings(HOSTNAME=None):
-            local = self.client.get(self.url)
-        self.assertIn(
-            b"http://localhost:8888/web/submission-files?", local.content
-        )
+        for hostname in (None, "django"):
+            with self.settings(HOSTNAME=hostname, FRONTEND_ORIGIN=None):
+                local = self.client.get(self.url)
+            self.assertIn(
+                b"http://localhost:8888/web/submission-files?", local.content
+            )
 
     def test_bulk_exports_preload_the_challenge_for_authorization(self):
         from challenges.queryset import get_submissions_queryset
@@ -7180,17 +7181,33 @@ class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Cache-Control"], "private, no-store")
         self.assertTrue(response.data)
-        self.assertTrue(
-            all(
-                row["test_annotation"] == url.return_value
-                for row in response.data
+        for row in response.data:
+            self.assertTrue(row["request_annotation"])
+            self.assertIsNone(row["test_annotation"])
+        url.assert_not_called()
+        phase_id = response.data[0]["id"]
+        query = {"annotation_for": phase_id}
+        self.assertEqual(self.client.get(self.url, query).status_code, 400)
+        for invalid in ("bad", "9999999999"):
+            response = self.client.get(
+                self.url,
+                {"annotation_for": invalid},
+                HTTP_X_EVALAI_WORKER_FILES="1",
             )
+            self.assertEqual(response.status_code, 404)
+        url.assert_not_called()
+        response = self.client.get(
+            self.url, query, HTTP_X_EVALAI_WORKER_FILES="1"
         )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertEqual(response.data, {"test_annotation": url.return_value})
+        self.assertEqual(url.call_args.args[0].pk, phase_id)
         url.reset_mock()
         self.client.force_authenticate(user=self.user1)
         self.assertEqual(
             self.client.get(
-                self.url, HTTP_X_EVALAI_WORKER_FILES="1"
+                self.url, query, HTTP_X_EVALAI_WORKER_FILES="1"
             ).status_code,
             401,
         )

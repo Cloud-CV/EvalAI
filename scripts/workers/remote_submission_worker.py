@@ -212,7 +212,15 @@ def extract_challenge_data(challenge, phases):
         )
         # create phase directory
         create_dir(phase_data_directory)
-        annotation_file_url = phase.get("test_annotation")
+        # Acquire a fresh grant after archive extraction and any earlier
+        # transfers. Older servers supply the file directly in the list.
+        if phase.get("request_annotation"):
+            grant = get_challenge_phases_by_challenge_pk(
+                challenge["id"], annotation_for=phase["id"]
+            )
+            annotation_file_url = grant["test_annotation"]
+        else:
+            annotation_file_url = phase.get("test_annotation")
         annotation_file_name = os.path.basename(
             urlsplit(annotation_file_url).path
         )
@@ -245,10 +253,12 @@ def process_submission_callback(body):
     try:
         logger.info("Received submission message")
         process_submission_message(body)
+        return True
     except Exception as exc:
         logger.error(
             "Failed to process submission message (%s)", type(exc).__name__
         )
+        return False
 
 
 def process_submission_message(message):
@@ -411,8 +421,10 @@ def get_submission_by_pk(submission_pk):
     return response
 
 
-def get_challenge_phases_by_challenge_pk(challenge_pk):
+def get_challenge_phases_by_challenge_pk(challenge_pk, annotation_for=None):
     url = URLS.get("get_challenge_phases_by_challenge_pk").format(challenge_pk)
+    if annotation_for is not None:
+        url += "?annotation_for={}".format(int(annotation_for))
     url = return_url_per_environment(url)
     response = make_request(url, "GET")
     return response
@@ -607,11 +619,10 @@ def main():
                     delete_message_from_sqs_queue(message_receipt_handle)
                 elif submission.get("status") == "running":
                     continue
-                else:
-                    message_receipt_handle = message.get("receipt_handle")
-                    process_submission_callback(message_body)
-                    # Let the queue know that the message is processed
-                    delete_message_from_sqs_queue(message_receipt_handle)
+                elif process_submission_callback(message_body):
+                    delete_message_from_sqs_queue(
+                        message.get("receipt_handle")
+                    )
         time.sleep(5)
         if killer.kill_now:
             break

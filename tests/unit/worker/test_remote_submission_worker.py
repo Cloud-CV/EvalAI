@@ -131,6 +131,33 @@ class TestDownloadAndExtractZipFile(unittest.TestCase):
 
 
 class TestLoadChallenge(unittest.TestCase):
+    @patch.object(worker_mod, "GracefulKiller")
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "load_challenge")
+    @patch.object(worker_mod.time, "sleep")
+    @patch.object(worker_mod, "get_message_from_sqs_queue")
+    @patch.object(worker_mod, "get_submission_by_pk")
+    @patch.object(worker_mod, "delete_message_from_sqs_queue")
+    @patch.object(worker_mod, "process_submission_message")
+    def test_acknowledge_only_after_successful_processing(
+        self, process, delete, submission, receive, sleep, load, create, killer
+    ):
+        killer.return_value.kill_now = True
+        receive.return_value = {
+            "body": {"submission_pk": 1},
+            "receipt_handle": "message",
+        }
+        submission.return_value = {"status": "submitted"}
+        process.side_effect = [
+            RuntimeError("Worker file download failed"),
+            None,
+        ]
+        worker_mod.main()
+        delete.assert_not_called()
+        worker_mod.main()
+        self.assertEqual(process.call_count, 2)
+        delete.assert_called_once_with("message")
+
     @patch(
         "scripts.workers.remote_submission_worker.get_challenge_by_queue_name"
     )
@@ -188,6 +215,51 @@ class TestLoadChallenge(unittest.TestCase):
 
 
 class TestExtractChallengeData(unittest.TestCase):
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "create_dir")
+    @patch.object(worker_mod, "ChallengeEvaluator")
+    @patch.object(worker_mod, "download_and_extract_zip_file")
+    @patch.object(worker_mod, "make_request")
+    @patch.object(worker_mod, "download_and_extract_file")
+    def test_fetch_each_annotation_after_archive_and_previous_download(
+        self, download, request, archive, evaluator, mkdir, package
+    ):
+        events = []
+        archive.side_effect = lambda *args: events.append("archive")
+
+        def authorize(url, method):
+            self.assertEqual(method, "GET")
+            phase_id = url.split("annotation_for=")[-1]
+            self.assertTrue(
+                url.endswith(
+                    "/challenges/1235/phases/?annotation_for=" + phase_id
+                )
+            )
+            events.append("authorize " + phase_id)
+            return {
+                "test_annotation": f"https://files.invalid/{phase_id}.json?expires=300"
+            }
+
+        request.side_effect = authorize
+        download.side_effect = lambda url, path: events.append(
+            os.path.basename(path)
+        )
+        self.addCleanup(worker_mod.EVALUATION_SCRIPTS.pop, 1235, None)
+        self.addCleanup(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP.pop, 1235, None
+        )
+        extract_challenge_data(
+            {
+                "id": 1235,
+                "evaluation_script": "https://files.invalid/code.zip",
+            },
+            [{"id": phase, "request_annotation": True} for phase in (1, 2)],
+        )
+        self.assertEqual(
+            events,
+            ["archive", "authorize 1", "1.json", "authorize 2", "2.json"],
+        )
+
     def test_worker_negotiates_private_files(self):
         self.assertEqual(
             worker_mod.get_request_headers()["X-EvalAI-Worker-Files"], "1"

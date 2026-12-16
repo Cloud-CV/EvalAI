@@ -1096,12 +1096,14 @@ def process_submission_callback(body):
         body = yaml.safe_load(body)
         body = dict((k, int(v)) for k, v in body.items())
         process_submission_message(body)
+        return True
     except Exception as exc:
         logger.error(
             "%s Failed to process submission message (%s)",
             SUBMISSION_LOGS_PREFIX,
             type(exc).__name__,
         )
+        return False
 
 
 def load_challenge_and_return_max_submissions(q_params):
@@ -1138,28 +1140,25 @@ def main():
     else:
         q_params["end_date__gte"] = timezone.now()
 
-    if settings.DEBUG or settings.TEST:
-        if eval(LIMIT_CONCURRENT_SUBMISSION_PROCESSING):
-            if not challenge_pk:
-                logger.exception(
-                    "{} Please add CHALLENGE_PK for the challenge to be loaded in the docker.env file.".format(
-                        WORKER_LOGS_PREFIX
-                    )
-                )
-                sys.exit(1)
-            (
-                maximum_concurrent_submissions,
-                challenge,
-            ) = load_challenge_and_return_max_submissions(q_params)
-        else:
-            challenges = Challenge.objects.filter(**q_params)
-            for challenge in challenges:
-                load_challenge(challenge)
-    else:
+    local = settings.DEBUG or settings.TEST
+    limit_concurrency = not local or str(
+        LIMIT_CONCURRENT_SUBMISSION_PROCESSING
+    ).lower() in ("1", "true", "yes")
+    if limit_concurrency:
+        if local and not challenge_pk:
+            logger.error(
+                "%s A challenge ID is required for limited concurrency.",
+                WORKER_LOGS_PREFIX,
+            )
+            sys.exit(1)
         (
             maximum_concurrent_submissions,
             challenge,
         ) = load_challenge_and_return_max_submissions(q_params)
+    else:
+        challenges = Challenge.objects.filter(**q_params)
+        for challenge in challenges:
+            load_challenge(challenge)
 
     # create submission base data directory
     create_dir_as_python_package(SUBMISSION_DATA_BASE_DIR)
@@ -1171,40 +1170,15 @@ def main():
                 "is_static_dataset_code_upload_submission"
             ):
                 continue
-            if settings.DEBUG or settings.TEST:
-                if eval(LIMIT_CONCURRENT_SUBMISSION_PROCESSING):
-                    current_running_submissions_count = (
-                        Submission.objects.filter(
-                            challenge_phase__challenge=challenge.id,
-                            status="running",
-                        ).count()
-                    )
-                    if (
-                        current_running_submissions_count
-                        == maximum_concurrent_submissions
-                    ):
-                        pass
-                    else:
-                        process_submission_callback(message.body)
-                        # Let the queue know that the message is processed
-                        message.delete()
-                else:
-                    process_submission_callback(message.body)
-                    # Let the queue know that the message is processed
-                    message.delete()
-            else:
-                current_running_submissions_count = Submission.objects.filter(
+            if limit_concurrency:
+                running = Submission.objects.filter(
                     challenge_phase__challenge=challenge.id, status="running"
                 ).count()
-                if (
-                    current_running_submissions_count
-                    == maximum_concurrent_submissions
-                ):
-                    pass
-                else:
-                    process_submission_callback(message.body)
-                    # Let the queue know that the message is processed
-                    message.delete()
+                if running >= maximum_concurrent_submissions:
+                    continue
+            # An unsuccessful fetch must remain available for redelivery.
+            if process_submission_callback(message.body):
+                message.delete()
         if killer.kill_now:
             break
         time.sleep(60)
