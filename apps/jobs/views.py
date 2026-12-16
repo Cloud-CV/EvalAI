@@ -46,8 +46,11 @@ from drf_spectacular.utils import (
     OpenApiResponse,
     extend_schema,
 )
-from hosts.models import ChallengeHost
-from hosts.utils import is_user_a_host_of_challenge, is_user_a_staff_or_host
+from hosts.utils import (
+    is_user_a_host_of_challenge,
+    is_user_a_staff_or_host,
+    is_user_part_of_host_team,
+)
 from participants.models import ParticipantTeam
 from participants.utils import (
     get_participant_team_id_of_user_for_a_challenge,
@@ -1103,10 +1106,8 @@ def get_submission_by_pk(request, submission_id):
 
     host_team = submission.challenge_phase.challenge.creator
     if (
-        request.user.id == submission.created_by.id
-        or ChallengeHost.objects.filter(
-            user=request.user.id, team_name__pk=host_team.pk
-        ).exists()
+        request.user.id == submission.created_by_id
+        or is_user_part_of_host_team(request.user, host_team)
     ):
         if request.method == "GET":
             serializer = SubmissionSerializer(

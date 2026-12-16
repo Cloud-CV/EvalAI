@@ -213,13 +213,11 @@ def challenge_list(request, challenge_host_team_pk):
         return paginator.get_paginated_response(response_data)
 
     elif request.method == "POST":
-        if not ChallengeHost.objects.filter(
-            user=request.user, team_name_id=challenge_host_team_pk
-        ).exists():
-            response_data = {
-                "error": "Sorry, you do not belong to this Host Team!"
-            }
-            return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
+        membership_error = get_challenge_host_team_membership_error(
+            request, challenge_host_team_pk
+        )
+        if membership_error:
+            return membership_error
 
         serializer = ZipChallengeSerializer(
             data=request.data,
@@ -255,7 +253,9 @@ def challenge_detail(request, challenge_host_team_pk, challenge_pk):
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     try:
-        challenge = Challenge.objects.get(pk=challenge_pk)
+        challenge = Challenge.objects.get(
+            pk=challenge_pk, creator=challenge_host_team
+        )
     except Challenge.DoesNotExist:
         response_data = {"error": "Challenge does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
@@ -4433,6 +4433,12 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
     except ChallengeHostTeam.DoesNotExist:
         response_data = {"error": "ChallengeHostTeam does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+
+    membership_error = get_challenge_host_team_membership_error(
+        request, challenge_host_team_pk
+    )
+    if membership_error:
+        return membership_error
 
     challenge_queryset = Challenge.objects.filter(
         github_repository=request.data["GITHUB_REPOSITORY"], is_disabled=False

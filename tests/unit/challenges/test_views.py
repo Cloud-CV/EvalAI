@@ -566,6 +566,29 @@ class CreateChallengeTest(BaseAPITestClass):
         response = self.client.post(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
+    def test_deactivated_member_cannot_create_a_challenge(self):
+        member = ChallengeHost.objects.create(
+            user=self.participant_user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.WRITE,
+        )
+        url = reverse_lazy(
+            "hosts:get_challenge_host_details",
+            kwargs={
+                "challenge_host_team_pk": self.challenge_host_team.pk,
+                "pk": member.pk,
+            },
+        )
+        response = self.client.patch(url, {"status": ChallengeHost.DENIED})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.post(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(
+            Challenge.objects.filter(title=self.data["title"]).exists()
+        )
+
 
 class GetParticularChallenge(BaseAPITestClass):
     def setUp(self):
@@ -826,6 +849,30 @@ class UpdateParticularChallenge(BaseAPITestClass):
             "title": self.update_challenge_title,
             "submission_guidelines": self.update_submission_guidelines,
         }
+
+    def test_deactivated_founder_cannot_edit_the_challenge(self):
+        self.challenge_host.status = ChallengeHost.DENIED
+        self.challenge_host.save()
+        response = self.client.patch(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.title, "Test Challenge")
+
+    def test_cannot_move_challenge_to_another_host_team_by_editing(self):
+        other = ChallengeHostTeam.objects.create(
+            team_name="Other team", created_by=self.participant_user
+        )
+        url = reverse_lazy(
+            "challenges:get_challenge_detail",
+            kwargs={
+                "challenge_host_team_pk": other.pk,
+                "challenge_pk": self.challenge.pk,
+            },
+        )
+        response = self.client.patch(url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.creator, self.challenge_host_team)
 
     def test_particular_challenge_partial_update(self):
         # pylint: disable=attribute-defined-outside-init
@@ -7912,6 +7959,12 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         self.challenge_host_team = ChallengeHostTeam.objects.create(
             team_name="Test Challenge Host Team", created_by=self.user
         )
+        self.challenge_host = ChallengeHost.objects.create(
+            user=self.user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.SELF,
+            permissions=ChallengeHost.ADMIN,
+        )
 
         with open(
             join(
@@ -7968,6 +8021,28 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         response = self.client.post(self.url, {})
         self.assertEqual(list(response.data.values())[0], expected["error"])
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_inactive_host_cannot_create_a_challenge_using_github(self):
+        self.challenge_host.status = ChallengeHost.DENIED
+        self.challenge_host.save()
+        url = reverse_lazy(
+            "challenges:create_or_update_github_challenge",
+            kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
+        )
+        with mock.patch("challenges.views.requests.get") as download:
+            download.return_value.status_code = 200
+            download.return_value.content = self.test_zip_file.read()
+            response = self.client.post(
+                url,
+                {
+                    "GITHUB_REPOSITORY": "https://github.com/example/benchmark",
+                    "zip_configuration": self.input_zip_file,
+                },
+                format="multipart",
+            )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        download.assert_not_called()
+        self.assertFalse(ChallengeConfiguration.objects.exists())
 
     def test_create_challenge_using_github_success(self):
         self.url = reverse_lazy(
@@ -8043,15 +8118,6 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         self.assertEqual(initial_challenge_configs.count(), 1)
         initial_challenge_config = initial_challenge_configs.first()
         initial_challenge_config_pk = initial_challenge_config.pk
-
-        # Create ChallengeHost so user is recognized as a host of the challenge
-        # This is needed for the update request to pass the permission check
-        ChallengeHost.objects.create(
-            user=self.user,
-            team_name=self.challenge_host_team,
-            status=ChallengeHost.ACCEPTED,
-            permissions=ChallengeHost.ADMIN,
-        )
 
         # Second push - update challenge
         # Create fresh zip files for second request
@@ -8158,13 +8224,6 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             response.status_code,
             201,
             f"Create failed: {response.data if hasattr(response, 'data') else response.content}",
-        )
-
-        ChallengeHost.objects.create(
-            user=self.user,
-            team_name=self.challenge_host_team,
-            status=ChallengeHost.ACCEPTED,
-            permissions=ChallengeHost.ADMIN,
         )
 
         # Second push - update challenge, capture query count
