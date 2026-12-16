@@ -117,6 +117,8 @@ fetch_all_challenge_queue_names() {
 }
 
 perform_auto_deploy() {
+    # Reserve exit 75 for the explicit readiness result from the remote shell.
+    trap 'exit 1' ERR
     validate_target_environment
     require_variable AWS_ACCOUNT_ID
 
@@ -182,8 +184,10 @@ perform_auto_deploy() {
             "    ProxyCommand ${ssh_proxy_via_session_manager}"
     } >"${ssh_deploy_client_config}"
 
+    trap - ERR
     ssh -F "${ssh_deploy_client_config}" evalai-deploy-target <<ENDSSH
 set -euo pipefail
+trap 'exit 1' ERR
 
 cd ~/Projects/EvalAI
 export AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID}"
@@ -282,7 +286,11 @@ fi
 
 # A failed web readiness check must fail the release without skipping the
 # independent worker refresh or replacing the containers a second time.
-docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --no-recreate --wait --wait-timeout 90 django nodejs celery memcached
+if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --no-recreate --no-deps --wait --wait-timeout 90 nodejs; then
+    # Report this specific failure to CI after core startup and refresh.
+    echo "ERROR: Frontend did not become ready after deployment." >&2
+    exit 75
+fi
 ENDSSH
 }
 

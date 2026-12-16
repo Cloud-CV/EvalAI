@@ -338,6 +338,7 @@ jobs:
           echo "known_hosts_path=${known_hosts_path}" >> "$GITHUB_OUTPUT"
 
       - name: Package and deploy services
+        id: deploy_services
         env:
           AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
@@ -353,7 +354,13 @@ jobs:
         run: |
           export COMMIT_ID="$(git rev-parse HEAD)"
           bash ./scripts/deployment/push.sh
-          bash ./scripts/deployment/deploy.sh auto_deploy
+          bash ./scripts/deployment/deploy.sh auto_deploy || {
+            result=$?
+            if [[ "$result" == 75 ]]; then
+              echo "frontend_readiness_failed=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit "$result"
+          }
 
       # Deploying this Lambda by hand meant its code and its EventBridge sweep
       # schedule could silently fall behind the repository: production ran a
@@ -361,6 +368,9 @@ jobs:
       # dropped event-driven invocation left a nodegroup running indefinitely
       # with nothing to reconcile it.
       - name: Deploy EKS node autoscale Lambda
+        # Keep the release failed but reconcile the independent sweep if
+        # only the final frontend readiness check failed.
+        if: success() || (failure() && !cancelled() && steps.deploy_services.outputs.frontend_readiness_failed == 'true')
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
           ENVIRONMENT: ${{ steps.deployment_context.outputs.deployment_environment_name }}
