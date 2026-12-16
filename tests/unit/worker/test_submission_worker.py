@@ -834,6 +834,7 @@ class RunSubmissionRemoteEvaluationTest(BaseAPITestClass):
         ]
         self.assertIsNone(targets["stdout"])
         self.assertIsNone(targets["stderr"])
+        mock_open_builtin.return_value.write.assert_not_called()
         mock_multiout.assert_not_called()
         mock_rmtree.assert_called_with(temp_run_dir)
 

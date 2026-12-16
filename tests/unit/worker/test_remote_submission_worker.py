@@ -549,7 +549,10 @@ class TestRunSubmission(unittest.TestCase):
         phase_pk = 2
         submission_pk = 3
         challenge_phase = {"id": phase_pk, "codename": "phase-code"}
-        submission = {"id": submission_pk}
+        submission = {
+            "id": submission_pk,
+            "environment_log_file": "private-link",
+        }
         user_annotation_file_path = "/tmp/user.txt"
         remote_evaluation = False
 
@@ -576,6 +579,11 @@ class TestRunSubmission(unittest.TestCase):
 
         mock_update_status.assert_called()
         mock_update_data.assert_called()
+        self.assertEqual(
+            mock_eval.evaluate.call_args[1]["submission_metadata"],
+            {"id": submission_pk},
+        )
+        self.assertEqual(submission["environment_log_file"], "private-link")
         self.assertIs(
             mock_eval.evaluate.call_args[1]["stdout"],
             mock_open_func.return_value,

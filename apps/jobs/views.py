@@ -121,7 +121,7 @@ def _save_worker_logs(request, submission, *, include_environment=False):
     if include_environment:
         fields.append("environment_log")
     for field in fields:
-        content = redact(request.data.get(field, "") or "")
+        content = redact.diagnostic(request.data.get(field, "") or "")
         target = getattr(submission, f"{field}_file")
         target.save(
             f"{field}.txt", ContentFile(content.encode("utf-8")), save=False
