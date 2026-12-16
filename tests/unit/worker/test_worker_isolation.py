@@ -626,6 +626,7 @@ def evaluate(submission_metadata):
         "[global]\nno-index = private",
         "private",
     ],
+    ids=lambda _: "invalid-config",
 )
 def test_invalid_pip_config_fails_without_echoing_secrets(
     worker_dir, monkeypatch, source

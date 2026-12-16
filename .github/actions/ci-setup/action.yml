@@ -25,6 +25,15 @@ runs:
         python-version: ${{ env.PYTHON_RUNTIME_VERSION }}
         cache: pip
 
+    - name: Use a clean Docker client configuration for fork builds
+      if: >-
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name != github.repository
+      shell: bash
+      run: |
+        config_dir="$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXXXX")"
+        echo "DOCKER_CONFIG=$config_dir" >> "$GITHUB_ENV"
+
     - name: Validate Docker Compose availability
       shell: bash
       run: |
