@@ -250,6 +250,7 @@ def handle_submission_rerun(submission, updated_status):
         "challenge_pk": submission.challenge_phase.challenge.pk,
         "phase_pk": submission.challenge_phase.pk,
         "submission_pk": submission.pk,
+        "evaluation_attempt": submission.evaluation_attempt,
         "is_static_dataset_code_upload_submission": False,
     }
 
@@ -333,6 +334,7 @@ def handle_submission_resume(submission, updated_status):
         "challenge_pk": submission.challenge_phase.challenge.pk,
         "phase_pk": submission.challenge_phase.pk,
         "submission_pk": submission.pk,
+        "evaluation_attempt": submission.evaluation_attempt,
         "is_static_dataset_code_upload_submission": False,
     }
 

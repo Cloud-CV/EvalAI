@@ -1,3 +1,4 @@
+import json
 import os
 from unittest.mock import MagicMock, patch
 
@@ -570,6 +571,10 @@ def test_publish_submission_message_standard_no_fifo_params(
     call_kwargs = mock_queue.send_message.call_args[1]
     assert "MessageGroupId" not in call_kwargs
     assert "MessageDeduplicationId" not in call_kwargs
+    assert json.loads(call_kwargs["MessageBody"])["evaluation_attempt"] == 0
+    publish_submission_message(dict(message, evaluation_attempt=123))
+    retried = mock_queue.send_message.call_args[1]
+    assert json.loads(retried["MessageBody"])["evaluation_attempt"] == 123
 
 
 @patch("base.utils.boto3.resource")

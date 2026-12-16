@@ -13,6 +13,7 @@ from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from django.db.models.functions import Now
 
+from .code_upload_pending import awaiting_scoring_filter
 from .models import EvaluationLease, Submission
 
 LEASE_DURATION = timedelta(minutes=2)
@@ -45,8 +46,10 @@ def _at_capacity(challenge, submission_pk):
         or challenge.remote_evaluation
     ):
         # External jobs can be running without ever acquiring a local lease.
-        occupied |= Q(status=Submission.RUNNING) & ~Q(
-            pk__in=EvaluationLease.objects.values("pk")
+        occupied |= (
+            Q(status=Submission.RUNNING)
+            & ~Q(pk__in=EvaluationLease.objects.values("pk"))
+            & ~awaiting_scoring_filter(challenge)
         )
     running = Submission.objects.filter(
         occupied, challenge_phase__challenge_id=challenge.pk
@@ -59,6 +62,7 @@ class _Claim:
         self.pk = pk
         self.owner = uuid4()
         self.deadline = monotonic() + LOCAL_TIMEOUT
+        self.lost = Event()
 
     def owned(self):
         return EvaluationLease.objects.filter(
@@ -94,11 +98,20 @@ class _Claim:
         )
         if submission is None:
             return None
+        if submission.status in (
+            Submission.CANCELLED,
+            Submission.ARCHIVED,
+            Submission.FINISHED,
+            Submission.FAILED,
+            Submission.PARTIALLY_EVALUATED,
+        ):
+            return None
         if (
             challenge
             and submission.challenge_phase.challenge_id != challenge.pk
         ):
-            return None
+            # A compatible worker still needs this shared-queue delivery.
+            return False
         lease = EvaluationLease.objects.filter(pk=self.pk)
         if (
             submission.status == Submission.RUNNING
@@ -114,14 +127,6 @@ class _Claim:
                     self.pk,
                 )
             return False
-        if submission.status in (
-            Submission.CANCELLED,
-            Submission.ARCHIVED,
-            Submission.FINISHED,
-            Submission.FAILED,
-            Submission.PARTIALLY_EVALUATED,
-        ):
-            return None
         if challenge and _at_capacity(challenge, self.pk):
             return False
         fields = {"owner": self.owner, "expires_at": Now() + LEASE_DURATION}
@@ -138,13 +143,23 @@ class _Claim:
 
     def renew(self):
         start = monotonic()
-        if start >= self.deadline or not self.owned().filter(
-            expires_at__gt=Now()
-        ).update(expires_at=Now() + LEASE_DURATION):
-            self.deadline = 0
+        # Cancellation stops the scorer via its polling loop. Keep the slot
+        # reserved until the coordinator has reaped the child and exits.
+        cancelled = Submission.objects.filter(
+            pk=self.pk, status=Submission.CANCELLED
+        )
+        if (
+            self.lost.is_set()
+            or start >= self.deadline
+            or not self.owned()
+            .filter(expires_at__gt=Now())
+            .exclude(submission_id__in=cancelled.values("pk"))
+            .update(expires_at=Now() + LEASE_DURATION)
+        ):
+            self.lost.set()
             return False
         self.deadline = start + LOCAL_TIMEOUT
-        return monotonic() < self.deadline
+        return not self.lost.is_set() and monotonic() < self.deadline
 
     def heartbeat(self, stop):
         # This thread has an independent Django connection. A transient
@@ -163,7 +178,9 @@ class _Claim:
 def evaluation_is_current():
     """Nonblocking check for the scorer's process and pipe polling loops."""
     claim = _current.get()
-    return claim is None or monotonic() < claim.deadline
+    return claim is None or (
+        not claim.lost.is_set() and monotonic() < claim.deadline
+    )
 
 
 def check_evaluation_owner():

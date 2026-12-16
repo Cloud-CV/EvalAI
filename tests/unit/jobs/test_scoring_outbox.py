@@ -30,6 +30,18 @@ class ScoringOutboxTest(CodeUploadPendingTestCase):
         return submission.scoring_publish_pending_since
 
     @mock.patch(PUBLISH)
+    def test_a_resumed_attempt_keeps_its_identity_on_redelivery(self, publish):
+        submission = self.predictions_saved(ago=SCORING_PUBLISH_GRACE)
+        submission.rerun_resumed_at = self.now
+        submission.save(update_fields=["rerun_resumed_at"])
+        self.assertEqual(queue_pending_scoring(now=self.now), [submission.pk])
+        self.assertGreater(submission.evaluation_attempt, 0)
+        self.assertEqual(
+            publish.call_args.args[0]["evaluation_attempt"],
+            submission.evaluation_attempt,
+        )
+
+    @mock.patch(PUBLISH)
     def test_a_lost_message_is_queued_once_its_upload_has_ended(
         self, mock_publish
     ):

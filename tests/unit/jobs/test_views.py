@@ -3561,6 +3561,24 @@ class UpdateSubmissionTest(BaseAPITestClass):
                 )
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_status_report_preserves_concurrent_publication(self, _autoscale):
+        submission = Submission.objects.filter(pk=self.submission.pk)
+        submission.update(is_public=False, when_made_public=None)
+        published_at = timezone.now()
+
+        def confirm_upload(*args):
+            submission.update(is_public=True, when_made_public=published_at)
+            return None, None
+
+        with mock.patch(
+            "jobs.views.get_code_upload_job_timing", side_effect=confirm_upload
+        ):
+            self.report_job_status("running")
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assertTrue(self.submission.is_public)
+        self.assertEqual(self.submission.when_made_public, published_at)
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
     def test_reporting_queued_or_running_records_the_job_deadline(
         self, _mock_autoscale
     ):

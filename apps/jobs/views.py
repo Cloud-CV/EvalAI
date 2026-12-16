@@ -1762,8 +1762,13 @@ def update_submission(request, challenge_pk):
                 submission.job_deadline_at,
                 submission.challenge_phase.challenge.submission_time_limit,
             )
-            serializer.save(
-                job_time_limit=job_time_limit, job_deadline_at=job_deadline_at
+            save_submission_fields(
+                submission,
+                {
+                    **serializer.validated_data,
+                    "job_time_limit": job_time_limit,
+                    "job_deadline_at": job_deadline_at,
+                },
             )
         trigger_eks_node_autoscale(
             challenge_pk,
@@ -2194,8 +2199,9 @@ def update_partially_evaluated_submission(request, challenge_pk):
         submission_status = request.data.get("submission_status", "").lower()
         job_name = request.data.get("job_name", "").lower()
         submission = get_submission_model(submission_pk)
+        jobs = submission.job_name
         if job_name:
-            submission.job_name = [*(submission.job_name or []), job_name]
+            submission.job_name = [*(jobs or []), job_name]
         if submission_status not in [
             Submission.RUNNING,
             Submission.PARTIALLY_EVALUATED,
@@ -3579,6 +3585,7 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 
     submission_message = {
         "submission_pk": submission.pk,
+        "evaluation_attempt": submission.evaluation_attempt,
         "phase_pk": submission.challenge_phase_id,
         "challenge_pk": challenge.pk,
     }

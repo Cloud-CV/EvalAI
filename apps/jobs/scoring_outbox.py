@@ -45,14 +45,15 @@ def queue_for_scoring(submission, pending_since):
     ``pending_since``: a resumed run sets a mark of its own. Raises whatever
     publishing raises, and the mark then stays for queue_pending_scoring.
     """
-    publish_submission_message(
-        {
-            "challenge_pk": submission.challenge_phase.challenge_id,
-            "phase_pk": submission.challenge_phase_id,
-            "submission_pk": submission.pk,
-            "is_static_dataset_code_upload_submission": False,
-        }
-    )
+    message = {
+        "challenge_pk": submission.challenge_phase.challenge_id,
+        "phase_pk": submission.challenge_phase_id,
+        "submission_pk": submission.pk,
+        "is_static_dataset_code_upload_submission": False,
+    }
+    if submission.rerun_resumed_at:
+        message["evaluation_attempt"] = submission.evaluation_attempt
+    publish_submission_message(message)
     Submission.objects.filter(
         pk=submission.pk, scoring_publish_pending_since=pending_since
     ).update(scoring_publish_pending_since=None)

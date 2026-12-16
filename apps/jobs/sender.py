@@ -63,7 +63,11 @@ def publish_submission_message(message, *, notify=True):
     submission = None
     if queue_name.endswith(".fifo") or slack_url:
         submission = get_submission_model(message["submission_pk"])
-    send_kwargs = {"MessageBody": json.dumps(message)}
+    # Initial sends have no resume timestamp. Producers of subsequent runs
+    # supply the attempt they own, even if a newer run has since started.
+    send_kwargs = {
+        "MessageBody": json.dumps({"evaluation_attempt": 0, **message})
+    }
     if queue_name.endswith(".fifo"):
         # Group by phase + participant team so:
         # - submissions from the same team stay ordered within a phase
