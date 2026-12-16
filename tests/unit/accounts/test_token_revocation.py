@@ -14,14 +14,14 @@ from accounts.serializers import (
 from accounts.token_revocation import revoke_all_user_tokens
 from allauth.account.adapter import get_adapter
 from allauth.account.models import EmailAddress
-from django.contrib.auth import SESSION_KEY
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth import SESSION_KEY, authenticate
+from django.contrib.auth.hashers import PBKDF2SHA1PasswordHasher, make_password
 from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import PermissionDenied
 from django.core.management import call_command
 from django.db import DatabaseError, connection, transaction
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse_lazy
 from django.utils import timezone
 from django.utils.encoding import force_bytes
@@ -150,6 +150,21 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
             )
         self.assertFalse(JwtToken.objects.filter(user=self.user).exists())
 
+    def test_refresh_rechecks_expiry_after_waiting_for_the_user_lock(self):
+        refresh = RefreshToken.for_user(self.user)
+        self.client.force_authenticate(self.user, refresh)
+        # Authentication succeeded earlier. The account lock is acquired
+        # after the credential has expired.
+        with patch(
+            "django.utils.timezone.now",
+            return_value=refresh.current_time + timedelta(days=400),
+        ):
+            response = self.client.get(
+                reverse_lazy("accounts:refresh_auth_token")
+            )
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(JwtToken.objects.filter(user=self.user).exists())
+
     def test_completed_password_change_blocks_in_flight_token_issuance(self):
         changed = User.objects.get(pk=self.user.pk)
         changed.set_password(self.new_password)
@@ -270,6 +285,80 @@ class RevokeAllUserTokensTest(BaseAPITestClass):
         )
         with self.assertRaises(TokenError):
             RefreshToken(str(refresh))
+
+
+@override_settings(
+    PASSWORD_HASHERS=[
+        "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+        "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
+    ]
+)
+class PasswordUpgradeTest(TransactionTestCase):
+    def setUp(self):
+        self.value = secrets.token_urlsafe(24)
+        self.user = User.objects.create(
+            username="upgrade",
+            password=make_password(self.value, hasher="pbkdf2_sha1"),
+        )
+        self.token = ExpiringToken.objects.create(user=self.user)
+
+    def test_login_upgrades_the_hash_without_revoking_existing_access(self):
+        signed_in = authenticate(
+            username=self.user.username, password=self.value
+        )
+        self.user.refresh_from_db()
+        self.assertEqual(signed_in.pk, self.user.pk)
+        self.assertTrue(self.user.password.startswith("pbkdf2_sha256$"))
+        self.assertTrue(signed_in.password == self.user.password)
+        self.assertTrue(
+            ExpiringToken.objects.filter(pk=self.token.pk).exists()
+        )
+
+    def test_password_validation_is_read_only_for_legacy_hashes(self):
+        original = self.user.password
+        serializer = CustomPasswordChangeSerializer(
+            context={"request": SimpleNamespace(user=self.user)}
+        )
+        serializer.validate_old_password(self.value)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.password == original)
+        self.assertTrue(
+            ExpiringToken.objects.filter(pk=self.token.pk).exists()
+        )
+
+    def test_inactive_user_cannot_sign_in_after_a_hash_upgrade(self):
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+        self.assertIsNone(
+            authenticate(username=self.user.username, password=self.value)
+        )
+
+    def assert_reset_wins(self, username):
+        verify = PBKDF2SHA1PasswordHasher.verify
+        replacement = secrets.token_urlsafe(24)
+
+        def finish_reset(hasher, value, encoded):
+            valid = verify(hasher, value, encoded)
+            get_adapter().set_password(self.user, replacement)
+            self.current = ExpiringToken.objects.create(user=self.user)
+            self.refresh = RefreshToken.for_user(self.user)
+            return valid
+
+        with patch.object(PBKDF2SHA1PasswordHasher, "verify", finish_reset):
+            result = authenticate(username=username, password=self.value)
+        self.assertIsNone(result)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(replacement))
+        self.assertTrue(
+            ExpiringToken.objects.filter(pk=self.current.pk).exists()
+        )
+        self.refresh.check_blacklist()
+
+    def test_django_upgrade_cannot_undo_a_concurrent_reset(self):
+        self.assert_reset_wins(self.user.username)
+
+    def test_allauth_upgrade_cannot_undo_a_concurrent_reset(self):
+        self.assert_reset_wins(self.user.username.upper())
 
 
 class OtherPasswordWritersTest(TransactionTestCase):

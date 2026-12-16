@@ -14,6 +14,7 @@ is logged out so any server-side session is cleared.
 
 from django.contrib.auth import logout
 from django.contrib.auth.models import User
+from django.utils import timezone
 from rest_framework import exceptions
 from rest_framework_expiring_authtoken.authentication import (
     ExpiringTokenAuthentication as BaseExpiringTokenAuthentication,
@@ -70,7 +71,8 @@ def lock_token_owner(user, credential=None):
             raise exceptions.AuthenticationFailed("Please sign in again.")
     elif isinstance(credential, RefreshToken):
         try:
-            credential.check_exp()
+            # Simple JWT defaults to the time captured before the lock wait.
+            credential.check_exp(current_time=timezone.now())
             credential.check_blacklist()
         except TokenError as exc:
             raise exceptions.AuthenticationFailed(

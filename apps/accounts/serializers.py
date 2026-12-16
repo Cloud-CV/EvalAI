@@ -1,6 +1,7 @@
 from allauth.account.models import EmailAddress
 from base.utils import get_user_by_email
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password
 from django.contrib.auth.models import User
 from django.db import transaction
 from participants.utils import (
@@ -350,6 +351,12 @@ class CustomPasswordChangeSerializer(
     AtomicPasswordSaveMixin, PasswordChangeSerializer
 ):
     """Save a validated password change and revoke previous credentials."""
+
+    def validate_old_password(self, value):
+        # Validation must be read-only. The locked save replaces the hash.
+        if not check_password(value, self.user.password):
+            raise ValidationError("Invalid password")
+        return value
 
 
 class CustomPasswordResetConfirmSerializer(

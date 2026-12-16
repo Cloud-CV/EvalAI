@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from accounts.bounce_handler import handle_bounce, handle_complaint
@@ -6,6 +7,8 @@ from allauth.account.models import EmailAddress
 from django.contrib.auth.models import User
 from django.db import DatabaseError
 from django.test import TestCase
+from django.utils import timezone
+from rest_framework_expiring_authtoken.models import ExpiringToken
 
 
 class BounceHandlerTestBase(TestCase):
@@ -34,6 +37,9 @@ class BounceHandlerTestBase(TestCase):
             verified=False,
         )
 
+    def _mail(self):
+        return {"timestamp": timezone.now().isoformat()}
+
     def _make_bounce_obj(self, bounce_type, emails):
         return {
             "bounceType": bounce_type,
@@ -60,10 +66,14 @@ class TestHandleBounce(BounceHandlerTestBase):
         with patch(
             "accounts.token_revocation.revoke_all_user_tokens",
             side_effect=revoke,
-        ), self.assertLogs("accounts.bounce_handler", level="ERROR") as log:
+        ), self.assertLogs(
+            "accounts.bounce_handler", level="ERROR"
+        ) as log, self.assertRaisesRegex(
+            RuntimeError, "notification"
+        ) as failure:
             handle_bounce(
                 sender=None,
-                mail_obj={},
+                mail_obj=self._mail(),
                 bounce_obj=self._make_bounce_obj("Permanent", emails),
                 raw_message={},
             )
@@ -73,6 +83,75 @@ class TestHandleBounce(BounceHandlerTestBase):
         self.assertFalse(other.is_active)
         for email in emails:
             self.assertNotIn(email, str(log.output))
+            self.assertNotIn(email, str(failure.exception))
+        handle_bounce(
+            sender=None,
+            mail_obj=self._mail(),
+            bounce_obj=self._make_bounce_obj("Permanent", emails),
+            raw_message={},
+        )
+        self.unverified_user.refresh_from_db()
+        self.assertFalse(self.unverified_user.is_active)
+
+    def test_notification_sent_before_signup_does_not_affect_new_owner(self):
+        token = ExpiringToken.objects.create(user=self.unverified_user)
+        before_signup = self.verified_user.date_joined - timedelta(days=1)
+        emails = [self.verified_user.email, self.unverified_user.email]
+        original = {"timestamp": before_signup.isoformat()}
+        handle_bounce(
+            sender=None,
+            mail_obj=original,
+            bounce_obj=self._make_bounce_obj("Permanent", emails),
+            raw_message={},
+        )
+        handle_complaint(
+            sender=None,
+            mail_obj=original,
+            complaint_obj=self._make_complaint_obj(emails),
+            raw_message={},
+        )
+        self.verified_user.profile.refresh_from_db()
+        self.unverified_user.refresh_from_db()
+        self.assertFalse(self.verified_user.profile.email_bounced)
+        self.assertTrue(self.unverified_user.is_active)
+        self.assertTrue(ExpiringToken.objects.filter(pk=token.pk).exists())
+
+    def test_unusable_send_times_do_not_authorize_account_changes(self):
+        for mail in (
+            None,
+            {},
+            {"timestamp": "invalid"},
+            {"timestamp": "2025-02-30T11:00:00Z"},
+            {"timestamp": "2025-01-01T11:00:00"},
+        ):
+            with self.subTest(mail=mail):
+                handle_complaint(
+                    sender=None,
+                    mail_obj=mail,
+                    complaint_obj=self._make_complaint_obj(
+                        [self.unverified_user.email]
+                    ),
+                    raw_message={},
+                )
+                self.unverified_user.refresh_from_db()
+                self.assertTrue(self.unverified_user.is_active)
+
+    def test_redelivery_does_not_extend_the_grace_period(self):
+        notification = self._make_bounce_obj(
+            "Permanent", [self.verified_user.email]
+        )
+        mail = self._mail()
+        handle_bounce(None, mail, notification, {})
+        self.verified_user.profile.refresh_from_db()
+        first = self.verified_user.profile.email_bounced_at
+        self.assertIsNotNone(first)
+        with patch(
+            "accounts.bounce_handler.timezone.now",
+            return_value=first + timedelta(hours=3),
+        ):
+            handle_bounce(None, mail, notification, {})
+        self.verified_user.profile.refresh_from_db()
+        self.assertEqual(self.verified_user.profile.email_bounced_at, first)
 
     def test_replaced_address_does_not_deactivate_the_account(self):
         old = self.unverified_user.email
@@ -80,7 +159,7 @@ class TestHandleBounce(BounceHandlerTestBase):
         self.unverified_user.save(update_fields=["email"])
         handle_complaint(
             sender=None,
-            mail_obj={},
+            mail_obj=self._mail(),
             complaint_obj=self._make_complaint_obj([old]),
             raw_message={},
         )
@@ -90,7 +169,10 @@ class TestHandleBounce(BounceHandlerTestBase):
     def test_permanent_bounce_verified_user_sets_flag(self):
         bounce_obj = self._make_bounce_obj("Permanent", ["verified@test.com"])
         handle_bounce(
-            sender=None, mail_obj={}, bounce_obj=bounce_obj, raw_message={}
+            sender=None,
+            mail_obj=self._mail(),
+            bounce_obj=bounce_obj,
+            raw_message={},
         )
         self.verified_user.refresh_from_db()
         self.verified_user.profile.refresh_from_db()
@@ -103,7 +185,10 @@ class TestHandleBounce(BounceHandlerTestBase):
             "Permanent", ["unverified@test.com"]
         )
         handle_bounce(
-            sender=None, mail_obj={}, bounce_obj=bounce_obj, raw_message={}
+            sender=None,
+            mail_obj=self._mail(),
+            bounce_obj=bounce_obj,
+            raw_message={},
         )
         self.unverified_user.refresh_from_db()
         self.unverified_user.profile.refresh_from_db()
@@ -113,7 +198,10 @@ class TestHandleBounce(BounceHandlerTestBase):
     def test_transient_bounce_no_action(self):
         bounce_obj = self._make_bounce_obj("Transient", ["verified@test.com"])
         handle_bounce(
-            sender=None, mail_obj={}, bounce_obj=bounce_obj, raw_message={}
+            sender=None,
+            mail_obj=self._mail(),
+            bounce_obj=bounce_obj,
+            raw_message={},
         )
         self.verified_user.refresh_from_db()
         self.verified_user.profile.refresh_from_db()
@@ -123,7 +211,10 @@ class TestHandleBounce(BounceHandlerTestBase):
     def test_bounce_nonexistent_email_no_error(self):
         bounce_obj = self._make_bounce_obj("Permanent", ["nobody@nowhere.com"])
         handle_bounce(
-            sender=None, mail_obj={}, bounce_obj=bounce_obj, raw_message={}
+            sender=None,
+            mail_obj=self._mail(),
+            bounce_obj=bounce_obj,
+            raw_message={},
         )
 
 
@@ -132,7 +223,7 @@ class TestHandleComplaint(BounceHandlerTestBase):
         complaint_obj = self._make_complaint_obj(["verified@test.com"])
         handle_complaint(
             sender=None,
-            mail_obj={},
+            mail_obj=self._mail(),
             complaint_obj=complaint_obj,
             raw_message={},
         )
@@ -145,7 +236,7 @@ class TestHandleComplaint(BounceHandlerTestBase):
         complaint_obj = self._make_complaint_obj(["unverified@test.com"])
         handle_complaint(
             sender=None,
-            mail_obj={},
+            mail_obj=self._mail(),
             complaint_obj=complaint_obj,
             raw_message={},
         )
@@ -167,7 +258,7 @@ class TestBounceHandlerMissingProfile(BounceHandlerTestBase):
         bounce_obj = self._make_bounce_obj("Permanent", ["verified@test.com"])
         handle_bounce(
             sender=None,
-            mail_obj={},
+            mail_obj=self._mail(),
             bounce_obj=bounce_obj,
             raw_message={},
         )
