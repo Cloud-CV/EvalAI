@@ -700,6 +700,7 @@ describe('Unit tests for auth controller', function () {
         var resetConfirm = 'password reset confirmed';
 
         beforeEach(function () {
+            spyOn(utilities, 'resetStorage');
             utilities.sendRequest = function (parameters) {
                 if (success) {
                     parameters.callback.onSuccess({
@@ -720,12 +721,15 @@ describe('Unit tests for auth controller', function () {
             vm.resetPasswordConfirm(true);
             expect(vm.isResetPassword).toEqual(true);
             expect(vm.deliveredMsg).toEqual(resetConfirm);
+            expect(utilities.resetStorage).toHaveBeenCalled();
+            expect($rootScope.isAuth).toBe(false);
         });
 
         it('backend error', function () {
             $state.params.user_id = 42;
             success = false;
             vm.resetPasswordConfirm(true);
+            expect(utilities.resetStorage).not.toHaveBeenCalled();
             expect(vm.isFormError).toEqual(true);
         });
 

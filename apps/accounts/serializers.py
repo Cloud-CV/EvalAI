@@ -2,6 +2,7 @@ from allauth.account.models import EmailAddress
 from base.utils import get_user_by_email
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import User
+from django.db import transaction
 from participants.utils import (
     has_participated_in_require_complete_profile_challenge,
 )
@@ -14,7 +15,6 @@ from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
 from .models import JwtToken, Profile
-from .token_revocation import revoke_all_user_tokens
 
 LOCKED_PROFILE_FIELDS = [
     "first_name",
@@ -294,6 +294,7 @@ class UserDeactivateSerializer(serializers.ModelSerializer):
         model = get_user_model()
         fields = ("is_active",)
 
+    @transaction.atomic
     def deactivate(self):
         self.instance.is_active = False
         self.instance.save(update_fields=["is_active"])
@@ -342,24 +343,34 @@ class UpdateEmailSerializer(serializers.Serializer):
         return email_address
 
 
-class CustomPasswordChangeSerializer(PasswordChangeSerializer):
-    """
-    Change password and revoke all existing API/JWT credentials.
-    """
-
+class AtomicPasswordSaveMixin:
+    @transaction.atomic
     def save(self):
-        self.set_password_form.save()
-        revoke_all_user_tokens(self.user)
+        # Validation precedes save. Never overwrite a concurrent password
+        # change, deactivation or profile update with the earlier user object.
+        current = (
+            User.objects.select_for_update()
+            .filter(pk=self.user.pk, is_active=True)
+            .first()
+        )
+        if current is None or current.password != self.user.password:
+            raise ValidationError("Account changed. Please try again.")
+        self.set_password_form.user = current
+        # The User save signal revokes tokens in this same transaction. Leave
+        # the old session hash unchanged so Django also expires this session.
+        return self.set_password_form.save()
 
 
-class CustomPasswordResetConfirmSerializer(PasswordResetConfirmSerializer):
-    """
-    Reset password from email link and revoke all existing credentials.
-    """
+class CustomPasswordChangeSerializer(
+    AtomicPasswordSaveMixin, PasswordChangeSerializer
+):
+    """Save a validated password change and revoke previous credentials."""
 
-    def save(self):
-        self.set_password_form.save()
-        revoke_all_user_tokens(self.user)
+
+class CustomPasswordResetConfirmSerializer(
+    AtomicPasswordSaveMixin, PasswordResetConfirmSerializer
+):
+    """Save a validated password reset and revoke previous credentials."""
 
 
 class CustomPasswordResetSerializer(PasswordResetSerializer):

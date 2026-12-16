@@ -350,6 +350,8 @@
                     onSuccess: function(response) {
                         var details = response.data;
                         vm.isResetPassword = true;
+                        utilities.resetStorage();
+                        $rootScope.isAuth = false;
                         vm.deliveredMsg = details.detail;
                         vm.stopLoader();
                     },

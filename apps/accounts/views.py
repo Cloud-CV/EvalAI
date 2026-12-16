@@ -1,10 +1,9 @@
 import logging
 
 from allauth.account.utils import send_email_confirmation
-from base.utils import get_user_by_email
 from django.contrib.auth import logout
 from django.contrib.auth.models import User
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from rest_auth.registration.views import RegisterView
 from rest_auth.views import PasswordResetView
 from rest_framework import permissions, status
@@ -14,8 +13,11 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
+from rest_framework_expiring_authtoken.models import ExpiringToken
+from rest_framework_expiring_authtoken.views import ObtainExpiringAuthToken
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
@@ -24,7 +26,11 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .authentication import ExpiringTokenAuthentication
 from .models import JwtToken
 from .permissions import HasVerifiedEmail
-from .serializers import JwtTokenSerializer, UpdateEmailSerializer
+from .serializers import (
+    JwtTokenSerializer,
+    UpdateEmailSerializer,
+    UserDeactivateSerializer,
+)
 from .throttles import (
     PasswordResetEmailThrottle,
     PasswordResetIPThrottle,
@@ -39,6 +45,48 @@ PASSWORD_RESET_GENERIC_MESSAGE = (
     "If your email exists in our database, you'll receive a password "
     "reset link."
 )
+
+
+def _lock_token_owner(user, credential=None):
+    """Serialize issuance with changes to the credentials just checked."""
+    current = (
+        User.objects.select_for_update()
+        .filter(pk=user.pk, is_active=True)
+        .first()
+    )
+    if current is None or current.password != user.password:
+        raise AuthenticationFailed("Please sign in again.")
+    if isinstance(credential, ExpiringToken):
+        if (
+            credential.expired()
+            or not ExpiringToken.objects.filter(
+                user=current, pk=credential.pk
+            ).exists()
+        ):
+            raise AuthenticationFailed("Please sign in again.")
+    elif isinstance(credential, RefreshToken):
+        try:
+            credential.check_blacklist()
+        except TokenError as exc:
+            raise AuthenticationFailed("Please sign in again.") from exc
+    return current
+
+
+class AccountTokenLogin(ObtainExpiringAuthToken):
+    """Preserve the login response while guarding the issue-after-reset race."""
+
+    def post(self, request):
+        serializer = self.serializer_class(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            user = _lock_token_owner(serializer.validated_data["user"])
+            token, _ = ExpiringToken.objects.get_or_create(user=user)
+            if token.expired():
+                token.delete()
+                token = ExpiringToken.objects.create(user=user)
+        return Response({"token": token.key})
 
 
 class SafePasswordResetView(PasswordResetView):
@@ -94,9 +142,7 @@ class SafeRegisterView(RegisterView):
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def disable_user(request):
 
-    user = request.user
-    user.is_active = False
-    user.save()
+    UserDeactivateSerializer(request.user).deactivate()
     logout(request)
     return Response(status=status.HTTP_200_OK)
 
@@ -105,13 +151,9 @@ def disable_user(request):
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def get_auth_token(request):
-    try:
-        user = get_user_by_email(request.user.email)
-    except User.DoesNotExist:
-        response_data = {"error": "This User account doesn't exist."}
-        Response(response_data, status.HTTP_404_NOT_FOUND)
-
+    user = _lock_token_owner(request.user, request.auth)
     try:
         token = JwtToken.objects.get(user=user)
     except JwtToken.DoesNotExist:
@@ -156,13 +198,9 @@ def resend_email_confirmation(request):
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def refresh_auth_token(request):
-    try:
-        user = get_user_by_email(request.user.email)
-    except User.DoesNotExist:
-        response_data = {"error": "This User account doesn't exist."}
-        Response(response_data, status.HTTP_404_NOT_FOUND)
-
+    user = _lock_token_owner(request.user, request.auth)
     token = None
     try:
         token = JwtToken.objects.get(user=user)
