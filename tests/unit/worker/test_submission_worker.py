@@ -1252,9 +1252,8 @@ class MainFunctionTest(BaseAPITestClass):
                 mock_load_challenge_and_return_max_submissions.assert_called_with(
                     {"pk": str(self.challenge.pk)}
                 )
-                assert any(
-                    str(call_args[0][0]).startswith("WORKER_LOG Using ")
-                    for call_args in mock_logger_info.call_args_list
+                mock_logger_info.assert_any_call(
+                    "%s Starting submission worker", "WORKER_LOG"
                 )
                 mock_delete_old_temp_directories.assert_called()
                 mock_create_dir_as_python_package.assert_any_call(mock.ANY)
@@ -1380,9 +1379,8 @@ class MainFunctionTest(BaseAPITestClass):
             mock_load_challenge.assert_called_once_with(mock_challenge)
             self.assertIn("end_date__gte", filter_call_kwargs)
             self.assertNotIn("pk", filter_call_kwargs)
-            assert any(
-                str(call_args[0][0]).startswith("WORKER_LOG Using ")
-                for call_args in mock_logger_info.call_args_list
+            mock_logger_info.assert_any_call(
+                "%s Starting submission worker", "WORKER_LOG"
             )
             mock_delete_old_temp_directories.assert_called()
             mock_create_dir_as_python_package.assert_any_call(mock.ANY)

@@ -32,6 +32,8 @@ SCRIPTS_DIR = os.path.join(
 FAKE_CURL = """#!/bin/sh
 printf '%s\\n' "$@" >> "$FAKE_CURL_LOG"
 echo "---" >> "$FAKE_CURL_LOG"
+echo "synthetic response body"
+echo "synthetic curl diagnostic" >&2
 exit "$FAKE_CURL_EXIT"
 """
 
@@ -144,6 +146,20 @@ class SidecarScriptTestCase(unittest.TestCase):
         return os.path.exists(
             os.path.join(self.submission_path, "completed.txt")
         )
+
+
+class TestSidecarLogs(SidecarScriptTestCase):
+    def test_sidecars_do_not_log_curl_output(self):
+        for script in ("monitor_submission.sh", "make_submission.sh"):
+            if script == "make_submission.sh":
+                self.write_result()
+            for code in (0, 22):
+                with self.subTest(script=script, code=code):
+                    result = self.run_script(script, curl_exit=code)
+                    self.assertNotIn(
+                        "synthetic", result.stdout + result.stderr
+                    )
+                    self.assertEqual(result.returncode, int(code != 0))
 
 
 class TestMakeSubmission(SidecarScriptTestCase):

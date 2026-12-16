@@ -3,11 +3,13 @@
 import atexit
 import json
 import os
+import selectors
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+from array import array
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -60,11 +62,16 @@ def _environment(home, constraints):
     return env
 
 
-def _read_log(source, redact):
-    source.seek(0)
-    data = source.read(_LOG_LIMIT + 1)
-    source.seek(0)
-    source.truncate()
+def _read_chunk(source, data):
+    """Drain even after truncation so a noisy evaluator can still finish."""
+    chunk = source.read(65536)
+    if not chunk:
+        return False
+    data.extend(chunk[: _LOG_LIMIT + 1 - len(data)])
+    return True
+
+
+def _filtered_log(data, redact):
     if len(data) > _LOG_LIMIT:
         # Don't publish a partial line that might split a credential.
         data = data[:_LOG_LIMIT].rpartition(b"\n")[0] + b"\n[log truncated]\n"
@@ -74,14 +81,13 @@ def _read_log(source, redact):
 class ChallengeEvaluator:
     """Keep the model loaded across submissions, with only JSON crossing back.
 
-    stdout/stderr are files, never the control channel or container log. This
-    also captures native writes and grandchildren that bypass sys.stdout.
+    Each call gets its own output pipes, separate from the control channel.
+    Native writes and grandchildren cannot bypass capture via sys.stdout.
     """
 
     def __init__(
         self, worker_dir, module_name, requirements=None, constraints=None
     ):
-        self._redact = WorkerLogRedactor()
         self._module = module_name
         self._compute = os.path.join(worker_dir, "compute")
         with ExitStack() as stack:
@@ -94,6 +100,7 @@ class ChallengeEvaluator:
                 "env": _environment(home, constraints),
                 "stdin": subprocess.DEVNULL,
             }
+            self._redact = WorkerLogRedactor(self._options["env"].values())
             if requirements:
                 self._install(requirements, constraints)
             self._runner = stack.enter_context(ExitStack())
@@ -112,25 +119,27 @@ class ChallengeEvaluator:
         ]
         if constraints:
             command += ["-c", constraints]
-        with tempfile.TemporaryFile() as output:
-            result = subprocess.run(
-                command,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                **self._options,
-            )
-            if result.returncode:
-                details = _read_log(output, self._redact)
+        with subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            **self._options,
+        ) as installer:
+            output = bytearray()
+            while _read_chunk(installer.stdout, output):
+                pass
+            if installer.wait():
+                details = _filtered_log(output, self._redact)
                 raise subprocess.CalledProcessError(
-                    result.returncode, command, output=details.encode("utf-8")
+                    installer.returncode,
+                    command,
+                    output=details.encode("utf-8"),
                 )
 
     def _start(self, stdout, stderr):
         with ExitStack() as stack:
-            self._stdout = stack.enter_context(tempfile.TemporaryFile("a+b"))
-            self._stderr = stack.enter_context(tempfile.TemporaryFile("a+b"))
             parent, child = socket.socketpair()
-            stack.enter_context(parent)
+            self._channel = stack.enter_context(parent)
             with child:
                 fd = child.fileno()
                 self._process = subprocess.Popen(
@@ -142,15 +151,14 @@ class ChallengeEvaluator:
                         self._compute,
                         self._module,
                     ],
-                    stdout=self._stdout,
-                    stderr=self._stderr,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     pass_fds=(fd,),
                     start_new_session=True,
                     **self._options,
                 )
             stack.callback(self._stop)
-            self._channel = stack.enter_context(parent.makefile("rwb"))
-            self._receive(stdout, stderr)
+            self._exchange(None, stdout, stderr)
             self._runner.enter_context(stack.pop_all())
 
     def _stop(self):
@@ -165,21 +173,73 @@ class ChallengeEvaluator:
         atexit.unregister(self.close)
         self._resources.close()
 
-    def _receive(self, stdout, stderr):
+    def _read_reply(self, selector):
+        reply = bytearray()
+        while True:
+            # A forked descendant can hold the control socket open after
+            # the evaluator dies. Consume any pending reply before failing.
+            exited = self._process.poll() is not None
+            events = selector.select(0 if exited else 0.5)
+            if exited and not any(
+                key.fileobj is self._channel for key, _ in events
+            ):
+                raise ConnectionError("Evaluator exited")
+            for key, _ in events:
+                if key.fileobj is not self._channel:
+                    if not _read_chunk(key.fileobj, key.data):
+                        selector.unregister(key.fileobj)
+                    continue
+                chunk = self._channel.recv(65536)
+                if not chunk:
+                    raise ConnectionError("Evaluator exited")
+                reply.extend(chunk)
+                if len(reply) > _REPLY_LIMIT:
+                    raise ConnectionError("Oversized evaluator response")
+                if b"\n" in chunk:
+                    return reply
+
+    def _exchange(self, request, stdout, stderr):
+        # Only pass descriptors from coordinator to evaluator. A background
+        # process keeps the old write end, never a future submission's pipe.
+        with ExitStack() as stack, selectors.DefaultSelector() as selector:
+            selector.register(self._channel, selectors.EVENT_READ)
+            logs = []
+            handles = array("i")
+            with ExitStack() as writers:
+                for target in (stdout, stderr):
+                    if target is None:
+                        writer = writers.enter_context(open(os.devnull, "wb"))
+                        handles.append(writer.fileno())
+                        continue
+                    read_fd, write_fd = os.pipe()
+                    writers.callback(os.close, write_fd)
+                    handles.append(write_fd)
+                    reader = stack.enter_context(os.fdopen(read_fd, "rb", 0))
+                    os.set_blocking(read_fd, False)
+                    data = bytearray()
+                    logs.append((reader, data, target))
+                    selector.register(reader, selectors.EVENT_READ, data)
+                self._channel.sendmsg(
+                    [b"\x00"],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, handles)],
+                )
+            if request is not None:
+                self._channel.sendall(request.encode("ascii") + b"\n")
+            try:
+                line = self._read_reply(selector)
+            finally:
+                # Drain buffered bytes without waiting for descendants to
+                # close their descriptors. Never store unbounded raw output.
+                for reader, data, target in logs:
+                    while len(data) <= _LOG_LIMIT and _read_chunk(
+                        reader, data
+                    ):
+                        pass
+                    if data:
+                        target.write(_filtered_log(data, self._redact))
+
         # The child is untrusted. Never deserialize Python objects or execute
         # any part of its response in the coordinator.
-        line = self._channel.readline(_REPLY_LIMIT + 1)
-        for source, destination in (
-            (self._stdout, stdout),
-            (self._stderr, stderr),
-        ):
-            text = _read_log(source, self._redact)
-            if text and destination is not None:
-                destination.write(text)
-        if not line or len(line) > _REPLY_LIMIT:
-            raise ConnectionError(
-                "Evaluator exited or returned an oversized response"
-            )
         try:
             response = json.loads(line)
         except (ValueError, RecursionError):
@@ -202,9 +262,7 @@ class ChallengeEvaluator:
             {"args": args, "metadata": submission_metadata}, default=str
         )
         try:
-            self._channel.write(request.encode("ascii") + b"\n")
-            self._channel.flush()
-            return self._receive(stdout, stderr)
+            return self._exchange(request, stdout, stderr)
         except ConnectionError:
             # Discard a broken protocol stream. Never replay a submission.
             # The next submission starts a clean interpreter with the same deps.

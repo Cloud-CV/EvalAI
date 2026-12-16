@@ -18,7 +18,7 @@ from os.path import join
 
 import requests
 
-from evalai.worker_logs import WorkerLogRedactor
+from evalai.worker_logs import WorkerLogRedactor, configure_worker_logging
 from scripts.workers.evaluator import ChallengeEvaluator
 
 # all challenge and submission will be stored in temp directory
@@ -133,7 +133,6 @@ def download_and_extract_zip_file(url, download_location, extract_location):
                     download_location, e
                 )
             )
-            traceback.print_exc()
 
 
 def create_dir(directory):
@@ -171,9 +170,7 @@ def load_challenge():
     try:
         challenge = get_challenge_by_queue_name()
     except Exception:
-        logger.exception(
-            "Challenge with queue name %s does not exists" % (QUEUE_NAME)
-        )
+        logger.exception("Failed to load the challenge for this queue")
         raise
     challenge_pk = challenge.get("id")
     phases = get_challenge_phases_by_challenge_pk(challenge_pk)
@@ -267,11 +264,7 @@ def process_submission_message(message):
     remote_evaluation = challenge.get("remote_evaluation")
     challenge_phase = get_challenge_phase_by_pk(challenge_pk, phase_pk)
     if not challenge_phase:
-        logger.exception(
-            "Challenge Phase {} does not exist for queue {}".format(
-                phase_pk, QUEUE_NAME
-            )
-        )
+        logger.error("Challenge phase %s does not exist", phase_pk)
         raise
     user_annotation_file_path = join(
         SUBMISSION_DATA_DIR.format(submission_id=submission_pk),
@@ -294,7 +287,6 @@ def extract_submission_data(submission_pk):
     submission = get_submission_by_pk(submission_pk)
     if not submission:
         logger.critical("Submission {} does not exist".format(submission_pk))
-        traceback.print_exc()
         # return from here so that the message can be acked
         # This also indicates that we don't want to take action
         # for message corresponding to which submission entry
@@ -578,9 +570,7 @@ def run_submission(
 
 def main():
     killer = GracefulKiller()
-    logger.info(
-        "Using {0} as temp directory to store data".format(BASE_TEMP_DIR)
-    )
+    logger.info("Starting remote submission worker")
     create_dir_as_python_package(COMPUTE_DIRECTORY_PATH)
 
     # create submission base data directory
@@ -588,9 +578,7 @@ def main():
     load_challenge()
 
     while True:
-        logger.info(
-            "Fetching new messages from the queue {}".format(QUEUE_NAME)
-        )
+        logger.info("Fetching new messages from the queue")
         message = get_message_from_sqs_queue()
         message_body = message.get("body")
         if message_body:
@@ -613,5 +601,6 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_worker_logging()
     main()
     logger.info("Quitting Submission Worker.")

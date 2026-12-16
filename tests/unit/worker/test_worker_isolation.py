@@ -4,7 +4,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -173,6 +175,8 @@ def test_import_and_evaluation_logs_are_filtered_at_file_descriptor_level(
         r"""
 import os, sys, subprocess
 print("model loaded")
+print(os.environ["HOME"])
+print(os.environ["PATH"], file=sys.stderr)
 os.write(1, b"AWS_SECRET_ACCESS_KEY=")
 os.write(1, b"fake-old-value\n")
 def evaluate(phase, submission_metadata):
@@ -187,6 +191,7 @@ def evaluate(phase, submission_metadata):
     with closing(
         ChallengeEvaluator(str(worker_dir.parent), "scorer")
     ) as evaluator:
+        home = evaluator._options["env"]["HOME"]
         with pytest.raises(RuntimeError) as error:
             evaluator.evaluate(
                 "fail",
@@ -200,6 +205,7 @@ def evaluate(phase, submission_metadata):
         assert result == {"result": [{"test": {"score": 1.5}}]}
     stdout, stderr = capsys.readouterr()
     assert "model loaded" in stdout
+    assert home not in stdout + stderr
     assert "scoring" in stdout
     assert "fake-old-value" not in stdout + stderr
     assert "[REDACTED]" in stdout
@@ -243,7 +249,7 @@ def evaluate(phase, submission_metadata):
 
 def test_oversized_logs_are_cut_at_complete_lines(worker_dir, capsys):
     (worker_dir / "loud.py").write_text(
-        'print("safe line")\nprint("RDS_PASSWORD=" + "x" * 600)\n'
+        'print("safe line")\nprint("RDS_PASSWORD=" + "x" * 2000000)\n'
     )
     with patch("scripts.workers.evaluator._LOG_LIMIT", 100), closing(
         ChallengeEvaluator(str(worker_dir.parent), "loud")
@@ -266,3 +272,62 @@ def evaluate(submission_metadata):
     ) as evaluator:
         assert evaluator.evaluate(submission_metadata={}) == {}
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_late_child_writes_cannot_reach_another_submission(
+    worker_dir, enabled
+):
+    (worker_dir / "delayed.py").write_text(
+        """
+import subprocess, sys
+def evaluate(phase, submission_metadata):
+    global child
+    if phase == "first":
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; input(); print('earlier', file=sys.stderr); print('earlier')"],
+            stdin=subprocess.PIPE,
+        )
+    else:
+        child.communicate(input=b"done\\n", timeout=5)
+        print("current")
+    return phase
+"""
+    )
+    earlier = StringIO() if enabled else None
+    current = StringIO()
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "delayed")
+    ) as runner:
+        runner.evaluate(
+            "first", submission_metadata={}, stdout=earlier, stderr=earlier
+        )
+        runner.evaluate(
+            "second", submission_metadata={}, stdout=current, stderr=current
+        )
+    assert current.getvalue() == "current\n"
+
+
+def test_runner_exit_does_not_wait_for_descendant(worker_dir):
+    (worker_dir / "exits.py").write_text(
+        """
+import os, time
+def evaluate(phase, submission_metadata):
+    if phase == "error":
+        if os.fork() == 0:
+            time.sleep(6)
+        os._exit(1)
+    return phase
+"""
+    )
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "exits")
+    ) as runner:
+        start = time.monotonic()
+        with pytest.raises(ConnectionError):
+            runner.evaluate("error", submission_metadata={})
+        assert time.monotonic() - start < 4
+        assert (
+            runner.evaluate("recovered", submission_metadata={}) == "recovered"
+        )
