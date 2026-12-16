@@ -7,9 +7,9 @@
         .module('evalai')
         .controller('SubmissionFilesCtrl', SubmissionFilesCtrl);
 
-    SubmissionFilesCtrl.$inject = ['utilities', '$rootScope', '$state', '$stateParams'];
+    SubmissionFilesCtrl.$inject = ['utilities', '$rootScope', '$state', '$stateParams', '$timeout'];
 
-    function SubmissionFilesCtrl(utilities, $rootScope, $state, $stateParams) {
+    function SubmissionFilesCtrl(utilities, $rootScope, $state, $stateParams, $timeout) {
 
         var vm = this;
         vm.bucket = $stateParams.bucket;
@@ -27,10 +27,20 @@
         parameters.token = userKey;
         parameters.callback = {
             onSuccess: function (response) {
-                vm.data = response.data;
-                var status = response.status;
-                if (status === 200) {
-                    window.location.href = vm.data.signed_url;
+                if (response.status === 200 && typeof response.data.log === 'string') {
+                    var blob = new Blob([response.data.log], {type: 'text/plain;charset=utf-8'});
+                    var url = window.URL.createObjectURL(blob);
+                    var anchor = document.createElement('a');
+                    anchor.href = url;
+                    anchor.download = response.data.filename;
+                    document.body.appendChild(anchor);
+                    anchor.click();
+                    document.body.removeChild(anchor);
+                    $timeout(function () {
+                        window.URL.revokeObjectURL(url);
+                    }, 1000);
+                } else if (response.status === 200 && response.data.signed_url) {
+                    window.location.href = response.data.signed_url;
                 } else {
                     $state.go('error-404');
                 }

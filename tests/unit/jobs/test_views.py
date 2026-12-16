@@ -2,6 +2,7 @@ import collections
 import json
 import os
 import shutil
+import tempfile
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -2213,6 +2214,11 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
 
 class SubmissionDownloadTest(SubmissionAPIFixtures):
     def setUp(self):
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        settings_override = self.settings(MEDIA_ROOT=media.name)
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
         super().setUp()
         self.download_url = reverse_lazy(
             "jobs:get_signed_url_for_submission_related_file"
@@ -2225,6 +2231,7 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
             input_file="submission_files/example.txt",
             environment_log_file="submission_files/environment.txt",
             stdout_file="submission_files/out.txt",
+            submission_metadata_file="submission_files/metadata.json",
             is_public=True,
         )
         self.url = reverse_lazy(
@@ -2248,14 +2255,7 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
             link = self.client.get(self.url).data["stdout_file"]
             response = self.client.get(link)
             self.assertEqual(response.status_code, 404)
-            self.assertFalse(response.content)
-        self.assertEqual(self.client.get(link + "x").status_code, 404)
-        self.assertEqual(
-            self.client.get(
-                reverse_lazy("jobs:download_submission_log")
-            ).status_code,
-            404,
-        )
+            self.assertNotIn(raw, response.content)
 
     def test_log_download_rechecks_verified_email_and_account_status(self):
         self.submission.stdout_file.save(
@@ -2265,7 +2265,7 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         link = self.client.get(self.url).data["stdout_file"]
         email = EmailAddress.objects.filter(user=self.user1)
         email.update(verified=False)
-        self.assertEqual(self.client.get(link).status_code, 404)
+        self.assertEqual(self.client.get(link).status_code, 403)
         email.update(verified=True)
         self.user1.is_active = False
         self.user1.save()
@@ -2282,7 +2282,10 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         self.assertTrue(data["input_file"].endswith("example.txt"))
         link = data["stdout_file"]
         self.assertNotIn(self.submission.stdout_file.name, link)
+        self.assertNotIn("ticket", link)
         self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(link).status_code, 401)
+        self.client.force_authenticate(user=self.user1)
         response = self.client.get(link)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.content, b"Example output\n[REDACTED]\n")
@@ -2299,7 +2302,7 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         self.client.force_authenticate(user=self.user1)
         self.assertIsNone(self.client.get(self.url).data["stdout_file"])
 
-    def test_host_log_grant_expires_and_is_revoked_when_host_leaves(self):
+    def test_host_log_authorization_ends_when_host_leaves(self):
         self.submission.environment_log_file.save(
             "env.txt", SimpleUploadedFile("env.txt", b"Output")
         )
@@ -2307,29 +2310,39 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         link = self.client.get(self.url).data["environment_log_file"]
         self.assertEqual(urlsplit(link).netloc, "testserver")
         self.assertEqual(self.client.get(link).content, b"Output")
-        with mock.patch(
-            "django.core.signing.time.time",
-            return_value=timezone.now().timestamp() + 301,
-        ):
-            self.assertEqual(
-                self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
-            )
         self.challenge_host.delete()
         self.assertEqual(
             self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
         )
 
-    def test_old_ticket_cannot_read_a_replacement_file(self):
+    def test_browser_gets_only_the_filtered_text_and_no_download_grant(self):
         self.client.force_authenticate(user=self.user)
-        link = self.client.get(self.url).data["stdout_file"]
         self.submission.stdout_file.save(
-            "other.txt", SimpleUploadedFile("other.txt", b"New output")
+            "out.txt",
+            SimpleUploadedFile("out.txt", b"Message\nEXAMPLE=private\n"),
         )
-        self.assertEqual(
-            self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
+        data = self.client.get(
+            self.download_url,
+            {
+                "submission": self.submission.pk,
+                "field": "stdout_file",
+            },
         )
+        self.assertEqual(data.data["log"], "Message\n[REDACTED]\n")
+        self.assertNotIn("signed_url", data.data)
+        self.assertIn("no-store", data["Cache-Control"])
 
     def test_public_scores_do_not_grant_file_access(self):
+        self.client.force_authenticate(user=self.user)
+        metadata = self.client.get(
+            self.download_url,
+            {
+                "submission": self.submission.pk,
+                "field": "submission_metadata_file",
+            },
+        )
+        self.assertEqual(metadata.status_code, 200)
+        self.assertTrue(metadata.data["signed_url"].endswith("metadata.json"))
         self.challenge_host.status = ChallengeHost.PENDING
         self.challenge_host.save()
         self.client.force_authenticate(user=self.user)

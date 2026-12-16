@@ -16,7 +16,6 @@ describe('Unit tests for submission files controller', function () {
         createController = function () {
             return $controller('SubmissionFilesCtrl', {$scope: $scope});
         };
-        vm = $controller('SubmissionFilesCtrl', { $scope: $scope });
     }));
 
     describe('Global variables', function () {
@@ -75,6 +74,28 @@ describe('Unit tests for submission files controller', function () {
                     });
                 }
             };
+        });
+
+        it('saves filtered log text locally and releases the blob', function () {
+            var defer = jasmine.createSpy('defer');
+            var anchor = document.createElement('a');
+            spyOn(anchor, 'click');
+            spyOn(document, 'createElement').and.returnValue(anchor);
+            spyOn(window.URL, 'createObjectURL').and.returnValue('blob:fixture');
+            spyOn(window.URL, 'revokeObjectURL');
+            spyOn(utilities, 'getData').and.returnValue('test-session');
+            utilities.sendRequest = function (parameters) {
+                expect(parameters.token).toBe('test-session');
+                parameters.callback.onSuccess({
+                    status: 200,
+                    data: {log: 'Output', filename: 'diagnostic.txt'}
+                });
+            };
+            $controller('SubmissionFilesCtrl', {$scope: $scope, $timeout: defer});
+            expect(anchor.click).toHaveBeenCalled();
+            expect(anchor.download).toBe('diagnostic.txt');
+            defer.calls.mostRecent().args[0]();
+            expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:fixture');
         });
 
         it('404 error on file submission `jobs/submission_files/?bucket=<bucket>&key=<key>`', function () {

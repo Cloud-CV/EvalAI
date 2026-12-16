@@ -6092,7 +6092,8 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
         for field in ("stdout_file", "stderr_file"):
             self.assertTrue(participant[field])
             self.assertTrue(host[field])
-            self.assertNotEqual(participant[field], host[field])
+            self.assertEqual(participant[field], host[field])
+            self.assertNotIn("ticket=", participant[field])
 
         self.client.force_authenticate(user=self.user7)
         response = self.client.get(url)
@@ -6385,6 +6386,22 @@ class DownloadAllSubmissionsFileTest(BaseAPITestClass):  # pylint: disable=too-m
         self.assertNotIn(
             self.submission.input_file.name.encode(), response.content
         )
+        with self.settings(HOSTNAME=None):
+            local = self.client.get(self.url)
+        self.assertIn(
+            b"http://localhost:8888/web/submission-files?", local.content
+        )
+
+    def test_bulk_exports_preload_the_challenge_for_authorization(self):
+        from challenges.queryset import get_submissions_queryset
+
+        rows = list(get_submissions_queryset(self.challenge_phase))
+        self.assertTrue(rows)
+        with self.assertNumQueries(0):
+            self.assertEqual(
+                rows[0].challenge_phase.challenge.creator_id,
+                self.challenge.creator_id,
+            )
 
     def test_download_all_submissions_for_host_with_custom_fields(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init

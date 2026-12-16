@@ -38,6 +38,7 @@ from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Prefetch, Q
+from django.http import HttpResponse
 from django.utils import dateparse, timezone
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -68,7 +69,12 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 from evalai.worker_logs import WorkerLogRedactor
 
-from .artifacts import ArtifactDownloads, resolve_artifact
+from .artifacts import (
+    LOG_FIELDS,
+    ArtifactDownloads,
+    filtered_log,
+    resolve_artifact,
+)
 from .aws_utils import generate_aws_eks_bearer_token
 from .code_upload_pending import (
     ON_DEMAND_JOB_NAME_SUFFIX,
@@ -2836,18 +2842,35 @@ def delete_submission_message_from_queue(request, queue_name):
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_signed_url_for_submission_related_file(request):
-    """Issue a fresh download grant after rechecking current membership."""
+    """Authorize the stored file and re-filter diagnostics on every read."""
     submission, field = resolve_artifact(request.query_params)
     url = submission and ArtifactDownloads(request.user).url(
         request, submission, field
     )
-    if not url:
-        return Response(
-            {"error": "Submission file unavailable."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
+    headers = {"Cache-Control": "private, no-store"}
+    if url and field not in LOG_FIELDS:
+        return Response({"signed_url": url}, headers=headers)
+    if url:
+        text = filtered_log(submission, field)
+        if text is not None:
+            filename = f"submission-{submission.pk}-{field}.txt"
+            if request.query_params.get("download") != "1":
+                return Response(
+                    {"filename": filename, "log": text}, headers=headers
+                )
+            response = HttpResponse(
+                text, content_type="text/plain; charset=utf-8"
+            )
+            response["Content-Disposition"] = (
+                f'attachment; filename="{filename}"'
+            )
+            response["Cache-Control"] = headers["Cache-Control"]
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
     return Response(
-        {"signed_url": url}, headers={"Cache-Control": "private, no-store"}
+        {"error": "Submission file unavailable."},
+        status=status.HTTP_404_NOT_FOUND,
+        headers=headers,
     )
 
 

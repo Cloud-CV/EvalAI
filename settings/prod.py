@@ -87,7 +87,7 @@ _RESET_KEY_URL = re.compile(
 # the same temporary download grant in an exception's local variables.
 _DOWNLOAD_GRANT = re.compile(
     r"(?:^|[?&]|%(?:25)?(?:3F|26))"
-    r"(?:ticket|Signature|AWSAccessKeyId|X-Amz-(?:Signature|Credential|Security-Token))"
+    r"(?:Signature|AWSAccessKeyId|X-Amz-(?:Signature|Credential|Security-Token))"
     r"(?:=|%(?:25)?3D)([^&#\s\"'<>]+)",
     re.IGNORECASE,
 )

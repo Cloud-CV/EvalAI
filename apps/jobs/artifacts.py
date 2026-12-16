@@ -5,14 +5,8 @@ from urllib.parse import urlencode
 
 from base.utils import get_url_from_hostname
 from django.conf import settings
-from django.contrib.auth.models import User
-from django.core import signing
-from django.http import HttpResponse
 from django.urls import reverse
-from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils.functional import cached_property
-from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_GET
 from hosts.utils import get_challenge_host_teams_for_user
 from participants.models import Participant
 
@@ -25,15 +19,6 @@ from .s3_retention import (
 )
 
 LOG_FIELDS = ("stdout_file", "stderr_file", "environment_log_file")
-LOG_SALT = "jobs.submission-log"
-LOG_TTL = 300
-
-
-def _file_binding(user, file):
-    # Invalidate a link when a rerun replaces the file or the password changes.
-    return salted_hmac(
-        LOG_SALT, file.name, secret=user.get_session_auth_hash()
-    ).hexdigest()
 
 
 class ArtifactDownloads:
@@ -90,24 +75,15 @@ class ArtifactDownloads:
             submission, field
         ):
             return None
-        file = getattr(submission, field)
         if field in LOG_FIELDS:
-            # Browsers and CLI clients open these links without an auth header.
-            # Never issue a direct storage grant to the original diagnostic.
-            ticket = signing.dumps(
-                [
-                    self.user.pk,
-                    submission.pk,
-                    field,
-                    _file_binding(self.user, file),
-                ],
-                salt=LOG_SALT,
+            # The API checks the caller's credentials on every log read. No
+            # bearer token goes into a browser URL or a proxy request line.
+            path = reverse("jobs:get_signed_url_for_submission_related_file")
+            query = urlencode(
+                {"submission": submission.pk, "field": field, "download": 1}
             )
-            path = reverse("jobs:download_submission_log")
-            return request.build_absolute_uri(
-                path + "?" + urlencode({"ticket": ticket})
-            )
-        return request.build_absolute_uri(file.url)
+            return request.build_absolute_uri(f"{path}?{query}")
+        return request.build_absolute_uri(getattr(submission, field).url)
 
     def export_link(self, submission, field):
         """Keep exports usable after expiry without putting grants in CSVs."""
@@ -115,7 +91,14 @@ class ArtifactDownloads:
             submission, field
         ):
             return ""
-        origin = get_url_from_hostname(settings.HOSTNAME)
+        hostname = settings.HOSTNAME
+        if not hostname:
+            hostname = (
+                "localhost:8888"
+                if settings.DEBUG or settings.TEST
+                else settings.ALLOWED_HOSTS[0]
+            )
+        origin = get_url_from_hostname(hostname)
         query = urlencode({"submission": submission.pk, "field": field})
         return f"{origin}/web/submission-files?{query}"
 
@@ -157,57 +140,21 @@ def resolve_artifact(params):
     return submission, field
 
 
-@never_cache
-@require_GET
-def download_submission_log(request):
-    """Recheck a short-lived grant and filter even pre-upgrade diagnostics."""
-    try:
-        user_id, submission_id, field, binding = signing.loads(
-            request.GET.get("ticket", ""), salt=LOG_SALT, max_age=LOG_TTL
-        )
-        user = (
-            User.objects.filter(
-                pk=user_id, is_active=True, emailaddress__verified=True
-            )
-            .distinct()
-            .get()
-        )
-        submission = Submission.objects.select_related(
-            "challenge_phase__challenge"
-        ).get(pk=submission_id)
-    except (signing.BadSignature, User.DoesNotExist, Submission.DoesNotExist):
-        return HttpResponse(status=404)
-
-    if field not in LOG_FIELDS or not ArtifactDownloads(user).allowed(
-        submission, field
-    ):
-        return HttpResponse(status=404)
+def filtered_log(submission, field):
+    """Read bounded diagnostic text only after download authorization."""
     file = getattr(submission, field)
-    if not file or not constant_time_compare(
-        _file_binding(user, file), binding
-    ):
-        return HttpResponse(status=404)
-
     try:
         if file.size > MAX_LOG_BYTES:
-            return HttpResponse(status=404)
+            return None
         with file.open("rb") as stream:
             raw = stream.read(MAX_LOG_BYTES + 1)
         if len(raw) > MAX_LOG_BYTES or b"\x00" in raw:
-            return HttpResponse(status=404)
+            return None
         challenge = submission.challenge_phase.challenge
         redact = WorkerLogRedactor(
             (challenge.aws_access_key_id, challenge.aws_secret_access_key)
         )
-        text = redact.diagnostic(raw.decode("utf-8"))
+        return redact.diagnostic(raw.decode("utf-8"))
     except Exception:
         # Storage errors can include signed requests. Never fall back to raw data.
-        return HttpResponse(status=404)
-
-    response = HttpResponse(text, content_type="text/plain; charset=utf-8")
-    response["Content-Disposition"] = (
-        f'attachment; filename="submission-{submission.pk}-{field}.txt"'
-    )
-    response["X-Content-Type-Options"] = "nosniff"
-    response["Referrer-Policy"] = "no-referrer"
-    return response
+        return None

@@ -256,8 +256,8 @@ class TestSentrySettings(SimpleTestCase):
         for hook in ("before_send", "before_send_transaction"):
             event = {
                 "request": {
-                    "url": "https://example.com/submission_files/log/?ticket=temporary-log-ticket",
-                    "query_string": "ticket=temporary-log-ticket",
+                    "url": "https://example.com/file?X-Amz-Signature=temporary-signature",
+                    "query_string": "X-Amz-Signature=temporary-signature",
                 },
                 "breadcrumbs": {
                     "values": [
@@ -268,7 +268,7 @@ class TestSentrySettings(SimpleTestCase):
                 },
             }
             sent = json.dumps(options[hook](event, {}))
-            self.assertNotIn("temporary-log-ticket", sent)
+            self.assertNotIn("temporary-signature", sent)
             self.assertNotIn("example-identity", sent)
             self.assertNotIn("test%2Bsignature", sent)
 
