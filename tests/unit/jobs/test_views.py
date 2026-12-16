@@ -1946,6 +1946,119 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         response = self.client.patch(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_change_submission_visibility_rejected_patch_does_not_demote_public_submission(
+        self,
+    ):
+        # Issue #5231: a PATCH that is rejected with HTTP 400 must not make
+        # the team's existing public submission private.
+        new_submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase_restricted_to_one_submission,
+            created_by=self.challenge_host_team.created_by,
+            status="submitted",
+            input_file=self.challenge_phase.test_annotation,
+            method_name="Test Method",
+            method_description="Test Description",
+            project_url="http://testserver/",
+            publication_url="http://testserver/",
+            is_public=False,
+        )
+        self.url = reverse_lazy(
+            "jobs:change_submission_data_and_visibility",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "challenge_phase_pk": self.challenge_phase_restricted_to_one_submission.pk,
+                "submission_pk": new_submission.pk,
+            },
+        )
+        self.data = {"is_public": True, "project_url": "x" * 1001}
+        self.challenge.participant_teams.add(self.participant_team)
+
+        response = self.client.patch(self.url, self.data, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("project_url", response.data)
+        self.submission_restricted_to_one_for_leaderboard.refresh_from_db()
+        new_submission.refresh_from_db()
+        self.assertTrue(
+            self.submission_restricted_to_one_for_leaderboard.is_public
+        )
+        self.assertFalse(new_submission.is_public)
+
+    def test_change_submission_visibility_swaps_public_submission_when_restricted_to_one(
+        self,
+    ):
+        new_submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase_restricted_to_one_submission,
+            created_by=self.challenge_host_team.created_by,
+            status="submitted",
+            input_file=self.challenge_phase.test_annotation,
+            method_name="Test Method",
+            method_description="Test Description",
+            project_url="http://testserver/",
+            publication_url="http://testserver/",
+            is_public=False,
+        )
+        self.url = reverse_lazy(
+            "jobs:change_submission_data_and_visibility",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "challenge_phase_pk": self.challenge_phase_restricted_to_one_submission.pk,
+                "submission_pk": new_submission.pk,
+            },
+        )
+        self.challenge.participant_teams.add(self.participant_team)
+
+        response = self.client.patch(
+            self.url, {"is_public": True}, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission_restricted_to_one_for_leaderboard.refresh_from_db()
+        new_submission.refresh_from_db()
+        self.assertFalse(
+            self.submission_restricted_to_one_for_leaderboard.is_public
+        )
+        self.assertTrue(new_submission.is_public)
+
+    def test_change_submission_visibility_swaps_public_submission_with_string_true(
+        self,
+    ):
+        new_submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase_restricted_to_one_submission,
+            created_by=self.challenge_host_team.created_by,
+            status="submitted",
+            input_file=self.challenge_phase.test_annotation,
+            method_name="Test Method",
+            method_description="Test Description",
+            project_url="http://testserver/",
+            publication_url="http://testserver/",
+            is_public=False,
+        )
+        self.url = reverse_lazy(
+            "jobs:change_submission_data_and_visibility",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "challenge_phase_pk": self.challenge_phase_restricted_to_one_submission.pk,
+                "submission_pk": new_submission.pk,
+            },
+        )
+        self.challenge.participant_teams.add(self.participant_team)
+
+        response = self.client.patch(
+            self.url, {"is_public": "true"}, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.submission_restricted_to_one_for_leaderboard.refresh_from_db()
+        new_submission.refresh_from_db()
+        self.assertFalse(
+            self.submission_restricted_to_one_for_leaderboard.is_public
+        )
+        self.assertTrue(new_submission.is_public)
+
     def test_toggle_baseline_when_user_is_not_a_host(self):
         self.url = reverse_lazy(
             "jobs:change_submission_data_and_visibility",

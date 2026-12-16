@@ -554,40 +554,10 @@ def change_submission_data_and_visibility(
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    try:
-        is_public = request.data["is_public"]
-        if is_public is True:
-            when_made_public = datetime.datetime.now()
-            request.data["when_made_public"] = when_made_public
-
-            submissions_already_public = Submission.objects.filter(
-                is_public=True,
-                participant_team=participant_team,
-                challenge_phase=challenge_phase,
-            )
-            # Make the existing public submission private before making the new
-            # submission public
-            if (
-                challenge_phase.is_restricted_to_select_one_submission
-                and is_public
-                and submissions_already_public.count() == 1
-            ):
-                # Case when the phase is restricted to make only one submission
-                # as public
-                submission_serializer = SubmissionSerializer(
-                    submissions_already_public[0],
-                    data={"is_public": False},
-                    context={
-                        "participant_team": participant_team,
-                        "challenge_phase": challenge_phase,
-                        "request": request,
-                    },
-                    partial=True,
-                )
-                if submission_serializer.is_valid():
-                    submission_serializer.save()
-    except KeyError:
-        pass
+    is_public = request.data.get("is_public")
+    if is_public is True:
+        when_made_public = datetime.datetime.now()
+        request.data["when_made_public"] = when_made_public
 
     serializer = SubmissionSerializer(
         submission,
@@ -600,12 +570,41 @@ def change_submission_data_and_visibility(
         partial=True,
     )
 
-    if serializer.is_valid():
-        serializer.save()
-        response_data = serializer.data
-        return Response(response_data, status=status.HTTP_200_OK)
-    else:
+    # Validate the whole request before touching any other submission, so a
+    # rejected PATCH (HTTP 400) never changes the visibility of another one.
+    if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        if (
+            serializer.validated_data.get("is_public") is True
+            and challenge_phase.is_restricted_to_select_one_submission
+        ):
+            submissions_already_public = Submission.objects.filter(
+                is_public=True,
+                participant_team=participant_team,
+                challenge_phase=challenge_phase,
+            ).exclude(pk=submission.pk)
+            # Case when the phase is restricted to make only one submission
+            # as public: make the existing public submission private in the
+            # same transaction that makes the new submission public.
+            if submissions_already_public.count() == 1:
+                submission_serializer = SubmissionSerializer(
+                    submissions_already_public[0],
+                    data={"is_public": False},
+                    context={
+                        "participant_team": participant_team,
+                        "challenge_phase": challenge_phase,
+                        "request": request,
+                    },
+                    partial=True,
+                )
+                if submission_serializer.is_valid():
+                    submission_serializer.save()
+        serializer.save()
+
+    response_data = serializer.data
+    return Response(response_data, status=status.HTTP_200_OK)
 
 
 @extend_schema(
