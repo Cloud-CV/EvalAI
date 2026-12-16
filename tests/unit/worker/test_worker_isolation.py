@@ -13,7 +13,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from scripts.workers import remote_submission_worker, submission_worker
+from scripts.workers import (
+    evaluator_pip,
+    remote_submission_worker,
+    submission_worker,
+)
 from scripts.workers.evaluator import ChallengeEvaluator
 
 CANARY = "synthetic-worker-canary"
@@ -55,6 +59,13 @@ def evaluate(annotation, submission, phase, submission_metadata):
         "uid": os.geteuid(),
     }
 """
+
+
+@pytest.fixture(autouse=True)
+def no_host_evaluator_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        evaluator_pip, "EVALUATOR_PIP_CONFIG", tmp_path / "evaluator-pip.conf"
+    )
 
 
 @pytest.mark.parametrize(
@@ -462,17 +473,49 @@ def evaluate(phase, submission_metadata):
             runner.evaluate("ok", submission_metadata={})
 
 
+@pytest.fixture
+def worker_pip_files(tmp_path, monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("PIP_"):
+            monkeypatch.delenv(name)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "xdg"))
+    monkeypatch.setattr(
+        evaluator_pip, "sys", SimpleNamespace(prefix=str(tmp_path / "site"))
+    )
+    system = tmp_path / "etc/pip.conf"
+    monkeypatch.setattr(evaluator_pip, "SYSTEM_PIP_CONFIG", system)
+    return {
+        "system": system,
+        "site": tmp_path / "site/pip.conf",
+        "legacy": home / ".pip/pip.conf",
+        "user": tmp_path / "user/pip/pip.conf",
+        "xdg": tmp_path / "xdg/pip/pip.conf",
+    }
+
+
+@pytest.mark.parametrize(
+    "setting, value",
+    [
+        ("PIP_INDEX_URL", "https://private.invalid/simple"),
+        ("PIP_EXTRA_INDEX_URL", "https://private.invalid/extra"),
+        ("PIP_FIND_LINKS", "/private/wheels"),
+        ("PIP_CONFIG_FILE", "/private/worker/pip.conf"),
+    ],
+)
+@pytest.mark.usefixtures("worker_pip_files")
 def test_private_worker_pip_settings_do_not_fall_back_to_public_index(
-    worker_dir, monkeypatch
+    worker_dir, monkeypatch, setting, value
 ):
-    monkeypatch.setenv("PIP_INDEX_URL", "https://private.invalid/simple")
-    monkeypatch.setenv("PIP_CONFIG_FILE", "/private/worker/pip.conf")
+    monkeypatch.setenv(setting, value)
     (worker_dir / "packages.py").write_text(
         """
 import os, subprocess, sys
 at_import = os.getenv("PIP_NO_INDEX")
-assert "PIP_INDEX_URL" not in os.environ
-assert os.getenv("PIP_CONFIG_FILE") != "/private/worker/pip.conf"
+assert not {"PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS"} & os.environ.keys()
+assert os.getenv("PIP_CONFIG_FILE") == os.devnull
 def evaluate(submission_metadata):
     result = subprocess.check_output(
         [sys.executable, "-c", "import os; print(os.getenv('PIP_NO_INDEX'))"]
@@ -486,21 +529,18 @@ def evaluate(submission_metadata):
         assert runner.evaluate(submission_metadata={}) == ["1", "1"]
 
 
-@pytest.mark.parametrize("location", ["site", "xdg"])
+@pytest.mark.parametrize(
+    "location", [None, "system", "site", "legacy", "user", "xdg"]
+)
 def test_worker_pip_files_do_not_enable_an_implicit_index(
-    worker_dir, monkeypatch, location
+    worker_dir, worker_pip_files, location
 ):
-    for name in list(os.environ):
-        if name.startswith("PIP_"):
-            monkeypatch.delenv(name)
-    if location == "site":
-        monkeypatch.setattr(sys, "prefix", str(worker_dir))
-        config = worker_dir / "pip.conf"
-    else:
-        monkeypatch.setenv("XDG_CONFIG_DIRS", str(worker_dir))
-        config = worker_dir / "pip/pip.conf"
-        config.parent.mkdir()
-    config.write_text("[global]\nextra-index-url = https://private.invalid\n")
+    if location is not None:
+        config = worker_pip_files[location]
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            "[global]\nextra-index-url = https://private.invalid\n"
+        )
     (worker_dir / "packages.py").write_text(
         """
 import os
@@ -511,7 +551,11 @@ def evaluate(submission_metadata):
     with closing(
         ChallengeEvaluator(str(worker_dir.parent), "packages")
     ) as runner:
-        assert runner.evaluate(submission_metadata={}) == [os.devnull, "1"]
+        expected = None if location is None else "1"
+        assert runner.evaluate(submission_metadata={}) == [
+            os.devnull,
+            expected,
+        ]
 
 
 @pytest.mark.parametrize(
