@@ -142,6 +142,7 @@ def build_wheel(*args, **kwargs):
         raise RuntimeError("inherited coordinator settings")
     assert os.environ["PIP_CONSTRAINT"].endswith("pins.txt")
     assert os.environ["PIP_BUILD_CONSTRAINT"] == os.environ["PIP_CONSTRAINT"]
+    assert os.environ["PIP_CONFIG_FILE"] == os.devnull
     assert os.environ.get("PIP_NO_INDEX") == "1"
     assert "PIP_INDEX_URL" not in os.environ
     print("RDS_PASSWORD=old-build-value", flush=True)
@@ -485,41 +486,129 @@ def evaluate(submission_metadata):
         assert runner.evaluate(submission_metadata={}) == ["1", "1"]
 
 
-def test_explicit_evaluator_pip_config_is_used_at_import(
-    worker_dir, monkeypatch
+@pytest.mark.parametrize("location", ["site", "xdg"])
+def test_worker_pip_files_do_not_enable_an_implicit_index(
+    worker_dir, monkeypatch, location
 ):
-    config = worker_dir / "test-pip.conf"
-    config.write_text(
-        "[global]\nindex-url = https://approved.invalid/simple\n"
-    )
-    monkeypatch.setattr(
-        "scripts.workers.evaluator._EVALUATOR_PIP_CONFIG", config
-    )
-    monkeypatch.setenv("PIP_INDEX_URL", "https://private.invalid/simple")
+    for name in list(os.environ):
+        if name.startswith("PIP_"):
+            monkeypatch.delenv(name)
+    if location == "site":
+        monkeypatch.setattr(sys, "prefix", str(worker_dir))
+        config = worker_dir / "pip.conf"
+    else:
+        monkeypatch.setenv("XDG_CONFIG_DIRS", str(worker_dir))
+        config = worker_dir / "pip/pip.conf"
+        config.parent.mkdir()
+    config.write_text("[global]\nextra-index-url = https://private.invalid\n")
     (worker_dir / "packages.py").write_text(
         """
-import os, subprocess, sys
-assert "PIP_INDEX_URL" not in os.environ
-settings = subprocess.check_output([
-    sys.executable, "-m", "pip", "config", "list"
-])
+import os
 def evaluate(submission_metadata):
-    return b"global.index-url='https://approved.invalid/simple'" in settings.splitlines()
+    return [os.getenv("PIP_CONFIG_FILE"), os.getenv("PIP_NO_INDEX")]
 """
     )
     with closing(
         ChallengeEvaluator(str(worker_dir.parent), "packages")
     ) as runner:
-        assert runner.evaluate(submission_metadata={}) is True
+        assert runner.evaluate(submission_metadata={}) == [os.devnull, "1"]
 
 
-def test_unreadable_evaluator_config_stops_package_setup(
-    worker_dir, monkeypatch
+@pytest.mark.parametrize(
+    "source, offline, expected",
+    [
+        (
+            "index-url = https://approved.invalid/simple",
+            False,
+            [True, False, False],
+        ),
+        (
+            "index-url = https://approved.invalid/simple",
+            True,
+            [False, False, True],
+        ),
+        ("find-links = /wheelhouse", False, [False, True, True]),
+        (
+            "find-links = /wheelhouse\nno-index = true",
+            False,
+            [False, True, True],
+        ),
+    ],
+)
+def test_only_evaluator_pip_sources_are_used_at_import(
+    worker_dir, monkeypatch, source, offline, expected
 ):
     config = worker_dir / "test-pip.conf"
-    config.touch(mode=0o000)
+    config.write_text(f"[global]\n{source}\n")
     monkeypatch.setattr(
-        "scripts.workers.evaluator._EVALUATOR_PIP_CONFIG", config
+        "scripts.workers.evaluator_pip.EVALUATOR_PIP_CONFIG", config
+    )
+    monkeypatch.setenv("PIP_INDEX_URL", "https://private.invalid/simple")
+    monkeypatch.setenv("PIP_NO_INDEX", "1" if offline else "0")
+    (worker_dir / "packages.py").write_text(
+        """
+import os, subprocess, sys
+from pathlib import Path
+assert os.environ["PIP_CONFIG_FILE"] == os.devnull
+config = Path.home() / ".config/pip/pip.conf"
+config.parent.mkdir(parents=True)
+config.write_text("[global]\\nextra-index-url = https://private.invalid/simple\\n")
+settings = subprocess.check_output([
+    sys.executable, "-m", "pip", "config", "list"
+])
+assert b"private.invalid" not in settings
+def evaluate(submission_metadata):
+    return [
+        b"https://approved.invalid/simple" in settings,
+        b"/wheelhouse" in settings,
+        os.getenv("PIP_NO_INDEX") == "1",
+    ]
+"""
+    )
+    with closing(
+        ChallengeEvaluator(str(worker_dir.parent), "packages")
+    ) as runner:
+        assert runner.evaluate(submission_metadata={}) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "[global]\nindex-url = https://user:private@mirror.invalid/simple",
+        "[global]\nindex-url = https://mirror.invalid/simple?token=private",
+        "[global]\nindex-url = private",
+        "[global]\nfind-links = https://user:private@mirror.invalid/wheels",
+        "[global]\nextra-index-url = https://private.invalid/simple",
+        "[global]\nno-index = private",
+        "private",
+    ],
+)
+def test_invalid_pip_config_fails_without_echoing_secrets(
+    worker_dir, monkeypatch, source
+):
+    config = worker_dir / "test-pip.conf"
+    config.write_text(source)
+    monkeypatch.setattr(
+        "scripts.workers.evaluator_pip.EVALUATOR_PIP_CONFIG", config
+    )
+    with pytest.raises(RuntimeError, match="Invalid evaluator pip") as exc:
+        ChallengeEvaluator(str(worker_dir.parent), "unused")
+    assert "private" not in str(exc.value)
+
+
+@pytest.mark.parametrize("problem", ["unreadable", "broken-link", "too-large"])
+def test_unreadable_evaluator_config_stops_package_setup(
+    worker_dir, monkeypatch, problem
+):
+    config = worker_dir / "test-pip.conf"
+    if problem == "broken-link":
+        config.symlink_to(worker_dir / "missing")
+    elif problem == "too-large":
+        config.write_text("[global]\n" + " " * 65536)
+    else:
+        config.touch(mode=0o000)
+    monkeypatch.setattr(
+        "scripts.workers.evaluator_pip.EVALUATOR_PIP_CONFIG", config
     )
     with pytest.raises(
         RuntimeError, match="cannot read its pip configuration"
