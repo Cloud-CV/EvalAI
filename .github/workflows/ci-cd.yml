@@ -71,11 +71,12 @@ jobs:
             echo "=== Installing code quality tools ==="
             pip install ruff==0.16.5 pylint==3.3.6
             echo "=== Running ruff lint check ==="
-            ruff check --no-fix --output-format=full ./
+            ruff check --no-fix --output-format=concise ./
             echo "=== Running ruff format check ==="
-            ruff format --check --diff ./
+            ruff format --check ./
             echo "=== Running pylint check ==="
-            pylint --rcfile=.pylintrc --output-format=colorized --score=y --fail-under=7.5 ./
+            # Duplicate-code messages include source excerpts. Report rule IDs and locations only.
+            pylint --rcfile=.pylintrc --output-format=text --msg-template="{path}:{line}:{column}: {msg_id} ({symbol})" --score=y --fail-under=7.5 ./
             echo "=== All code quality checks passed ==="
           '
 
