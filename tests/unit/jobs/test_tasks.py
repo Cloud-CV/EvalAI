@@ -16,7 +16,7 @@ from jobs.tasks import (
 @patch("jobs.tasks.get_file_from_url")
 @patch("jobs.tasks.SubmissionSerializer")
 @patch("jobs.scoring_outbox.publish_submission_message")
-@patch("jobs.tasks.attach_input_retention_tags")
+@patch("jobs.tasks.attach_artifact_retention_tags")
 @pytest.mark.django_db
 def test_download_file_and_publish_submission_message_success(
     attach_tags,
@@ -69,7 +69,10 @@ def test_download_file_and_publish_submission_message_success(
     )
 
     mock_serializer.assert_called()
-    attach_tags.assert_called_once_with(mock_serializer_instance.instance)
+    attach_tags.assert_called_once_with(
+        mock_serializer_instance.instance,
+        mock_serializer_instance.instance.input_file,
+    )
     mock_serializer_instance.save.assert_called_once_with(input_file="")
     assert mock_serializer_instance.instance.input_file is upload
     mock_publish.assert_called()

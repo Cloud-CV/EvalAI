@@ -11,6 +11,7 @@ from io import BytesIO
 from os.path import join
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import parse_qs
 
 import boto3
 import mock
@@ -26,7 +27,9 @@ from challenges.models import (
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
+from django.core.files.storage import Storage
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
 from jobs.models import Submission
@@ -1042,6 +1045,69 @@ class RunSubmissionLeaderboardDataReevalTest(BaseAPITestClass):
             is_disabled=False,
         )
 
+    def check_rejected_result(self, result):
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        PHASE_ANNOTATION_FILE_NAME_MAP[self.challenge.pk] = {
+            self.challenge_phase.pk: "labels.txt"
+        }
+        with patch(
+            "scripts.workers.submission_worker.EVALUATION_SCRIPTS"
+        ) as scripts:
+            scripts.__getitem__.return_value.evaluate.return_value = {
+                "result": [{"split_codename_1": result}]
+            }
+            run_submission(
+                self.challenge.pk,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FAILED)
+        self.assertIsNotNone(self.submission.completed_at)
+        previous = LeaderboardData.objects.get(submission=self.submission)
+        self.assertFalse(previous.is_disabled)
+        self.assertEqual(previous.result, {"key1": 1})
+
+    def test_null_split_is_rejected_before_uploading_results(self):
+        self.check_rejected_result(None)
+        self.assertFalse(self.submission.submission_result_file)
+        self.assertFalse(self.submission.submission_metadata_file)
+
+    def test_rejected_leaderboard_insert_rolls_back_and_records_failure(self):
+        with patch.object(
+            LeaderboardData.objects, "bulk_create", side_effect=IntegrityError
+        ):
+            self.check_rejected_result({"key1": 42})
+
+    @patch("scripts.workers.submission_worker.extract_submission_data")
+    @patch(
+        "scripts.workers.submission_worker.run_submission",
+        side_effect=RuntimeError("obsolete"),
+    )
+    def test_rejected_attempt_cleans_up_only_its_local_files(
+        self, run, extract
+    ):
+        extract.return_value = self.submission
+        with tempfile.TemporaryDirectory() as root, patch(
+            "scripts.workers.submission_worker.SUBMISSION_DATA_DIR",
+            join(root, "worker", "{submission_id}"),
+        ):
+            local = join(root, "worker", str(self.submission.pk))
+            other = join(root, "replacement", str(self.submission.pk))
+            os.makedirs(join(local, "run"))
+            os.makedirs(other)
+            with self.assertRaisesRegex(RuntimeError, "obsolete"):
+                process_submission_message(
+                    {
+                        "challenge_pk": self.challenge.pk,
+                        "phase_pk": self.challenge_phase.pk,
+                        "submission_pk": self.submission.pk,
+                    }
+                )
+            self.assertFalse(os.path.exists(local))
+            self.assertTrue(os.path.isdir(other))
+
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
     @patch(
@@ -1974,6 +2040,63 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         self.assertEqual(self.submission.status, Submission.FAILED)
         self.assertTrue(self.submission.stdout_file)
         self.assertFalse(self.submission.stderr_file)
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_managed_outputs_carry_retention_before_terminal_commit(
+        self, scripts
+    ):
+        self._setup_phase_map()
+        self.challenge_phase.disable_logs = False
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        writes = []
+
+        class CaptureStorage(Storage):
+            headers = {"existing": "preserved"}
+
+            def exists(self, name):
+                return False
+
+            def _save(self, name, content):
+                writes.append(self.headers)
+                return name
+
+        storage = CaptureStorage()
+        for field in (
+            self.submission.stdout_file,
+            self.submission.submission_result_file,
+            self.submission.submission_metadata_file,
+        ):
+            field.storage = storage
+        scripts.__getitem__.return_value.evaluate.return_value = {"result": []}
+
+        def stop_after_uploads(*args, **kwargs):
+            if "completed_at" in kwargs.get("update_fields", ()):
+                raise RuntimeError("interrupted")
+            return original(*args, **kwargs)
+
+        original = self.submission.save
+        with patch(
+            "jobs.s3_retention.should_tag_submission_artifacts",
+            return_value=True,
+        ), patch.object(
+            self.submission, "save", side_effect=stop_after_uploads
+        ), self.assertRaisesRegex(RuntimeError, "interrupted"):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.assertEqual(len(writes), 3)
+        for headers in writes:
+            tags = parse_qs(headers["x-amz-tagging"])
+            self.assertEqual(tags["submission-id"], [str(self.submission.pk)])
+            self.assertEqual(
+                tags["retention-tier"],
+                [self.challenge_phase.submission_artifact_retention_policy],
+            )
+            self.assertEqual(headers["existing"], "preserved")
+        self.assertEqual(storage.headers, {"existing": "preserved"})
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     def test_replaced_run_cannot_publish_a_late_result(self, scripts):

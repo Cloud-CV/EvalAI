@@ -122,13 +122,12 @@ def should_tag_submission_artifacts(submission):
     return True
 
 
-def attach_input_retention_tags(submission):
-    """Include managed retention tags in the URL input's first S3 write."""
+def attach_artifact_retention_tags(submission, field):
+    """Apply managed retention on the initial write, even if the worker stops."""
     if not should_tag_submission_artifacts(submission):
         return
-    # The configured S3 backend reads headers from the storage instance.
-    # Isolate this FieldFile so concurrent uploads never share their tags.
-    field = submission.input_file
+    # S3 reads per-upload headers from the storage instance. Never change
+    # the shared backend used by other users or phases.
     storage = copy(field.storage)
     storage.headers = {
         **storage.headers,

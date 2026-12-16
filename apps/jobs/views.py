@@ -3635,16 +3635,23 @@ def update_submission_started_at(request, submission_pk):
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    now = timezone.now()
     challenge = submission.challenge_phase.challenge
+    if not (
+        is_user_a_staff(request.user)
+        or is_user_a_host_of_challenge(request.user, challenge.pk)
+    ):
+        # The start time identifies the active evaluation, even for jobs
+        # without a deadline. Apply the same check to both update paths.
+        return Response(
+            {"error": "Submission does not exist"},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    now = timezone.now()
     refreshed = 0
     if (
         submission.status == Submission.RUNNING
         and submission.job_deadline_at is not None
-        and (
-            is_user_a_staff(request.user)
-            or is_user_a_host_of_challenge(request.user, challenge.pk)
-        )
     ):
         job_time_limit, job_deadline_at = get_code_upload_job_timing(
             Submission.RUNNING,

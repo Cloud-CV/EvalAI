@@ -51,6 +51,7 @@ from jobs.evaluation import (  # noqa:E402
 )
 from jobs.models import Submission  # noqa:E402
 from jobs.s3_retention import (  # noqa:E402
+    attach_artifact_retention_tags,
     enqueue_submission_artifact_retention_tagging,
     log_submission_artifact_upload_context,
 )
@@ -714,6 +715,30 @@ def extract_submission_data(submission_id):
     return submission
 
 
+class InvalidLeaderboardResult(Exception):
+    """The leaderboard rejected the result during publication."""
+
+
+@django.db.transaction.atomic
+def _start_submission(submission, verify_owner):
+    # The download runs outside the transaction. Both the owner of
+    # this attempt and the queued row must still match before any write.
+    current = Submission.objects.select_for_update().filter(
+        pk=submission.pk,
+        status=submission.status,
+        started_at=submission.started_at,
+        rerun_resumed_at=submission.rerun_resumed_at,
+    )
+    if not current.exists():
+        return False
+    if verify_owner is not None:
+        verify_owner()
+    submission.status = Submission.RUNNING
+    submission.started_at = timezone.now()
+    submission.save(update_fields=["status", "started_at", "modified_at"])
+    return True
+
+
 def run_submission(
     challenge_id,
     challenge_phase,
@@ -751,10 +776,8 @@ def run_submission(
     if (
         submission.status != Submission.RUNNING
         or challenge_phase.challenge.is_static_dataset_code_upload
-    ):
-        submission.status = Submission.RUNNING
-        submission.started_at = timezone.now()
-        submission.save(update_fields=["status", "started_at", "modified_at"])
+    ) and not _start_submission(submission, verify_owner):
+        return
 
     # create a temporary run directory under submission directory, so that
     # main directory does not gets polluted
@@ -797,6 +820,7 @@ def run_submission(
             with open(path, "r", encoding="utf-8") as source:
                 content = redact.diagnostic(source.read()).encode("utf-8")
             field = getattr(submission, name)
+            attach_artifact_retention_tags(submission, field)
             field.save(filename, ContentFile(content), save=False)
             save_current(name)
             paths.append(field.name)
@@ -822,11 +846,27 @@ def run_submission(
                 LeaderboardData.objects.filter(submission=submission).update(
                     is_disabled=True
                 )
-                LeaderboardData.objects.bulk_create(leaderboard_data_list)
+                try:
+                    LeaderboardData.objects.bulk_create(leaderboard_data_list)
+                except (
+                    django.db.IntegrityError,
+                    django.db.DataError,
+                    TypeError,
+                    ValueError,
+                    OverflowError,
+                ) as exc:
+                    raise InvalidLeaderboardResult from exc
             submission.save(update_fields=[*fields, "modified_at"])
 
     def publish():
-        save_current("status", "completed_at", final=True)
+        try:
+            save_current("status", "completed_at", final=True)
+        except InvalidLeaderboardResult:
+            # The failed transaction restored the previous leaderboard.
+            # Recheck ownership in a fresh transaction before marking failure.
+            logger.error("Leaderboard rejected submission %s", submission.pk)
+            submission.status = Submission.FAILED
+            save_current("status", "completed_at")
         for paths in artifact_groups:
             if not paths:
                 continue
@@ -971,15 +1011,16 @@ def run_submission(
                     successful_submission_flag = False
                     break
 
+                split_score = split_result.get(dataset_split.codename)
+                if split_score is None:
+                    raise ValueError("Each leaderboard split needs a result")
                 leaderboard_data = LeaderboardData()
                 leaderboard_data.challenge_phase_split = challenge_phase_split
                 leaderboard_data.submission = submission
                 leaderboard_data.leaderboard = (
                     challenge_phase_split.leaderboard
                 )
-                leaderboard_data.result = split_result.get(
-                    dataset_split.codename
-                )
+                leaderboard_data.result = split_score
                 leaderboard_data.is_disabled = False
 
                 if "error" in submission_output:
@@ -1050,6 +1091,9 @@ def run_submission(
                 submission_output.get("submission_result", ""),
                 default=str,
             )
+            attach_artifact_retention_tags(
+                submission, submission.submission_result_file
+            )
             submission.submission_result_file.save(
                 "submission_result.json",
                 ContentFile(submission_result),
@@ -1061,6 +1105,9 @@ def run_submission(
 
             submission_metadata = serialize_submission_artifact(
                 submission_output.get("submission_metadata", "")
+            )
+            attach_artifact_retention_tags(
+                submission, submission.submission_metadata_file
             )
             submission.submission_metadata_file.save(
                 "submission_metadata.json",
@@ -1099,77 +1146,65 @@ def process_submission_message(message):
     if not submission_instance:
         return
 
-    # Never evaluate under a phase/challenge from the message body when it
-    # disagrees with the Submission row. A mismatched body would run the
-    # wrong annotation/script against another team's submission and then
-    # write status/leaderboard for that foreign row.
-    challenge_phase = submission_instance.challenge_phase
-    if (
-        challenge_phase.id != phase_id
-        or challenge_phase.challenge_id != challenge_id
-    ):
-        logger.error(
-            "{} Submission {} belongs to challenge {} phase {}, "
-            "but message claimed challenge {} phase {}. Skipping.".format(
-                WORKER_LOGS_PREFIX,
-                submission_id,
-                challenge_phase.challenge_id,
-                challenge_phase.id,
-                challenge_id,
-                phase_id,
-            )
-        )
-        return
-
-    challenge_id = challenge_phase.challenge_id
-
-    if submission_instance.challenge_phase.challenge.is_static_dataset_code_upload:
-        input_file_name = submission_instance.submission_input_file.name
-    else:
-        # Recheck the snapshot after downloading. Completion, cancellation
-        # or a newer run can change the row during input preparation.
-        started = timezone.now()
-        claimed = Submission.objects.filter(
-            pk=submission_id,
-            status=previous_submission_status,
-            started_at=submission_instance.started_at,
-            rerun_resumed_at=submission_instance.rerun_resumed_at,
-        ).update(
-            status=Submission.RUNNING, started_at=started, modified_at=started
-        )
-        if not claimed:
-            # BASE_TEMP_DIR is private to this worker process.
-            delete_submission_data_directory(
-                SUBMISSION_DATA_DIR.format(submission_id=submission_id)
+    try:
+        # Never evaluate under a phase/challenge from the message body when it
+        # disagrees with the Submission row. A mismatched body would run the
+        # wrong annotation/script against another team's submission and then
+        # write status/leaderboard for that foreign row.
+        challenge_phase = submission_instance.challenge_phase
+        if (
+            challenge_phase.id != phase_id
+            or challenge_phase.challenge_id != challenge_id
+        ):
+            logger.error(
+                "{} Submission {} belongs to challenge {} phase {}, "
+                "but message claimed challenge {} phase {}. Skipping.".format(
+                    WORKER_LOGS_PREFIX,
+                    submission_id,
+                    challenge_phase.challenge_id,
+                    challenge_phase.id,
+                    challenge_id,
+                    phase_id,
+                )
             )
             return
-        submission_instance.status = Submission.RUNNING
-        submission_instance.started_at = started
-        input_file_name = submission_instance.input_file.name
-    user_annotation_file_path = join(
-        SUBMISSION_DATA_DIR.format(submission_id=submission_id),
-        os.path.basename(input_file_name),
-    )
-    run_submission(
-        challenge_id,
-        challenge_phase,
-        submission_instance,
-        user_annotation_file_path,
-        verify_owner=check_evaluation_owner,
-        on_remote_handoff=record_remote_handoff,
-    )
-    submission_instance.refresh_from_db()
-    trigger_eks_node_autoscale(
-        challenge_id,
-        trigger_source="submission_status_changed",
-        submission_pk=submission_id,
-        submission_status=submission_instance.status,
-        previous_submission_status=previous_submission_status,
-    )
-    # Delete submission data after processing submission
-    delete_submission_data_directory(
-        SUBMISSION_DATA_DIR.format(submission_id=submission_id)
-    )
+
+        challenge_id = challenge_phase.challenge_id
+
+        if submission_instance.challenge_phase.challenge.is_static_dataset_code_upload:
+            input_file_name = submission_instance.submission_input_file.name
+        else:
+            if not _start_submission(
+                submission_instance, check_evaluation_owner
+            ):
+                return
+            input_file_name = submission_instance.input_file.name
+        user_annotation_file_path = join(
+            SUBMISSION_DATA_DIR.format(submission_id=submission_id),
+            os.path.basename(input_file_name),
+        )
+        run_submission(
+            challenge_id,
+            challenge_phase,
+            submission_instance,
+            user_annotation_file_path,
+            verify_owner=check_evaluation_owner,
+            on_remote_handoff=record_remote_handoff,
+        )
+        submission_instance.refresh_from_db()
+        trigger_eks_node_autoscale(
+            challenge_id,
+            trigger_source="submission_status_changed",
+            submission_pk=submission_id,
+            submission_status=submission_instance.status,
+            previous_submission_status=previous_submission_status,
+        )
+    finally:
+        # Each process owns a separate temporary root. This removes its
+        # download and scoring files even when a newer attempt supersedes it.
+        delete_submission_data_directory(
+            SUBMISSION_DATA_DIR.format(submission_id=submission_id)
+        )
 
 
 def process_add_challenge_message(message):

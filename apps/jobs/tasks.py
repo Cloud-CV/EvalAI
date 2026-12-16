@@ -24,7 +24,7 @@ from .code_upload_pending import (
 )
 from .downloads import DOWNLOAD_TIMEOUT, get_file_from_url
 from .models import Submission
-from .s3_retention import attach_input_retention_tags
+from .s3_retention import attach_artifact_retention_tags
 from .scoring_outbox import queue_downloaded_submission, queue_pending_scoring
 from .serializers import SubmissionSerializer
 
@@ -87,7 +87,9 @@ def download_file_and_publish_submission_message(
                 # must not leave an untagged object outside the transaction.
                 submission = serializer.save(input_file="")
                 submission.input_file = input_file
-                attach_input_retention_tags(submission)
+                attach_artifact_retention_tags(
+                    submission, submission.input_file
+                )
                 pending_since = timezone.now()
                 submission.scoring_publish_pending_since = pending_since
                 submission.save(
