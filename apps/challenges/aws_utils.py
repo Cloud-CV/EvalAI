@@ -565,6 +565,14 @@ def get_log_group_name(challenge_pk):
     return log_group_name
 
 
+def _ecs_worker_bounds(challenge):
+    # The scale-up policy uses ExactCapacity. A zero ceiling would keep
+    # the service permanently off, even when the queue has work.
+    maximum = max(challenge.max_ecs_workers or 1, 1)
+    minimum = min(max(challenge.min_ecs_workers or 0, 0), maximum)
+    return minimum, maximum
+
+
 def setup_auto_scaling_for_service(challenge):
     """
     Registers the ECS service as a scalable target with Application Auto Scaling
@@ -599,20 +607,7 @@ def setup_auto_scaling_for_service(challenge):
     service_name = get_ecs_service_name(queue_name)
     cluster = COMMON_SETTINGS_DICT["CLUSTER"]
     resource_id = f"service/{cluster}/{service_name}"
-    # A ceiling of 0 would leave the service permanently switched off, since the
-    # scale-up policy sets ExactCapacity to this value.
-    max_ecs_workers = max(challenge.max_ecs_workers or 1, 1)
-    min_ecs_workers = min(
-        max(
-            (
-                challenge.min_ecs_workers
-                if challenge.min_ecs_workers is not None
-                else 0
-            ),
-            0,
-        ),
-        max_ecs_workers,
-    )
+    min_ecs_workers, max_ecs_workers = _ecs_worker_bounds(challenge)
 
     try:
         autoscaling_client = get_boto3_client(
@@ -1743,6 +1738,11 @@ def reconcile_worker_service(challenge, *, renewing=True):
                     return False
                 service = services[0]
                 if not _owns_worker_service(challenge, service):
+                    return False
+                # The service read may still predate registration. Leave
+                # this renewal pending until ECS reports a count in range.
+                minimum, maximum = _ecs_worker_bounds(challenge)
+                if not minimum <= service["desiredCount"] <= maximum:
                     return False
             if challenge.workers is None:
                 # Adopt a service that survived a transaction rollback.

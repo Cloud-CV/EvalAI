@@ -1058,6 +1058,7 @@ class ChallengeCreationTests(TransactionTestCase):
 
     def test_renewal_uses_the_count_after_scaling(self):
         challenge = self.worker_update(workers=0, expired=False)
+        Challenge.objects.filter(pk=challenge.pk).update(min_ecs_workers=1)
         before = {**self.active["services"][0], "desiredCount": 0}
         self.ecs.describe_services.side_effect = [
             {"services": [before]},
@@ -1067,6 +1068,27 @@ class ChallengeCreationTests(TransactionTestCase):
         self.scaling.assert_called_once()
         challenge.refresh_from_db()
         self.assertEqual(challenge.workers, 1)
+
+    def test_renewal_waits_for_scaling_to_reach_the_configured_range(self):
+        challenge = self.worker_update(workers=2, expired=False)
+        Challenge.objects.filter(pk=challenge.pk).update(
+            min_ecs_workers=1, max_ecs_workers=1
+        )
+        service = self.active["services"][0]
+        self.ecs.describe_services.side_effect = [
+            {"services": [{**service, "desiredCount": count}]}
+            for count in (0, 0, 3, 3, 0, 1)
+        ]
+        for _ in range(2):
+            self.deliver(pending=True)
+            challenge.refresh_from_db()
+            self.assertEqual(challenge.workers, 2)
+            self.reschedule.assert_not_called()
+        self.deliver(pending=False)
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.workers, 1)
+        self.reschedule.assert_called_once()
+        self.ecs.create_service.assert_not_called()
 
     def test_renewal_rechecks_service_ownership_after_scaling(self):
         self.worker_update(workers=0, expired=False)
