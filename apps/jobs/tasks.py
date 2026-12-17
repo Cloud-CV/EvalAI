@@ -507,7 +507,15 @@ def _check_spot_launches(challenge):
     if conclusive:
         # Launches that settle nothing (unreadable, none attempted lately, or
         # one in progress) leave what was recorded until it expires.
-        record_spot_launch_failures(challenge.pk, failures, observed_at)
+        try:
+            record_spot_launch_failures(challenge.pk, failures, observed_at)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # The record only lets the worker skip the Spot wait: the alert
+            # does not depend on it.
+            logger.exception(
+                "Could not record the Spot quota state of challenge %s.",
+                challenge.pk,
+            )
     undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
         challenge.pk
     )

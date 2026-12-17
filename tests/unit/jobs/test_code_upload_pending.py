@@ -1294,6 +1294,21 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
 
         self.assertEqual(mock_slack.call_count, 2)
 
+    def test_the_alert_does_not_depend_on_recording_the_quota(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch(
+            "jobs.tasks.record_spot_launch_failures",
+            side_effect=ValueError("unpickling failed"),
+        ), mock.patch("jobs.tasks.logger") as mock_logger:
+            self.assertEqual(alert_on_failed_spot_launches(), 1)
+
+        mock_slack.assert_called_once()
+        mock_logger.exception.assert_called_once()
+
     def test_the_lookback_is_counted_from_each_check(
         self, mock_slack, mock_failures
     ):
