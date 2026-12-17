@@ -4,8 +4,21 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 DEPLOY = Path(__file__).resolve().parents[3] / "scripts/deployment/deploy.sh"
+
+
+@pytest.mark.parametrize("stage", ["staging", "production"])
+def test_recovery_identity_is_scoped_to_django(stage):
+    path = DEPLOY.parents[2] / f"docker-compose-{stage}.yml"
+    services = yaml.safe_load(path.read_text())["services"]
+    key = "WORKER_RECOVERY_AUTH_TOKEN"
+    django = services.pop("django")
+    assert (
+        django["environment"][key] == "${" + stage.upper() + "_" + key + ":-}"
+    )
+    assert key not in str(services)
 
 
 @pytest.mark.parametrize("fail", ["", "prepare", "up", "celery", "deploy"])

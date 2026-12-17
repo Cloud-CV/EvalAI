@@ -17,7 +17,7 @@ Environment variables required:
 - ECS_CLUSTER: The ECS cluster name (e.g., "evalai-prod-cluster")
 - AWS_REGION: The AWS region (auto-set by Lambda runtime)
 - EVALAI_API_SERVER: The EvalAI API server URL (e.g., "https://eval.ai")
-- LAMBDA_AUTH_TOKEN: Shared secret token for authenticating with the EvalAI API
+- LAMBDA_AUTH_TOKEN: Dedicated OOM recovery identity for the EvalAI API
 
 EventBridge rule pattern:
 {
