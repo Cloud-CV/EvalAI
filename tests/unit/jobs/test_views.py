@@ -2,7 +2,9 @@ import collections
 import json
 import os
 import shutil
+import tempfile
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 import boto3
 import mock
@@ -33,6 +35,7 @@ from jobs.code_upload_pending import (
 )
 from jobs.models import Submission
 from jobs.scoring_outbox import SCORING_PUBLISH_GRACE, queue_pending_scoring
+from jobs.serializers import SubmissionSerializer
 from jobs.utils import (
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
@@ -43,7 +46,7 @@ from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
 
-class BaseAPITestClass(APITestCase):
+class SubmissionAPIFixtures(APITestCase):
     def setUp(self):
         self.client = APIClient(enforce_csrf_checks=True)
 
@@ -215,6 +218,8 @@ class BaseAPITestClass(APITestCase):
     def tearDown(self):
         shutil.rmtree("/tmp/evalai")
 
+
+class BaseAPITestClass(SubmissionAPIFixtures):
     def test_challenge_submission_when_challenge_does_not_exist(self):
         self.url = reverse_lazy(
             "jobs:challenge_submission",
@@ -283,7 +288,7 @@ class BaseAPITestClass(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
 
     @mock.patch(
-        "jobs.views.download_file_and_publish_submission_message.delay"
+        "jobs.views.download_file_and_publish_submission_message.apply_async"
     )
     @mock.patch("jobs.views.is_url_valid", return_value=True)
     def test_challenge_submission_file_url_not_queued_when_challenge_paused(
@@ -728,6 +733,34 @@ class BaseAPITestClass(APITestCase):
         )
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @mock.patch(
+        "jobs.views.download_file_and_publish_submission_message.apply_async"
+    )
+    @mock.patch("jobs.views.is_url_valid")
+    def test_only_approved_file_urls_enter_the_queue(self, validate, enqueue):
+        self.client.force_authenticate(user=self.user1)
+        self.challenge.participant_teams.add(self.participant_team)
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": self.challenge_phase.pk,
+            },
+        )
+        data = {
+            "status": "submitting",
+            "file_url": "https://files.example.org/entry.zip",
+        }
+        validate.return_value = False
+        self.assertEqual(self.client.post(url, data).status_code, 400)
+        enqueue.assert_not_called()
+        validate.return_value = True
+        self.assertEqual(self.client.post(url, data).status_code, 200)
+        enqueue.assert_called_once()
+        kwargs = enqueue.call_args.kwargs
+        self.assertEqual(kwargs["args"][0]["file_url"], data["file_url"])
+        self.assertNotIn(data["file_url"], kwargs["argsrepr"])
 
 
 class GetChallengeSubmissionTest(BaseAPITestClass):
@@ -1946,6 +1979,508 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         response = self.client.patch(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def other_candidate(self, *, public=False, team=None):
+        return Submission.objects.create(
+            participant_team=team or self.participant_team,
+            challenge_phase=self.challenge_phase_restricted_to_one_submission,
+            created_by=self.user1,
+            input_file=self.challenge_phase.test_annotation,
+            is_public=public,
+        )
+
+    def metadata_url(self, submission):
+        return reverse_lazy(
+            "jobs:update_submission_meta",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "submission_pk": submission.pk,
+            },
+        )
+
+    def test_inactive_team_members_cannot_edit_or_publish(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        candidate = self.other_candidate()
+        for membership in (Participant.PENDING, Participant.DENIED):
+            self.participant.status = membership
+            self.participant.save(update_fields=["status"])
+            response = self.edit_candidate(candidate, {"is_public": True})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(
+                self.client.patch(
+                    self.metadata_url(candidate), {"method_name": "new"}
+                ).status_code,
+                404,
+            )
+        candidate.refresh_from_db()
+        self.assertFalse(candidate.is_public)
+        self.assertNotEqual(candidate.method_name, "new")
+
+    def test_restricted_async_submissions_start_private(self):
+        serializer = SubmissionSerializer(
+            data={
+                "input_file": SimpleUploadedFile("input.txt", b"test"),
+                "status": Submission.SUBMITTED,
+                "is_baseline": True,
+                "is_verified_by_host": True,
+            },
+            context={
+                "participant_team": self.participant_team,
+                "challenge_phase": self.challenge_phase_restricted_to_one_submission,
+                "request": mock.Mock(method="POST", user=self.user1),
+            },
+        )
+        serializer.is_valid(raise_exception=True)
+        candidate = serializer.save()
+        self.assertFalse(candidate.is_public)
+        self.assertFalse(candidate.is_baseline)
+        self.assertFalse(candidate.is_verified_by_host)
+
+    def test_metadata_actions_do_not_replace_the_selection(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        candidate = self.other_candidate()
+        url = self.metadata_url(candidate)
+        for data in (
+            {"is_public": True},
+            {"status": Submission.FINISHED},
+            {"is_baseline": True},
+            {"is_verified_by_host": True},
+        ):
+            with self.subTest(fields=list(data)):
+                self.assertEqual(self.client.patch(url, data).status_code, 400)
+        self.assertEqual(
+            self.client.patch(url, {"method_name": "new"}).status_code, 200
+        )
+        self.assertEqual(
+            self.client.patch(
+                url, {"status": Submission.CANCELLED}
+            ).status_code,
+            200,
+        )
+        candidate.refresh_from_db()
+        self.assertFalse(candidate.is_public)
+        self.assertFalse(candidate.is_baseline)
+        self.assertFalse(candidate.is_verified_by_host)
+        self.assertEqual(candidate.method_name, "new")
+        self.assertEqual(candidate.status, Submission.CANCELLED)
+        self.client.force_authenticate(user=self.challenge_host.user)
+        self.assertEqual(
+            self.client.patch(url, {"is_public": True}).status_code, 400
+        )
+        self.assertEqual(
+            self.client.patch(url, {"is_verified_by_host": True}).status_code,
+            200,
+        )
+        candidate.refresh_from_db()
+        self.assertTrue(candidate.is_verified_by_host)
+        self.assertFalse(candidate.is_public)
+
+    def test_metadata_cannot_cross_team_or_challenge_boundaries(self):
+        self.challenge.participant_teams.add(self.participant_team)
+        other = self.host_participant_team_submission
+        self.assertEqual(
+            self.client.patch(
+                self.metadata_url(other), {"status": Submission.CANCELLED}
+            ).status_code,
+            404,
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        another = Challenge.objects.get(pk=self.challenge.pk)
+        another.pk = None
+        another.title = "Separate challenge"
+        another.queue = "separate-queue"
+        another.save()
+        url = reverse_lazy(
+            "jobs:update_submission_meta",
+            kwargs={"challenge_pk": another.pk, "submission_pk": other.pk},
+        )
+        self.assertEqual(
+            self.client.patch(url, {"is_verified_by_host": True}).status_code,
+            404,
+        )
+        other.refresh_from_db()
+        self.assertFalse(other.is_verified_by_host)
+        self.assertEqual(other.status, Submission.SUBMITTED)
+
+    def test_delete_only_ignores_the_submission(self):
+        candidate = self.other_candidate()
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk", kwargs={"submission_id": candidate.pk}
+        )
+        response = self.client.delete(url, {"is_public": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        candidate.refresh_from_db()
+        self.assertTrue(candidate.ignore_submission)
+        self.assertFalse(candidate.is_public)
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    def test_restricted_multipart_input_waits_for_explicit_selection(
+        self, presign, workers
+    ):
+        self.challenge.participant_teams.add(self.participant_team)
+        self.client.force_authenticate(user=self.challenge_host.user)
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save(update_fields=["leaderboard_public"])
+        presign.return_value = {"upload_id": "pending", "presigned_urls": []}
+        url = reverse_lazy(
+            "jobs:get_submission_file_presigned_url",
+            kwargs={"challenge_phase_pk": phase.pk},
+        )
+        response = self.client.post(
+            url,
+            {
+                "file_name": "ready.txt",
+                "num_file_chunks": 1,
+                "is_public": "true",
+                "status": "submitting",
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        submission = Submission.objects.get(pk=response.data["submission_pk"])
+        self.assertFalse(submission.is_public)
+        self.assertFalse(response.data["is_public"])
+        self.assertIn("private", response.data["visibility_message"])
+        self.assertIn(
+            "before the challenge closes", response.data["visibility_message"]
+        )
+        self.assertNotIn(
+            "After evaluation", response.data["visibility_message"]
+        )
+        self.assertIsNone(submission.when_made_public)
+
+    def edit_candidate(self, candidate, data, form="json"):
+        self.challenge.participant_teams.add(self.participant_team)
+        url = reverse_lazy(
+            "jobs:change_submission_data_and_visibility",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "challenge_phase_pk": candidate.challenge_phase_id,
+                "submission_pk": candidate.pk,
+            },
+        )
+        return self.client.patch(url, data, format=form)
+
+    def test_rejected_selection_preserves_the_existing_public_submission(self):
+        original = self.submission_restricted_to_one_for_leaderboard
+        candidate = self.other_candidate()
+        response = self.edit_candidate(
+            candidate, {"is_public": True, "project_url": "x" * 1001}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("project_url", response.data)
+        original.refresh_from_db()
+        candidate.refresh_from_db()
+        self.assertTrue(original.is_public)
+        self.assertFalse(candidate.is_public)
+        self.assertIsNone(candidate.when_made_public)
+
+    def test_selection_normalizes_booleans_and_repairs_duplicate_selections(
+        self,
+    ):
+        old = self.other_candidate(public=True)
+        unrelated = self.other_candidate(
+            public=True, team=self.host_participant_team
+        )
+        candidate = self.other_candidate()
+        response = self.edit_candidate(
+            candidate, {"is_public": "true"}, "multipart"
+        )
+        self.assertEqual(response.status_code, 200)
+        candidate.refresh_from_db()
+        self.assertTrue(candidate.is_public)
+        self.assertIsNotNone(candidate.when_made_public)
+        for previous in (
+            old,
+            self.submission_restricted_to_one_for_leaderboard,
+        ):
+            previous.refresh_from_db()
+            self.assertFalse(previous.is_public)
+        for other in (unrelated, self.submission):
+            other.refresh_from_db()
+            self.assertTrue(other.is_public)
+
+        selected_at = candidate.when_made_public
+        again = self.edit_candidate(candidate, {"is_public": True})
+        self.assertEqual(again.status_code, 200)
+        candidate.refresh_from_db()
+        self.assertEqual(candidate.when_made_public, selected_at)
+
+    def test_metadata_and_private_updates_leave_the_public_selection_alone(
+        self,
+    ):
+        candidate = self.other_candidate()
+        for data in ({"method_name": "revised"}, {"is_public": "false"}):
+            self.assertEqual(
+                self.edit_candidate(candidate, data).status_code, 200
+            )
+        candidate.refresh_from_db()
+        self.assertEqual(candidate.method_name, "revised")
+        self.assertFalse(candidate.is_public)
+        self.assertIsNone(candidate.when_made_public)
+        original = self.submission_restricted_to_one_for_leaderboard
+        original.refresh_from_db()
+        self.assertTrue(original.is_public)
+
+    def test_selection_cannot_edit_server_owned_fields_or_clear_a_baseline(
+        self,
+    ):
+        candidate = self.other_candidate()
+        for data in (
+            {"when_made_public": "2020-01-01T00:00:00Z"},
+            {"is_baseline": False},
+            {"participant_team": self.host_participant_team.pk},
+        ):
+            response = self.edit_candidate(
+                candidate, {"is_public": True, **data}
+            )
+            self.assertEqual(response.status_code, 400)
+        candidate.refresh_from_db()
+        self.assertFalse(candidate.is_public)
+        self.assertEqual(
+            candidate.participant_team_id, self.participant_team.pk
+        )
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.sender.get_or_create_sqs_queue")
+    def test_new_upload_always_starts_on_the_initial_attempt(
+        self, queue, ensure
+    ):
+        self.challenge.participant_teams.add(self.participant_team)
+        response = self.client.post(
+            reverse_lazy(
+                "jobs:challenge_submission",
+                kwargs={
+                    "challenge_id": self.challenge.pk,
+                    "challenge_phase_id": self.challenge_phase.pk,
+                },
+            ),
+            {
+                "status": "submitting",
+                "input_file": SimpleUploadedFile("file.txt", b"data"),
+                "rerun_resumed_at": timezone.now().isoformat(),
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        sent = queue.return_value.send_message
+        sent.assert_called_once()
+        message = json.loads(sent.call_args.kwargs["MessageBody"])
+        saved = Submission.objects.get(pk=message["submission_pk"])
+        self.assertIsNone(saved.rerun_resumed_at)
+        self.assertEqual(saved.evaluation_attempt, 0)
+        self.assertEqual(
+            message["evaluation_attempt"], saved.evaluation_attempt
+        )
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_restricted_upload_needs_an_explicit_selection(
+        self, ensure, publish
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.is_submission_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        response = self.client.post(
+            reverse_lazy(
+                "jobs:challenge_submission",
+                kwargs={
+                    "challenge_id": self.challenge.pk,
+                    "challenge_phase_id": phase.pk,
+                },
+            ),
+            {
+                "status": "submitting",
+                "input_file": SimpleUploadedFile("file.txt", b"data"),
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertFalse(response.data["is_public"])
+        self.assertIsNone(response.data["when_made_public"])
+        original.refresh_from_db()
+        self.assertTrue(original.is_public)
+        publish.assert_called_once()
+
+    @mock.patch("jobs.sender.send_slack_notification")
+    @mock.patch("jobs.sender.get_or_create_sqs_queue")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_direct_selection_is_visible_before_notification(
+        self, ensure, queue, notify
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        self.challenge.slack_webhook_url = "https://notify.example.invalid/"
+        self.challenge.save(update_fields=["slack_webhook_url"])
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        previous = self.submission_restricted_to_one_for_leaderboard
+        seen = []
+
+        def record(_, payload):
+            queue.return_value.send_message.assert_called_once()
+            previous.refresh_from_db()
+            seen.append(previous.is_public)
+
+        notify.side_effect = record
+        response = self.client.post(
+            url,
+            {
+                "status": "submitting",
+                "is_public": "true",
+                "input_file": SimpleUploadedFile("data.txt", b"data"),
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(seen, [False])
+        self.assertTrue(response.data["is_public"])
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_worker_progress_recovers_a_choice_after_interrupted_dispatch(
+        self, ensure, publish
+    ):
+        from jobs.tasks import queue_pending_scoring_messages
+
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        publish.side_effect = RuntimeError("interrupted after send")
+        with self.assertRaisesRegex(RuntimeError, "interrupted after send"):
+            self.client.post(
+                url,
+                {
+                    "status": "submitting",
+                    "is_public": "true",
+                    "input_file": SimpleUploadedFile("choice.txt", b"data"),
+                },
+                format="multipart",
+            )
+        queued = Submission.objects.get(
+            pk=publish.call_args[0][0]["submission_pk"]
+        )
+        queue_pending_scoring_messages()
+        original.refresh_from_db()
+        queued.refresh_from_db()
+        self.assertTrue(original.is_public)
+        self.assertFalse(queued.is_public)
+        Submission.objects.filter(pk=queued.pk).update(
+            status=Submission.RUNNING
+        )
+        queue_pending_scoring_messages()
+        original.refresh_from_db()
+        queued.refresh_from_db()
+        self.assertFalse(original.is_public)
+        self.assertTrue(queued.is_public)
+        self.assertIsNotNone(queued.when_made_public)
+        queue_pending_scoring_messages()
+        self.assertEqual(
+            Submission.objects.get(pk=queued.pk).when_made_public,
+            queued.when_made_public,
+        )
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_direct_upload_waits_for_dispatch_before_replacing_a_selection(
+        self, ensure, publish
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        publish.side_effect = RuntimeError("queue unavailable")
+        with self.assertRaisesRegex(RuntimeError, "queue unavailable"):
+            self.client.post(
+                url,
+                {
+                    "status": "submitting",
+                    "is_public": "true",
+                    "input_file": SimpleUploadedFile("file.txt", b"data"),
+                },
+                format="multipart",
+            )
+        original.refresh_from_db()
+        self.assertTrue(original.is_public)
+        self.assertEqual(
+            list(
+                Submission.objects.filter(
+                    challenge_phase=phase,
+                    participant_team=self.participant_team,
+                    is_public=True,
+                ).values_list("pk", flat=True)
+            ),
+            [original.pk],
+        )
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    def test_restricted_upload_only_replaces_the_selection_on_success(
+        self, ensure, publish
+    ):
+        phase = self.challenge_phase_restricted_to_one_submission
+        phase.leaderboard_public = True
+        phase.save()
+        self.challenge.participant_teams.add(self.participant_team)
+        original = self.submission_restricted_to_one_for_leaderboard
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": phase.pk,
+            },
+        )
+        for public, method, expected in (
+            ("true", "x" * 1001, 406),
+            ("invalid", "test", 406),
+            ("true", "test", 201),
+        ):
+            response = self.client.post(
+                url,
+                {
+                    "status": "submitting",
+                    "input_file": SimpleUploadedFile("file.txt", b"data"),
+                    "is_public": public,
+                    "method_name": method,
+                },
+                format="multipart",
+            )
+            self.assertEqual(
+                response.status_code, expected, list(response.data)
+            )
+            original.refresh_from_db()
+            self.assertEqual(original.is_public, expected != 201)
+        publish.assert_called_once()
+        self.assertTrue(response.data["is_public"])
+        self.assertIsNotNone(response.data["when_made_public"])
+
     def test_toggle_baseline_when_user_is_not_a_host(self):
         self.url = reverse_lazy(
             "jobs:change_submission_data_and_visibility",
@@ -2154,6 +2689,41 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_inactive_host_cannot_read_or_ignore_another_users_submission(
+        self,
+    ):
+        member = ChallengeHost.objects.create(
+            user=self.user1,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.DENIED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+        self.client.force_authenticate(user=member.user)
+        for method in (self.client.get, self.client.delete):
+            with self.subTest(method=method.__name__):
+                response = method(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+        self.submission.refresh_from_db()
+        self.assertFalse(self.submission.ignore_submission)
+
+    def test_inactive_host_can_read_own_submission_without_host_logs(self):
+        self.challenge_host.status = ChallengeHost.PENDING
+        self.challenge_host.save()
+        self.client.force_authenticate(user=self.submission.created_by)
+        url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("environment_log_file", response.data)
+
     def test_get_submission_by_pk_when_user_is_neither_challenge_host_nor_submission_owner(
         self,
     ):
@@ -2170,6 +2740,279 @@ class ChangeSubmissionDataAndVisibilityTest(BaseAPITestClass):
         response = self.client.get(self.url)
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class SubmissionDownloadTest(SubmissionAPIFixtures):
+    def setUp(self):
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        settings_override = self.settings(MEDIA_ROOT=media.name)
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
+        super().setUp()
+        self.download_url = reverse_lazy(
+            "jobs:get_signed_url_for_submission_related_file"
+        )
+        self.submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.user1,
+            status=Submission.FINISHED,
+            input_file="submission_files/example.txt",
+            environment_log_file="submission_files/environment.txt",
+            stdout_file="submission_files/out.txt",
+            submission_metadata_file="submission_files/metadata.json",
+            is_public=True,
+        )
+        self.url = reverse_lazy(
+            "jobs:get_submission_by_pk",
+            kwargs={"submission_id": self.submission.pk},
+        )
+
+    def test_worker_metadata_does_not_contain_download_grants(self):
+        data = SubmissionSerializer(self.submission).data
+        self.assertIsNone(data["input_file"])
+        self.assertIsNone(data["stdout_file"])
+        self.assertNotIn("environment_log_file", data)
+        self.assertEqual(data["id"], self.submission.pk)
+
+    def test_remote_worker_opts_in_to_private_files_after_upgrade(self):
+        self.challenge.remote_evaluation = True
+        self.challenge.save()
+        self.client.force_authenticate(user=self.user)
+        old = self.client.get(self.url)
+        self.assertEqual(old.status_code, 200)
+        self.assertIsNone(old.data["input_file"])
+        self.assertIsNone(old.data["stdout_file"])
+        current = self.client.get(self.url, HTTP_X_EVALAI_WORKER_FILES="1")
+        self.assertEqual(current.status_code, 200)
+        self.assertEqual(current.data["evaluation_attempt"], 0)
+        self.assertNotIn("evaluation_attempt", old.data)
+        self.assertTrue(current.data["input_file"].endswith("example.txt"))
+        self.assertEqual(current["Cache-Control"], "private, no-store")
+        self.client.force_authenticate(user=self.user1)
+        self.assertTrue(self.client.get(self.url).data["input_file"])
+
+    @mock.patch("jobs.views.get_or_create_sqs_queue")
+    def test_legacy_remote_worker_cannot_take_a_job(self, queue):
+        self.challenge.remote_evaluation = True
+        self.challenge.queue = "private-files-test"
+        self.challenge.save()
+        self.client.force_authenticate(user=self.user)
+        url = reverse_lazy(
+            "jobs:get_submission_message_from_queue",
+            kwargs={"queue_name": self.challenge.queue},
+        )
+        self.assertEqual(self.client.get(url).status_code, 409)
+        queue.assert_not_called()
+        queue.return_value.receive_messages.return_value = []
+        self.assertEqual(
+            self.client.get(url, HTTP_X_EVALAI_WORKER_FILES="1").status_code,
+            200,
+        )
+        queue.return_value.receive_messages.assert_called_once()
+
+    @mock.patch("jobs.views.get_or_create_sqs_queue")
+    def test_remote_code_upload_polls_without_download_grants(self, queue):
+        self.challenge.remote_evaluation = True
+        self.challenge.queue = "code-upload"
+        self.challenge.save()
+        url = reverse_lazy(
+            "jobs:get_submission_message_from_queue",
+            kwargs={"queue_name": self.challenge.queue},
+        )
+        headers = {"HTTP_X_EVALAI_WORKER": "code-upload"}
+        self.client.force_authenticate(user=self.user)
+        self.assertEqual(self.client.get(url, **headers).status_code, 409)
+        self.challenge.is_docker_based = True
+        self.challenge.is_static_dataset_code_upload = True
+        self.challenge.save()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(self.client.get(url, **headers).status_code, 401)
+        queue.assert_not_called()
+        self.client.force_authenticate(user=self.user)
+        queue.return_value.receive_messages.return_value = []
+        self.assertEqual(self.client.get(url, **headers).status_code, 200)
+        queue.return_value.receive_messages.assert_called_once()
+        before = self.client.get(self.url, **headers)
+        self.assertFalse(before.data["awaiting_scoring"])
+        self.submission.submission_input_file = "example.txt"
+        self.submission.status = Submission.RUNNING
+        self.submission.save()
+        after = self.client.get(self.url, **headers)
+        self.assertTrue(after.data["awaiting_scoring"])
+        self.assertIsNone(after.data["submission_input_file"])
+        self.assertIsNone(after.data["input_file"])
+        self.assertNotIn("evaluation_attempt", after.data)
+        self.client.force_authenticate(user=self.user1)
+        self.assertNotIn(
+            "awaiting_scoring", self.client.get(self.url, **headers).data
+        )
+
+    def test_legacy_diagnostic_clients_must_request_filtered_delivery(self):
+        self.client.force_authenticate(user=self.user1)
+        self.submission.stdout_file.save(
+            "out.txt", SimpleUploadedFile("out.txt", b"result")
+        )
+        query = {
+            "bucket": "test-bucket",
+            "key": "media/" + self.submission.stdout_file.name,
+        }
+        with self.settings(AWS_STORAGE_BUCKET_NAME="test-bucket"):
+            legacy = self.client.get(self.download_url, query)
+            self.assertEqual(legacy.status_code, 406)
+            self.assertNotIn("signed_url", legacy.data)
+            filtered = self.client.get(
+                self.download_url, {**query, "delivery": "filtered"}
+            )
+            self.assertEqual(filtered.status_code, 200)
+            self.assertEqual(filtered.data["log"], "result")
+            self.assertNotIn("signed_url", filtered.data)
+
+    def test_invalid_or_unreadable_logs_never_return_raw_data(self):
+        self.client.force_authenticate(user=self.user)
+        for raw in (b"\x00", b"\xff", b"a" * (1024 * 1024 + 1)):
+            self.submission.stdout_file.save(
+                "out.txt", SimpleUploadedFile("out.txt", raw)
+            )
+            link = self.client.get(self.url).data["stdout_file"]
+            response = self.client.get(link)
+            self.assertEqual(response.status_code, 404)
+            self.assertNotIn(raw, response.content)
+
+    def test_log_download_rechecks_verified_email_and_account_status(self):
+        self.submission.stdout_file.save(
+            "out.txt", SimpleUploadedFile("out.txt", b"Output")
+        )
+        self.client.force_authenticate(user=self.user1)
+        link = self.client.get(self.url).data["stdout_file"]
+        email = EmailAddress.objects.filter(user=self.user1)
+        email.update(verified=False)
+        self.assertEqual(self.client.get(link).status_code, 403)
+        email.update(verified=True)
+        self.user1.is_active = False
+        self.user1.save()
+        self.assertEqual(self.client.get(link).status_code, 404)
+
+    def test_user_sees_filtered_log_after_membership_and_file_checks(self):
+        raw = b"Example output\nEXAMPLE_SETTING=oldvalue\n"
+        self.submission.stdout_file.save(
+            "out.txt", SimpleUploadedFile("out.txt", raw)
+        )
+        self.client.force_authenticate(user=self.user1)
+        data = self.client.get(self.url).data
+        self.assertNotIn("environment_log_file", data)
+        self.assertTrue(data["input_file"].endswith("example.txt"))
+        link = data["stdout_file"]
+        self.assertNotIn(self.submission.stdout_file.name, link)
+        self.assertNotIn("ticket", link)
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(link).status_code, 401)
+        self.client.force_authenticate(user=self.user1)
+        response = self.client.get(link)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.content, b"Example output\n[REDACTED]\n")
+        self.assertIn("attachment", response["Content-Disposition"])
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
+        with self.submission.stdout_file.open("rb") as original:
+            self.assertEqual(original.read(), raw)
+        self.challenge_phase.disable_logs = True
+        self.challenge_phase.save()
+        self.assertEqual(
+            self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
+        )
+        self.client.force_authenticate(user=self.user1)
+        self.assertIsNone(self.client.get(self.url).data["stdout_file"])
+
+    def test_host_log_authorization_ends_when_host_leaves(self):
+        self.submission.environment_log_file.save(
+            "env.txt", SimpleUploadedFile("env.txt", b"Output")
+        )
+        self.client.force_authenticate(user=self.user)
+        link = self.client.get(self.url).data["environment_log_file"]
+        self.assertEqual(urlsplit(link).netloc, "testserver")
+        self.assertEqual(self.client.get(link).content, b"Output")
+        self.challenge_host.delete()
+        self.assertEqual(
+            self.client.get(link).status_code, status.HTTP_404_NOT_FOUND
+        )
+
+    def test_browser_gets_only_the_filtered_text_and_no_download_grant(self):
+        self.client.force_authenticate(user=self.user)
+        self.submission.stdout_file.save(
+            "out.txt",
+            SimpleUploadedFile("out.txt", b"Message\nEXAMPLE=private\n"),
+        )
+        data = self.client.get(
+            self.download_url,
+            {
+                "submission": self.submission.pk,
+                "field": "stdout_file",
+            },
+        )
+        self.assertEqual(data.data["log"], "Message\n[REDACTED]\n")
+        self.assertNotIn("signed_url", data.data)
+        self.assertIn("no-store", data["Cache-Control"])
+
+    def test_public_scores_do_not_grant_file_access(self):
+        self.client.force_authenticate(user=self.user)
+        metadata = self.client.get(
+            self.download_url,
+            {
+                "submission": self.submission.pk,
+                "field": "submission_metadata_file",
+            },
+        )
+        self.assertEqual(metadata.status_code, 200)
+        self.assertTrue(metadata.data["signed_url"].endswith("metadata.json"))
+        self.challenge_host.status = ChallengeHost.PENDING
+        self.challenge_host.save()
+        self.client.force_authenticate(user=self.user)
+        query = {"submission": self.submission.pk, "field": "input_file"}
+        self.assertEqual(
+            self.client.get(self.download_url, query).status_code, 404
+        )
+        teammate = Participant.objects.create(
+            user=self.user,
+            team=self.participant_team,
+            status=Participant.PENDING,
+        )
+        self.assertEqual(
+            self.client.get(self.download_url, query).status_code, 404
+        )
+        teammate.status = Participant.ACCEPTED
+        teammate.save()
+        response = self.client.get(self.download_url, query)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertTrue(response.data["signed_url"].endswith("example.txt"))
+        for field in (
+            "environment_log_file",
+            "submission_metadata_file",
+            "status",
+        ):
+            query["field"] = field
+            self.assertEqual(
+                self.client.get(self.download_url, query).status_code, 404
+            )
+
+    def test_legacy_download_references_must_match_a_stored_file(self):
+        self.client.force_authenticate(user=self.user1)
+        self.submission.input_file.save(
+            "in.txt", SimpleUploadedFile("in.txt", b"Input")
+        )
+        key = "media/" + self.submission.input_file.name
+        with self.settings(AWS_STORAGE_BUCKET_NAME="test-bucket"):
+            for bucket, name, expected in (
+                ("test-bucket", key, 200),
+                ("test-bucket", key + ".old", 404),
+                ("other-bucket", key, 404),
+            ):
+                response = self.client.get(
+                    self.download_url, {"bucket": bucket, "key": name}
+                )
+                self.assertEqual(response.status_code, expected)
 
 
 class ChallengeLeaderboardTest(BaseAPITestClass):
@@ -3055,6 +3898,24 @@ class UpdateSubmissionTest(BaseAPITestClass):
                 )
 
     @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_status_report_preserves_concurrent_publication(self, _autoscale):
+        submission = Submission.objects.filter(pk=self.submission.pk)
+        submission.update(is_public=False, when_made_public=None)
+        published_at = timezone.now()
+
+        def confirm_upload(*args):
+            submission.update(is_public=True, when_made_public=published_at)
+            return None, None
+
+        with mock.patch(
+            "jobs.views.get_code_upload_job_timing", side_effect=confirm_upload
+        ):
+            self.report_job_status("running")
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assertTrue(self.submission.is_public)
+        self.assertEqual(self.submission.when_made_public, published_at)
+
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
     def test_reporting_queued_or_running_records_the_job_deadline(
         self, _mock_autoscale
     ):
@@ -3145,13 +4006,31 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(self.submission.status, Submission.QUEUED)
         self.assertEqual(self.submission.job_deadline_at, deadline)
 
-    def test_only_hosts_and_staff_move_the_deadline(self):
-        deadline = timezone.now() - timedelta(hours=1)
-        self.set_job(Submission.RUNNING, 7200, deadline)
+    def test_non_hosts_cannot_update_the_start_or_deadline(self):
+        self.client.force_authenticate(user=self.user1)
+        url = reverse_lazy(
+            "jobs:update_submission_started_at",
+            kwargs={"submission_pk": self.submission.pk},
+        )
+        for deadline in (None, timezone.now() - timedelta(hours=1)):
+            with self.subTest(has_deadline=deadline is not None):
+                self.set_job(Submission.RUNNING, 7200, deadline)
+                started = self.submission.started_at
+                modified = self.submission.modified_at
+                response = self.client.patch(url)
+                self.assertEqual(
+                    response.status_code, status.HTTP_403_FORBIDDEN
+                )
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.started_at, started)
+                self.assertEqual(self.submission.modified_at, modified)
+                self.assertEqual(self.submission.job_deadline_at, deadline)
 
+    def test_staff_can_report_a_pod_start(self):
+        self.user1.is_staff = True
+        self.user1.save(update_fields=["is_staff"])
+        self.set_job(Submission.RUNNING, 7200, None)
         self.report_pod_started(user=self.user1)
-
-        self.assertEqual(self.submission.job_deadline_at, deadline)
 
     def test_an_unknown_limit_never_moves_the_deadline_earlier(self):
         self.set_challenge_time_limit(3600)
@@ -3725,6 +4604,66 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    @mock.patch("jobs.views.trigger_eks_node_autoscale")
+    def test_resumed_remote_evaluation_rejects_earlier_reports(self, _scale):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        self.challenge.remote_evaluation = True
+        self.challenge.save()
+        self.submission.status = Submission.RESUMING
+        self.submission.rerun_resumed_at = timezone.now()
+        self.submission.save()
+        attempt = self.submission.evaluation_attempt
+        self.assertGreater(attempt, 0)
+        data = {
+            "challenge_phase": self.challenge_phase.pk,
+            "submission": self.submission.pk,
+            "submission_status": "finished",
+            "result": json.dumps(
+                [
+                    {
+                        "split": self.datasetSplit.codename,
+                        "accuracies": {"metric1": 60, "metric2": 30},
+                    }
+                ]
+            ),
+        }
+        for endpoint in (
+            "update_partially_evaluated_submission",
+            "update_submission",
+        ):
+            url = reverse_lazy(
+                "jobs:" + endpoint, kwargs={"challenge_pk": self.challenge.pk}
+            )
+            for previous in (
+                {},
+                {"evaluation_attempt": 0},
+                {"evaluation_attempt": attempt - 1},
+            ):
+                with self.subTest(endpoint=endpoint, previous=previous):
+                    patch = self.client.patch(
+                        url,
+                        {**data, **previous, "submission_status": "running"},
+                    )
+                    self.assertEqual(
+                        patch.status_code, status.HTTP_409_CONFLICT
+                    )
+                    result = self.client.put(url, {**data, **previous})
+                    self.assertEqual(
+                        result.status_code, status.HTTP_409_CONFLICT
+                    )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.RESUMING)
+        scores = LeaderboardData.objects.filter(submission=self.submission)
+        self.assertFalse(scores.exists())
+        data["evaluation_attempt"] = attempt
+        current = self.client.patch(
+            url, {**data, "submission_status": "running"}
+        )
+        self.assertEqual(current.status_code, status.HTTP_200_OK)
+        result = self.client.put(url, data)
+        self.assertEqual(result.status_code, status.HTTP_200_OK)
+        self.assertTrue(scores.exists())
+
     def test_update_submission_for_successful_submission(self):
         self.url = reverse_lazy(
             "jobs:update_submission",
@@ -3787,6 +4726,46 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.submission.refresh_from_db()
         return response, updates
 
+    def test_worker_log_artifacts_are_filtered_on_upload(self):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.save()
+        for endpoint in (
+            "update_submission",
+            "update_partially_evaluated_submission",
+        ):
+            with self.subTest(endpoint=endpoint):
+                response = self.client.put(
+                    reverse_lazy(
+                        f"jobs:{endpoint}",
+                        kwargs={"challenge_pk": self.challenge.pk},
+                    ),
+                    {
+                        "challenge_phase": self.challenge_phase.id,
+                        "submission": self.submission.id,
+                        "submission_status": "FAILED",
+                        "stdout": f"{endpoint}\nAWS_SECRET_ACCESS_KEY=old-value",
+                        "stderr": f"{endpoint} failed with fake-host-value",
+                        "environment_log": "ran with fake-worker-value",
+                    },
+                    HTTP_AUTHORIZATION="Bearer fake-worker-value",
+                )
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.submission.refresh_from_db()
+                self.assertEqual(
+                    self.submission.stdout_file.read(),
+                    f"{endpoint}\n[REDACTED]".encode(),
+                )
+                self.assertEqual(
+                    self.submission.stderr_file.read(),
+                    f"{endpoint} failed with [REDACTED]".encode(),
+                )
+                if endpoint == "update_submission":
+                    self.assertEqual(
+                        self.submission.environment_log_file.read(),
+                        b"ran with [REDACTED]",
+                    )
+
     def test_a_result_is_written_to_the_submission_in_one_update(self):
         """Its files are saved along with the row, not each on its own."""
         response, updates = self._report_a_finished_submission(
@@ -3831,6 +4810,50 @@ class UpdateSubmissionTest(BaseAPITestClass):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(self.submission.status, Submission.FINISHED)
         self.assertEqual(self.submission.job_name, [spot_job, on_demand_job])
+
+    def test_partial_evaluation_preserves_a_later_team_selection(self):
+        endpoint = "jobs:update_partially_evaluated_submission"
+        url = reverse_lazy(
+            endpoint, kwargs={"challenge_pk": self.challenge.pk}
+        )
+        self.client.force_authenticate(user=self.challenge_host.user)
+        for method, state in (
+            ("PATCH", Submission.RUNNING),
+            ("PUT", Submission.FINISHED),
+            ("PATCH", Submission.PARTIALLY_EVALUATED),
+            ("PATCH", Submission.FINISHED),
+        ):
+            with self.subTest(method=method, state=state):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    is_public=False, when_made_public=None
+                )
+                stale = Submission.objects.get(pk=self.submission.pk)
+                selected_at = timezone.now()
+                Submission.objects.filter(pk=stale.pk).update(
+                    is_public=True, when_made_public=selected_at
+                )
+                with mock.patch(
+                    "jobs.views.get_submission_model", return_value=stale
+                ):
+                    if method == "PUT":
+                        response, _ = self._report_a_finished_submission(
+                            endpoint
+                        )
+                    else:
+                        response = self.client.patch(
+                            url,
+                            {
+                                "submission": stale.pk,
+                                "submission_status": state,
+                                "job_name": "partial-stage",
+                                "result": json.dumps([]),
+                            },
+                        )
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, state)
+                self.assertTrue(self.submission.is_public)
+                self.assertEqual(self.submission.when_made_public, selected_at)
 
     def test_a_partial_result_is_written_to_the_submission_in_one_update(
         self,
@@ -3976,6 +4999,59 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
         super(PresignedURLSubmissionTest, self).setUp()
 
     @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    @mock.patch("jobs.views.complete_s3_multipart_file_upload")
+    def test_replace_outdated_upload_with_one_available_slot(
+        self, complete, presign, ensure_workers
+    ):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            approved_by_admin=True, published=True
+        )
+        self.challenge.participant_teams.add(self.participant_team)
+        self.challenge_phase.max_concurrent_submissions_allowed = 1
+        self.challenge_phase.is_public = True
+        self.challenge_phase.save()
+        presign.return_value = {
+            "upload_id": "new-upload",
+            "presigned_urls": [],
+        }
+        start = reverse_lazy(
+            "jobs:get_submission_file_presigned_url",
+            kwargs={"challenge_phase_pk": self.challenge_phase.pk},
+        )
+        data = {
+            "status": "submitting",
+            "num_file_chunks": 1,
+            "file_name": "input.txt",
+        }
+        initial = self.client.post(start, data)
+        self.assertEqual(initial.status_code, 201)
+        pk = initial.data["submission_pk"]
+        finish = reverse_lazy(
+            "jobs:finish_submission_file_upload",
+            kwargs={
+                "challenge_phase_pk": self.challenge_phase.pk,
+                "submission_pk": pk,
+            },
+        )
+        response = self.client.post(
+            finish, {"parts": "[]", "upload_id": "previous-upload"}
+        )
+        self.assertEqual(response.status_code, 400)
+        complete.assert_not_called()
+        self.assertEqual(self.client.post(start, data).status_code, 406)
+        cancel = self.client.patch(
+            response.data["cancel_url"], {"status": "cancelled"}
+        )
+        self.assertEqual(cancel.status_code, 200)
+        self.assertEqual(
+            Submission.objects.get(pk=pk).status, Submission.CANCELLED
+        )
+        replacement = self.client.post(start, data)
+        self.assertEqual(replacement.status_code, 201)
+        self.assertNotEqual(replacement.data["submission_pk"], pk)
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
     @mock.patch("challenges.utils.get_aws_credentials_for_challenge")
     def test_get_submission_presigned_url(
         self, mock_get_aws_creds, mock_ensure_workers
@@ -4080,6 +5156,19 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
                 "submission_pk": expected["submission_pk"],
             },
         )
+
+        for old_id in ("previous-upload", expected["upload_id"] + "-changed"):
+            with mock.patch(
+                "jobs.views.complete_s3_multipart_file_upload", return_value={}
+            ) as complete:
+                invalid = self.client.post(
+                    self.url,
+                    data={"parts": json.dumps(parts), "upload_id": old_id},
+                )
+                self.assertEqual(
+                    invalid.status_code, status.HTTP_400_BAD_REQUEST
+                )
+                complete.assert_not_called()
 
         response = self.client.post(
             self.url,

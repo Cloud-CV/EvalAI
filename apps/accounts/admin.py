@@ -3,7 +3,9 @@ from allauth.account.models import EmailAddress
 from base.admin import ImportExportTimeStampedAdmin
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
+from django.contrib.auth.forms import AdminPasswordChangeForm
 from django.contrib.auth.models import User
+from django.db import transaction
 from import_export import resources
 from import_export.admin import ExportMixin
 from rest_framework.authtoken.admin import TokenAdmin
@@ -58,8 +60,18 @@ class UserResource(resources.ModelResource):
         )
 
 
+class AccountPasswordForm(AdminPasswordChangeForm):
+    @transaction.atomic
+    def save(self, commit=True):
+        user = super().save(commit=False)
+        if commit:
+            user.save(update_fields=["password"])
+        return user
+
+
 class UserAdmin(ExportMixin, UserAdmin):
     resource_class = UserResource
+    change_password_form = AccountPasswordForm
 
 
 admin.site.unregister(User)

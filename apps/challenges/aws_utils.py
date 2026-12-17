@@ -27,6 +27,7 @@ from django.db import DatabaseError, transaction
 from django.db.models import Q
 
 from evalai.celery import app
+from evalai.worker_logs import WorkerLogRedactor
 
 from .challenge_notification_util import (
     construct_and_send_eks_cluster_creation_mail,
@@ -2549,52 +2550,53 @@ def restart_workers_signal_callback(sender, instance, field_name, **kwargs):
 
 
 def get_logs_from_cloudwatch(
-    log_group_name, log_stream_prefix, start_time, end_time, pattern, limit
+    log_group_name,
+    log_stream_prefix,
+    start_time,
+    end_time,
+    pattern,
+    limit,
+    *,
+    extra_secrets=(),
 ):
     """
     To fetch logs of a container from cloudwatch within a specific time frame.
     """
-    client = get_boto3_client("logs", aws_keys)
-    logs = []
     if settings.DEBUG:
-        logs = [
+        return [
             "The worker logs in the development environment are available on the terminal. Please use docker-compose logs -f worker to view the logs."
         ]
-    else:
-        try:
-            response = client.filter_log_events(
-                logGroupName=log_group_name,
-                logStreamNamePrefix=log_stream_prefix,
-                startTime=start_time,
-                endTime=end_time,
-                filterPattern=pattern,
-                limit=limit,
+    redact = WorkerLogRedactor(extra_secrets)
+    params = {
+        "logGroupName": log_group_name,
+        "logStreamNamePrefix": log_stream_prefix,
+        "startTime": start_time,
+        "endTime": end_time,
+        "filterPattern": pattern,
+        "limit": limit,
+    }
+    logs = []
+    try:
+        client = get_boto3_client("logs", aws_keys)
+        while True:
+            response = client.filter_log_events(**params)
+            logs.extend(
+                redact(event["message"]) for event in response["events"]
             )
-            for event in response["events"]:
-                logs.append(event["message"])
-            nextToken = response.get("nextToken", None)
-            while nextToken is not None:
-                response = client.filter_log_events(
-                    logGroupName=log_group_name,
-                    logStreamNamePrefix=log_stream_prefix,
-                    startTime=start_time,
-                    endTime=end_time,
-                    filterPattern=pattern,
-                    limit=limit,
-                    nextToken=nextToken,
-                )
-                nextToken = response.get("nextToken", None)
-                for event in response["events"]:
-                    logs.append(event["message"])
-        except Exception as e:
-            if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            if not response.get("nextToken"):
                 return logs
-
-            logger.exception(e)
-            return [
-                f"There is an error in displaying logs. Please find the full error traceback here {e}"
-            ]
-    return logs
+            params["nextToken"] = response["nextToken"]
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        error = response.get("Error") if isinstance(response, dict) else None
+        if (
+            isinstance(error, dict)
+            and error.get("Code") == "ResourceNotFoundException"
+        ):
+            return logs
+        # SDK exceptions can include credentials or signed request details.
+        logger.error("Worker log retrieval failed (%s)", type(exc).__name__)
+        return ["Unable to retrieve worker logs."]
 
 
 def get_task_definition_log_groups(definition):

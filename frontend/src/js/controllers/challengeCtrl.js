@@ -81,6 +81,7 @@
         vm.currentPhaseMetaAttributesVisibility = {};
         vm.phaseLeaderboardPublic = [];
         vm.currentPhaseLeaderboardPublic = false;
+        vm.isCurrentPhaseRestrictedToSelectOneSubmission = false;
         vm.eligible_to_submit = false;
         vm.evaluation_module_error = null;
 
@@ -690,15 +691,26 @@
                     parameters.method = 'POST';
                     var formData = new FormData();
                     if (vm.isSubmissionUsingUrl) {
-                        var urlRegex = /(ftp|http|https):\/\/(\w+:{0,1}\w*@)?(\S+)(:[0-9]+)?(\/|\/([\w#!:.?+=&%@!\-/]))?/;
                         var validExtensions = vm.currentPhaseAllowedSubmissionFileTypes;
-                        var isUrlValid = urlRegex.test(vm.fileUrl);
-                        var extension = vm.fileUrl.split(".").pop();
-                        if (isUrlValid && validExtensions.includes(extension)) {
+                        var fileUrl;
+                        try {
+                            fileUrl = new URL(vm.fileUrl);
+                        } catch (error) {
+                            fileUrl = null;
+                        }
+                        var isUrlValid = fileUrl && /^https?:$/.test(fileUrl.protocol) &&
+                            !fileUrl.username && !fileUrl.password && !fileUrl.port && !fileUrl.hash;
+                        var filename = isUrlValid && fileUrl.pathname.split('/').pop();
+                        var allowed = filename && String(validExtensions || '').split(',').some(function (type) {
+                            var suffix = type.trim().replace(/^\./, '').toLowerCase();
+                            return suffix && filename.length > suffix.length + 1 &&
+                                filename.toLowerCase().endsWith('.' + suffix);
+                        });
+                        if (allowed) {
                             formData.append("file_url", vm.fileUrl);
                         } else {
                             vm.stopLoader();
-                            vm.subErrors.msg = "Please enter a valid URL which ends in " + validExtensions + " file extension!";
+                            vm.subErrors.msg = "Enter a direct HTTP or HTTPS file URL ending in " + validExtensions;
                             return false;
                         }
                     } else {
@@ -710,7 +722,9 @@
                     formData.append("project_url", vm.projectUrl);
                     formData.append("publication_url", vm.publicationUrl);
                     formData.append("submission_metadata", JSON.stringify(vm.metaAttributesforCurrentSubmission));
-                    if (vm.isPublicSubmission !== null) {
+                    var selectAfterUpload = vm.isSubmissionUsingUrl && vm.isCurrentPhaseRestrictedToSelectOneSubmission;
+                    var canSelectAfterUpload = selectAfterUpload && vm.currentPhaseLeaderboardPublic;
+                    if (vm.isPublicSubmission !== null && !selectAfterUpload) {
                         formData.append("is_public", vm.isPublicSubmission);
                     }
 
@@ -739,7 +753,13 @@
                             vm.projectUrl = "";
                             vm.publicationUrl = "";
                             vm.isPublicSubmission = null;
-                            $rootScope.notify("success", "Your submission has been recorded succesfully!");
+                            var notice = "Your submission has been recorded succesfully!";
+                            if (selectAfterUpload) {
+                                notice = canSelectAfterUpload ?
+                                    "URL received. To publish, select this submission in My Submissions before the challenge closes. If it appears later, it stays private." :
+                                    "URL received. This submission will remain private.";
+                            }
+                            $rootScope.notify("success", notice);
                             vm.disableSubmit = true;
                             vm.showSubmissionNumbers = false;
                             vm.metaAttributesforCurrentSubmission = null;
@@ -837,7 +857,8 @@
                     }
                     vm.phaseLeaderboardPublic.push({
                         "phaseId": details.results[k].id,
-                        "leaderboardPublic": details.results[k].leaderboard_public
+                        "leaderboardPublic": details.results[k].leaderboard_public,
+                        "restrictedToOne": details.results[k].is_restricted_to_select_one_submission
                     });
                 }
                 utilities.hideLoader();
@@ -850,6 +871,14 @@
 
         utilities.sendRequest(parameters);
 
+        function loadPhaseVisibility(phaseId) {
+            var phase = vm.phaseLeaderboardPublic.find(function(element) {
+                return element.phaseId == phaseId;
+            });
+            vm.currentPhaseLeaderboardPublic = !!(phase && phase.leaderboardPublic);
+            vm.isCurrentPhaseRestrictedToSelectOneSubmission = !!(phase && phase.restrictedToOne);
+        }
+
         vm.loadPhaseAttributes = function(phaseId){ // Loads attributes of a phase into vm.submissionMetaAttributes
             vm.metaAttributesforCurrentSubmission = vm.submissionMetaAttributes.find(function(element){
                 return element["phaseId"] == phaseId;
@@ -861,9 +890,7 @@
             vm.currentPhaseMetaAttributesVisibility = vm.defaultSubmissionMetaAttributes.find(function(element) {
                 return element["phaseId"] == phaseId;
             }).defaultAttributes;
-            vm.currentPhaseLeaderboardPublic = vm.phaseLeaderboardPublic.find(function(element) {
-                return element["phaseId"] == phaseId;
-            }).leaderboardPublic;
+            loadPhaseVisibility(phaseId);
             vm.subErrors.msg = "";
         };
 
@@ -1841,6 +1868,7 @@
             vm.isResult = true;
             if (phaseId !== undefined) {
                 vm.phaseId = phaseId;
+                loadPhaseVisibility(phaseId);
             }
 
             // loader for loading submissions.

@@ -19,7 +19,9 @@ def get_submissions_queryset(challenge_phase, participant_team=None):
     """
     queryset = (
         Submission.objects.filter(challenge_phase=challenge_phase)
-        .select_related("participant_team", "challenge_phase", "created_by")
+        .select_related(
+            "participant_team", "challenge_phase__challenge", "created_by"
+        )
         .prefetch_related("participant_team__participants__user__profile")
     )
 

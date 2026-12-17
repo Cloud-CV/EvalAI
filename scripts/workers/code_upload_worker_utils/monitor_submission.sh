@@ -49,8 +49,12 @@ submission_data="{\
     \"result\": \"[]\",\
     \"metadata\": \"\"\
 }"
-curl_request="curl --fail-with-body --max-time $upload_timeout --retry $upload_retries --retry-delay $upload_retry_delay --retry-connrefused --location --request PUT '$url' -H 'Content-Type: application/json' --header 'Authorization: Bearer $AUTH_TOKEN' -d '$submission_data'"
-if ! eval $curl_request
+# Only the HTTP outcome is needed. A response can contain submission data.
+if ! curl --fail-with-body --max-time "$upload_timeout" --retry "$upload_retries" \
+    --retry-delay "$upload_retry_delay" --retry-connrefused --location \
+    --request PUT "$url" -H 'Content-Type: application/json' \
+    --header "Authorization: Bearer $AUTH_TOKEN" -d "$submission_data" \
+    >/dev/null 2>&1
 then
     echo "\nReporting the failed submission to EvalAI failed."
     exit 1

@@ -1,9 +1,8 @@
 import logging
-import os
-import shutil
 from datetime import timedelta
 
 from base.utils import send_slack_notification
+from celery.exceptions import SoftTimeLimitExceeded
 from challenges.aws_utils import (
     SPOT_QUOTA_ERROR_CODE,
     get_fallback_nodegroup_state,
@@ -17,7 +16,7 @@ from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.base import ContentFile
-from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import transaction
 from django.http import HttpRequest
 from django.utils import timezone
 from participants.models import ParticipantTeam
@@ -32,16 +31,18 @@ from .code_upload_pending import (
     get_stale_pending_submissions,
     has_live_worker,
 )
+from .downloads import DOWNLOAD_TIMEOUT, get_file_from_url
 from .models import Submission
-from .scoring_outbox import queue_pending_scoring
-from .sender import publish_submission_message
+from .s3_retention import attach_artifact_retention_tags
+from .scoring_outbox import queue_downloaded_submission, queue_pending_scoring
 from .serializers import SubmissionSerializer
-from .utils import get_file_from_url
 
 logger = logging.getLogger(__name__)
 
 
-@app.task
+# The prefork worker can interrupt a blocked read even when bytes arrive
+# frequently enough to keep the socket timeout from firing.
+@app.task(soft_time_limit=DOWNLOAD_TIMEOUT, time_limit=DOWNLOAD_TIMEOUT + 60)
 def download_file_and_publish_submission_message(
     request_data, user_pk, request_method, challenge_phase_id
 ):
@@ -68,71 +69,53 @@ def download_file_and_publish_submission_message(
     request = HttpRequest()
     request.method = request_method
     request.user = user
-    file_download_temp_dir_path = ""
     try:
-        downloaded_file = get_file_from_url(request_data["file_url"])
-        file_path = os.path.join(
-            downloaded_file["temp_dir_path"], downloaded_file["name"]
-        )
-        file_download_temp_dir_path = downloaded_file["temp_dir_path"]
+        with get_file_from_url(request_data["file_url"]) as input_file:
+            data = {
+                "input_file": input_file,
+                "method_name": request_data["method_name"],
+                "method_description": request_data["method_description"],
+                "project_url": request_data["project_url"],
+                "publication_url": request_data["publication_url"],
+                "status": Submission.SUBMITTED,
+            }
+            serializer = SubmissionSerializer(
+                data=data,
+                context={
+                    "participant_team": participant_team,
+                    "challenge_phase": challenge_phase,
+                    "request": request,
+                },
+            )
+            if not serializer.is_valid():
+                logger.warning("URL submission did not pass validation")
+                return
+            with transaction.atomic():
+                # The primary key is part of the storage path and tags.
+                # Allocate it before writing the file. An interrupted PUT
+                # must not leave an untagged object outside the transaction.
+                submission = serializer.save(input_file="")
+                submission.input_file = input_file
+                attach_artifact_retention_tags(
+                    submission, submission.input_file
+                )
+                pending_since = timezone.now()
+                submission.scoring_publish_pending_since = pending_since
+                submission.save(
+                    update_fields=[
+                        "input_file",
+                        "scoring_publish_pending_since",
+                        "modified_at",
+                    ]
+                )
 
-        with open(file_path, "rb") as f:
-            input_file = SimpleUploadedFile(
-                downloaded_file["name"],
-                f.read(),
-                content_type="multipart/form-data",
-            )
-        data = {
-            "input_file": input_file,
-            "method_name": request_data["method_name"],
-            "method_description": request_data["method_description"],
-            "project_url": request_data["project_url"],
-            "publication_url": request_data["publication_url"],
-            "status": Submission.SUBMITTED,
-        }
-        serializer = SubmissionSerializer(
-            data=data,
-            context={
-                "participant_team": participant_team,
-                "challenge_phase": challenge_phase,
-                "request": request,
-            },
-        )
-        if serializer.is_valid():
-            serializer.save()
-            submission = serializer.instance
-            from .s3_retention import (
-                enqueue_submission_artifact_retention_tagging,
-            )
-
-            enqueue_submission_artifact_retention_tagging(
-                submission, [submission.input_file.name]
-            )
-
-            # publish messages in the submission worker queue
-            publish_submission_message(
-                {
-                    "challenge_pk": challenge_phase.challenge.pk,
-                    "phase_pk": challenge_phase.pk,
-                    "submission_pk": submission.pk,
-                }
-            )
-            trigger_eks_node_autoscale(
-                challenge_phase.challenge.pk,
-                trigger_source="submission_created",
-                submission_pk=submission.pk,
-                submission_status=Submission.SUBMITTED,
-            )
-            logger.info("Message published to submission worker successfully!")
-        shutil.rmtree(file_download_temp_dir_path)
-    except Exception as e:
-        if len(file_download_temp_dir_path) > 0:
-            shutil.rmtree(file_download_temp_dir_path)
-        logger.exception(
-            "Exception while downloading and sending submission for evaluation {}".format(
-                e
-            )
-        )
+        queue_downloaded_submission(submission, pending_since)
+        logger.info("Message published to submission worker successfully!")
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        # HTTP exceptions and tracebacks can include a signed URL.
+        logger.error("URL submission failed (%s)", type(exc).__name__)
 
 
 @app.task
@@ -338,7 +321,7 @@ def _alert_if_waiting_without_worker(challenge, now):
 @app.task
 def queue_pending_scoring_messages():
     """
-    Queue static code-upload predictions whose scoring message was lost.
+    Retry interrupted handoffs for URL inputs and static predictions.
 
     Runs on a schedule (see ``CELERY_BEAT_SCHEDULE``). See
     ``jobs.scoring_outbox`` for when a scoring message counts as lost.
@@ -346,7 +329,11 @@ def queue_pending_scoring_messages():
     Returns:
         int: the number of submissions queued for scoring
     """
-    return len(queue_pending_scoring())
+    from .selection import recover_upload_selections
+
+    queued = queue_pending_scoring()
+    recover_upload_selections()
+    return len(queued)
 
 
 @app.task

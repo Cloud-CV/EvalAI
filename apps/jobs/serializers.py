@@ -1,27 +1,43 @@
 from accounts.models import Profile
 from challenges.models import ChallengePhase, LeaderboardData
 from django.contrib.auth.models import User
-from hosts.models import ChallengeHost
+from django.utils.functional import cached_property
 from participants.models import Participant, ParticipantTeam
 from rest_framework import serializers
 
+from .artifacts import ArtifactDownloads
+from .fields import SubmissionFileField
 from .models import Submission
 
 
-class SubmissionSerializer(serializers.ModelSerializer):
+class SubmissionArtifactField(serializers.FileField):
+    def to_representation(self, value):
+        if not value or self.context.get("omit_downloads"):
+            return None
+        return self.parent.downloads.url(
+            self.context.get("request"), value.instance, self.field_name
+        )
+
+
+class ArtifactSerializer(serializers.ModelSerializer):
+    serializer_field_mapping = {
+        **serializers.ModelSerializer.serializer_field_mapping,
+        SubmissionFileField: SubmissionArtifactField,
+    }
+
+    @cached_property
+    def downloads(self):
+        return ArtifactDownloads(
+            getattr(self.context.get("request"), "user", None)
+        )
+
+
+class SubmissionSerializer(ArtifactSerializer):
     participant_team_name = serializers.SerializerMethodField()
     execution_time = serializers.SerializerMethodField()
 
     def __init__(self, *args, **kwargs):
         context = kwargs.get("context")
-        self.created_by = None
-        # Host user ids by host team, kept for this serializer only (one
-        # request), so a change to a host team shows up on the next request.
-        self._challenge_hosts_cache = {}
-        if context:
-            created_by = context.get("request").user
-            self.created_by = created_by
-
         if context and context.get("request").method == "POST":
             created_by = context.get("request").user
             kwargs["data"]["created_by"] = created_by.pk
@@ -31,7 +47,25 @@ class SubmissionSerializer(serializers.ModelSerializer):
 
             challenge_phase = context.get("challenge_phase").pk
             kwargs["data"]["challenge_phase"] = challenge_phase
-        if context and context.get("request").method == "DELETE":
+            # Creation can't substitute for a host decision or a later edit.
+            for field in (
+                "is_baseline",
+                "is_verified_by_host",
+                "when_made_public",
+                "ignore_submission",
+                "is_flagged",
+            ):
+                kwargs["data"].pop(field, None)
+            if context[
+                "challenge_phase"
+            ].is_restricted_to_select_one_submission:
+                # Asynchronous URL uploads have no explicit selection.
+                kwargs["data"].setdefault("is_public", False)
+        if (
+            context
+            and context.get("request").method == "DELETE"
+            and "data" in kwargs
+        ):
             ignore_submission = context.get("ignore_submission")
             kwargs["data"]["ignore_submission"] = ignore_submission
 
@@ -39,6 +73,8 @@ class SubmissionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Submission
+        # Only the server can start a new evaluation attempt.
+        read_only_fields = ("rerun_resumed_at",)
         fields = (
             "id",
             "participant_team",
@@ -73,21 +109,7 @@ class SubmissionSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        # Use the already-loaded relationship instead of a new query
-        challenge_host_team = instance.challenge_phase.challenge.creator
-
-        # Cache the challenge_hosts_pk lookup since it's the same for all
-        # submissions in a request
-        cache_key = challenge_host_team.id if challenge_host_team else None
-        if cache_key not in self._challenge_hosts_cache:
-            self._challenge_hosts_cache[cache_key] = list(
-                ChallengeHost.objects.filter(
-                    team_name=challenge_host_team
-                ).values_list("user__pk", flat=True)
-            )
-
-        challenge_hosts_pk = self._challenge_hosts_cache[cache_key]
-        if self.created_by and self.created_by.pk not in challenge_hosts_pk:
+        if not self.downloads.is_host(instance):
             ret.pop("environment_log_file", None)
         return ret
 
@@ -96,6 +118,70 @@ class SubmissionSerializer(serializers.ModelSerializer):
 
     def get_execution_time(self, obj):
         return obj.execution_time
+
+
+def save_submission_fields(instance, validated_data):
+    """Write only the fields owned by this request, even on a stale instance."""
+    if validated_data:
+        for name, value in validated_data.items():
+            setattr(instance, name, value)
+        instance.save(update_fields=[*validated_data, "modified_at"])
+    return instance
+
+
+class SubmissionEditSerializer(serializers.ModelSerializer):
+    """Fields owned by the submission metadata and visibility endpoint."""
+
+    class Meta:
+        model = Submission
+        details = (
+            "method_name",
+            "method_description",
+            "publication_url",
+            "project_url",
+            "submission_metadata",
+        )
+        fields = details + ("is_public", "is_baseline")
+
+    def validate(self, attrs):
+        if self.initial_data.keys() - self.fields.keys():
+            raise serializers.ValidationError("Unsupported submission field.")
+        return attrs
+
+    def update(self, instance, validated_data):
+        return save_submission_fields(instance, validated_data)
+
+
+class SubmissionMetadataSerializer(SubmissionEditSerializer):
+    """Metadata, cancellation and host verification never edit visibility."""
+
+    class Meta:
+        model = Submission
+        fields = SubmissionEditSerializer.Meta.details + (
+            "status",
+            "is_verified_by_host",
+        )
+
+    def validate_is_verified_by_host(self, value):
+        if not self.context.get("is_host"):
+            raise serializers.ValidationError(
+                "Only a host can verify submissions."
+            )
+        return value
+
+    def validate_status(self, value):
+        if value != Submission.CANCELLED or self.instance.status not in (
+            Submission.SUBMITTED,
+            Submission.SUBMITTING,
+            Submission.RESUMING,
+            Submission.QUEUED,
+            Submission.RUNNING,
+            Submission.CANCELLED,
+        ):
+            raise serializers.ValidationError(
+                "Only pending submissions can be cancelled."
+            )
+        return value
 
 
 class LeaderboardDataSerializer(serializers.ModelSerializer):
@@ -123,7 +209,7 @@ class LeaderboardDataSerializer(serializers.ModelSerializer):
         return obj.leaderboard.schema
 
 
-class ChallengeSubmissionManagementSerializer(serializers.ModelSerializer):
+class ChallengeSubmissionManagementSerializer(ArtifactSerializer):
     participant_team = serializers.SerializerMethodField()
     challenge_phase = serializers.SerializerMethodField()
     created_by = serializers.SerializerMethodField()

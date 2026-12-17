@@ -5,21 +5,22 @@ from __future__ import (
     unicode_literals,
 )
 
-import contextlib
-import importlib
 import json
 import logging
 import os
 import shutil
 import signal
-import sys
 import tempfile
 import time
 import traceback
 import zipfile
 from os.path import join
+from urllib.parse import urlsplit
 
 import requests
+
+from evalai.worker_logs import WorkerLogRedactor, configure_worker_logging
+from scripts.workers.evaluator import ChallengeEvaluator
 
 # all challenge and submission will be stored in temp directory
 BASE_TEMP_DIR = tempfile.mkdtemp()
@@ -80,24 +81,6 @@ class ExecutionTimeLimitExceeded(Exception):
     pass
 
 
-@contextlib.contextmanager
-def stdout_redirect(where):
-    sys.stdout = where
-    try:
-        yield where
-    finally:
-        sys.stdout = sys.__stdout__
-
-
-@contextlib.contextmanager
-def stderr_redirect(where):
-    sys.stderr = where
-    try:
-        yield where
-    finally:
-        sys.stderr = sys.__stderr__
-
-
 def alarm_handler(signum, frame):
     raise ExecutionTimeLimitExceeded
 
@@ -108,15 +91,16 @@ def download_and_extract_file(url, download_location):
     * `download_location` should include name of file as well.
     """
     try:
-        response = requests.get(url)
-    except Exception as e:
-        logger.error("Failed to fetch file from {}, error {}".format(url, e))
-        traceback.print_exc()
+        response = requests.get(url, timeout=(10, 60))
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
-    if response and response.status_code == 200:
-        with open(download_location, "wb") as f:
-            f.write(response.content)
+    if response is None or response.status_code != 200:
+        raise RuntimeError("Worker file download failed")
+    with open(download_location, "wb") as f:
+        f.write(response.content)
 
 
 def download_and_extract_zip_file(url, download_location, extract_location):
@@ -126,15 +110,16 @@ def download_and_extract_zip_file(url, download_location, extract_location):
     """
     try:
         response = requests.get(url)
-    except Exception as e:
-        logger.error("Failed to fetch file from {}, error {}".format(url, e))
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
     if response and response.status_code == 200:
         with open(download_location, "wb") as f:
             f.write(response.content)
         # extract zip file
-        from base.zip_utils import safe_extract_zip_file
+        from apps.base.zip_utils import safe_extract_zip_file
 
         zip_ref = zipfile.ZipFile(download_location, "r")
         try:
@@ -150,7 +135,6 @@ def download_and_extract_zip_file(url, download_location, extract_location):
                     download_location, e
                 )
             )
-            traceback.print_exc()
 
 
 def create_dir(directory):
@@ -188,13 +172,32 @@ def load_challenge():
     try:
         challenge = get_challenge_by_queue_name()
     except Exception:
-        logger.exception(
-            "Challenge with queue name %s does not exists" % (QUEUE_NAME)
-        )
+        logger.exception("Failed to load the challenge for this queue")
         raise
     challenge_pk = challenge.get("id")
     phases = get_challenge_phases_by_challenge_pk(challenge_pk)
     extract_challenge_data(challenge, phases)
+
+
+def _download_phase_annotation(challenge_pk, phase_pk, url=None):
+    create_dir(
+        PHASE_DATA_DIR.format(challenge_id=challenge_pk, phase_id=phase_pk)
+    )
+    if not url:
+        # Acquire the grant immediately before transfer, including on a retry.
+        grant = get_challenge_phases_by_challenge_pk(
+            challenge_pk, annotation_for=phase_pk
+        )
+        if isinstance(grant, list):
+            # Older servers return the full phase list.
+            grant = next(item for item in grant if item["id"] == phase_pk)
+        url = grant["test_annotation"]
+    name = os.path.basename(urlsplit(url).path)
+    path = PHASE_ANNOTATION_FILE_PATH.format(
+        challenge_id=challenge_pk, phase_id=phase_pk, annotation_file=name
+    )
+    download_and_extract_file(url, path)
+    PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk][phase_pk] = name
 
 
 def extract_challenge_data(challenge, phases):
@@ -225,28 +228,29 @@ def extract_challenge_data(challenge, phases):
     create_dir(phase_data_base_directory)
 
     for phase in phases:
-        phase_data_directory = PHASE_DATA_DIR.format(
-            challenge_id=challenge.get("id"), phase_id=phase.get("id")
-        )
-        # create phase directory
-        create_dir(phase_data_directory)
-        annotation_file_url = phase.get("test_annotation")
-        annotation_file_name = os.path.basename(phase.get("test_annotation"))
-        PHASE_ANNOTATION_FILE_NAME_MAP[challenge.get("id")][
-            phase.get("id")
-        ] = annotation_file_name
-        annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
-            challenge_id=challenge.get("id"),
-            phase_id=phase.get("id"),
-            annotation_file=annotation_file_name,
-        )
-        download_and_extract_file(annotation_file_url, annotation_file_path)
+        try:
+            _download_phase_annotation(
+                challenge["id"],
+                phase["id"],
+                None
+                if phase.get("request_annotation")
+                else phase.get("test_annotation"),
+            )
+        except Exception as exc:
+            logger.error(
+                "Annotation unavailable for challenge %s phase %s (%s)",
+                challenge["id"],
+                phase["id"],
+                type(exc).__name__,
+            )
+    previous = EVALUATION_SCRIPTS.pop(challenge["id"], None)
+    if previous:
+        previous.close()
     try:
-        # import the challenge after everything is finished
-        challenge_module = importlib.import_module(
-            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge.get("id"))
+        EVALUATION_SCRIPTS[challenge["id"]] = ChallengeEvaluator(
+            BASE_TEMP_DIR,
+            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge["id"]),
         )
-        EVALUATION_SCRIPTS[challenge.get("id")] = challenge_module
     except Exception:
         logger.exception(
             "Exception raised while creating Python module for challenge_id: %s"
@@ -257,14 +261,28 @@ def extract_challenge_data(challenge, phases):
 
 def process_submission_callback(body):
     try:
-        logger.info("[x] Received submission message %s" % body)
+        logger.info("Received submission message")
         process_submission_message(body)
-    except Exception as e:
-        logger.exception(
-            "Exception while processing message from submission queue with error {}".format(
-                e
-            )
+        return True
+    except Exception as exc:
+        logger.error(
+            "Failed to process submission message (%s)", type(exc).__name__
         )
+        return False
+
+
+def delivery_complete(submission, attempt):
+    return submission.get("status") in (
+        "finished",
+        "failed",
+        "cancelled",
+        "partially_evaluated",
+        "archived",
+    ) or (
+        attempt is not None
+        and "evaluation_attempt" in submission
+        and attempt != submission["evaluation_attempt"]
+    )
 
 
 def process_submission_message(message):
@@ -275,7 +293,9 @@ def process_submission_message(message):
     challenge_pk = int(message.get("challenge_pk"))
     phase_pk = message.get("phase_pk")
     submission_pk = message.get("submission_pk")
-    submission_instance = extract_submission_data(submission_pk)
+    submission_instance = extract_submission_data(
+        submission_pk, message.get("evaluation_attempt")
+    )
 
     # so that the further execution does not happen
     if not submission_instance:
@@ -284,15 +304,11 @@ def process_submission_message(message):
     remote_evaluation = challenge.get("remote_evaluation")
     challenge_phase = get_challenge_phase_by_pk(challenge_pk, phase_pk)
     if not challenge_phase:
-        logger.exception(
-            "Challenge Phase {} does not exist for queue {}".format(
-                phase_pk, QUEUE_NAME
-            )
-        )
+        logger.error("Challenge phase %s does not exist", phase_pk)
         raise
     user_annotation_file_path = join(
         SUBMISSION_DATA_DIR.format(submission_id=submission_pk),
-        os.path.basename(submission_instance.get("input_file")),
+        os.path.basename(urlsplit(submission_instance["input_file"]).path),
     )
     run_submission(
         challenge_pk,
@@ -303,7 +319,7 @@ def process_submission_message(message):
     )
 
 
-def extract_submission_data(submission_pk):
+def extract_submission_data(submission_pk, evaluation_attempt=None):
     """
     * Expects submission id and extracts input file for it.
     """
@@ -311,19 +327,22 @@ def extract_submission_data(submission_pk):
     submission = get_submission_by_pk(submission_pk)
     if not submission:
         logger.critical("Submission {} does not exist".format(submission_pk))
-        traceback.print_exc()
         # return from here so that the message can be acked
         # This also indicates that we don't want to take action
         # for message corresponding to which submission entry
         # does not exist
         return
 
+    if delivery_complete(submission, evaluation_attempt):
+        return
     submission_input_file = submission.get("input_file")
 
     submission_data_directory = SUBMISSION_DATA_DIR.format(
         submission_id=submission.get("id")
     )
-    submission_input_file_name = os.path.basename(submission_input_file)
+    submission_input_file_name = os.path.basename(
+        urlsplit(submission_input_file).path
+    )
     submission_input_file_path = SUBMISSION_INPUT_FILE_PATH.format(
         submission_id=submission.get("id"),
         input_file=submission_input_file_name,
@@ -337,6 +356,7 @@ def extract_submission_data(submission_pk):
 
 def get_request_headers():
     headers = {"Authorization": "Token {}".format(AUTH_TOKEN)}
+    headers["X-EvalAI-Worker-Files"] = "1"
     return headers
 
 
@@ -358,18 +378,7 @@ def make_request(url, method, data=None):
             response = requests.put(url=url, headers=headers, data=data)
             response.raise_for_status()
         except requests.exceptions.RequestException:
-            # `response` is unbound when requests.put() itself raises, and the
-            # message used `{}` with the `%` operator, so this handler raised
-            # TypeError/NameError and masked the original failure. Match the
-            # PATCH/POST branches: logger.exception already logs the traceback.
-            logger.exception(
-                "The worker is not able to establish connection with EvalAI"
-            )
-            raise
-        except requests.exceptions.HTTPError:
-            logger.exception(
-                f"The request to URL {url} is failed due to {response.json()}"
-            )
+            logger.info("Failed to report submission result")
             raise
         return response.json()
 
@@ -382,11 +391,6 @@ def make_request(url, method, data=None):
                 "The worker is not able to establish connection with EvalAI"
             )
             raise
-        except requests.exceptions.HTTPError:
-            logger.info(
-                f"The request to URL {url} is failed due to {response.json()}"
-            )
-            raise
         return response.json()
 
     elif method == "POST":
@@ -396,11 +400,6 @@ def make_request(url, method, data=None):
         except requests.exceptions.RequestException:
             logger.info(
                 "The worker is not able to establish connection with EvalAI"
-            )
-            raise
-        except requests.exceptions.HTTPError:
-            logger.info(
-                f"The request to URL {url} is failed due to {response.json()}"
             )
             raise
         return response.json()
@@ -429,11 +428,25 @@ def get_submission_by_pk(submission_pk):
     return response
 
 
-def get_challenge_phases_by_challenge_pk(challenge_pk):
+def get_challenge_phases_by_challenge_pk(challenge_pk, annotation_for=None):
     url = URLS.get("get_challenge_phases_by_challenge_pk").format(challenge_pk)
+    if annotation_for is not None:
+        url += "?annotation_for={}".format(int(annotation_for))
     url = return_url_per_environment(url)
-    response = make_request(url, "GET")
-    return response
+    # Several workers can share a host's API budget. Retry only a rate
+    # limit and only this request, without restarting the archive transfer.
+    for retry in range(4):
+        try:
+            return make_request(url, "GET")
+        except requests.HTTPError as exc:
+            response = exc.response
+            if response is None or response.status_code != 429 or retry == 3:
+                raise
+            try:
+                delay = int(response.headers.get("Retry-After", "60"))
+            except (TypeError, ValueError):
+                delay = 60
+            time.sleep(min(120, max(1, delay)))
 
 
 def get_challenge_by_queue_name():
@@ -471,7 +484,7 @@ def read_file_content(file_path):
         file_content = obj.read()
         if not file_content:
             file_content = " "
-        return file_content
+        return WorkerLogRedactor().diagnostic(file_content)
 
 
 def run_submission(
@@ -497,6 +510,8 @@ def run_submission(
     submission_output = None
     phase_pk = challenge_phase.get("id")
     submission_pk = submission.get("id")
+    if phase_pk not in PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk]:
+        _download_phase_annotation(challenge_pk, phase_pk)
     annotation_file_name = PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk][
         phase_pk
     ]
@@ -509,9 +524,12 @@ def run_submission(
         submission_id=submission.get("id")
     )
 
+    # Use the identity fetched with the input, never a later lookup.
+    attempt = submission.get("evaluation_attempt", 0)
     submission_data = {
         "submission_status": "running",
         "submission": submission_pk,
+        "evaluation_attempt": attempt,
     }
     update_submission_status(submission_data, challenge_pk)
     status = "running"
@@ -523,25 +541,38 @@ def run_submission(
     stdout_file = join(temp_run_dir, "temp_stdout.txt")
     stderr_file = join(temp_run_dir, "temp_stderr.txt")
 
-    stdout = open(stdout_file, "a+")
-    stderr = open(stderr_file, "a+")
+    # A retry must not append to an earlier submission's diagnostics.
+    stdout = open(stdout_file, "w", encoding="utf-8")
+    stderr = open(stderr_file, "w", encoding="utf-8")
 
     try:
         logger.info(
             "Sending submission {} for evaluation".format(submission_pk)
         )
-        with stdout_redirect(stdout), stderr_redirect(stderr):
-            submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
-                annotation_file_path,
-                user_annotation_file_path,
-                challenge_phase.get("codename"),
-                submission_metadata=submission,
-            )
+        # The worker downloads the input with host credentials. The evaluator
+        # receives the local path and must never inherit those download grants.
+        metadata = {
+            key: value
+            for key, value in submission.items()
+            if not key.endswith("_file") and key != "evaluation_attempt"
+        }
         if remote_evaluation:
-            return
+            metadata["evaluation_attempt"] = attempt
+        submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
+            annotation_file_path,
+            user_annotation_file_path,
+            challenge_phase.get("codename"),
+            submission_metadata=metadata,
+            acknowledge_only=remote_evaluation,
+            stdout=stdout if not challenge_phase.get("disable_logs") else None,
+            stderr=stderr if not challenge_phase.get("disable_logs") else None,
+        )
     except Exception:
         status = "failed"
-        stderr.write(traceback.format_exc())
+        if not challenge_phase.get("disable_logs"):
+            stderr.write(
+                WorkerLogRedactor().diagnostic(traceback.format_exc())
+            )
         stdout.close()
         stderr.close()
 
@@ -551,6 +582,7 @@ def run_submission(
         submission_data = {
             "challenge_phase": phase_pk,
             "submission": submission_pk,
+            "evaluation_attempt": attempt,
             "submission_status": status,
             "stdout": stdout_content,
             "stderr": stderr_content,
@@ -562,6 +594,9 @@ def run_submission(
 
     stdout.close()
     stderr.close()
+    if remote_evaluation:
+        shutil.rmtree(temp_run_dir)
+        return
 
     stdout_content = read_file_content(stdout_file)
     stderr_content = read_file_content(stderr_file)
@@ -569,6 +604,7 @@ def run_submission(
     submission_data = {
         "challenge_phase": phase_pk,
         "submission": submission_pk,
+        "evaluation_attempt": attempt,
         "submission_status": status,
         "stdout": stdout_content,
         "stderr": stderr_content,
@@ -591,44 +627,38 @@ def run_submission(
 
 def main():
     killer = GracefulKiller()
-    logger.info(
-        "Using {0} as temp directory to store data".format(BASE_TEMP_DIR)
-    )
+    logger.info("Starting remote submission worker")
     create_dir_as_python_package(COMPUTE_DIRECTORY_PATH)
-    sys.path.append(COMPUTE_DIRECTORY_PATH)
 
     # create submission base data directory
     create_dir_as_python_package(SUBMISSION_DATA_BASE_DIR)
     load_challenge()
 
     while True:
-        logger.info(
-            "Fetching new messages from the queue {}".format(QUEUE_NAME)
-        )
+        logger.info("Fetching new messages from the queue")
         message = get_message_from_sqs_queue()
         message_body = message.get("body")
         if message_body:
             submission_pk = message_body.get("submission_pk")
             submission = get_submission_by_pk(submission_pk)
             if submission:
-                if submission.get("status") == "finished":
+                if delivery_complete(
+                    submission, message_body.get("evaluation_attempt")
+                ):
                     message_receipt_handle = message.get("receipt_handle")
                     delete_message_from_sqs_queue(message_receipt_handle)
-                elif submission.get("status") == "running":
-                    continue
-                else:
-                    message_receipt_handle = message.get("receipt_handle")
-                    logger.info(
-                        "Processing message body: {}".format(message_body)
+                elif submission.get(
+                    "status"
+                ) != "running" and process_submission_callback(message_body):
+                    delete_message_from_sqs_queue(
+                        message.get("receipt_handle")
                     )
-                    process_submission_callback(message_body)
-                    # Let the queue know that the message is processed
-                    delete_message_from_sqs_queue(message_receipt_handle)
         time.sleep(5)
         if killer.kill_now:
             break
 
 
 if __name__ == "__main__":
+    configure_worker_logging()
     main()
     logger.info("Quitting Submission Worker.")

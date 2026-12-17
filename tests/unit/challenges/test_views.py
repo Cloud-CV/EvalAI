@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+import secrets
 import shutil
 import zipfile
 from datetime import timedelta
@@ -41,7 +42,10 @@ from django.urls import reverse_lazy
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from jobs.models import Submission
-from jobs.serializers import ChallengeSubmissionManagementSerializer
+from jobs.serializers import (
+    ChallengeSubmissionManagementSerializer,
+    SubmissionSerializer,
+)
 from moto import mock_s3
 from participants.models import Participant, ParticipantTeam
 from rest_framework import status
@@ -115,6 +119,52 @@ class BaseAPITestClass(APITestCase):
         )
 
         self.client.force_authenticate(user=self.user)
+
+
+class GetWorkerLogsTest(BaseAPITestClass):
+    def setUp(self):
+        super().setUp()
+        self.url = reverse_lazy(
+            "challenges:get_worker_logs",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_host_receives_filtered_uncached_logs(self, client):
+        self.challenge.aws_secret_access_key = "fake-host-value"
+        self.challenge.save()
+        client.return_value.filter_log_events.return_value = {
+            "events": [
+                {"message": "Scored submission"},
+                {"message": "old\nRDS_PASSWORD=old-value"},
+                {"message": "failed using fake-host-value"},
+            ],
+        }
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(
+            response.data["logs"],
+            [
+                "Scored submission",
+                "old\n[REDACTED]",
+                "failed using [REDACTED]",
+            ],
+        )
+
+    @mock.patch("challenges.views.get_logs_from_cloudwatch")
+    def test_participant_cannot_read_logs(self, fetch):
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        fetch.assert_not_called()
+
+    @mock.patch("challenges.views.get_logs_from_cloudwatch")
+    def test_anonymous_viewer_cannot_read_logs(self, fetch):
+        self.client.force_authenticate(user=None)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        fetch.assert_not_called()
 
 
 class GetChallengeTest(BaseAPITestClass):
@@ -567,6 +617,29 @@ class CreateChallengeTest(BaseAPITestClass):
         response = self.client.post(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
+    def test_deactivated_member_cannot_create_a_challenge(self):
+        member = ChallengeHost.objects.create(
+            user=self.participant_user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.WRITE,
+        )
+        url = reverse_lazy(
+            "hosts:get_challenge_host_details",
+            kwargs={
+                "challenge_host_team_pk": self.challenge_host_team.pk,
+                "pk": member.pk,
+            },
+        )
+        response = self.client.patch(url, {"status": ChallengeHost.DENIED})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.post(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(
+            Challenge.objects.filter(title=self.data["title"]).exists()
+        )
+
 
 class GetParticularChallenge(BaseAPITestClass):
     def setUp(self):
@@ -827,6 +900,30 @@ class UpdateParticularChallenge(BaseAPITestClass):
             "title": self.update_challenge_title,
             "submission_guidelines": self.update_submission_guidelines,
         }
+
+    def test_deactivated_founder_cannot_edit_the_challenge(self):
+        self.challenge_host.status = ChallengeHost.DENIED
+        self.challenge_host.save()
+        response = self.client.patch(self.url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.title, "Test Challenge")
+
+    def test_cannot_move_challenge_to_another_host_team_by_editing(self):
+        other = ChallengeHostTeam.objects.create(
+            team_name="Other team", created_by=self.participant_user
+        )
+        url = reverse_lazy(
+            "challenges:get_challenge_detail",
+            kwargs={
+                "challenge_host_team_pk": other.pk,
+                "challenge_pk": self.challenge.pk,
+            },
+        )
+        response = self.client.patch(url, self.data)
+        self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.creator, self.challenge_host_team)
 
     def test_particular_challenge_partial_update(self):
         # pylint: disable=attribute-defined-outside-init
@@ -5968,6 +6065,43 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
         self.assertEqual(response_phase2.data["results"], [])
         self.assertEqual(response_phase2.status_code, status.HTTP_200_OK)
 
+    def test_public_submission_does_not_publish_its_log_links(self):
+        self.challenge5.participant_teams.add(self.participant_team6)
+        submission = self.submission1
+        submission.is_public = True
+        submission.stdout_file = "stdout.txt"
+        submission.stderr_file = "stderr.txt"
+        submission.environment_log_file = "environment.txt"
+        submission.save()
+        self.assertNotIn(
+            "environment_log_file", SubmissionSerializer(submission).data
+        )
+        url = reverse_lazy(
+            "challenges:get_all_submissions_of_challenge",
+            kwargs={
+                "challenge_pk": self.challenge5.pk,
+                "challenge_phase_pk": self.challenge5_phase3.pk,
+            },
+        )
+        self.client.force_authenticate(user=self.user5)
+        host = self.client.get(url).data["results"][0]
+        self.assertTrue(host["environment_log_file"])
+        self.assertNotIn("environment.txt", host["environment_log_file"])
+
+        self.client.force_authenticate(user=self.user6)
+        participant = self.client.get(url).data["results"][0]
+        self.assertNotIn("environment_log_file", participant)
+        for field in ("stdout_file", "stderr_file"):
+            self.assertTrue(participant[field])
+            self.assertTrue(host[field])
+            self.assertEqual(participant[field], host[field])
+            self.assertNotIn("ticket=", participant[field])
+
+        self.client.force_authenticate(user=self.user7)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertNotIn("results", response.data)
+
     def test_get_all_submissions_when_user_is_participant_of_challenge(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init
             reverse_lazy(
@@ -6244,8 +6378,33 @@ class DownloadAllSubmissionsFileTest(BaseAPITestClass):  # pylint: disable=too-m
                 },
             )
         )
-        response = self.client.get(self.url, {})
+        with self.settings(FRONTEND_ORIGIN="http://example.com/"):
+            response = self.client.get(self.url, {})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            f"http://example.com/web/submission-files?submission={self.submission.pk}&field=input_file",
+            response.content.decode("utf-8"),
+        )
+        self.assertNotIn(
+            self.submission.input_file.name.encode(), response.content
+        )
+        for hostname in (None, "django"):
+            with self.settings(HOSTNAME=hostname, FRONTEND_ORIGIN=None):
+                local = self.client.get(self.url)
+            self.assertIn(
+                b"http://localhost:8888/web/submission-files?", local.content
+            )
+
+    def test_bulk_exports_preload_the_challenge_for_authorization(self):
+        from challenges.queryset import get_submissions_queryset
+
+        rows = list(get_submissions_queryset(self.challenge_phase))
+        self.assertTrue(rows)
+        with self.assertNumQueries(0):
+            self.assertEqual(
+                rows[0].challenge_phase.challenge.creator_id,
+                self.challenge.creator_id,
+            )
 
     def test_download_all_submissions_for_host_with_custom_fields(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init
@@ -7014,6 +7173,67 @@ class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
             verified=True,
         )
 
+    @override_settings(
+        SUBMISSION_FILE_STORAGE="settings.custom_storages.SubmissionStorage"
+    )
+    @mock.patch("challenges.views.worker_annotation_url")
+    def test_private_phase_list_never_advertises_a_public_annotation(
+        self, url
+    ):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertTrue(response.data)
+        for row in response.data:
+            self.assertIsNone(row["test_annotation"])
+            self.assertTrue(row["request_annotation"])
+        url.assert_not_called()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+        url.assert_not_called()
+
+    @mock.patch("challenges.views.worker_annotation_url")
+    def test_only_upgraded_host_workers_receive_private_annotations(self, url):
+        url.return_value = "https://files.invalid/annotation.json"
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        url.assert_not_called()
+        response = self.client.get(self.url, HTTP_X_EVALAI_WORKER_FILES="1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertTrue(response.data)
+        for row in response.data:
+            self.assertTrue(row["request_annotation"])
+            self.assertIsNone(row["test_annotation"])
+        url.assert_not_called()
+        phase_id = response.data[0]["id"]
+        query = {"annotation_for": phase_id}
+        self.assertEqual(self.client.get(self.url, query).status_code, 400)
+        for invalid in ("bad", "9999999999"):
+            response = self.client.get(
+                self.url,
+                {"annotation_for": invalid},
+                HTTP_X_EVALAI_WORKER_FILES="1",
+            )
+            self.assertEqual(response.status_code, 404)
+        url.assert_not_called()
+        response = self.client.get(
+            self.url, query, HTTP_X_EVALAI_WORKER_FILES="1"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertEqual(response.data, {"test_annotation": url.return_value})
+        self.assertEqual(url.call_args.args[0].pk, phase_id)
+        url.reset_mock()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(
+            self.client.get(
+                self.url, query, HTTP_X_EVALAI_WORKER_FILES="1"
+            ).status_code,
+            401,
+        )
+        url.assert_not_called()
+
     def test_get_challenge_phases_by_challenge_pk(self):
         expected = [
             {
@@ -7214,6 +7434,64 @@ class GetAWSCredentialsForParticipantTeamTest(BaseChallengePhaseClass):
 
 @mock_s3
 class PresignedURLAnnotationTest(BaseChallengePhaseClass):
+    @mock.patch("challenges.views.complete_s3_multipart_file_upload")
+    @mock.patch("challenges.views.generate_presigned_url_for_multipart_upload")
+    def test_annotation_completion_requires_the_private_upload_for_that_phase(
+        self, initiate, complete
+    ):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        original = secrets.token_urlsafe(24)
+        initiate.return_value = {"upload_id": original, "presigned_urls": []}
+        complete.return_value = {}
+
+        def endpoint(action, phase):
+            return reverse_lazy(
+                f"challenges:{action}",
+                kwargs={"challenge_phase_pk": phase.pk},
+            )
+
+        phase = self.challenge_phase
+        start = endpoint("get_annotation_file_presigned_url", phase)
+        finish = endpoint("finish_annotation_file_upload", phase)
+        other = endpoint(
+            "finish_annotation_file_upload", self.private_challenge_phase
+        )
+        issued = self.client.post(start, {"file_name": "labels.txt"})
+        self.assertEqual(issued.status_code, status.HTTP_200_OK)
+        upload_id = issued.data["upload_id"]
+
+        def submit(url, value):
+            return self.client.post(
+                url, {"upload_id": value, "parts": "[]"}, format="json"
+            )
+
+        for url, invalid in (
+            (finish, original),
+            (finish, upload_id + "x"),
+            (finish, []),
+            (other, upload_id),
+        ):
+            denied = submit(url, invalid)
+            self.assertEqual(denied.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertNotIn(original, str(denied.data))
+            complete.assert_not_called()
+
+        previous = phase.test_annotation.name
+        phase.test_annotation.name = "test_annotations/replacement.txt"
+        phase.save(update_fields=["test_annotation"])
+        self.assertEqual(
+            submit(finish, upload_id).status_code, status.HTTP_400_BAD_REQUEST
+        )
+        complete.assert_not_called()
+        phase.test_annotation.name = previous
+        phase.save(update_fields=["test_annotation"])
+        accepted = submit(finish, upload_id)
+        self.assertEqual(accepted.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(accepted.data["upload_id"], upload_id)
+        complete.assert_called_once_with(
+            [], original, initiate.call_args[0][0], phase.challenge.pk
+        )
+
     @mock.patch("challenges.utils.get_aws_credentials_for_challenge")
     def test_get_annotation_presigned_url(self, mock_get_aws_creds):
         self.url = (  # pylint: disable=attribute-defined-outside-init
@@ -7913,6 +8191,12 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         self.challenge_host_team = ChallengeHostTeam.objects.create(
             team_name="Test Challenge Host Team", created_by=self.user
         )
+        self.challenge_host = ChallengeHost.objects.create(
+            user=self.user,
+            team_name=self.challenge_host_team,
+            status=ChallengeHost.SELF,
+            permissions=ChallengeHost.ADMIN,
+        )
 
         with open(
             join(
@@ -7969,6 +8253,28 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         response = self.client.post(self.url, {})
         self.assertEqual(list(response.data.values())[0], expected["error"])
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_inactive_host_cannot_create_a_challenge_using_github(self):
+        self.challenge_host.status = ChallengeHost.DENIED
+        self.challenge_host.save()
+        url = reverse_lazy(
+            "challenges:create_or_update_github_challenge",
+            kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
+        )
+        with mock.patch("challenges.views.requests.get") as download:
+            download.return_value.status_code = 200
+            download.return_value.content = self.test_zip_file.read()
+            response = self.client.post(
+                url,
+                {
+                    "GITHUB_REPOSITORY": "https://github.com/example/benchmark",
+                    "zip_configuration": self.input_zip_file,
+                },
+                format="multipart",
+            )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        download.assert_not_called()
+        self.assertFalse(ChallengeConfiguration.objects.exists())
 
     def test_create_challenge_using_github_success(self):
         self.url = reverse_lazy(
@@ -8044,15 +8350,6 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         self.assertEqual(initial_challenge_configs.count(), 1)
         initial_challenge_config = initial_challenge_configs.first()
         initial_challenge_config_pk = initial_challenge_config.pk
-
-        # Create ChallengeHost so user is recognized as a host of the challenge
-        # This is needed for the update request to pass the permission check
-        ChallengeHost.objects.create(
-            user=self.user,
-            team_name=self.challenge_host_team,
-            status=ChallengeHost.ACCEPTED,
-            permissions=ChallengeHost.ADMIN,
-        )
 
         # Second push - update challenge
         # Create fresh zip files for second request
@@ -8159,13 +8456,6 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             response.status_code,
             201,
             f"Create failed: {response.data if hasattr(response, 'data') else response.content}",
-        )
-
-        ChallengeHost.objects.create(
-            user=self.user,
-            team_name=self.challenge_host_team,
-            status=ChallengeHost.ACCEPTED,
-            permissions=ChallengeHost.ADMIN,
         )
 
         # Second push - update challenge, capture query count
