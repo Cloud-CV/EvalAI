@@ -31,7 +31,7 @@ from .serializers import (
     with_members,
 )
 from .utils import (
-    ACTIVE_HOST_STATUSES,
+    eligible_host_admins,
     get_challenge_host_teams_for_user,
     is_user_part_of_host_team,
 )
@@ -50,13 +50,7 @@ def _membership_team(request, pk, missing="ChallengeHostTeam does not exist"):
 
 
 def _team_admins(team):
-    # A successor must be able to sign in and pass HasVerifiedEmail.
-    return team.challengehost_set.filter(
-        status__in=ACTIVE_HOST_STATUSES,
-        permissions=ChallengeHost.ADMIN,
-        user__is_active=True,
-        user__emailaddress__verified=True,
-    )
+    return eligible_host_admins(team.pk)
 
 
 def _team_in_use(team):
