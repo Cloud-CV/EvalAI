@@ -9339,6 +9339,9 @@ class TestResolveNodegroupName(unittest.TestCase):
         name = _resolve_nodegroup_name(self.client, 1, self.cluster)
 
         self.assertEqual(name, "live-nodegroup")
+        mock_cluster.objects.filter.assert_called_once_with(
+            pk=self.cluster.pk, nodegroup_name=None
+        )
         mock_cluster.objects.filter.return_value.update.assert_called_once_with(
             nodegroup_name="live-nodegroup"
         )
@@ -9361,6 +9364,9 @@ class TestResolveNodegroupName(unittest.TestCase):
         name = _resolve_nodegroup_name(self.client, 1, self.cluster)
 
         self.assertEqual(name, "live-nodegroup")
+        mock_cluster.objects.filter.assert_called_once_with(
+            pk=self.cluster.pk, nodegroup_name="stale-nodegroup"
+        )
         mock_cluster.objects.filter.return_value.update.assert_called_once_with(
             nodegroup_name="live-nodegroup"
         )

@@ -5,6 +5,7 @@ from datetime import timedelta
 from unittest import mock
 
 from challenges.aws_utils import (
+    _resolve_nodegroup_name,
     get_spot_quota_exceeded,
     record_spot_launch_failures,
 )
@@ -1439,3 +1440,41 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
             self.assertEqual(alert_on_failed_spot_launches(), 0)
 
         mock_logger.exception.assert_called_once()
+
+
+class ResolveNodegroupNameTest(CodeUploadPendingTestCase):
+    """The Spot check, like a recreate, may record the main nodegroup."""
+
+    def test_a_name_recorded_while_one_is_resolved_is_kept(self):
+        # The Spot check resolves an unrecorded main nodegroup from AWS, as
+        # provisioning or a recreate records a newer one.
+        cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge, name="cluster", nodegroup_name=None
+        )
+        client = mock.Mock()
+
+        def list_nodegroups(clusterName):
+            ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+                nodegroup_name="new-nodegroup"
+            )
+            return {"nodegroups": ["old-nodegroup"]}
+
+        client.list_nodegroups.side_effect = list_nodegroups
+
+        _resolve_nodegroup_name(client, self.challenge.pk, cluster)
+
+        cluster.refresh_from_db()
+        self.assertEqual(cluster.nodegroup_name, "new-nodegroup")
+
+        # With nothing recorded meanwhile, the resolved name is recorded.
+        ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+            nodegroup_name=None
+        )
+        cluster.refresh_from_db()
+        client.list_nodegroups.side_effect = None
+        client.list_nodegroups.return_value = {"nodegroups": ["old-nodegroup"]}
+
+        _resolve_nodegroup_name(client, self.challenge.pk, cluster)
+
+        cluster.refresh_from_db()
+        self.assertEqual(cluster.nodegroup_name, "old-nodegroup")

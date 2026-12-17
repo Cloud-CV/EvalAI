@@ -5053,8 +5053,10 @@ def _resolve_nodegroup_name(client, challenge_pk, cluster):
 
     nodegroup_name = nodegroups[0]
     try:
+        # Only over the name it was resolved from: provisioning or a
+        # recreate may have recorded a newer one while AWS was asked.
         ChallengeEvaluationCluster.objects.filter(
-            challenge_id=challenge_pk
+            pk=cluster.pk, nodegroup_name=cluster.nodegroup_name
         ).update(nodegroup_name=nodegroup_name)
     except DatabaseError as e:
         logger.exception(e)
