@@ -37,7 +37,8 @@ def skip_saving_file(sender, instance, **kwargs):
 def save_file(sender, instance, created, **kwargs):
     if created and hasattr(instance, "_input_file"):
         instance.input_file = getattr(instance, "_input_file")
-        instance.save()
+        # A concurrent edit can commit while the file is being stored.
+        instance.save(update_fields=["input_file"])
 
 
 class Submission(TimeStampedModel):

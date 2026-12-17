@@ -47,7 +47,25 @@ class SubmissionSerializer(ArtifactSerializer):
 
             challenge_phase = context.get("challenge_phase").pk
             kwargs["data"]["challenge_phase"] = challenge_phase
-        if context and context.get("request").method == "DELETE":
+            # Creation can't substitute for a host decision or a later edit.
+            for field in (
+                "is_baseline",
+                "is_verified_by_host",
+                "when_made_public",
+                "ignore_submission",
+                "is_flagged",
+            ):
+                kwargs["data"].pop(field, None)
+            if context[
+                "challenge_phase"
+            ].is_restricted_to_select_one_submission:
+                # Asynchronous URL uploads have no explicit selection.
+                kwargs["data"].setdefault("is_public", False)
+        if (
+            context
+            and context.get("request").method == "DELETE"
+            and "data" in kwargs
+        ):
             ignore_submission = context.get("ignore_submission")
             kwargs["data"]["ignore_submission"] = ignore_submission
 
@@ -55,6 +73,8 @@ class SubmissionSerializer(ArtifactSerializer):
 
     class Meta:
         model = Submission
+        # Only the server can start a new evaluation attempt.
+        read_only_fields = ("rerun_resumed_at",)
         fields = (
             "id",
             "participant_team",
@@ -98,6 +118,70 @@ class SubmissionSerializer(ArtifactSerializer):
 
     def get_execution_time(self, obj):
         return obj.execution_time
+
+
+def save_submission_fields(instance, validated_data):
+    """Write only the fields owned by this request, even on a stale instance."""
+    if validated_data:
+        for name, value in validated_data.items():
+            setattr(instance, name, value)
+        instance.save(update_fields=[*validated_data, "modified_at"])
+    return instance
+
+
+class SubmissionEditSerializer(serializers.ModelSerializer):
+    """Fields owned by the submission metadata and visibility endpoint."""
+
+    class Meta:
+        model = Submission
+        details = (
+            "method_name",
+            "method_description",
+            "publication_url",
+            "project_url",
+            "submission_metadata",
+        )
+        fields = details + ("is_public", "is_baseline")
+
+    def validate(self, attrs):
+        if self.initial_data.keys() - self.fields.keys():
+            raise serializers.ValidationError("Unsupported submission field.")
+        return attrs
+
+    def update(self, instance, validated_data):
+        return save_submission_fields(instance, validated_data)
+
+
+class SubmissionMetadataSerializer(SubmissionEditSerializer):
+    """Metadata, cancellation and host verification never edit visibility."""
+
+    class Meta:
+        model = Submission
+        fields = SubmissionEditSerializer.Meta.details + (
+            "status",
+            "is_verified_by_host",
+        )
+
+    def validate_is_verified_by_host(self, value):
+        if not self.context.get("is_host"):
+            raise serializers.ValidationError(
+                "Only a host can verify submissions."
+            )
+        return value
+
+    def validate_status(self, value):
+        if value != Submission.CANCELLED or self.instance.status not in (
+            Submission.SUBMITTED,
+            Submission.SUBMITTING,
+            Submission.RESUMING,
+            Submission.QUEUED,
+            Submission.RUNNING,
+            Submission.CANCELLED,
+        ):
+            raise serializers.ValidationError(
+                "Only pending submissions can be cancelled."
+            )
+        return value
 
 
 class LeaderboardDataSerializer(serializers.ModelSerializer):

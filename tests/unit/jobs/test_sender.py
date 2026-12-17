@@ -66,6 +66,7 @@ def test_publish_submission_message_success(
 
     # Mock Submission object
     mock_submission = MagicMock()
+    mock_submission.pk = message["submission_pk"]
     mock_submission.participant_team.team_name = "Test Team"
     mock_submission.challenge_phase.name = "Test Phase"
     mock_get_submission_model.return_value = mock_submission

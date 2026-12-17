@@ -12,7 +12,7 @@ from .utils import get_submission_model
 logger = logging.getLogger(__name__)
 
 
-def publish_submission_message(message):
+def publish_submission_message(message, *, notify=True):
     """
     Publish a submission evaluation message to the challenge SQS queue.
 
@@ -35,6 +35,7 @@ def publish_submission_message(message):
     under the new strategy.
 
     Args:
+        notify: Send the challenge notification after queue acceptance.
         message: A Dict with following keys
             - "challenge_pk": int
             - "phase_pk": int
@@ -56,7 +57,7 @@ def publish_submission_message(message):
         )
         return
     queue_name = challenge.queue
-    slack_url = challenge.slack_webhook_url
+    slack_url = challenge.slack_webhook_url if notify else None
     queue = get_or_create_sqs_queue(queue_name, challenge)
     # FIFO grouping and Slack both need the submission; load once.
     submission = None
@@ -86,7 +87,14 @@ def publish_submission_message(message):
             message["submission_pk"], uuid.uuid4()
         )
     response = queue.send_message(**send_kwargs)
-    # send slack notification
+    if slack_url:
+        notify_submission(challenge, submission)
+    return response
+
+
+def notify_submission(challenge, submission):
+    """Send the optional notification after any post-dispatch changes."""
+    slack_url = challenge.slack_webhook_url
     if slack_url:
         challenge_name = challenge.title
         participant_team_name = submission.participant_team.team_name
@@ -108,10 +116,9 @@ def publish_submission_message(message):
                 },
                 {
                     "title": "Submission Id",
-                    "value": message["submission_pk"],
+                    "value": submission.pk,
                     "short": True,
                 },
             ],
         }
         send_slack_notification(slack_url, slack_message)
-    return response

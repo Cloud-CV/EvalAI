@@ -292,7 +292,11 @@ def queue_pending_scoring_messages():
     Returns:
         int: the number of submissions queued for scoring
     """
-    return len(queue_pending_scoring())
+    from .selection import recover_upload_selections
+
+    queued = queue_pending_scoring()
+    recover_upload_selections()
+    return len(queued)
 
 
 @app.task

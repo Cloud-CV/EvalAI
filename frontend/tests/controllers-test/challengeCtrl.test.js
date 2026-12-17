@@ -799,6 +799,38 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.stopLoader).toHaveBeenCalled();
         });
 
+        it('keeps a restricted URL upload private and explains how to publish it', function () {
+            success = true;
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'https://files.example.org/input.zip';
+            vm.currentPhaseAllowedSubmissionFileTypes = '.zip';
+            vm.isPublicSubmission = true;
+            vm.isCurrentPhaseRestrictedToSelectOneSubmission = true;
+            vm.currentPhaseLeaderboardPublic = true;
+            spyOn(utilities, 'sendRequest').and.callThrough();
+
+            vm.makeSubmission();
+
+            var data = utilities.sendRequest.calls.mostRecent().args[0].data;
+            expect(data.has('is_public')).toBe(false);
+            expect($rootScope.notify).toHaveBeenCalledWith('success',
+                'URL received. To publish, select this submission in My Submissions before the challenge closes. If it appears later, it stays private.');
+        });
+
+        it('does not offer a hidden publication action', function () {
+            success = true;
+            vm.isParticipated = vm.eligible_to_submit = vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'https://files.example.org/input.zip';
+            vm.currentPhaseAllowedSubmissionFileTypes = '.zip';
+            vm.isCurrentPhaseRestrictedToSelectOneSubmission = true;
+            vm.currentPhaseLeaderboardPublic = false;
+            vm.makeSubmission();
+            expect($rootScope.notify).toHaveBeenCalledWith('success',
+                'URL received. This submission will remain private.');
+        });
+
         it('404 backend error', function () {
             success = false;
             status = 404;
@@ -1120,6 +1152,8 @@ describe('Unit tests for challenge controller', function () {
         });
 
         it('get the leaderboard of the current phase', function () {
+            vm.isCurrentPhaseRestrictedToSelectOneSubmission = true;
+            vm.phases.results[0].is_restricted_to_select_one_submission = false;
             submissionCountSuccess = null;
             submissionListSuccess = null;
             var phaseId = 1;
@@ -1130,6 +1164,7 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.phaseId).toEqual(phaseId);
 
             expect(vm.currentPhaseLeaderboardPublic).toEqual(true);
+            expect(vm.isCurrentPhaseRestrictedToSelectOneSubmission).toBe(false);
         });
 
         it('get the submission count \
@@ -3146,7 +3181,7 @@ describe('Unit tests for challenge controller', function () {
                 { phaseId: 42, defaultAttributes: { bar: true } }
             ];
             vm.phaseLeaderboardPublic = [
-                { phaseId: 42, leaderboardPublic: true }
+                { phaseId: 42, leaderboardPublic: true, restrictedToOne: true }
             ];
             vm.subErrors = { msg: 'previous error' };
 
@@ -3158,6 +3193,7 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.currentPhaseAllowedSubmissionFileTypes).toEqual('.csv');
             expect(vm.currentPhaseMetaAttributesVisibility).toEqual({ bar: true });
             expect(vm.currentPhaseLeaderboardPublic).toBe(true);
+            expect(vm.isCurrentPhaseRestrictedToSelectOneSubmission).toBe(true);
             expect(vm.subErrors.msg).toBe('');
         });
     });
