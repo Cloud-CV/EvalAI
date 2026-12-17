@@ -6065,6 +6065,9 @@ class TestDeleteChallengeCleanupSchedule(unittest.TestCase):
 
 class TestHandleEndDateChange(TestCase):
     @patch("challenges.aws_utils.start_workers")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_extended_after_cleanup_recreates_workers(
         self, mock_start_workers
     ):
@@ -6091,6 +6094,9 @@ class TestHandleEndDateChange(TestCase):
         mock_start_workers.assert_called_once_with([challenge])
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_extended_with_active_workers_reschedules(
         self, mock_update_schedule
     ):
@@ -6183,6 +6189,9 @@ class TestHandleEndDateChange(TestCase):
             mock_start.assert_not_called()
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_change_proceeds_for_unapproved_challenge_with_workers(
         self, mock_update_schedule
     ):

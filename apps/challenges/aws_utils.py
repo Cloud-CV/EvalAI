@@ -1420,13 +1420,21 @@ def create_service_by_challenge_pk(client, challenge, client_token):
             response = client.create_service(**definition)
             if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
                 challenge.workers = 1
-                challenge.save()
+                challenge.save(update_fields=["workers"])
                 # Set up auto-scaling and schedule cleanup
                 setup_auto_scaling_for_service(challenge)
-                schedule_challenge_cleanup(challenge)
+                if schedule_challenge_cleanup(challenge) is False:
+                    return {
+                        "Error": "Service created but cleanup scheduling failed.",
+                        "ResponseMetadata": {
+                            "HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE
+                        },
+                    }
             return response
         except ClientError as e:
-            logger.exception(e)
+            logger.warning(
+                "Could not create service for challenge %s.", challenge.pk
+            )
             return e.response
     else:
         message = (
@@ -1625,56 +1633,116 @@ def delete_service_by_challenge_pk(challenge):
                     return response
 
         response = client.delete_service(**kwargs)
-        if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
-            challenge.workers = None
-            challenge.save(update_fields=["workers"])
-            if challenge.task_def_arn:
-                try:
-                    client.deregister_task_definition(
-                        taskDefinition=challenge.task_def_arn
-                    )
-                except ClientError as deregister_error:
-                    if not _is_inactive_task_definition_error(
-                        deregister_error
-                    ):
-                        logger.exception(deregister_error)
-                        return deregister_error.response
-                    logger.warning(
-                        "Task definition %s for challenge %s was already "
-                        "inactive; treating deregistration as successful",
-                        challenge.task_def_arn,
-                        challenge.pk,
-                    )
-            challenge.task_def_arn = ""
-            challenge.save(update_fields=["task_def_arn"])
+    except ClientError as exc:
+        if (
+            exc.response.get("Error", {}).get("Code")
+            != "ServiceNotFoundException"
+        ):
+            logger.warning(
+                "Could not delete service for challenge %s.", challenge.pk
+            )
+            return exc.response
+        response = {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
+
+    if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
         return response
-    except ClientError as e:
-        # Handle ServiceNotFoundException gracefully - if the service doesn't exist,
-        # the deletion goal is achieved. Clean up challenge state and return
-        # success.
-        error_code = e.response.get("Error", {}).get("Code")
-        if error_code == "ServiceNotFoundException":
-            logger.info(
-                "Service for challenge %s does not exist, treating delete as success",
+    challenge.workers = None
+    challenge.save(update_fields=["workers"])
+    return retire_worker_definition(challenge, client) or response
+
+
+def retire_worker_definition(challenge, client=None):
+    """Keep the previous revision for a retry until ECS confirms retirement."""
+    if not challenge.task_def_arn:
+        return None
+    if settings.DEBUG:
+        return {
+            "Error": "Worker management disabled.",
+            "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.BAD_REQUEST},
+        }
+    if client is None:
+        client = get_boto3_client("ecs", aws_keys)
+    try:
+        client.deregister_task_definition(
+            taskDefinition=challenge.task_def_arn
+        )
+    except ClientError as exc:
+        if not _is_inactive_task_definition_error(exc) and (
+            exc.response.get("Error", {}).get("Code")
+            != "TaskDefinitionNotFound"
+        ):
+            logger.warning(
+                "Could not retire worker definition for challenge %s.",
                 challenge.pk,
             )
-            challenge.workers = None
-            challenge.save(update_fields=["workers"])
-            # Try to deregister task definition if it exists, but don't fail if
-            # it doesn't
-            if challenge.task_def_arn:
-                try:
-                    client.deregister_task_definition(
-                        taskDefinition=challenge.task_def_arn
-                    )
-                except ClientError:
-                    pass  # Task definition may not exist either
-            challenge.task_def_arn = ""
-            challenge.save(update_fields=["task_def_arn"])
-            # Return a success-like response
-            return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
-        logger.exception(e)
-        return e.response
+            return exc.response
+    challenge.task_def_arn = ""
+    challenge.save(update_fields=["task_def_arn"])
+    return None
+
+
+def reconcile_worker_service(challenge, *, renewing=True):
+    """Reconcile ECS writes that may have outlived a rolled-back transaction."""
+    if settings.DEBUG:
+        return True
+    if not challenge.queue:
+        return False
+    client = get_boto3_client("ecs", aws_keys)
+    name = get_ecs_service_name(challenge.queue)
+    try:
+        result = client.describe_services(
+            cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+            services=[name],
+            include=["TAGS"],
+        )
+    except ClientError as exc:
+        if (
+            exc.response.get("Error", {}).get("Code")
+            != "ServiceNotFoundException"
+        ):
+            return False
+        result = {"failures": [{"reason": "MISSING"}]}
+    services = result.get("services", [])
+    failures = result.get("failures", [])
+    if len(services) == 1 and not failures:
+        service = services[0]
+        if service.get("status") == "ACTIVE":
+            if challenge.workers is None:
+                # ECS created the service before the transaction rolled back.
+                # Reuse it, including a service scaled to zero.
+                tags = {
+                    tag["key"]: tag["value"] for tag in service.get("tags", [])
+                }
+                if tags.get("managed_by") != "evalai" or tags.get(
+                    "challenge_pk"
+                ) != str(challenge.pk):
+                    return False
+                if (
+                    renewing
+                    and setup_auto_scaling_for_service(challenge) is False
+                ):
+                    return False
+                challenge.workers = service["desiredCount"]
+                challenge.task_def_arn = service["taskDefinition"]
+                challenge.save(update_fields=["workers", "task_def_arn"])
+            return True
+        if service.get("status") != "INACTIVE":
+            return False
+    elif (
+        services
+        or len(failures) != 1
+        or failures[0].get("reason") != "MISSING"
+    ):
+        return False
+
+    if challenge.workers is not None:
+        # The old definition may already be inactive after an interrupted
+        # teardown. Finish retirement before recreating with a fresh revision.
+        if retire_worker_definition(challenge, client):
+            return False
+        challenge.workers = None
+        challenge.save(update_fields=["workers"])
+    return True
 
 
 def service_manager(

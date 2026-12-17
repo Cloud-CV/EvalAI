@@ -63,14 +63,31 @@ def apply_change(challenge, operation):
             challenge.pk,
             trigger_source="challenge_end_date_changed",
         )
-    if not challenge.approved_by_admin and challenge.workers is None:
-        return None
     if challenge.end_date and challenge.end_date > timezone.now():
+        if not challenge.approved_by_admin and challenge.workers is None:
+            return None
+        # ECS may have committed a create or delete just before the caller's
+        # transaction rolled back. A renewal must check the actual service.
+        if not aws.reconcile_worker_service(challenge):
+            return False
         if challenge.workers is None:
-            return aws.start_workers([challenge])
+            if challenge.approved_by_admin:
+                return aws.start_workers([challenge])
+            return None
         return aws.update_challenge_cleanup_schedule(challenge)
+    if (
+        challenge.workers is None
+        and challenge.approved_by_admin
+        and challenge.queue
+    ):
+        # A create can also outlive its transaction. Only reclaim a service
+        # with matching ownership tags, without starting or scaling it.
+        if not aws.reconcile_worker_service(challenge, renewing=False):
+            return False
     if challenge.workers is not None:
         return aws.delete_workers([challenge])
+    if challenge.task_def_arn:
+        return aws.retire_worker_definition(challenge) is None
 
 
 @transaction.atomic
@@ -94,7 +111,10 @@ def process_update(pk):
     )
     if challenge is None or pending is None:
         return
-    if not challenge.is_disabled:
+    teardown = pending.operation == "end_date" and (
+        not challenge.end_date or challenge.end_date <= timezone.now()
+    )
+    if not challenge.is_disabled or teardown:
         result = apply_change(challenge, pending.operation)
         if result is False or (
             isinstance(result, dict)
