@@ -9410,6 +9410,7 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
                 "quota_reason": "MaxSpotInstanceCountExceeded - Max spot "
                 "instance count exceeded.",
             },
+            timezone.now(),
         )
 
         self.assertIn(

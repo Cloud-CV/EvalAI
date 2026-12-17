@@ -1020,6 +1020,11 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         Challenge.objects.filter(pk=self.challenge.pk).update(
             worker_capacity_type="SPOT"
         )
+        # Most tests run the task several times in a row; the lock, which
+        # holds off a second run for minutes, is tested on its own.
+        patcher = mock.patch("jobs.tasks.SPOT_LAUNCH_CHECK_LOCK_SECONDS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def with_ready_fallback(self):
         """Give the challenge the ready fallback the worker can move to."""
@@ -1214,7 +1219,11 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         # A refusal recorded earlier stands, so the worker still moves at
         # once, and the alert must say so.
         self.with_ready_fallback()
-        record_spot_launch_failures(self.challenge.pk, QUOTA_FAILURE)
+        record_spot_launch_failures(
+            self.challenge.pk,
+            QUOTA_FAILURE,
+            timezone.now() - timedelta(minutes=1),
+        )
         mock_failures.return_value = (
             True,
             dict(
@@ -1344,45 +1353,30 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         lock_key = "spot-launch-check-{}".format(self.challenge.pk)
         cache.add(lock_key, True, 60)
 
-        self.assertEqual(alert_on_failed_spot_launches(), 0)
-        mock_failures.assert_not_called()
+        with mock.patch("jobs.tasks.SPOT_LAUNCH_CHECK_LOCK_SECONDS", 4 * 60):
+            self.assertEqual(alert_on_failed_spot_launches(), 0)
+            mock_failures.assert_not_called()
 
-        cache.delete(lock_key)
-        self.assertEqual(alert_on_failed_spot_launches(), 1)
+            cache.delete(lock_key)
+            self.assertEqual(alert_on_failed_spot_launches(), 1)
 
-    def test_the_check_lock_is_released_when_a_check_fails(
+    def test_a_check_leaves_its_lock_to_expire(
         self, mock_slack, mock_failures
     ):
-        mock_failures.side_effect = [
-            RuntimeError("AWS is down"),
-            (True, QUOTA_FAILURE),
-        ]
+        # Never released, so a check cannot release a lock another run took
+        # after its own expired. It lasts less than the task's interval.
+        mock_failures.return_value = (True, QUOTA_FAILURE)
         self.make_submission(Submission.SUBMITTED)
 
-        with mock.patch("jobs.tasks.logger"):
+        with mock.patch("jobs.tasks.SPOT_LAUNCH_CHECK_LOCK_SECONDS", 4 * 60):
+            alert_on_failed_spot_launches()
             alert_on_failed_spot_launches()
 
-        self.assertEqual(alert_on_failed_spot_launches(), 1)
-
-    def test_a_check_that_outlived_its_lock_leaves_the_key(
-        self, mock_slack, mock_failures
-    ):
-        # Past its lock, the key may be another run's: it must stay.
-        lock_key = "spot-launch-check-{}".format(self.challenge.pk)
-
-        def slow_check(challenge, since):
-            cache.set(lock_key, "another run", 60)
-            return True, None
-
-        mock_failures.side_effect = slow_check
-        self.make_submission(Submission.SUBMITTED)
-
-        with mock.patch(
-            "jobs.tasks.time.monotonic", side_effect=[0.0, 5 * 60.0]
-        ):
+            self.assertEqual(mock_failures.call_count, 1)
+            cache.delete("spot-launch-check-{}".format(self.challenge.pk))
             alert_on_failed_spot_launches()
 
-        self.assertEqual(cache.get(lock_key), "another run")
+        self.assertEqual(mock_failures.call_count, 2)
 
     def test_an_error_on_one_challenge_is_logged_not_raised(
         self, mock_slack, mock_failures

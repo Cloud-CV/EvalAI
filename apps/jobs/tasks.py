@@ -1,5 +1,4 @@
 import logging
-import time
 from datetime import timedelta
 
 from base.utils import send_slack_notification
@@ -169,12 +168,11 @@ SPOT_LAUNCH_LOOKBACK = timedelta(minutes=30)
 # How often the "Spot nodes cannot start" alert may repeat for one challenge.
 SPOT_LAUNCH_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
 
-# How long one check of a challenge's Spot launches holds its lock: one
-# interval of the task, so a check that dies cannot hold it longer.
-SPOT_LAUNCH_CHECK_LOCK_SECONDS = 5 * 60
-# A check releases its lock only if it ended this long before the lock
-# expires, so it cannot release one another run took after its own expired.
-SPOT_LAUNCH_CHECK_RELEASE_MARGIN_SECONDS = 30
+# How long a check of a challenge's Spot launches holds off another: just
+# under the task's 5-minute interval, so the next scheduled run is not
+# skipped. The lock is left to expire, never released, so a check cannot
+# release one that another run took after its own expired.
+SPOT_LAUNCH_CHECK_LOCK_SECONDS = 4 * 60
 
 SPOT_QUOTA_ADVICE = (
     "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
@@ -486,35 +484,25 @@ def _alert_if_spot_cannot_start(challenge, now):
     next run may see none. Its text is written again for each attempt, so
     that what it says about the fallback is current.
     """
-    # One check of a challenge at a time: two overlapping runs could
-    # otherwise record an older reading of its launches over a newer one.
+    # One check of a challenge at a time. A check that outlives the lock is
+    # still kept from writing over a later one's reading: see
+    # record_spot_launch_failures.
     lock_key = "spot-launch-check-{}".format(challenge.pk)
     if not cache.add(lock_key, True, SPOT_LAUNCH_CHECK_LOCK_SECONDS):
         return False
-    started = time.monotonic()
-    try:
-        return _check_spot_launches(challenge, now)
-    finally:
-        # A check that ran past its lock leaves the key: the lock has expired
-        # and the key may be another run's now. The cache offers no atomic
-        # "delete if mine", so it is released only while it cannot be.
-        elapsed = time.monotonic() - started
-        if elapsed < (
-            SPOT_LAUNCH_CHECK_LOCK_SECONDS
-            - SPOT_LAUNCH_CHECK_RELEASE_MARGIN_SECONDS
-        ):
-            cache.delete(lock_key)
+    return _check_spot_launches(challenge, now)
 
 
 def _check_spot_launches(challenge, now):
     """The body of _alert_if_spot_cannot_start, run under its lock."""
+    observed_at = timezone.now()
     conclusive, failures = read_spot_launch_failures(
         challenge, now - SPOT_LAUNCH_LOOKBACK
     )
     if conclusive:
         # Launches that settle nothing (unreadable, none attempted lately, or
         # one in progress) leave what was recorded until it expires.
-        record_spot_launch_failures(challenge.pk, failures)
+        record_spot_launch_failures(challenge.pk, failures, observed_at)
     undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
         challenge.pk
     )

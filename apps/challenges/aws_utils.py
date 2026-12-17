@@ -5218,7 +5218,7 @@ _SPOT_QUOTA_EXCEEDED_KEY = "spot-quota-exceeded-{}"
 SPOT_QUOTA_EXCEEDED_TTL_SECONDS = 15 * 60
 
 
-def record_spot_launch_failures(challenge_pk, failures):
+def record_spot_launch_failures(challenge_pk, failures, observed_at):
     """
     Keep whether the Spot quota stops a challenge's Spot nodes from starting.
 
@@ -5229,24 +5229,34 @@ def record_spot_launch_failures(challenge_pk, failures):
     failures whose latest telling one is a lack of capacity, clear it;
     failures none of which tells leave it as it was.
 
+    The record keeps when its launches were read. A reading older than that
+    is not recorded, so a run that read the launches and then stalled cannot
+    write over what a later run found.
+
     Arguments:
         challenge_pk {int} -- challenge primary key
         failures {dict or None} -- as get_failed_spot_launches returns them
+        observed_at {datetime} -- when the launches were read
     """
-    key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
     if failures and failures["quota_refused"] is None:
         return
+    key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
+    recorded = cache.get(key)
+    if recorded and recorded["observed_at"] > observed_at:
+        return
+    reason = None
     if failures and failures["quota_refused"]:
         # The message of the failure that showed the refusal, not of the
         # latest one: a later failure may carry no message, and the worker
         # reads an empty one as no refusal.
-        cache.set(
-            key,
-            failures["quota_reason"] or SPOT_QUOTA_ERROR_CODE,
-            SPOT_QUOTA_EXCEEDED_TTL_SECONDS,
-        )
-    else:
-        cache.delete(key)
+        reason = failures["quota_reason"] or SPOT_QUOTA_ERROR_CODE
+    # A cleared refusal is written too, not deleted, so that its time still
+    # turns away an older reading.
+    cache.set(
+        key,
+        {"reason": reason, "observed_at": observed_at},
+        SPOT_QUOTA_EXCEEDED_TTL_SECONDS,
+    )
 
 
 def get_spot_quota_exceeded(challenge_pk):
@@ -5257,7 +5267,8 @@ def get_spot_quota_exceeded(challenge_pk):
         {str or None} -- the latest refused launch's status message, or None
             when no launch was recently refused for the quota
     """
-    return cache.get(_SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk))
+    recorded = cache.get(_SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk))
+    return recorded["reason"] if recorded else None
 
 
 @app.task(bind=True, max_retries=settings.EKS_NODEGROUP_SYNC_MAX_RETRIES)

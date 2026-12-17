@@ -20,6 +20,7 @@ from django.test import SimpleTestCase, override_settings
 
 NOW = datetime(2026, 12, 14, 15, 40, tzinfo=timezone.utc)
 SINCE = NOW - timedelta(minutes=30)
+LATER = NOW + timedelta(minutes=5)
 
 QUOTA = (
     "Could not launch Spot Instances. MaxSpotInstanceCountExceeded - Max "
@@ -303,7 +304,7 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
         }
 
     def test_a_quota_refusal_is_kept_with_awss_message(self):
-        record_spot_launch_failures(2319, self.failures(True))
+        record_spot_launch_failures(2319, self.failures(True), NOW)
 
         self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
         self.assertIsNone(get_spot_quota_exceeded(2320))
@@ -311,7 +312,9 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
     def test_a_refusal_is_kept_even_with_no_message_to_keep(self):
         # The worker reads an empty message as no refusal.
         record_spot_launch_failures(
-            2319, dict(self.failures(True), reason="", quota_reason="")
+            2319,
+            dict(self.failures(True), reason="", quota_reason=""),
+            NOW,
         )
 
         self.assertEqual(
@@ -319,22 +322,40 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
         )
 
     def test_failures_none_of_which_tells_keep_the_record(self):
-        record_spot_launch_failures(2319, self.failures(True))
+        record_spot_launch_failures(2319, self.failures(True), NOW)
 
-        record_spot_launch_failures(2319, self.failures(None))
+        record_spot_launch_failures(2319, self.failures(None), LATER)
 
         self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
+
+    def test_an_older_reading_does_not_overwrite_a_newer_one(self):
+        # A run that read the launches, then stalled past its lock, must not
+        # undo what a later run found.
+        record_spot_launch_failures(2319, None, LATER)
+        record_spot_launch_failures(2319, self.failures(True), NOW)
+        self.assertIsNone(get_spot_quota_exceeded(2319))
+
+        record_spot_launch_failures(2320, self.failures(True), LATER)
+        record_spot_launch_failures(2320, None, NOW)
+        self.assertEqual(get_spot_quota_exceeded(2320), QUOTA)
+
+    def test_a_newer_reading_replaces_an_older_one(self):
+        record_spot_launch_failures(2319, self.failures(True), NOW)
+
+        record_spot_launch_failures(2319, None, LATER)
+
+        self.assertIsNone(get_spot_quota_exceeded(2319))
 
     def test_failures_that_are_not_a_quota_refusal_are_not_kept(self):
         # Spare capacity can come back within minutes, so these keep the
         # usual wait.
-        record_spot_launch_failures(2319, self.failures(False))
+        record_spot_launch_failures(2319, self.failures(False), NOW)
 
         self.assertIsNone(get_spot_quota_exceeded(2319))
 
     def test_launches_that_stopped_failing_clear_it(self):
-        record_spot_launch_failures(2319, self.failures(True))
+        record_spot_launch_failures(2319, self.failures(True), NOW)
 
-        record_spot_launch_failures(2319, None)
+        record_spot_launch_failures(2319, None, LATER)
 
         self.assertIsNone(get_spot_quota_exceeded(2319))
