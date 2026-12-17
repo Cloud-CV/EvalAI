@@ -44,14 +44,23 @@ def _error_digest(error, reported_at):
 
 
 @transaction.atomic
-def request_update(challenge_id, operation):
+def request_update(challenge_id, operation, *, replace=True):
     # Coalesce by operation, not storage key. An identical reupload
     # under a different key still needs the original pending restart.
-    update, created = PendingChallengeUpdate.objects.update_or_create(
+    write = (
+        PendingChallengeUpdate.objects.update_or_create
+        if replace
+        else PendingChallengeUpdate.objects.get_or_create
+    )
+    update, created = write(
         challenge_id=challenge_id,
         operation=operation,
         defaults={"requested_at": timezone.now(), "request_id": uuid4()},
     )
+    if not created and not replace:
+        # A failed setup inside the consumer already has a durable retry.
+        # Do not trigger a loop of immediate deliveries.
+        return
     if created:
         if operation == "end_date":
             # A later deadline edit must not replace the first observation.
@@ -64,7 +73,9 @@ def request_update(challenge_id, operation):
             if observed[0]:
                 update.previous_error_digest = _error_digest(*observed)
                 update.save(update_fields=["previous_error_digest"])
-        transaction.on_commit(partial(enqueue_update, update.pk))
+    # Replacing the request also resets its sweep deadline. Dispatch again
+    # even if the first edit committed while the broker was unavailable.
+    transaction.on_commit(partial(enqueue_update, update.pk))
 
 
 def retry_updates():
@@ -84,7 +95,9 @@ def retry_updates():
         enqueue_update(pk)
 
 
-def apply_change(challenge, operation, *, expired, previous_error_digest=""):
+def apply_change(
+    challenge, operation, *, expired, previous_error_digest="", pending=None
+):
     if operation == "sqs_retention_period":
         return aws.update_sqs_retention_period(challenge)
     if challenge.uses_ec2_worker or challenge.remote_evaluation:
@@ -98,6 +111,9 @@ def apply_change(challenge, operation, *, expired, previous_error_digest=""):
         )
     if operation != "end_date":
         raise ValueError("Unknown challenge update.")
+    if pending and pending.retiring_task_definitions:
+        if aws.retire_detached_definitions(challenge, pending):
+            return False
     if not expired:
         if not challenge.approved_by_admin and challenge.workers is None:
             return None
@@ -127,10 +143,15 @@ def apply_change(challenge, operation, *, expired, previous_error_digest=""):
     ):
         # Check ownership and the attached revision before teardown. A
         # create can also outlive its transaction and need adoption.
-        if not aws.reconcile_worker_service(challenge, renewing=False):
+        if not aws.reconcile_worker_service(
+            challenge, renewing=False, pending=pending
+        ):
             return False
     if challenge.workers is not None:
-        return aws.delete_workers([challenge])
+        options = (
+            {"pending": pending} if pending and challenge.task_def_arn else {}
+        )
+        return aws.delete_workers([challenge], **options)
     if challenge.task_def_arn:
         if aws.retire_worker_definition(challenge) is not None:
             return False
@@ -262,6 +283,7 @@ def _process_locked_update(pk, challenge_id):
         pending.operation,
         expired=expired,
         previous_error_digest=pending.previous_error_digest,
+        pending=pending,
     )
     if (
         pending.operation == "end_date"

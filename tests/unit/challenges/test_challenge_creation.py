@@ -7,7 +7,7 @@ from unittest import skipUnless
 from unittest.mock import Mock, patch
 
 from allauth.account.models import EmailAddress
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 from challenges.models import Challenge, ChallengeConfiguration, ChallengePhase
 from challenges.views import extract_zip_file, validate_challenge_config_util
 from django.conf import settings
@@ -597,6 +597,27 @@ class ChallengeCreationTests(TransactionTestCase):
         schedule.assert_called_once_with(challenge)
         delete.assert_not_called()
 
+    def test_new_deadline_redispatches_after_a_broker_failure(self):
+        challenge = self.existing_challenge()
+        with patch.object(
+            apply_pending_challenge_update,
+            "delay",
+            side_effect=[RuntimeError("offline"), None],
+        ) as dispatch:
+            challenge.end_date += timedelta(days=1)
+            challenge.save(update_fields=["end_date"])
+            first = PendingChallengeUpdate.objects.get()
+            with transaction.atomic():
+                challenge.end_date += timedelta(days=1)
+                challenge.save(update_fields=["end_date"])
+                dispatch.assert_called_once_with(first.pk)
+            self.assertEqual(dispatch.call_count, 2)
+            dispatch.assert_called_with(first.pk)
+            self.assertNotEqual(
+                PendingChallengeUpdate.objects.get().request_id,
+                first.request_id,
+            )
+
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
     def test_dispatch_failure_preserves_committed_changes_and_other_work(
         self, schedule
@@ -864,6 +885,52 @@ class ChallengeCreationTests(TransactionTestCase):
             taskDefinition="current"
         )
 
+    def test_stopped_cleanup_retires_owned_revisions_across_a_retry(self):
+        challenge = self.worker_update(workers=0)
+        family = (
+            f"arn:aws:ecs:local:{'0' * 12}:task-definition/{challenge.queue}"
+        )
+        stored, attached, latest = [f"{family}:{i}" for i in (2, 1, 3)]
+        Challenge.objects.filter(pk=challenge.pk).update(task_def_arn=stored)
+        service = self.active["services"][0]
+        service.update(desiredCount=0, taskDefinition=attached)
+        self.ecs.delete_service.return_value = {
+            **self.success,
+            "service": {"taskDefinition": latest},
+        }
+        retired = []
+
+        def retire(*, taskDefinition):
+            if taskDefinition == latest and latest not in retired:
+                retired.append(latest)
+                raise ReadTimeoutError(endpoint_url="https://ecs.invalid")
+            retired.append(taskDefinition)
+            return self.success
+
+        self.ecs.deregister_task_definition.side_effect = retire
+        self.deliver(pending=True)
+        self.ecs.describe_services.return_value = self.missing
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+        self.assertCountEqual(retired, [stored, attached, latest, latest])
+        challenge.refresh_from_db()
+        self.assertIsNone(challenge.workers)
+        self.assertEqual(challenge.task_def_arn, "")
+
+    def test_cleanup_rejects_an_unrelated_worker_family(self):
+        challenge = self.worker_update(workers=0)
+        family = f"arn:aws:ecs:local:{'0' * 12}:task-definition/"
+        Challenge.objects.filter(pk=challenge.pk).update(
+            task_def_arn=f"{family}{challenge.queue}:2"
+        )
+        service = self.active["services"][0]
+        service.update(desiredCount=0, taskDefinition=f"{family}other:1")
+        self.deliver(pending=True)
+        service.update(taskDefinition=f"{family}{challenge.queue}:1", tags=[])
+        self.deliver(pending=True)
+        self.ecs.delete_service.assert_not_called()
+        self.ecs.deregister_task_definition.assert_not_called()
+
     def test_disabled_challenge_still_finishes_cleanup(self):
         self.worker_update(disabled=True)
         self.deliver(pending=False)
@@ -978,7 +1045,9 @@ class ChallengeCreationTests(TransactionTestCase):
 
         rows = self.rollback_renewal()
         rows.update(evaluation_module_error="new report")
-        request_update(rows.get().pk, "end_date")
+        with patch.object(apply_pending_challenge_update, "delay") as dispatch:
+            request_update(rows.get().pk, "end_date")
+        dispatch.assert_called_once_with(self.pending.pk)
         self.deliver(pending=False)
         self.assertEqual(rows.get().workers, 1)
         self.assertEqual(rows.get().evaluation_module_error, "new report")
@@ -1496,6 +1565,70 @@ class ChallengeCreationTests(TransactionTestCase):
         self.deliver(pending=False)
         self.assertEqual(results, [200])
         self.assertEqual(rows.get().evaluation_module_error, "same diagnostic")
+
+    def test_diagnostic_callback_cannot_revert_a_renewal(self):
+        challenge = self.worker_update()
+        renewed = timezone.now() + timedelta(days=3)
+        url = reverse(
+            "challenges:update_evaluation_module_error",
+            kwargs={"challenge_pk": challenge.pk},
+        )
+
+        def renew(message):
+            Challenge.objects.filter(pk=challenge.pk).update(end_date=renewed)
+            return message
+
+        with patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ), patch("challenges.views.WorkerLogRedactor", return_value=renew):
+            response = APIClient().patch(
+                url, {"evaluation_module_error": "diagnostic"}, format="json"
+            )
+        self.assertEqual(response.status_code, 200)
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.evaluation_module_error, "diagnostic")
+        self.assertEqual(challenge.end_date, renewed)
+
+    def scale_replacement_with_timeout(self):
+        from challenges.aws_utils import scale_workers
+
+        challenge = self.worker_update(workers=1, expired=False)
+        rows = Challenge.objects.filter(pk=challenge.pk)
+        rows.update(max_ecs_workers=1)
+        self.ecs.update_service.side_effect = [
+            ClientError(
+                {
+                    "Error": {"Code": "ServiceNotFoundException"},
+                    "ResponseMetadata": {"HTTPStatusCode": 400},
+                },
+                "UpdateService",
+            ),
+            ReadTimeoutError(endpoint_url="https://ecs.invalid"),
+        ]
+        with patch.object(apply_pending_challenge_update, "delay") as dispatch:
+            result = scale_workers([rows.get()], 2)
+        self.ecs.create_service.assert_called_once()
+        self.assertEqual(rows.get().max_ecs_workers, 2)
+        self.assertEqual(self.scaling.call_count, 2)
+        return result, rows.get(), dispatch
+
+    def test_scale_timeout_accepts_only_verified_capacity(self):
+        self.active["services"][0].update(desiredCount=2)
+        result, worker, dispatch = self.scale_replacement_with_timeout()
+        self.assertEqual(result, {"count": 1, "failures": []})
+        self.assertEqual(worker.workers, 2)
+        dispatch.assert_not_called()
+
+    def test_scale_timeout_keeps_unconfirmed_capacity_pending(self):
+        self.active["services"][0].update(
+            desiredCount=2, taskDefinition="other"
+        )
+        result, worker, dispatch = self.scale_replacement_with_timeout()
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(result["failures"][0]["challenge_pk"], worker.pk)
+        self.assertNotIn("ecs.invalid", str(result))
+        self.assertEqual(worker.workers, 1)
+        dispatch.assert_called_once_with(self.pending.pk)
 
     def test_recreated_service_keeps_the_requested_scaling_limit(self):
         from challenges.aws_utils import scale_workers

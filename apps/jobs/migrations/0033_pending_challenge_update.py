@@ -1,5 +1,6 @@
 import uuid
 
+import django.contrib.postgres.fields
 from django.db import migrations, models
 from django.db.migrations.exceptions import IrreversibleError
 import django.db.models.deletion
@@ -66,6 +67,15 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 ("operation", models.CharField(max_length=32)),
+                (
+                    "retiring_task_definitions",
+                    django.contrib.postgres.fields.ArrayField(
+                        base_field=models.TextField(),
+                        default=list,
+                        editable=False,
+                        size=None,
+                    ),
+                ),
                 (
                     "previous_error_digest",
                     models.CharField(

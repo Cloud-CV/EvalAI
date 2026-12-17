@@ -445,13 +445,25 @@ def complete_s3_multipart_file_upload(
                 raise
             # S3 preserves initiation metadata on the completed object. The
             # placeholder and other uploads at this key lack this marker.
-            completed = s3.head_object(**location)
+            try:
+                completed = s3.head_object(**location)
+            except ClientError as missing:
+                if missing.response.get("Error", {}).get("Code") not in {
+                    "404",
+                    "NotFound",
+                    "NoSuchKey",
+                }:
+                    raise
+                completed = {}
             if (
                 completed.get("Metadata", {}).get("evalai-upload")
                 != str(upload_marker)
                 or completed.get("ContentLength", 0) <= 0
             ):
-                raise
+                return {
+                    "error": "Upload missing. Cancel this pending submission before starting a new upload.",
+                    "missing_upload": True,
+                }
             return {}
     except Exception:
         logger.error("Could not complete multipart upload")

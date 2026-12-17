@@ -6063,18 +6063,22 @@ def update_evaluation_module_error(request, challenge_pk):
     challenge.evaluation_module_error = redact(str(error_message))
 
     # Update optional worker config fields from the OOM auto-retry Lambda
+    fields = ["evaluation_module_error", "modified_at"]
     worker_memory = request.data.get("worker_memory")
     worker_cpu_cores = request.data.get("worker_cpu_cores")
     task_def_arn = request.data.get("task_def_arn")
 
     if worker_memory is not None:
         challenge.worker_memory = int(worker_memory)
+        fields.append("worker_memory")
     if worker_cpu_cores is not None:
         challenge.worker_cpu_cores = int(worker_cpu_cores)
+        fields.append("worker_cpu_cores")
     if task_def_arn is not None:
         challenge.task_def_arn = task_def_arn
+        fields.append("task_def_arn")
 
-    challenge.save()
+    challenge.save(update_fields=fields)
 
     return Response(
         {

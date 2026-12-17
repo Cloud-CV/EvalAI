@@ -3581,6 +3581,15 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
         if data.get("error"):
             if data.pop("invalid_parts", False):
                 release_invalid_parts(submission)
+            if data.pop("missing_upload", False):
+                # The owner decides whether to give up the reservation.
+                data["cancel_url"] = reverse(
+                    "jobs:update_submission_meta",
+                    kwargs={
+                        "challenge_pk": challenge.pk,
+                        "submission_pk": submission.pk,
+                    },
+                )
             response_data = data
             response = Response(
                 response_data, status=status.HTTP_400_BAD_REQUEST

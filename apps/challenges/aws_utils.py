@@ -1447,7 +1447,7 @@ def create_service_by_challenge_pk(client, challenge, client_token):
                     # outside a renewal job. Persist their remaining work.
                     from jobs.challenge_updates import request_update
 
-                    request_update(challenge.pk, "end_date")
+                    request_update(challenge.pk, "end_date", replace=False)
                     return {
                         "Error": "Service created. Worker setup is pending.",
                         "ResponseMetadata": {
@@ -1633,6 +1633,7 @@ def delete_service_by_challenge_pk(challenge):
     dict: The response returned by the delete_service method from boto3
     """
     client = get_boto3_client("ecs", aws_keys)
+    stored = challenge.task_def_arn
     queue_name = challenge.queue
     service_name = get_ecs_service_name(queue_name)
     kwargs = delete_service_args.format(
@@ -1671,14 +1672,74 @@ def delete_service_by_challenge_pk(challenge):
     if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
         return response
     challenge.workers = None
-    challenge.save(update_fields=["workers"])
-    return retire_worker_definition(challenge, client) or response
+    # Scaling may have synchronized another revision. Deletion can also
+    # report a final attachment that raced the last read. Preserve both for
+    # the expiry job even if retirement of the stored revision fails.
+    detached = [
+        revision
+        for revision in (
+            challenge.task_def_arn,
+            response.get("service", {}).get("taskDefinition"),
+        )
+        if revision != stored
+        and _same_worker_family(challenge, stored, revision)
+    ]
+    if stored and stored != challenge.task_def_arn:
+        challenge.task_def_arn = stored
+        challenge.save(update_fields=["workers", "task_def_arn"])
+    else:
+        challenge.save(update_fields=["workers"])
+    result = retire_worker_definition(challenge, client) or response
+    if detached:
+        return {**result, "detached": detached}
+    return result
+
+
+def _same_worker_family(challenge, stored, attached):
+    if not stored or not attached or not challenge.queue:
+        return False
+    family, _, revision = stored.rpartition(":")
+    other, _, version = attached.rpartition(":")
+    expected = sanitize_ecs_resource_name(challenge.queue)
+    return (
+        family == other
+        and family.startswith("arn:")
+        and family.endswith(f":task-definition/{expected}")
+        and re.fullmatch("[1-9][0-9]*", revision) is not None
+        and re.fullmatch("[1-9][0-9]*", version) is not None
+    )
+
+
+def retire_detached_definitions(challenge, pending, client=None):
+    """Remember only unconfirmed retirements from a completed deletion."""
+    remaining = list(dict.fromkeys(pending.retiring_task_definitions))
+    while remaining:
+        revision = remaining[0]
+        if revision != challenge.task_def_arn:
+            failure = _retire_definition(challenge, revision, client)
+            if failure:
+                pending.retiring_task_definitions = remaining
+                pending.save(update_fields=["retiring_task_definitions"])
+                return failure
+        remaining.pop(0)
+    if pending.retiring_task_definitions:
+        pending.retiring_task_definitions = []
+        pending.save(update_fields=["retiring_task_definitions"])
 
 
 def retire_worker_definition(challenge, client=None):
     """Keep the previous revision for a retry until ECS confirms retirement."""
     if not challenge.task_def_arn:
         return None
+    failure = _retire_definition(challenge, challenge.task_def_arn, client)
+    if failure:
+        return failure
+    challenge.task_def_arn = ""
+    challenge.save(update_fields=["task_def_arn"])
+    return None
+
+
+def _retire_definition(challenge, revision, client):
     if settings.DEBUG:
         return {
             "Error": "Worker management disabled.",
@@ -1687,9 +1748,14 @@ def retire_worker_definition(challenge, client=None):
     if client is None:
         client = get_boto3_client("ecs", aws_keys)
     try:
-        client.deregister_task_definition(
-            taskDefinition=challenge.task_def_arn
-        )
+        client.deregister_task_definition(taskDefinition=revision)
+    except BotoCoreError:
+        return {
+            "Error": "Worker definition retirement is unconfirmed.",
+            "ResponseMetadata": {
+                "HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE
+            },
+        }
     except ClientError as exc:
         if not _is_inactive_task_definition_error(exc) and (
             exc.response.get("Error", {}).get("Code")
@@ -1700,8 +1766,6 @@ def retire_worker_definition(challenge, client=None):
                 challenge.pk,
             )
             return exc.response
-    challenge.task_def_arn = ""
-    challenge.save(update_fields=["task_def_arn"])
     return None
 
 
@@ -1714,7 +1778,7 @@ def _owns_worker_service(challenge, service):
     )
 
 
-def reconcile_worker_service(challenge, *, renewing=True):
+def reconcile_worker_service(challenge, *, renewing=True, pending=None):
     """Reconcile ECS writes that may have outlived a rolled-back transaction."""
     if settings.DEBUG:
         return True
@@ -1743,13 +1807,20 @@ def reconcile_worker_service(challenge, *, renewing=True):
             if not _owns_worker_service(challenge, service):
                 return False
             if not renewing and challenge.task_def_arn:
-                # A failed replacement can leave a different revision on
-                # the service, even at zero capacity. Keep the cleanup
-                # pending until recovery reconciles both records.
-                if service.get("taskDefinition") != challenge.task_def_arn:
-                    return False
-                if challenge.workers is not None:
-                    return True
+                # Bulk refresh can register a new revision without attaching
+                # it to a stopped service. Only retire siblings of the stored
+                # definition and only after the owned service is deleted.
+                attached = service.get("taskDefinition")
+                if attached != challenge.task_def_arn:
+                    if pending is None or not _same_worker_family(
+                        challenge, challenge.task_def_arn, attached
+                    ):
+                        return False
+                    pending.retiring_task_definitions.append(attached)
+                if challenge.workers is None:
+                    challenge.workers = service["desiredCount"]
+                    challenge.save(update_fields=["workers"])
+                return True
             # An interrupted teardown may have removed scaling before the
             # service was deleted. Reapply the current policy on renewal.
             if renewing:
@@ -2413,6 +2484,39 @@ def stop_workers(queryset):
     return {"count": count, "failures": failures}
 
 
+def _reconcile_scale_timeout(client, challenge, num_of_tasks):
+    """An ambiguous write cannot safely be compensated from a stale read."""
+    try:
+        result = client.describe_services(
+            cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+            services=[get_ecs_service_name(challenge.queue)],
+            include=["TAGS"],
+        )
+    except (BotoCoreError, ClientError):
+        result = {}
+    services = result.get("services", [])
+    if (
+        len(services) == 1
+        and not result.get("failures")
+        and _owns_worker_service(challenge, services[0])
+        and challenge.workers is not None
+        and challenge.task_def_arn
+        and services[0].get("taskDefinition") == challenge.task_def_arn
+        and services[0].get("desiredCount") == num_of_tasks
+    ):
+        challenge.workers = num_of_tasks
+        challenge.save(update_fields=["workers"])
+        return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
+
+    from jobs.challenge_updates import request_update
+
+    request_update(challenge.pk, "end_date")
+    return {
+        "Error": "Worker count unconfirmed. Reconciliation is pending.",
+        "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE},
+    }
+
+
 def _scale_service(client, challenge, num_of_tasks):
     # Set the ceiling on the locked, reloaded challenge. Recovery must use
     # that same limit if ECS loses the service between the two operations.
@@ -2429,9 +2533,16 @@ def _scale_service(client, challenge, num_of_tasks):
                 },
             }
     options = {"previous_ceiling": previous} if changed else {}
-    response = _manage_service(
-        client, challenge=challenge, num_of_tasks=num_of_tasks, **options
-    )
+    try:
+        response = _manage_service(
+            client, challenge=challenge, num_of_tasks=num_of_tasks, **options
+        )
+    except BotoCoreError:
+        # Keep the bounds already installed on the provider until the
+        # outcome of the update (including a replacement) is known.
+        if changed:
+            challenge.save(update_fields=["max_ecs_workers"])
+        return _reconcile_scale_timeout(client, challenge, num_of_tasks)
     if changed:
         if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
             challenge.save(update_fields=["max_ecs_workers"])
@@ -2606,7 +2717,7 @@ def scale_resources(challenge, worker_cpu_cores, worker_memory):
         return e.response
 
 
-def delete_workers(queryset):
+def delete_workers(queryset, *, pending=None):
     """
     The function called by the admin action method to delete all the selected workers.
 
@@ -2635,6 +2746,16 @@ def delete_workers(queryset):
     for challenge in queryset:
         if challenge.workers is not None:
             response = delete_service_by_challenge_pk(challenge=challenge)
+            if pending and challenge.workers is None:
+                pending.retiring_task_definitions.extend(
+                    response.get("detached", [])
+                )
+                retirement = retire_detached_definitions(challenge, pending)
+                # A retry only needs deregistration. Clean up the logs
+                # once the primary service and revision are gone.
+                if retirement and not challenge.task_def_arn:
+                    delete_log_group(get_log_group_name(challenge.pk))
+                    response = retirement
             if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
                 failures.append(
                     {

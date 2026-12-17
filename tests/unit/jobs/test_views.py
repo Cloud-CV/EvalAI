@@ -5174,6 +5174,8 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
             missing,
             missing,
             missing,
+            missing,
+            missing,
         ]
         rejected = {
             **data,
@@ -5205,11 +5207,29 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
         self.assertEqual(rows.get().status, Submission.SUBMITTING)
         self.assertIsNone(rows.get().multipart_completed_at)
         challenges.update(end_date=self.challenge.end_date)
+        cancel = reverse_lazy(
+            "jobs:update_submission_meta",
+            kwargs={"challenge_pk": self.challenge.pk, "submission_pk": pk},
+        )
+        provider.head_object.side_effect = [
+            ClientError({"Error": {"Code": "AccessDenied"}}, "HeadObject"),
+            ClientError({"Error": {"Code": "404"}}, "HeadObject"),
+        ]
+        uncertain = self.client.post(url, data)
+        self.assertEqual(uncertain.status_code, 400)
+        self.assertNotIn("cancel_url", uncertain.data)
+        absent = self.client.post(url, data)
+        self.assertEqual(absent.status_code, 400)
+        self.assertEqual(absent.data.get("cancel_url"), cancel)
+        self.assertEqual(rows.get().status, Submission.SUBMITTING)
+        provider.head_object.side_effect = None
         provider.head_object.return_value = {
             "ContentLength": 12,
             "Metadata": {},
         }
-        self.assertEqual(self.client.post(url, data).status_code, 400)
+        self.assertEqual(
+            self.client.post(url, data).data.get("cancel_url"), cancel
+        )
         self.assertIsNone(rows.get().multipart_completed_at)
         provider.head_object.return_value = {
             "ContentLength": 12,
@@ -5236,11 +5256,11 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
         )
         self.assertIsNotNone(rows.get().multipart_completed_at)
         self.assertEqual(self.client.post(url, data).status_code, 201)
-        self.assertEqual(provider.complete_multipart_upload.call_count, 5)
+        self.assertEqual(provider.complete_multipart_upload.call_count, 7)
         rows.update(status=Submission.SUBMITTED)
         self.assertEqual(self.client.post(url, different).status_code, 400)
         self.assertEqual(self.client.post(url, data).status_code, 201)
-        self.assertEqual(provider.complete_multipart_upload.call_count, 5)
+        self.assertEqual(provider.complete_multipart_upload.call_count, 7)
 
     @mock.patch("jobs.views.ensure_workers_for_submission")
     @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")

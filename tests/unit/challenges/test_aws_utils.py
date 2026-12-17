@@ -6144,7 +6144,9 @@ class TestHandleEndDateChange(TestCase):
             "challenges.aws_utils.reconcile_worker_service", return_value=True
         ) as reconcile:
             apply_change(challenge, "end_date", expired=True)
-        reconcile.assert_called_once_with(challenge, renewing=False)
+        reconcile.assert_called_once_with(
+            challenge, renewing=False, pending=None
+        )
         mock_delete_workers.assert_called_once_with([challenge])
 
     def test_docker_deadline_reschedules_ecs_separately_from_eks(self):

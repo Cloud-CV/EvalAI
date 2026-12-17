@@ -334,6 +334,9 @@ class PendingChallengeUpdate(models.Model):
     previous_error_digest = models.CharField(
         max_length=64, default="", editable=False
     )
+    retiring_task_definitions = ArrayField(
+        models.TextField(), default=list, editable=False
+    )
     requested_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
