@@ -72,7 +72,7 @@ def test_standalone_celery_requires_current_checks(fail, tmp_path):
     stub = """
 docker() {
     case "$*" in
-        *" exec -T django "*" worker_rollout check-rollback --commit-id $COMMIT_ID"*) step=preflight ;;
+        *" exec -T django python manage.py worker_rollout check-rollback") step=preflight ;;
         *" run --rm --no-deps celery python -c "*" $COMMIT_ID"*) step=image ;;
         *" up -d celery"*) step=start ;;
         *) return 2 ;;

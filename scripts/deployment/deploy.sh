@@ -344,7 +344,7 @@ case "${operation_name}" in
         # A standalone replacement must not start an older scheduler that
         # can replay deferred work before the receiving workers are ready.
         docker compose -f "docker-compose-${target_environment}.yml" exec -T \
-            django python manage.py worker_rollout check-rollback --commit-id "${COMMIT_ID}" </dev/null
+            django python manage.py worker_rollout check-rollback </dev/null
         docker compose -f "docker-compose-${target_environment}.yml" run --rm --no-deps celery \
             python -c 'import os, sys; sys.exit(os.getenv("EVALAI_GIT_REVISION") != sys.argv[1])' \
             "${COMMIT_ID}" </dev/null

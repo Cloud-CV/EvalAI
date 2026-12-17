@@ -1010,6 +1010,17 @@ class WorkerDeployment(models.Model):
     commit_id = models.CharField(max_length=40)
     checking = models.BooleanField(default=True)
 
+    @classmethod
+    def latest(cls):
+        return cls.objects.order_by("-pk").first()
+
+    def unverified(self):
+        return active_worker_challenges().exclude(
+            pk__in=VerifiedWorker.objects.filter(deployment=self).values(
+                "challenge_id"
+            )
+        )
+
 
 class VerifiedWorker(models.Model):
     """Latest verified deployment and managed image digests per challenge."""
@@ -1044,20 +1055,12 @@ class PendingWorkerRollout(models.Model):
     def blocks(cls, challenge_id):
         if cls.objects.filter(challenge_id=challenge_id).exists():
             return True
-        # Activation can race deployment. Until the closing reconciliation,
-        # newly eligible services without a receipt must not accept work.
-        checking = WorkerDeployment.objects.filter(checking=True).first()
-        if not checking:
-            return False
+        # A challenge can become eligible even after the final deployment
+        # query. Keep the receipt requirement until the next preparation.
+        latest = WorkerDeployment.latest()
         return (
-            active_worker_challenges()
-            .filter(pk=challenge_id)
-            .exclude(
-                pk__in=VerifiedWorker.objects.filter(
-                    deployment=checking
-                ).values("challenge_id")
-            )
-            .exists()
+            latest is not None
+            and latest.unverified().filter(pk=challenge_id).exists()
         )
 
 

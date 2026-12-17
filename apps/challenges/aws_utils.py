@@ -9,6 +9,7 @@ import string
 import time
 import uuid
 from datetime import timedelta
+from functools import wraps
 from http import HTTPStatus
 
 import botocore
@@ -316,36 +317,102 @@ def get_worker_image_for_challenge(challenge, commit_id=None):
     return get_evalai_submission_worker_ecr_image(python_version, commit_id)
 
 
-def get_image_settings_for_challenge(challenge, commit_id=None):
+class WorkerImageConflict(Exception):
+    """Changing an already verified image requires a coordinated rollout."""
+
+
+def get_image_settings_for_challenge(
+    challenge, commit_id=None, *, rollout=False
+):
     """
     Build WORKER_IMAGE and CODE_UPLOAD_WORKER_IMAGE settings for task defs.
     """
     from .models import Challenge, VerifiedWorker
 
     verified = None
-    if commit_id is None and isinstance(challenge, Challenge) and challenge.pk:
+    if not rollout and isinstance(challenge, Challenge) and challenge.pk:
         verified = (
             VerifiedWorker.objects.select_related("deployment")
             .filter(challenge_id=challenge.pk)
             .first()
         )
         if verified and verified.images:
-            commit_id = verified.deployment.commit_id
+            revision = verified.deployment.commit_id
+            if commit_id and commit_id != revision:
+                raise WorkerImageConflict
+            if challenge.worker_image_url and (
+                not is_evalai_managed_submission_worker_image(
+                    challenge.worker_image_url
+                )
+                or get_evalai_worker_image_tag(challenge.worker_image_url)
+                != revision
+            ):
+                raise WorkerImageConflict
+            commit_id = revision
 
-    def pinned(image):
+    def pinned(image, required):
         if not verified or not verified.images:
             return image
-        return verified.images.get(image.rsplit(":", 1)[0], image)
+        digest = verified.images.get(image.rsplit(":", 1)[0])
+        if required and not digest:
+            raise WorkerImageConflict
+        return digest or image
 
     return {
         **COMMON_SETTINGS_DICT,
         "WORKER_IMAGE": pinned(
-            get_worker_image_for_challenge(challenge, commit_id)
+            get_worker_image_for_challenge(challenge, commit_id),
+            not challenge.is_docker_based
+            or challenge.is_static_dataset_code_upload,
         ),
         "CODE_UPLOAD_WORKER_IMAGE": pinned(
-            get_evalai_code_upload_worker_ecr_image(commit_id)
+            get_evalai_code_upload_worker_ecr_image(commit_id),
+            challenge.is_docker_based,
         ),
     }
+
+
+def _worker_change_conflict():
+    return {
+        "Error": "Worker settings changed or are reserved. Verify the worker rollout before retrying.",
+        "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.CONFLICT},
+    }
+
+
+def _guard_worker_change(change):
+    """Serialize host changes with recovery reservation and deployment holds."""
+
+    @wraps(change)
+    def guarded(challenge, *args, **kwargs):
+        from .models import Challenge, PendingWorkerRollout, WorkerRecovery
+
+        if not isinstance(challenge, Challenge) or not challenge.pk:
+            return change(challenge, *args, **kwargs)
+        with transaction.atomic():
+            current = Challenge.objects.select_for_update().get(
+                pk=challenge.pk
+            )
+            if (
+                current.task_def_arn != challenge.task_def_arn
+                or current.worker_image_url != challenge.worker_image_url
+                or WorkerRecovery.active().filter(challenge=current).exists()
+                or PendingWorkerRollout.blocks(current.pk)
+            ):
+                return _worker_change_conflict()
+            try:
+                response = change(current, *args, **kwargs)
+            except WorkerImageConflict:
+                return _worker_change_conflict()
+            for field in (
+                "task_def_arn",
+                "worker_image_url",
+                "worker_cpu_cores",
+                "worker_memory",
+            ):
+                setattr(challenge, field, getattr(current, field))
+            return response
+
+    return guarded
 
 
 def build_task_definition_dict(
@@ -392,9 +459,12 @@ def build_task_definition_dict(
     log_group_name = get_log_group_name(challenge.pk)
     AWS_SES_REGION_NAME = getattr(settings, "AWS_SES_REGION_NAME", "")
     AWS_SES_REGION_ENDPOINT = getattr(settings, "AWS_SES_REGION_ENDPOINT", "")
-    updated_settings = image_settings or get_image_settings_for_challenge(
-        challenge
-    )
+    try:
+        updated_settings = image_settings or get_image_settings_for_challenge(
+            challenge
+        )
+    except WorkerImageConflict:
+        return None, _worker_change_conflict()
     updated_settings = {
         **updated_settings,
         "CELERY_QUEUE_NAME": celery_queue_name,
@@ -1212,6 +1282,7 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
         return e.response
 
 
+@_guard_worker_change
 def refresh_task_definition_for_challenge(
     challenge, commit_id=None, force_redeploy=True, client=None
 ):
@@ -2286,6 +2357,7 @@ def scale_workers(queryset, num_of_tasks):
     return {"count": count, "failures": failures}
 
 
+@_guard_worker_change
 def scale_resources(challenge, worker_cpu_cores, worker_memory):
     """
     The function called by scale_resources_by_challenge_pk to send the AWS ECS request to update the resources used by

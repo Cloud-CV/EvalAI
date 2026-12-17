@@ -1,6 +1,7 @@
 import os
 import re
 import time
+from contextlib import contextmanager
 
 from challenges.aws_utils import get_worker_image_for_challenge
 from challenges.models import (
@@ -17,13 +18,29 @@ from challenges.worker_rollout import (
     independently_managed,
 )
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from jobs.models import Submission
 from jobs.publication import lock_publications_for_rollout
 from jobs.scoring_outbox import SCORABLE_STATUSES
 
 ROLLOUT_TIMEOUT = 900
+_ROLLOUT_LOCK = int.from_bytes(b"EvalRoll", "big")
+
+
+@contextmanager
+def exclusive_rollout():
+    # Separate from the publication lock. Retain command ownership across
+    # the short transactions and the intervening ECS requests, without
+    # blocking publishers for challenges already verified.
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s)", [_ROLLOUT_LOCK])
+        if not cursor.fetchone()[0]:
+            raise CommandError("Another worker rollout is in progress.")
+        try:
+            yield
+        finally:
+            cursor.execute("SELECT pg_advisory_unlock(%s)", [_ROLLOUT_LOCK])
 
 
 def candidates():
@@ -64,7 +81,7 @@ class Command(BaseCommand):
                 "check-rollback",
             ),
         )
-        parser.add_argument("--commit-id", required=True)
+        parser.add_argument("--commit-id")
         parser.add_argument(
             "--hold-id",
             type=int,
@@ -72,14 +89,24 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        action = options["action"]
+        running = os.environ.get("EVALAI_GIT_REVISION")
         revision = options["commit_id"]
-        if not re.fullmatch(
-            "[0-9a-f]{40}", revision
-        ) or revision != os.environ.get("EVALAI_GIT_REVISION"):
+        if action == "check-rollback" and revision is None:
+            revision = running
+        if (
+            not re.fullmatch("[0-9a-f]{40}", revision or "")
+            or revision != running
+        ):
             raise CommandError(
                 "The running image must match the deployment commit."
             )
-        action = options["action"]
+        if action == "status":
+            return self.status(revision)
+        with exclusive_rollout():
+            self.change(action, revision, options["hold_id"])
+
+    def change(self, action, revision, hold_id):
         if action == "prepare":
             self.prepare(revision)
         elif action == "check-rollback":
@@ -93,27 +120,37 @@ class Command(BaseCommand):
                     "Worker verification failed. Unverified challenges remain paused. Check worker_rollout status."
                 ) from None
         elif action == "confirm":
-            self.confirm(revision, options["hold_id"])
-        else:
-            recovering = set(
-                WorkerRecovery.active().values_list("challenge_id", flat=True)
+            self.confirm(revision, hold_id)
+
+    def status(self, revision):
+        deployment = WorkerDeployment.latest()
+        if deployment:
+            activated = deployment.unverified().exclude(
+                pk__in=PendingWorkerRollout.objects.values("challenge_id")
             )
-            for hold in PendingWorkerRollout.objects.select_related(
-                "challenge"
-            ).order_by("challenge_id"):
-                if hold.commit_id != revision:
-                    state = "different revision, prepare again"
-                elif hold.challenge.is_disabled:
-                    state = "disabled, verify after reactivation"
-                elif hold.challenge_id in recovering:
-                    state = "waiting for memory recovery"
-                elif hold.awaiting_confirmation:
-                    state = "awaiting independent confirmation"
-                else:
-                    state = "pending deployment"
+            for pk in activated.order_by("pk").values_list("pk", flat=True):
                 self.stdout.write(
-                    f"Challenge {hold.challenge_id}, hold {hold.pk}, {state}"
+                    f"Challenge {pk}, activation awaiting deployment"
                 )
+        recovering = set(
+            WorkerRecovery.active().values_list("challenge_id", flat=True)
+        )
+        for hold in PendingWorkerRollout.objects.select_related(
+            "challenge"
+        ).order_by("challenge_id"):
+            if hold.commit_id != revision:
+                state = "different revision, prepare again"
+            elif hold.challenge.is_disabled:
+                state = "disabled, verify after reactivation"
+            elif hold.challenge_id in recovering:
+                state = "waiting for memory recovery"
+            elif hold.awaiting_confirmation:
+                state = "awaiting independent confirmation"
+            else:
+                state = "pending deployment"
+            self.stdout.write(
+                f"Challenge {hold.challenge_id}, hold {hold.pk}, {state}"
+            )
 
     @transaction.atomic
     def check_rollback(self):
@@ -133,6 +170,9 @@ class Command(BaseCommand):
             raise CommandError(
                 "Drain pending scoring before reverting Celery."
             )
+        latest = WorkerDeployment.latest()
+        if latest and (latest.checking or latest.unverified().exists()):
+            raise CommandError("Finish worker verification before rollback.")
         self.stdout.write(
             "No rollout holds or pending scoring. Keep producers stopped during rollback."
         )
@@ -172,7 +212,7 @@ class Command(BaseCommand):
             raise CommandError(
                 "No matching hold awaiting independent verification."
             )
-        deployment = WorkerDeployment.objects.order_by("-pk").first()
+        deployment = WorkerDeployment.latest()
         if not deployment or deployment.commit_id != revision:
             raise CommandError("The deployment was superseded.")
         VerifiedWorker.objects.update_or_create(
@@ -199,14 +239,9 @@ class Command(BaseCommand):
         ):
             raise RolloutError
         missing = list(
-            active_worker_challenges()
+            deployment.unverified()
             .exclude(
                 pk__in=PendingWorkerRollout.objects.values("challenge_id")
-            )
-            .exclude(
-                pk__in=VerifiedWorker.objects.filter(
-                    deployment=deployment
-                ).values("challenge_id")
             )
             .order_by("pk")
             .select_for_update()

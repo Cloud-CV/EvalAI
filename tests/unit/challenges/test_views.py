@@ -9934,7 +9934,14 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
             response = self._client_with_auth().post(url, {}, format="json")
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_clears_workers_and_task_def_arn(self):
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_clears_workers_and_task_def_arn(self, client):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            end_date=timezone.now() - timedelta(hours=1), queue="example"
+        )
+        client.return_value.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
         with mock.patch.dict(
             os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}
         ):
@@ -9948,3 +9955,36 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
         self.challenge.refresh_from_db()
         self.assertIsNone(self.challenge.workers)
         self.assertEqual(self.challenge.task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_cleanup_cannot_clear_a_live_or_renewed_service(self, client):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(hours=1)
+        )
+        service = client.return_value.describe_services
+        with mock.patch.dict(os.environ, LAMBDA_AUTH_TOKEN=self.auth_token):
+            api = self._client_with_auth()
+            self.assertEqual(
+                api.post(self.url, {}, format="json").status_code, 409
+            )
+            service.assert_not_called()
+            rows.update(end_date=timezone.now() - timedelta(hours=1))
+            service.side_effect = [
+                {"services": [{"status": "ACTIVE"}]},
+                {
+                    "services": [
+                        {"status": "DRAINING", "taskDefinition": "previous"}
+                    ]
+                },
+                {"failures": [{"reason": "UNKNOWN"}]},
+                RuntimeError("unavailable"),
+            ]
+            for _ in range(4):
+                self.assertEqual(
+                    api.post(self.url, {}, format="json").status_code, 409
+                )
+            self.assertEqual(service.call_count, 4)
+        current = rows.get()
+        self.assertEqual(current.workers, 2)
+        self.assertEqual(current.task_def_arn, self.challenge.task_def_arn)

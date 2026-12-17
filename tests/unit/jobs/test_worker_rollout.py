@@ -142,6 +142,12 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         ensure.assert_not_called()
         publish.assert_not_called()
 
+    def test_rollback_preflight_defaults_to_running_django_revision_only(self):
+        call_command("worker_rollout", "check-rollback", stdout=self.output)
+        for action in ("prepare", "deploy", "confirm"):
+            with self.assertRaises(CommandError):
+                call_command("worker_rollout", action, stdout=self.output)
+
     def test_prepare_requires_running_image_and_valid_revision(self):
         with patch.dict("os.environ", EVALAI_GIT_REVISION="other"):
             with self.assertRaises(CommandError):
@@ -345,6 +351,49 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             container["image"],
         )
 
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_explicit_refresh_cannot_replace_a_verified_digest(self, client):
+        from challenges.aws_utils import (
+            get_evalai_submission_worker_ecr_image,
+            get_image_settings_for_challenge,
+            refresh_worker_task_definitions,
+        )
+        from challenges.models import VerifiedWorker, WorkerDeployment
+
+        deployment = WorkerDeployment.objects.create(
+            commit_id=self.revision, checking=False
+        )
+        image = get_evalai_submission_worker_ecr_image("3.9", self.revision)
+        repo = image.rsplit(":", 1)[0]
+        digest = repo + "@sha256:" + "d" * 64
+        VerifiedWorker.objects.create(
+            challenge=self.challenge,
+            deployment=deployment,
+            images={repo: digest},
+        )
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            worker_python_version="3.9",
+            worker_image_url=image,
+            task_def_arn="active",
+        )
+        current = rows.get()
+        self.assertEqual(
+            get_image_settings_for_challenge(current, self.revision)[
+                "WORKER_IMAGE"
+            ],
+            digest,
+        )
+        result = refresh_worker_task_definitions(
+            queryset=rows, commit_id="d" * 40
+        )
+        self.assertIn("rollout", result["failures"][0]["message"])
+        rows.update(worker_image_url=repo + ":different")
+        result = refresh_worker_task_definitions(queryset=rows)
+        self.assertIn("rollout", result["failures"][0]["message"])
+        client.return_value.register_task_definition.assert_not_called()
+        self.assertEqual(rows.get().worker_image_url, repo + ":different")
+
     @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
     def test_rollout_needs_preparation_and_unchanged_worker_configuration(
         self, workers
@@ -477,13 +526,17 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.run_rollout("deploy")
         self.assertFalse(PendingWorkerRollout.objects.exists())
 
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
     def test_rollback_guard_requires_both_holds_and_pending_scoring_to_clear(
         self,
+        workers,
     ):
         self.run_rollout("prepare")
         with self.assertRaisesRegex(CommandError, "hold"):
             self.run_rollout("check-rollback")
-        PendingWorkerRollout.objects.all().delete()
+        workers.return_value.deploy.return_value.definition = "verified"
+        workers.return_value.ready.return_value = True
+        self.run_rollout("deploy")
         submission = Submission.objects.create(
             participant_team=self.participant_team,
             challenge_phase=self.challenge_phase,
@@ -562,6 +615,39 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             self.run_rollout("deploy")
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
 
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_late_activation_needs_a_receipt_after_closing_query(
+        self, workers
+    ):
+        from challenges.models import WorkerDeployment
+
+        other = self.another_challenge()
+        rows = Challenge.objects.filter(pk=other.pk)
+        rows.update(is_disabled=True)
+        self.run_rollout("prepare")
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+        manager.ready.return_value = True
+        save = WorkerDeployment.save
+
+        def activate(deployment, **kwargs):
+            if not deployment.checking:
+                rows.update(is_disabled=False)
+            return save(deployment, **kwargs)
+
+        with patch.object(WorkerDeployment, "save", activate):
+            self.run_rollout("deploy")
+        self.assertTrue(PendingWorkerRollout.blocks(other.pk))
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.run_rollout("status")
+        self.assertIn(f"Challenge {other.pk}", self.output.getvalue())
+        with self.assertRaises(CommandError):
+            self.run_rollout("check-rollback")
+        manager.reset_mock()
+        self.run_rollout("deploy")
+        manager.deploy.assert_called_once_with(other)
+        self.assertFalse(PendingWorkerRollout.blocks(other.pk))
+
     def recovery_request(self, **data):
         url = reverse(
             "challenges:update_evaluation_module_error",
@@ -581,6 +667,31 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             "source_task_def_arn": "original",
             "remaining_ms": 90000,
         }
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch(
+        "challenges.aws_utils.build_task_definition_dict",
+        return_value=({}, None),
+    )
+    def test_host_changes_wait_for_reserved_recovery(self, build, client):
+        from challenges.aws_utils import (
+            refresh_task_definition_for_challenge,
+            scale_resources,
+        )
+
+        recovery = self.begin_recovery()
+        self.assertEqual(self.recovery_request(**recovery), 200)
+        current = Challenge.objects.get(pk=self.challenge.pk)
+        for change in (
+            refresh_task_definition_for_challenge,
+            lambda challenge: scale_resources(challenge, 1024, 8192),
+        ):
+            response = change(current)
+            self.assertEqual(
+                response["ResponseMetadata"]["HTTPStatusCode"], 409
+            )
+        build.assert_not_called()
+        client.return_value.register_task_definition.assert_not_called()
 
     def test_recovery_requires_a_separate_callback_identity(self):
         url = reverse(
@@ -785,6 +896,46 @@ class PublicationDuringRolloutTest(TransactionTestCase):
         revision = patch.dict("os.environ", EVALAI_GIT_REVISION=self.revision)
         revision.start()
         self.addCleanup(revision.stop)
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_ecs_update_excludes_another_rollout_command(self, workers):
+        def command(action):
+            call_command(
+                "worker_rollout",
+                action,
+                commit_id=self.revision,
+                stdout=StringIO(),
+            )
+
+        def compete():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout TO '3s'")
+                command("prepare")
+                return False
+            except CommandError:
+                return True
+            finally:
+                connection.close()
+
+        blocked = []
+
+        def update(challenge):
+            blocked.append(pool.submit(compete).result(timeout=6))
+            return target
+
+        command("prepare")
+        manager = workers.return_value
+        target = manager.deploy.return_value
+        target.definition = "current"
+        manager.deploy.side_effect = update
+        manager.ready.return_value = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            command("deploy")
+        self.assertEqual(blocked, [True])
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        command("prepare")
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
 
     def test_prepare_waits_for_in_flight_publication(self):
         backend = Future()

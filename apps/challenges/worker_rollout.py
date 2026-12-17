@@ -136,7 +136,9 @@ class ManagedWorkers:
         return services[0]
 
     def _definition(self, challenge):
-        settings = get_image_settings_for_challenge(challenge, self.revision)
+        settings = get_image_settings_for_challenge(
+            challenge, self.revision, rollout=True
+        )
         definition, error = build_task_definition_dict(
             challenge, challenge.queue, image_settings=settings
         )
