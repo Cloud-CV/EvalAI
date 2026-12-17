@@ -68,6 +68,12 @@ class Migration(migrations.Migration):
                 ),
                 ("operation", models.CharField(max_length=32)),
                 (
+                    "scale_request",
+                    django.contrib.postgres.fields.JSONField(
+                        default=dict, editable=False
+                    ),
+                ),
+                (
                     "retiring_task_definitions",
                     django.contrib.postgres.fields.ArrayField(
                         base_field=models.TextField(),

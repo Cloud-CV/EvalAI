@@ -908,7 +908,8 @@ class ChallengeCreationTests(TransactionTestCase):
             return self.success
 
         self.ecs.deregister_task_definition.side_effect = retire
-        self.deliver(pending=True)
+        self.deliver(pending=False)
+        self.pending = PendingChallengeUpdate.objects.get(operation="retire")
         self.ecs.describe_services.return_value = self.missing
         self.deliver(pending=False)
         self.ecs.delete_service.assert_called_once()
@@ -916,6 +917,140 @@ class ChallengeCreationTests(TransactionTestCase):
         challenge.refresh_from_db()
         self.assertIsNone(challenge.workers)
         self.assertEqual(challenge.task_def_arn, "")
+
+    def stopped_siblings(self):
+        challenge = self.worker_update(workers=0)
+        family = (
+            f"arn:aws:ecs:local:{'0' * 12}:task-definition/{challenge.queue}"
+        )
+        stored, attached = f"{family}:2", f"{family}:1"
+        challenge.task_def_arn = stored
+        challenge.save(update_fields=["task_def_arn"])
+        self.active["services"][0].update(
+            desiredCount=0, taskDefinition=attached
+        )
+        return challenge, stored, attached
+
+    def test_cleanup_keeps_both_revisions_after_losing_delete_response(self):
+        challenge, stored, attached = self.stopped_siblings()
+        self.ecs.delete_service.side_effect = [
+            ReadTimeoutError(endpoint_url="https://ecs.invalid"),
+            ClientError(
+                {"Error": {"Code": "ServiceNotFoundException"}},
+                "DeleteService",
+            ),
+        ]
+        self.deliver(pending=True)
+        self.pending.refresh_from_db()
+        self.assertEqual(self.pending.retiring_task_definitions, [attached])
+        self.ecs.deregister_task_definition.assert_not_called()
+        self.ecs.describe_services.return_value = self.missing
+        self.deliver(pending=False)
+        self.assertCountEqual(
+            [
+                c.kwargs["taskDefinition"]
+                for c in self.ecs.deregister_task_definition.call_args_list
+            ],
+            [stored, attached],
+        )
+        self.assertFalse(PendingChallengeUpdate.objects.exists())
+
+    def test_renewal_can_restart_while_detached_retirement_is_denied(self):
+        challenge, stored, attached = self.stopped_siblings()
+
+        def retire(*, taskDefinition):
+            if taskDefinition == attached:
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied"}},
+                    "DeregisterTaskDefinition",
+                )
+            return self.success
+
+        self.ecs.deregister_task_definition.side_effect = retire
+        self.deliver(pending=False)
+        retirement = PendingChallengeUpdate.objects.get(operation="retire")
+        self.assertEqual(retirement.retiring_task_definitions, [attached])
+        challenge.refresh_from_db()
+        with patch.object(apply_pending_challenge_update, "delay"):
+            challenge.end_date = timezone.now() + timedelta(days=1)
+            challenge.save(update_fields=["end_date"])
+        self.ecs.describe_services.return_value = self.missing
+        apply_pending_challenge_update(retirement.pk)
+        self.pending = PendingChallengeUpdate.objects.get(operation="end_date")
+        with patch(
+            "challenges.aws_utils.start_workers",
+            return_value={"count": 1, "failures": []},
+        ) as start:
+            self.deliver(pending=False)
+        start.assert_called_once()
+        self.assertEqual(
+            PendingChallengeUpdate.objects.get().pk, retirement.pk
+        )
+        self.ecs.deregister_task_definition.side_effect = None
+        apply_pending_challenge_update(retirement.pk)
+        self.assertFalse(PendingChallengeUpdate.objects.exists())
+
+    def test_manual_delete_retires_the_attached_sibling_too(self):
+        from challenges.aws_utils import delete_workers
+
+        challenge, stored, attached = self.stopped_siblings()
+        self.pending.delete()
+        challenge.workers = 1
+        challenge.save(update_fields=["workers"])
+        self.ecs.update_service.return_value = self.success
+        result = delete_workers([challenge])
+        self.assertEqual(result, {"count": 1, "failures": []})
+        self.assertCountEqual(
+            [
+                c.kwargs["taskDefinition"]
+                for c in self.ecs.deregister_task_definition.call_args_list
+            ],
+            [stored, attached],
+        )
+
+    def test_renewal_between_cleanup_passes_keeps_the_attached_revision(self):
+        from jobs import challenge_updates
+
+        challenge, stored, attached = self.stopped_siblings()
+        original = challenge_updates._process_locked_update
+        renewed = timezone.now() + timedelta(days=1)
+        observations = []
+
+        def renew_after_observation(pk, challenge_id):
+            result = original(pk, challenge_id)
+            if not observations:
+                self.assertFalse(connection.in_atomic_block)
+                self.pending.refresh_from_db()
+                observations.extend(self.pending.retiring_task_definitions)
+                Challenge.objects.filter(pk=challenge_id).update(
+                    end_date=renewed
+                )
+            return result
+
+        with patch.object(
+            challenge_updates,
+            "_process_locked_update",
+            side_effect=renew_after_observation,
+        ):
+            self.deliver(pending=False)
+        self.assertEqual(observations, [attached])
+        self.ecs.delete_service.assert_not_called()
+        self.reschedule.assert_called_once()
+        self.pending = PendingChallengeUpdate.objects.get(operation="retire")
+        self.deliver(pending=True)
+        self.ecs.deregister_task_definition.assert_not_called()
+        self.active["services"][0].update(
+            taskDefinition=stored, deployments=[{"taskDefinition": attached}]
+        )
+        self.deliver(pending=True)
+        self.ecs.deregister_task_definition.assert_not_called()
+        self.active["services"][0].update(
+            deployments=[{"taskDefinition": stored}]
+        )
+        self.deliver(pending=False)
+        self.ecs.deregister_task_definition.assert_called_once_with(
+            taskDefinition=attached
+        )
 
     def test_cleanup_rejects_an_unrelated_worker_family(self):
         challenge = self.worker_update(workers=0)
@@ -1628,7 +1763,56 @@ class ChallengeCreationTests(TransactionTestCase):
         self.assertEqual(result["failures"][0]["challenge_pk"], worker.pk)
         self.assertNotIn("ecs.invalid", str(result))
         self.assertEqual(worker.workers, 1)
-        dispatch.assert_called_once_with(self.pending.pk)
+        scale = PendingChallengeUpdate.objects.get(operation="scale")
+        dispatch.assert_called_once_with(scale.pk)
+        apply_pending_challenge_update(scale.pk)
+        self.assertTrue(
+            PendingChallengeUpdate.objects.filter(pk=scale.pk).exists()
+        )
+
+    def test_scale_timeout_with_wrong_count_restores_previous_ceiling(self):
+        self.active["services"][0].update(desiredCount=1)
+        result, worker, dispatch = self.scale_replacement_with_timeout()
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(worker.workers, 1)
+        scale = PendingChallengeUpdate.objects.get(operation="scale")
+        dispatch.assert_called_once_with(scale.pk)
+        self.pending = scale
+        self.deliver(pending=True)
+        PendingChallengeUpdate.objects.filter(pk=scale.pk).update(
+            requested_at=timezone.now() - timedelta(minutes=6)
+        )
+        self.scaling.side_effect = [False, True]
+        self.deliver(pending=True)
+        worker.refresh_from_db()
+        self.assertEqual(worker.max_ecs_workers, 2)
+        self.deliver(pending=False)
+        worker.refresh_from_db()
+        self.assertEqual(worker.max_ecs_workers, 1)
+        self.assertEqual(worker.workers, 1)
+        self.assertEqual(self.scaling.call_args.args[0].max_ecs_workers, 1)
+
+    def test_scale_timeout_can_confirm_the_requested_count_later(self):
+        result, worker, dispatch = self.scale_replacement_with_timeout()
+        self.assertEqual(result["count"], 0)
+        self.pending = PendingChallengeUpdate.objects.get(operation="scale")
+        self.active["services"][0].update(desiredCount=2)
+        self.deliver(pending=False)
+        worker.refresh_from_db()
+        self.assertEqual(worker.workers, 2)
+        self.assertEqual(worker.max_ecs_workers, 2)
+        self.assertEqual(self.scaling.call_count, 2)
+
+    def test_old_scale_timeout_does_not_undo_a_newer_ceiling(self):
+        _, worker, _ = self.scale_replacement_with_timeout()
+        self.pending = PendingChallengeUpdate.objects.get(operation="scale")
+        Challenge.objects.filter(pk=worker.pk).update(
+            workers=3, max_ecs_workers=3
+        )
+        self.deliver(pending=False)
+        worker.refresh_from_db()
+        self.assertEqual((worker.workers, worker.max_ecs_workers), (3, 3))
+        self.assertEqual(self.scaling.call_count, 2)
 
     def test_recreated_service_keeps_the_requested_scaling_limit(self):
         from challenges.aws_utils import scale_workers

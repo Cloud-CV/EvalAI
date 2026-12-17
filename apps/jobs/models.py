@@ -337,6 +337,7 @@ class PendingChallengeUpdate(models.Model):
     retiring_task_definitions = ArrayField(
         models.TextField(), default=list, editable=False
     )
+    scale_request = JSONField(default=dict, editable=False)
     requested_at = models.DateTimeField(default=timezone.now)
 
     class Meta:

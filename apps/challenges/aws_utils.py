@@ -1710,21 +1710,67 @@ def _same_worker_family(challenge, stored, attached):
     )
 
 
-def retire_detached_definitions(challenge, pending, client=None):
-    """Remember only unconfirmed retirements from a completed deletion."""
-    remaining = list(dict.fromkeys(pending.retiring_task_definitions))
-    while remaining:
-        revision = remaining[0]
-        if revision != challenge.task_def_arn:
-            failure = _retire_definition(challenge, revision, client)
-            if failure:
-                pending.retiring_task_definitions = remaining
-                pending.save(update_fields=["retiring_task_definitions"])
-                return failure
-        remaining.pop(0)
-    if pending.retiring_task_definitions:
-        pending.retiring_task_definitions = []
+def _retire_detached(challenge, revisions, client=None):
+    """Return only definitions whose retirement still needs confirmation."""
+    return [
+        revision
+        for revision in dict.fromkeys(revisions)
+        if revision != challenge.task_def_arn
+        and _retire_definition(challenge, revision, client)
+    ]
+
+
+def _observed_service(client, challenge):
+    """An empty mapping means confirmed absence. None means unknown."""
+    try:
+        result = client.describe_services(
+            cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+            services=[get_ecs_service_name(challenge.queue)],
+            include=["TAGS"],
+        )
+    except (BotoCoreError, ClientError):
+        return None
+    services, failures = result.get("services", []), result.get("failures", [])
+    if (
+        not services
+        and len(failures) == 1
+        and failures[0].get("reason") == "MISSING"
+    ):
+        return {}
+    if len(services) != 1 or failures:
+        return None
+    service = services[0]
+    if service.get("status") == "INACTIVE":
+        return {}
+    if _owns_worker_service(challenge, service) and service.get(
+        "taskDefinition"
+    ):
+        return service
+    return None
+
+
+def retry_retirement(challenge, pending):
+    if settings.DEBUG or not challenge.queue:
+        return False
+    client = get_boto3_client("ecs", aws_keys)
+    service = _observed_service(client, challenge)
+    if service is None:
+        return False
+    # The challenge may have been renewed since deletion. Never retire
+    # the definition used by a replacement or its in-flight deployments.
+    protected = {service.get("taskDefinition"), challenge.task_def_arn}
+    protected.update(
+        d.get("taskDefinition") for d in service.get("deployments", [])
+    )
+    revisions = pending.retiring_task_definitions
+    if protected.intersection(revisions):
+        return False
+    remaining = _retire_detached(challenge, revisions, client)
+    if remaining:
+        pending.retiring_task_definitions = remaining
         pending.save(update_fields=["retiring_task_definitions"])
+        return False
+    return True
 
 
 def retire_worker_definition(challenge, client=None):
@@ -1816,7 +1862,8 @@ def reconcile_worker_service(challenge, *, renewing=True, pending=None):
                         challenge, challenge.task_def_arn, attached
                     ):
                         return False
-                    pending.retiring_task_definitions.append(attached)
+                    if attached not in pending.retiring_task_definitions:
+                        pending.retiring_task_definitions.append(attached)
                 if challenge.workers is None:
                     challenge.workers = service["desiredCount"]
                     challenge.save(update_fields=["workers"])
@@ -2484,37 +2531,90 @@ def stop_workers(queryset):
     return {"count": count, "failures": failures}
 
 
-def _reconcile_scale_timeout(client, challenge, num_of_tasks):
-    """An ambiguous write cannot safely be compensated from a stale read."""
-    try:
-        result = client.describe_services(
-            cluster=COMMON_SETTINGS_DICT["CLUSTER"],
-            services=[get_ecs_service_name(challenge.queue)],
-            include=["TAGS"],
-        )
-    except (BotoCoreError, ClientError):
-        result = {}
-    services = result.get("services", [])
+def _scale_snapshot(challenge):
+    return {
+        "queue": challenge.queue,
+        "definition": challenge.task_def_arn,
+        "workers": challenge.workers,
+        "ceiling": challenge.max_ecs_workers,
+    }
+
+
+def _confirmed_count(service, challenge):
     if (
-        len(services) == 1
-        and not result.get("failures")
-        and _owns_worker_service(challenge, services[0])
-        and challenge.workers is not None
+        service
         and challenge.task_def_arn
-        and services[0].get("taskDefinition") == challenge.task_def_arn
-        and services[0].get("desiredCount") == num_of_tasks
+        and service["taskDefinition"] == challenge.task_def_arn
+        and type(service.get("desiredCount")) is int
+        and service["desiredCount"] >= 0
+    ):
+        return service["desiredCount"]
+    return None
+
+
+def _reconcile_scale_timeout(client, challenge, num_of_tasks, previous):
+    """Do not compensate an ambiguous write from an immediately stale read."""
+    service = _observed_service(client, challenge)
+    if (
+        challenge.workers is not None
+        and _confirmed_count(service, challenge) == num_of_tasks
     ):
         challenge.workers = num_of_tasks
         challenge.save(update_fields=["workers"])
         return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
 
-    from jobs.challenge_updates import request_update
+    from jobs.challenge_updates import defer_scale
 
-    request_update(challenge.pk, "end_date")
+    defer_scale(
+        challenge.pk,
+        {
+            "requested": num_of_tasks,
+            "previous_ceiling": previous,
+            "snapshot": _scale_snapshot(challenge),
+        },
+    )
     return {
         "Error": "Worker count unconfirmed. Reconciliation is pending.",
         "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE},
     }
+
+
+def retry_scale(challenge, pending):
+    """Confirm the original scale or compensate its bounds, never replay a stale count."""
+    from django.utils import timezone
+    from jobs.challenge_updates import request_update
+
+    request = pending.scale_request
+    if _scale_snapshot(challenge) != request["snapshot"]:
+        # A later worker change owns the new state.
+        return True
+    if (
+        settings.DEBUG
+        or not challenge.queue
+        or challenge.remote_evaluation
+        or challenge.uses_ec2_worker
+    ):
+        return False
+    service = _observed_service(get_boto3_client("ecs", aws_keys), challenge)
+    if service is None:
+        return False
+    count = _confirmed_count(service, challenge)
+    if service and count is None:
+        return False
+    if count != request["requested"]:
+        # Give a timed-out write a full sweep interval to become visible.
+        if pending.requested_at > timezone.now() - timedelta(minutes=5):
+            return False
+        if challenge.max_ecs_workers != request["previous_ceiling"]:
+            challenge.max_ecs_workers = request["previous_ceiling"]
+            if service and not setup_auto_scaling_for_service(challenge):
+                return False
+    if challenge.workers is None and service:
+        # A timed-out create may still need scaling and cleanup setup.
+        request_update(challenge.pk, "end_date", replace=False)
+    challenge.workers = count
+    challenge.save(update_fields=["workers", "max_ecs_workers"])
+    return True
 
 
 def _scale_service(client, challenge, num_of_tasks):
@@ -2542,7 +2642,9 @@ def _scale_service(client, challenge, num_of_tasks):
         # outcome of the update (including a replacement) is known.
         if changed:
             challenge.save(update_fields=["max_ecs_workers"])
-        return _reconcile_scale_timeout(client, challenge, num_of_tasks)
+        return _reconcile_scale_timeout(
+            client, challenge, num_of_tasks, previous
+        )
     if changed:
         if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
             challenge.save(update_fields=["max_ecs_workers"])
@@ -2746,16 +2848,18 @@ def delete_workers(queryset, *, pending=None):
     for challenge in queryset:
         if challenge.workers is not None:
             response = delete_service_by_challenge_pk(challenge=challenge)
-            if pending and challenge.workers is None:
-                pending.retiring_task_definitions.extend(
-                    response.get("detached", [])
-                )
-                retirement = retire_detached_definitions(challenge, pending)
-                # A retry only needs deregistration. Clean up the logs
-                # once the primary service and revision are gone.
-                if retirement and not challenge.task_def_arn:
-                    delete_log_group(get_log_group_name(challenge.pk))
-                    response = retirement
+            if challenge.workers is None:
+                revisions = list(response.get("detached", []))
+                if pending and pending.retiring_task_definitions:
+                    revisions = pending.retiring_task_definitions + revisions
+                    pending.retiring_task_definitions = []
+                    pending.save(update_fields=["retiring_task_definitions"])
+                remaining = _retire_detached(challenge, revisions)
+                if remaining:
+                    from jobs.challenge_updates import defer_retirement
+
+                    # Admin deletes and expiry share the independent retry.
+                    defer_retirement(challenge.pk, remaining)
             if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
                 failures.append(
                     {

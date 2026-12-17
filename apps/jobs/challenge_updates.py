@@ -22,6 +22,7 @@ from .code_upload_pending import PENDING_STATUSES
 from .models import PendingChallengeUpdate, Submission
 
 logger = logging.getLogger(__name__)
+_RECHECK_AFTER_COMMIT = object()
 
 
 def enqueue_update(pk):
@@ -78,10 +79,41 @@ def request_update(challenge_id, operation, *, replace=True):
     transaction.on_commit(partial(enqueue_update, update.pk))
 
 
+@transaction.atomic
+def defer_retirement(challenge_id, revisions):
+    """Keep old revisions independent of the latest deadline and service."""
+    if not revisions:
+        return
+    pending, _ = (
+        PendingChallengeUpdate.objects.select_for_update().get_or_create(
+            challenge_id=challenge_id, operation="retire"
+        )
+    )
+    pending.retiring_task_definitions = list(
+        dict.fromkeys(pending.retiring_task_definitions + revisions)
+    )
+    pending.save(update_fields=["retiring_task_definitions"])
+
+
+@transaction.atomic
+def defer_scale(challenge_id, request):
+    pending, _ = PendingChallengeUpdate.objects.update_or_create(
+        challenge_id=challenge_id,
+        operation="scale",
+        defaults={
+            "requested_at": timezone.now(),
+            "request_id": uuid4(),
+            "scale_request": request,
+        },
+    )
+    transaction.on_commit(partial(enqueue_update, pending.pk))
+
+
 def retry_updates():
     now = timezone.now()
     due = PendingChallengeUpdate.objects.filter(
         Q(challenge__is_disabled=False)
+        | Q(operation="retire")
         | (
             Q(operation__in=("end_date", "eks"))
             & (
@@ -100,6 +132,10 @@ def apply_change(
 ):
     if operation == "sqs_retention_period":
         return aws.update_sqs_retention_period(challenge)
+    if operation == "retire":
+        return aws.retry_retirement(challenge, pending)
+    if operation == "scale":
+        return aws.retry_scale(challenge, pending)
     if challenge.uses_ec2_worker or challenge.remote_evaluation:
         return None
     if operation == "eks":
@@ -111,10 +147,13 @@ def apply_change(
         )
     if operation != "end_date":
         raise ValueError("Unknown challenge update.")
-    if pending and pending.retiring_task_definitions:
-        if aws.retire_detached_definitions(challenge, pending):
-            return False
     if not expired:
+        if pending and pending.retiring_task_definitions:
+            # A previous delete may still be unconfirmed. Recheck its old
+            # attachments separately so renewal never waits on retirement.
+            defer_retirement(challenge.pk, pending.retiring_task_definitions)
+            pending.retiring_task_definitions = []
+            pending.save(update_fields=["retiring_task_definitions"])
         if not challenge.approved_by_admin and challenge.workers is None:
             return None
         # ECS may have committed a create or delete just before the caller's
@@ -143,15 +182,23 @@ def apply_change(
     ):
         # Check ownership and the attached revision before teardown. A
         # create can also outlive its transaction and need adoption.
+        observed = len(pending.retiring_task_definitions) if pending else 0
         if not aws.reconcile_worker_service(
             challenge, renewing=False, pending=pending
         ):
             return False
+        if pending and len(pending.retiring_task_definitions) != observed:
+            # Commit the attachment before the delete can time out. The
+            # next pass repeats deadline, drain and ownership checks.
+            pending.save(update_fields=["retiring_task_definitions"])
+            return _RECHECK_AFTER_COMMIT
     if challenge.workers is not None:
         options = (
             {"pending": pending} if pending and challenge.task_def_arn else {}
         )
         return aws.delete_workers([challenge], **options)
+    if pending and pending.retiring_task_definitions:
+        defer_retirement(challenge.pk, pending.retiring_task_definitions)
     if challenge.task_def_arn:
         if aws.retire_worker_definition(challenge) is not None:
             return False
@@ -219,7 +266,16 @@ def process_update(pk):
             transaction.on_commit(partial(enqueue_update, pk))
             return
         return _process_restart(pk, pending.challenge_id)
-    _process_locked_update(pk, pending.challenge_id)
+    if (
+        _process_locked_update(pk, pending.challenge_id)
+        is _RECHECK_AFTER_COMMIT
+    ):
+        if connection.in_atomic_block:
+            transaction.on_commit(partial(enqueue_update, pk))
+        else:
+            # Bound the immediate retries. If the attachment keeps changing,
+            # the scheduled sweep will recheck the most recent observation.
+            _process_locked_update(pk, pending.challenge_id)
 
 
 @transaction.atomic
@@ -236,14 +292,18 @@ def _process_locked_update(pk, challenge_id):
     )
     if challenge is None or pending is None:
         return
-    if pending.operation == "end_date" and not reserve_worker_changes(
-        [challenge_id]
-    ):
+    if pending.operation in {
+        "end_date",
+        "retire",
+        "scale",
+    } and not reserve_worker_changes([challenge_id]):
         return
     now = timezone.now()
     expired = not challenge.end_date or challenge.end_date <= now
-    if challenge.is_disabled and not (
-        expired and pending.operation in {"end_date", "eks"}
+    if (
+        challenge.is_disabled
+        and pending.operation != "retire"
+        and not (expired and pending.operation in {"end_date", "eks"})
     ):
         # Retry the stored settings if staff re-enable this challenge.
         return
@@ -285,6 +345,8 @@ def _process_locked_update(pk, challenge_id):
         previous_error_digest=pending.previous_error_digest,
         pending=pending,
     )
+    if result is _RECHECK_AFTER_COMMIT:
+        return result
     if (
         pending.operation == "end_date"
         and not expired
