@@ -5278,7 +5278,9 @@ _SPOT_QUOTA_EXCEEDED_KEY = "spot-quota-exceeded-{}"
 # lookback (30 minutes) records it again, so a refusal stands until up to 45
 # minutes after it unless a run sees it end: no evidence since says
 # otherwise. A successful launch, or a failure that tells a lack of capacity,
-# clears it on the next run.
+# clears it on the next run. It is counted from when the launches were read,
+# not from when the record was written, so a slow or stalled run cannot
+# stretch it.
 SPOT_QUOTA_EXCEEDED_TTL_SECONDS = 15 * 60
 
 
@@ -5296,21 +5298,17 @@ def record_spot_launch_failures(challenge_pk, failures, observed_at):
 
     The record keeps when its launches were read. A reading older than that
     is not recorded, so a run that read the launches and then stalled cannot
-    write over what a later run found. Nor is a reading as old as the
-    record's TTL: a later run's record may have come and expired since.
+    write over what a later run found. And it is read as current only for
+    SPOT_QUOTA_EXCEEDED_TTL_SECONDS from then (see get_spot_quota_exceeded),
+    so such a run cannot make an old refusal current again, wherever it
+    stalled, even once a later run's record has expired.
 
     Arguments:
         challenge_pk {int} -- challenge primary key
         failures {dict or None} -- as get_failed_spot_launches returns them
         observed_at {datetime} -- when the launches were read
     """
-    from django.utils import timezone
-
     if failures and failures["quota_refused"] is None:
-        return
-    if timezone.now() - observed_at >= timedelta(
-        seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS
-    ):
         return
     key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
     recorded = cache.get(key)
@@ -5339,8 +5337,14 @@ def get_spot_quota_exceeded(challenge_pk):
         {str or None} -- the latest refused launch's status message, or None
             when no launch was recently refused for the quota
     """
+    from django.utils import timezone
+
     recorded = cache.get(_SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk))
-    return recorded["reason"] if recorded else None
+    if not recorded or timezone.now() - recorded["observed_at"] >= timedelta(
+        seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS
+    ):
+        return None
+    return recorded["reason"]
 
 
 @app.task(bind=True, max_retries=settings.EKS_NODEGROUP_SYNC_MAX_RETRIES)

@@ -393,7 +393,7 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
             "django.utils.timezone.now",
             return_value=LATER + timedelta(minutes=1),
         )
-        patcher.start()
+        self.clock = patcher.start()
         self.addCleanup(patcher.stop)
 
     def failures(self, quota_refused):
@@ -442,23 +442,36 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
         record_spot_launch_failures(2320, None, NOW)
         self.assertEqual(get_spot_quota_exceeded(2320), QUOTA)
 
-    def test_a_reading_as_old_as_the_record_lasts_is_not_recorded(self):
-        # A later run's record may have come and expired since it was read.
-        now = LATER + timedelta(minutes=1)
+    def test_a_refusal_lapses_as_long_after_it_was_read_as_it_lasts(self):
+        # Not after it was written, which a slow run can delay.
+        record_spot_launch_failures(2319, self.failures(True), NOW)
 
-        record_spot_launch_failures(
-            2319,
-            self.failures(True),
-            now - timedelta(seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS),
+        self.clock.return_value = NOW + timedelta(
+            seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS - 1
+        )
+        self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
+        self.clock.return_value = NOW + timedelta(
+            seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS
         )
         self.assertIsNone(get_spot_quota_exceeded(2319))
 
-        record_spot_launch_failures(
-            2319,
-            self.failures(True),
-            now - timedelta(seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS - 1),
-        )
-        self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
+    def test_a_check_that_stalls_before_writing_cannot_restore_it(self):
+        # It read the refusal, then stalled until a later check's clear had
+        # come and expired, and writes the refusal into the empty record.
+        self.clock.return_value = NOW + timedelta(minutes=1)
+
+        def stall(*args):
+            self.clock.return_value = LATER + timedelta(
+                seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS + 60
+            )
+            return None
+
+        with patch("challenges.aws_utils.cache", wraps=cache) as stalling:
+            stalling.get.side_effect = stall
+            record_spot_launch_failures(2319, self.failures(True), NOW)
+
+        self.assertIsNotNone(cache.get("spot-quota-exceeded-2319"))
+        self.assertIsNone(get_spot_quota_exceeded(2319))
 
     def test_a_newer_reading_replaces_an_older_one(self):
         record_spot_launch_failures(2319, self.failures(True), NOW)

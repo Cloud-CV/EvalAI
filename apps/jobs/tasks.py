@@ -467,7 +467,7 @@ def _spot_launch_alert_text(challenge, failures):
     )
 
 
-def _alert_if_spot_cannot_start(challenge, now):
+def _alert_if_spot_cannot_start(challenge):
     """
     Alert when a Spot challenge's Spot nodes fail to start.
 
@@ -493,14 +493,16 @@ def _alert_if_spot_cannot_start(challenge, now):
     lock_key = "spot-launch-check-{}".format(challenge.pk)
     if not cache.add(lock_key, True, SPOT_LAUNCH_CHECK_LOCK_SECONDS):
         return False
-    return _check_spot_launches(challenge, now)
+    return _check_spot_launches(challenge)
 
 
-def _check_spot_launches(challenge, now):
+def _check_spot_launches(challenge):
     """The body of _alert_if_spot_cannot_start, run under its lock."""
+    # The lookback is counted from this check, not from the start of the
+    # run, which may have spent minutes on other challenges.
     observed_at = timezone.now()
     conclusive, failures = read_spot_launch_failures(
-        challenge, now - SPOT_LAUNCH_LOOKBACK
+        challenge, observed_at - SPOT_LAUNCH_LOOKBACK
     )
     if conclusive:
         # Launches that settle nothing (unreadable, none attempted lately, or
@@ -563,7 +565,6 @@ def alert_on_failed_spot_launches():
     Returns:
         int: the number of alerts sent
     """
-    now = timezone.now()
     challenge_pks = (
         Submission.objects.filter(
             status__in=PENDING_STATUSES,
@@ -577,7 +578,7 @@ def alert_on_failed_spot_launches():
     sent = 0
     for challenge in Challenge.objects.filter(pk__in=list(challenge_pks)):
         try:
-            if _alert_if_spot_cannot_start(challenge, now):
+            if _alert_if_spot_cannot_start(challenge):
                 sent += 1
         except Exception:  # pylint: disable=broad-exception-caught
             # One challenge must not stop the others from being checked.

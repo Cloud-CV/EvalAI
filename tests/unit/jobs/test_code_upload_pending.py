@@ -1293,6 +1293,22 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
 
         self.assertEqual(mock_slack.call_count, 2)
 
+    def test_the_lookback_is_counted_from_each_check(
+        self, mock_slack, mock_failures
+    ):
+        # Not from the start of the run, which may have spent minutes on
+        # other challenges first: a refusal would then count for longer.
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        _, since = mock_failures.call_args[0]
+        recorded = cache.get(
+            "spot-quota-exceeded-{}".format(self.challenge.pk)
+        )
+        self.assertEqual(since, recorded["observed_at"] - SPOT_LAUNCH_LOOKBACK)
+
     def test_a_failed_resend_does_not_extend_how_long_the_alert_is_kept(
         self, mock_slack, mock_failures
     ):
