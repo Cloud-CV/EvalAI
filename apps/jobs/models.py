@@ -1,6 +1,7 @@
 from __future__ import unicode_literals
 
 import logging
+import uuid
 
 from base.models import TimeStampedModel
 from base.utils import SubmissionArtifactFileName
@@ -324,6 +325,7 @@ class PendingChallengeUpdate(models.Model):
         "challenges.Challenge", on_delete=models.CASCADE, related_name="+"
     )
     operation = models.CharField(max_length=32)
+    request_id = models.UUIDField(default=uuid.uuid4, editable=False)
     requested_at = models.DateTimeField(default=timezone.now)
 
     class Meta:

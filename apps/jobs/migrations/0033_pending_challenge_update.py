@@ -1,3 +1,5 @@
+import uuid
+
 from django.db import migrations, models
 from django.db.migrations.exceptions import IrreversibleError
 import django.db.models.deletion
@@ -49,6 +51,10 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 ("operation", models.CharField(max_length=32)),
+                (
+                    "request_id",
+                    models.UUIDField(default=uuid.uuid4, editable=False),
+                ),
                 (
                     "requested_at",
                     models.DateTimeField(default=django.utils.timezone.now),

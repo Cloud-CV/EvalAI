@@ -1829,11 +1829,11 @@ def service_manager(
         if error_code == "ServiceNotFoundException":
             if num_of_tasks == 0:
                 challenge.workers = 0
-                challenge.save()
+                challenge.save(update_fields=["workers"])
                 return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
             # num_of_tasks > 0: create the service
             challenge.workers = None
-            challenge.save()
+            challenge.save(update_fields=["workers"])
             client_token = client_token_generator(challenge.pk)
             return create_service_by_challenge_pk(
                 client, challenge, client_token
@@ -2587,7 +2587,7 @@ def restart_workers(queryset):
             # Clear any OOM or evaluation module error on successful restart
             if challenge.evaluation_module_error:
                 challenge.evaluation_module_error = None
-                challenge.save()
+                challenge.save(update_fields=["evaluation_module_error"])
             count += 1
         else:
             response = "Please select challenges with active workers only."

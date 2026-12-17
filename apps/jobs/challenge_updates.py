@@ -3,11 +3,13 @@
 import logging
 from datetime import timedelta
 from functools import partial
+from uuid import uuid4
 
 from challenges import aws_utils as aws
 from challenges.models import Challenge
+from challenges.worker_changes import reserve_worker_changes, worker_change
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -34,7 +36,7 @@ def request_update(challenge_id, operation):
     update, created = PendingChallengeUpdate.objects.update_or_create(
         challenge_id=challenge_id,
         operation=operation,
-        defaults={"requested_at": timezone.now()},
+        defaults={"requested_at": timezone.now(), "request_id": uuid4()},
     )
     if created:
         transaction.on_commit(partial(enqueue_update, update.pk))
@@ -60,12 +62,6 @@ def retry_updates():
 def apply_change(challenge, operation, *, expired):
     if operation == "sqs_retention_period":
         return aws.update_sqs_retention_period(challenge)
-    if operation == "restart":
-        if challenge.workers not in (None, 0) and not (
-            challenge.remote_evaluation or challenge.uses_ec2_worker
-        ):
-            return aws.restart_workers([challenge])
-        return None
     if challenge.uses_ec2_worker or challenge.remote_evaluation:
         return None
     if operation == "eks":
@@ -104,15 +100,54 @@ def apply_change(challenge, operation, *, expired):
         return aws.retire_worker_definition(challenge) is None
 
 
-@transaction.atomic
+def _process_restart(pk, challenge_id):
+    # Hold only per-worker ownership during provider calls. Host edits can
+    # still commit, and a second delivery can yield without waiting.
+    with worker_change(challenge_id) as acquired:
+        if not acquired:
+            return
+        pending = (
+            PendingChallengeUpdate.objects.select_related("challenge")
+            .filter(pk=pk, challenge_id=challenge_id, operation="restart")
+            .first()
+        )
+        if not pending or pending.challenge.is_disabled:
+            return
+        challenge = pending.challenge
+        if challenge.workers not in (None, 0) and not (
+            challenge.remote_evaluation or challenge.uses_ec2_worker
+        ):
+            result = aws.restart_workers([challenge])
+            if (
+                not isinstance(result, dict)
+                or result.get("count") != 1
+                or result.get("failures")
+            ):
+                logger.warning(
+                    "Challenge update %s needs another attempt.", pk
+                )
+                return
+        # The writer replaces the request ID on every edit. Never consume
+        # a newer restart that arrived while ECS was responding.
+        PendingChallengeUpdate.objects.filter(
+            pk=pk, request_id=pending.request_id
+        ).delete()
+
+
 def process_update(pk):
-    challenge_id = (
-        PendingChallengeUpdate.objects.filter(pk=pk)
-        .values_list("challenge_id", flat=True)
-        .first()
-    )
-    if challenge_id is None:
+    pending = PendingChallengeUpdate.objects.filter(pk=pk).first()
+    if not pending:
         return
+    if pending.operation == "restart":
+        if connection.in_atomic_block:
+            transaction.on_commit(partial(enqueue_update, pk))
+            return
+        return _process_restart(pk, pending.challenge_id)
+    _process_locked_update(pk, pending.challenge_id)
+
+
+@transaction.atomic
+def _process_locked_update(pk, challenge_id):
     # Use the same lock order as the writer. Renewals cannot race teardown
     # between the final end-date check and the service change.
     challenge = (
@@ -124,6 +159,10 @@ def process_update(pk):
         .first()
     )
     if challenge is None or pending is None:
+        return
+    if pending.operation == "end_date" and not reserve_worker_changes(
+        [challenge_id]
+    ):
         return
     now = timezone.now()
     expired = not challenge.end_date or challenge.end_date <= now

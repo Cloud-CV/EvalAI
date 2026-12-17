@@ -1238,16 +1238,156 @@ class ChallengeCreationTests(TransactionTestCase):
             apply_pending_challenge_update(self.pending.pk)
         self.ecs.delete_service.assert_not_called()
 
+    @skipUnless(connection.vendor == "postgresql", "PostgreSQL row locks")
+    def test_admin_restart_releases_rows_during_ecs_and_keeps_new_edits(self):
+        from jobs.challenge_updates import request_update
+
+        challenge = self.worker_update(workers=1, expired=False)
+        self.pending.delete()
+        Challenge.objects.filter(pk=challenge.pk).update(
+            evaluation_module_error="previous"
+        )
+        calls = []
+
+        def edit_during_restart():
+            try:
+                with transaction.atomic():
+                    current = Challenge.objects.select_for_update(
+                        nowait=True
+                    ).get(pk=challenge.pk)
+                    PendingChallengeUpdate.objects.select_for_update(
+                        nowait=True
+                    ).get(pk=self.pending.pk)
+                    current.title = "Committed during restart"
+                    current.save(update_fields=["title"])
+                    request_update(current.pk, "restart")
+                # A duplicate delivery cannot issue a second ECS change.
+                apply_pending_challenge_update(self.pending.pk)
+            finally:
+                connection.close()
+
+        def register(**kwargs):
+            calls.append(("register", connection.in_atomic_block))
+            if len(calls) == 1:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(edit_during_restart).result(timeout=10)
+            return {
+                **self.success,
+                "taskDefinition": {"taskDefinitionArn": f"next-{len(calls)}"},
+            }
+
+        def record(step):
+            def request(**kwargs):
+                calls.append((step, connection.in_atomic_block))
+                return self.success
+
+            return request
+
+        self.ecs.register_task_definition.side_effect = register
+        self.ecs.deregister_task_definition.side_effect = record("retire")
+        self.ecs.update_service.side_effect = record("update")
+        self.mock_call(
+            "challenges.aws_utils.build_task_definition_dict",
+            return_value=({}, None),
+        )
+        with TemporaryDirectory() as media, self.settings(
+            MEDIA_ROOT=media, DEBUG=False
+        ), patch.object(apply_pending_challenge_update, "delay") as dispatch:
+            challenge = Challenge.objects.get(pk=challenge.pk)
+            with transaction.atomic():
+                challenge.evaluation_script = SimpleUploadedFile(
+                    "script.zip", b"updated"
+                )
+                challenge.save(update_fields=["evaluation_script"])
+                self.pending = PendingChallengeUpdate.objects.get(
+                    challenge=challenge
+                )
+                dispatch.assert_not_called()
+                self.assertFalse(calls)
+            dispatch.assert_called_once_with(self.pending.pk)
+            self.deliver(pending=True)
+            expected = [
+                ("register", False),
+                ("retire", False),
+                ("update", False),
+            ]
+            self.assertEqual(calls, expected)
+            challenge.refresh_from_db()
+            self.assertEqual(challenge.title, "Committed during restart")
+            self.assertIsNone(challenge.evaluation_module_error)
+            self.deliver(pending=False)
+            self.assertEqual(calls, expected * 2)
+
+    @patch("challenges.aws_utils.restart_workers")
+    def test_restart_delivery_inside_a_transaction_waits_for_commit(
+        self, restart
+    ):
+        self.worker_update(workers=1, expired=False)
+        self.pending.operation = "restart"
+        self.pending.save()
+        with patch.object(apply_pending_challenge_update, "delay") as dispatch:
+            with transaction.atomic():
+                apply_pending_challenge_update(self.pending.pk)
+                restart.assert_not_called()
+                dispatch.assert_not_called()
+            dispatch.assert_called_once_with(self.pending.pk)
+        self.assertTrue(
+            PendingChallengeUpdate.objects.filter(pk=self.pending.pk).exists()
+        )
+
+    @skipUnless(connection.vendor == "postgresql", "PostgreSQL worker locks")
+    def test_teardown_waits_for_an_inflight_restart(self):
+        from challenges.worker_changes import worker_change
+
+        challenge = self.worker_update(workers=0)
+
+        def attempt_teardown():
+            try:
+                apply_pending_challenge_update(self.pending.pk)
+            finally:
+                connection.close()
+
+        with worker_change(challenge.pk) as acquired:
+            self.assertTrue(acquired)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(attempt_teardown).result(timeout=10)
+            self.ecs.delete_service.assert_not_called()
+            self.assertTrue(
+                PendingChallengeUpdate.objects.filter(
+                    pk=self.pending.pk
+                ).exists()
+            )
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+
     def test_reenable_retries_deferred_edits(self):
         challenge = self.worker_update(workers=1, disabled=True, expired=False)
         self.pending.operation = "restart"
         self.pending.save()
-        restart = self.mock_call("challenges.aws_utils.restart_workers")
+        restart = self.mock_call(
+            "challenges.aws_utils.restart_workers",
+            return_value={"count": 1, "failures": []},
+        )
         self.deliver(pending=True)
         restart.assert_not_called()
         Challenge.objects.filter(pk=challenge.pk).update(is_disabled=False)
         self.deliver(pending=False)
         restart.assert_called_once()
+
+    @patch("challenges.aws_utils.restart_workers")
+    def test_restart_requires_a_confirmed_success(self, restart):
+        self.worker_update(workers=1, expired=False)
+        self.pending.operation = "restart"
+        self.pending.save()
+        restart.side_effect = [
+            None,
+            {"count": 0, "failures": []},
+            {"count": 1, "failures": ["unconfirmed"]},
+            {"count": 1, "failures": []},
+        ]
+        for _ in range(3):
+            self.deliver(pending=True)
+        self.deliver(pending=False)
 
     def test_only_due_maintenance_can_request_cleanup(self):
         challenge = self.worker_update()

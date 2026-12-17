@@ -288,7 +288,7 @@ def apply_pending_challenge_update(pk):
     try:
         process_update(pk)
     except Exception:
-        # The transaction rolls back and the pending row remains available.
+        # The pending row remains available on an interrupted delivery.
         logger.warning(
             "Could not apply challenge update %s. Retrying later.", pk
         )
