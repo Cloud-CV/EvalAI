@@ -72,6 +72,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 from evalai.worker_logs import WorkerLogRedactor
 
+from .admission import accept_multipart, cancel_reservation, reserve_multipart
 from .artifacts import (
     LOG_FIELDS,
     ArtifactDownloads,
@@ -96,7 +97,7 @@ from .s3_retention import (
     enqueue_submission_artifact_retention_tagging,
     log_submission_artifact_upload_context,
 )
-from .scoring_outbox import queue_for_scoring
+from .scoring_outbox import queue_downloaded_submission, queue_for_scoring
 from .selection import (
     confirm_upload_selection,
     remember_upload_selection,
@@ -3343,23 +3344,31 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
 
     response = {}
     if serializer.is_valid():
-        serializer.save()
-        submission = serializer.instance
-
-        file_key_on_s3 = "{}/{}".format(
-            settings.MEDIAFILES_LOCATION, submission.input_file.name
-        )
-        response = generate_presigned_url_for_multipart_upload(
-            file_key_on_s3,
-            challenge.pk,
-            num_file_chunks,
-            s3_tags=(
-                build_submission_artifact_s3_tags(submission)
-                if not challenge.use_host_credentials
-                else None
-            ),
-        )
+        submission = reserve_multipart(serializer, challenge_phase)
+        try:
+            submission.input_file = input_file
+            submission.save(update_fields=["input_file"])
+            file_key_on_s3 = "{}/{}".format(
+                settings.MEDIAFILES_LOCATION, submission.input_file.name
+            )
+            response = generate_presigned_url_for_multipart_upload(
+                file_key_on_s3,
+                challenge.pk,
+                num_file_chunks,
+                s3_tags=(
+                    build_submission_artifact_s3_tags(submission)
+                    if not challenge.use_host_credentials
+                    else None
+                ),
+            )
+        except Exception:
+            cancel_reservation(submission)
+            return Response(
+                {"error": "Could not prepare upload."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         if response.get("error"):
+            cancel_reservation(submission)
             response_data = response
             response = Response(
                 response_data, status=status.HTTP_400_BAD_REQUEST
@@ -3528,6 +3537,14 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
                 recovery,
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if submission.status not in (
+            Submission.SUBMITTING,
+            Submission.SUBMITTED,
+        ):
+            return Response(
+                {"error": "Upload is no longer pending."},
+                status=status.HTTP_406_NOT_ACCEPTABLE,
+            )
         data = complete_s3_multipart_file_upload(
             file_parts, original_id, file_key_on_s3, challenge.pk
         )
@@ -3537,6 +3554,16 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
                 response_data, status=status.HTTP_400_BAD_REQUEST
             )
         else:
+            if (
+                submission.status == Submission.SUBMITTING
+                and not Submission.objects.filter(
+                    pk=submission.pk, status=Submission.SUBMITTING
+                ).update(multipart_completed_at=timezone.now())
+            ):
+                return Response(
+                    {"error": "Upload is no longer pending."},
+                    status=status.HTTP_406_NOT_ACCEPTABLE,
+                )
             response_data = {
                 "upload_id": upload_id,
                 "submission_pk": submission.pk,
@@ -3664,6 +3691,27 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
         }
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
+    if submission.status == Submission.SUBMITTING:
+        since = accept_multipart(submission)
+        queued = queue_downloaded_submission(submission, since)
+        # A rollout-aware publisher explicitly returns False for a deferred
+        # delivery. Earlier publishers return None after a successful send.
+        return Response(
+            {},
+            status=status.HTTP_202_ACCEPTED
+            if queued is False
+            else status.HTTP_200_OK,
+        )
+    if submission.status != Submission.SUBMITTED:
+        return Response(
+            {"error": "Upload is no longer pending."},
+            status=status.HTTP_406_NOT_ACCEPTABLE,
+        )
+    if submission.multipart_completed_at is not None:
+        # A repeated request must not publish an already accepted upload.
+        return Response({}, status=status.HTTP_200_OK)
+
+    # Older reservations were stored directly as SUBMITTED.
     submission_message = {
         "submission_pk": submission.pk,
         "evaluation_attempt": submission.evaluation_attempt,

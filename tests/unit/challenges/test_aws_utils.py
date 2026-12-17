@@ -6089,7 +6089,7 @@ class TestHandleEndDateChange(TestCase):
 
         mock_start_workers.return_value = {"count": 1, "failures": []}
 
-        apply_change(challenge, "end_date")
+        apply_change(challenge, "end_date", expired=False)
 
         mock_start_workers.assert_called_once_with([challenge])
 
@@ -6116,7 +6116,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        apply_change(challenge, "end_date")
+        apply_change(challenge, "end_date", expired=False)
 
         mock_update_schedule.assert_called_once_with(challenge)
 
@@ -6139,12 +6139,12 @@ class TestHandleEndDateChange(TestCase):
 
         mock_delete_workers.return_value = {"count": 1, "failures": []}
 
-        apply_change(challenge, "end_date")
+        apply_change(challenge, "end_date", expired=True)
 
         mock_delete_workers.assert_called_once_with([challenge])
 
-    def test_end_date_change_skipped_for_docker_based(self):
-        """Docker-based challenges should be skipped."""
+    def test_docker_deadline_reschedules_ecs_separately_from_eks(self):
+        """Docker workers need the same ECS cleanup schedule."""
         from datetime import timedelta
 
         from django.utils import timezone
@@ -6159,12 +6159,20 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        # Should not call any AWS functions
         with patch(
+            "challenges.aws_utils.reconcile_worker_service", return_value=True
+        ), patch(
             "challenges.aws_utils.update_challenge_cleanup_schedule"
-        ) as mock_update:
-            apply_change(challenge, "end_date")
-            mock_update.assert_not_called()
+        ) as update, patch(
+            "challenges.aws_utils.trigger_eks_node_autoscale"
+        ) as scale:
+            apply_change(challenge, "end_date", expired=False)
+            update.assert_called_once_with(challenge)
+            scale.assert_not_called()
+            apply_change(challenge, "eks", expired=False)
+            scale.assert_called_once_with(
+                challenge.pk, trigger_source="challenge_end_date_changed"
+            )
 
     def test_end_date_change_skipped_for_unapproved_challenge_without_workers(
         self,
@@ -6185,7 +6193,7 @@ class TestHandleEndDateChange(TestCase):
         challenge.end_date = timezone.now() + timedelta(days=60)
 
         with patch("challenges.aws_utils.start_workers") as mock_start:
-            apply_change(challenge, "end_date")
+            apply_change(challenge, "end_date", expired=False)
             mock_start.assert_not_called()
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
@@ -6211,7 +6219,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        apply_change(challenge, "end_date")
+        apply_change(challenge, "end_date", expired=False)
 
         mock_update_schedule.assert_called_once_with(challenge)
 

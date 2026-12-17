@@ -6,6 +6,7 @@ from functools import partial
 
 from challenges import aws_utils as aws
 from challenges.models import Challenge
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -43,14 +44,20 @@ def retry_updates():
     now = timezone.now()
     due = PendingChallengeUpdate.objects.filter(
         Q(challenge__is_disabled=False)
-        | Q(operation="end_date", challenge__end_date__lte=now),
+        | (
+            Q(operation__in=("end_date", "eks"))
+            & (
+                Q(challenge__end_date__lte=now)
+                | Q(challenge__end_date__isnull=True)
+            )
+        ),
         requested_at__lte=now - timedelta(minutes=5),
     ).values_list("pk", flat=True)
     for pk in due.iterator():
         enqueue_update(pk)
 
 
-def apply_change(challenge, operation):
+def apply_change(challenge, operation, *, expired):
     if operation == "sqs_retention_period":
         return aws.update_sqs_retention_period(challenge)
     if operation == "restart":
@@ -59,16 +66,18 @@ def apply_change(challenge, operation):
         ):
             return aws.restart_workers([challenge])
         return None
-    if operation != "end_date":
-        raise ValueError("Unknown challenge update.")
     if challenge.uses_ec2_worker or challenge.remote_evaluation:
         return None
-    if challenge.is_docker_based:
+    if operation == "eks":
+        if not challenge.is_docker_based:
+            return None
         return aws.trigger_eks_node_autoscale(
             challenge.pk,
             trigger_source="challenge_end_date_changed",
         )
-    if challenge.end_date and challenge.end_date > timezone.now():
+    if operation != "end_date":
+        raise ValueError("Unknown challenge update.")
+    if not expired:
         if not challenge.approved_by_admin and challenge.workers is None:
             return None
         # ECS may have committed a create or delete just before the caller's
@@ -116,27 +125,41 @@ def process_update(pk):
     )
     if challenge is None or pending is None:
         return
-    teardown = pending.operation == "end_date" and (
-        not challenge.end_date or challenge.end_date <= timezone.now()
-    )
-    if challenge.is_disabled and not teardown:
+    now = timezone.now()
+    expired = not challenge.end_date or challenge.end_date <= now
+    if challenge.is_disabled and not (
+        expired and pending.operation in {"end_date", "eks"}
+    ):
         # Retry the stored settings if staff re-enable this challenge.
         return
     if (
-        teardown
-        and not (
-            challenge.is_docker_based
-            or challenge.remote_evaluation
-            or challenge.uses_ec2_worker
-        )
-        and Submission.objects.filter(
-            challenge_phase__challenge=challenge,
-            status__in=(*PENDING_STATUSES, Submission.SUBMITTING),
-        ).exists()
+        expired
+        and pending.operation == "end_date"
+        and not (challenge.remote_evaluation or challenge.uses_ec2_worker)
     ):
-        # Deadline changes and scheduled callbacks share this drain check.
+        submissions = Submission.objects.filter(
+            challenge_phase__challenge=challenge
+        )
+        # Only abandon unsubmitted reservations once their part URLs have
+        # expired. The admission lock prevents a concurrent handoff.
+        submissions.filter(
+            status=Submission.SUBMITTING,
+            submitted_at__lte=now
+            - timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME),
+        ).update(status=Submission.CANCELLED, modified_at=now)
+        if submissions.filter(
+            status__in=(*PENDING_STATUSES, Submission.SUBMITTING)
+        ).exists():
+            return
+    result = apply_change(challenge, pending.operation, expired=expired)
+    if (
+        pending.operation == "end_date"
+        and not expired
+        and challenge.end_date <= timezone.now()
+    ):
+        # The deadline passed during renewal. A retry must check the drain
+        # before switching operations, even if no new schedule was created.
         return
-    result = apply_change(challenge, pending.operation)
     if result is False or (
         isinstance(result, dict)
         and ("error" in result or result.get("failures"))

@@ -6,6 +6,15 @@ import django.utils.timezone
 
 def require_drained_updates(apps, schema_editor):
     pending = apps.get_model("jobs", "PendingChallengeUpdate")
+    submissions = apps.get_model("jobs", "Submission")
+    if (
+        submissions.objects.using(schema_editor.connection.alias)
+        .filter(status="submitting")
+        .exists()
+    ):
+        raise IrreversibleError(
+            "Drain multipart reservations before rolling back."
+        )
     if pending.objects.using(schema_editor.connection.alias).exists():
         raise IrreversibleError(
             "Reconcile pending challenge updates before removing the queue."
@@ -22,6 +31,11 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.AddField(
+            model_name="submission",
+            name="multipart_completed_at",
+            field=models.DateTimeField(blank=True, null=True),
+        ),
         migrations.CreateModel(
             name="PendingChallengeUpdate",
             fields=[

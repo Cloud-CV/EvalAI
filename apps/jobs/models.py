@@ -105,6 +105,8 @@ class Submission(TimeStampedModel):
     # Set with static predictions or a downloaded URL input and cleared
     # after dispatch (see jobs.scoring_outbox).
     scoring_publish_pending_since = models.DateTimeField(null=True, blank=True)
+    # New multipart reservations stay SUBMITTING until explicit dispatch.
+    multipart_completed_at = models.DateTimeField(null=True, blank=True)
     # Model to store large submission file (> 400 MB's) URLs submitted by the
     # user
     input_file_url = models.URLField(max_length=1000, null=True, blank=True)

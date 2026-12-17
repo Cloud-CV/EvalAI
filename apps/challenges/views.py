@@ -5966,7 +5966,6 @@ def request_worker_cleanup(request, challenge_pk):
             pk=challenge_pk,
             uses_ec2_worker=False,
             remote_evaluation=False,
-            is_docker_based=False,
             end_date__isnull=False,
         )
         .first()
@@ -6116,9 +6115,10 @@ def clear_challenge_worker_state(request, challenge_pk):
 
     if not confirmed_teardown(challenge):
         return Response(status=status.HTTP_409_CONFLICT)
-    challenge.workers = None
-    challenge.task_def_arn = ""
-    challenge.save(update_fields=["workers", "task_def_arn"])
+    if challenge.workers is not None or challenge.task_def_arn:
+        challenge.workers = None
+        challenge.task_def_arn = ""
+        challenge.save(update_fields=["workers", "task_def_arn"])
 
     return Response(
         {

@@ -1419,7 +1419,10 @@ def create_service_by_challenge_pk(client, challenge, client_token):
             response = client.create_service(**definition)
             if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
                 challenge.workers = 1
-                challenge.save(update_fields=["workers"])
+                challenge.evaluation_module_error = None
+                challenge.save(
+                    update_fields=["workers", "evaluation_module_error"]
+                )
                 # Set up auto-scaling and schedule cleanup
                 scaling = setup_auto_scaling_for_service(challenge)
                 scheduled = schedule_challenge_cleanup(challenge)
@@ -1686,6 +1689,15 @@ def retire_worker_definition(challenge, client=None):
     return None
 
 
+def _owns_worker_service(challenge, service):
+    tags = {tag["key"]: tag["value"] for tag in service.get("tags", [])}
+    return (
+        service.get("status") == "ACTIVE"
+        and tags.get("managed_by") == "evalai"
+        and tags.get("challenge_pk") == str(challenge.pk)
+    )
+
+
 def reconcile_worker_service(challenge, *, renewing=True):
     """Reconcile ECS writes that may have outlived a rolled-back transaction."""
     if settings.DEBUG:
@@ -1712,17 +1724,26 @@ def reconcile_worker_service(challenge, *, renewing=True):
     if len(services) == 1 and not failures:
         service = services[0]
         if service.get("status") == "ACTIVE":
-            tags = {
-                tag["key"]: tag["value"] for tag in service.get("tags", [])
-            }
-            if tags.get("managed_by") != "evalai" or tags.get(
-                "challenge_pk"
-            ) != str(challenge.pk):
+            if not _owns_worker_service(challenge, service):
                 return False
             # An interrupted teardown may have removed scaling before the
             # service was deleted. Reapply the current policy on renewal.
-            if renewing and setup_auto_scaling_for_service(challenge) is False:
-                return False
+            if renewing:
+                if setup_auto_scaling_for_service(challenge) is False:
+                    return False
+                # Registering the target can move the desired count inside
+                # the configured bounds. Recheck identity and capacity.
+                result = client.describe_services(
+                    cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+                    services=[name],
+                    include=["TAGS"],
+                )
+                services = result.get("services", [])
+                if result.get("failures") or len(services) != 1:
+                    return False
+                service = services[0]
+                if not _owns_worker_service(challenge, service):
+                    return False
             if challenge.workers is None:
                 # Adopt a service that survived a transaction rollback.
                 challenge.workers = service["desiredCount"]

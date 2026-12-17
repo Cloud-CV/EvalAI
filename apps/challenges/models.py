@@ -898,6 +898,9 @@ def record_challenge_changes(
             continue
         if is_model_field_changed(instance, field):
             request_update(instance.pk, field)
+            if field == "end_date" and instance.is_docker_based:
+                # Node scaling and ECS worker cleanup can fail independently.
+                request_update(instance.pk, "eks")
             setattr(instance, f"_original_{field}", getattr(instance, field))
 
 

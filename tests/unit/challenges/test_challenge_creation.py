@@ -783,7 +783,11 @@ class ChallengeCreationTests(TransactionTestCase):
         self,
     ):
         challenge = self.worker_update(workers=None, expired=False)
-        self.ecs.describe_services.side_effect = [self.missing, self.active]
+        self.ecs.describe_services.side_effect = [
+            self.missing,
+            self.active,
+            self.active,
+        ]
         self.schedule.return_value = False
         self.deliver(pending=True)
         challenge.refresh_from_db()
@@ -875,6 +879,7 @@ class ChallengeCreationTests(TransactionTestCase):
             {"failures": [{"reason": "UNKNOWN"}]},
             {},
             self.active,
+            self.active,
         ]
         for _ in range(3):
             self.deliver(pending=True)
@@ -956,7 +961,11 @@ class ChallengeCreationTests(TransactionTestCase):
     def test_renewal_repairs_failed_scaling_after_creation(self):
         self.worker_update(workers=None, expired=False)
         self.scaling.side_effect = [False, True]
-        self.ecs.describe_services.side_effect = [self.missing, self.active]
+        self.ecs.describe_services.side_effect = [
+            self.missing,
+            self.active,
+            self.active,
+        ]
         self.deliver(pending=True)
         self.deliver(pending=False)
         self.ecs.create_service.assert_called_once()
@@ -979,6 +988,95 @@ class ChallengeCreationTests(TransactionTestCase):
         self.deliver(pending=False)
         self.reschedule.assert_called_once_with(challenge)
         self.ecs.create_service.assert_called_once()
+
+    def test_docker_service_start_retries_scaling_and_clears_the_previous_error(
+        self,
+    ):
+        from challenges.aws_utils import create_service_by_challenge_pk
+
+        challenge = self.worker_update(workers=None, expired=False)
+        self.pending.delete()
+        Challenge.objects.filter(pk=challenge.pk).update(
+            is_docker_based=True, evaluation_module_error="Previous failure"
+        )
+        challenge = Challenge.objects.get(pk=challenge.pk)
+        self.scaling.side_effect = [False, True]
+        with patch.object(apply_pending_challenge_update, "delay"):
+            create_service_by_challenge_pk(self.ecs, challenge, "start")
+        self.pending = PendingChallengeUpdate.objects.get(challenge=challenge)
+        self.deliver(pending=False)
+        self.assertEqual(self.scaling.call_count, 2)
+        self.reschedule.assert_called_once()
+        self.ecs.create_service.assert_called_once()
+        challenge.refresh_from_db()
+        self.assertFalse(challenge.evaluation_module_error)
+
+    def test_scheduled_cleanup_deletes_the_docker_service_after_drain(self):
+        from jobs.models import Submission
+        from participants.models import ParticipantTeam
+
+        challenge = self.worker_update()
+        self.pending.delete()
+        Challenge.objects.filter(pk=challenge.pk).update(is_docker_based=True)
+        phase = ChallengePhase.objects.create(
+            challenge=challenge, name="Run", codename="run"
+        )
+        team = ParticipantTeam.objects.create(
+            team_name="Team", created_by=self.user
+        )
+        entry = Submission.objects.create(
+            challenge_phase=phase, participant_team=team, created_by=self.user
+        )
+        url = reverse(
+            "challenges:request_worker_cleanup",
+            kwargs={"challenge_pk": challenge.pk},
+        )
+        with patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ), patch.object(apply_pending_challenge_update, "delay"):
+            self.assertEqual(APIClient().post(url, {}).status_code, 202)
+        self.pending = PendingChallengeUpdate.objects.get(challenge=challenge)
+        self.deliver(pending=True)
+        self.ecs.delete_service.assert_not_called()
+        Submission.objects.filter(pk=entry.pk).update(
+            status=Submission.FINISHED
+        )
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+
+    def test_retry_includes_disabled_challenge_without_a_deadline(self):
+        challenge = self.worker_update(disabled=True)
+        Challenge.objects.filter(pk=challenge.pk).update(end_date=None)
+        PendingChallengeUpdate.objects.update(
+            requested_at=timezone.now() - timedelta(hours=1)
+        )
+        with patch.object(apply_pending_challenge_update, "delay") as deliver:
+            retry_pending_challenge_updates()
+        deliver.assert_called_once_with(self.pending.pk)
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+
+    def test_renewal_uses_the_count_after_scaling(self):
+        challenge = self.worker_update(workers=0, expired=False)
+        before = {**self.active["services"][0], "desiredCount": 0}
+        self.ecs.describe_services.side_effect = [
+            {"services": [before]},
+            self.active,
+        ]
+        self.deliver(pending=False)
+        self.scaling.assert_called_once()
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.workers, 1)
+
+    def test_renewal_rechecks_service_ownership_after_scaling(self):
+        self.worker_update(workers=0, expired=False)
+        other = {**self.active["services"][0], "tags": []}
+        self.ecs.describe_services.side_effect = [
+            self.active,
+            {"services": [other]},
+        ]
+        self.deliver(pending=True)
+        self.reschedule.assert_not_called()
 
     def test_renewal_restores_scaling_even_with_a_stale_positive_count(self):
         challenge = self.worker_update(workers=2, expired=False)
@@ -1070,6 +1168,54 @@ class ChallengeCreationTests(TransactionTestCase):
         self.deliver(pending=False)
         self.ecs.delete_service.assert_called_once()
 
+    def test_abandoned_reservation_does_not_prevent_expired_cleanup(self):
+        from django.core.management import CommandError, call_command
+        from jobs.models import Submission
+        from participants.models import ParticipantTeam
+
+        challenge = self.worker_update()
+        phase = ChallengePhase.objects.create(
+            challenge=challenge, name="Run", codename="run"
+        )
+        team = ParticipantTeam.objects.create(
+            team_name="Team", created_by=self.user
+        )
+        entry = Submission.objects.create(
+            challenge_phase=phase, participant_team=team, created_by=self.user
+        )
+        row = Submission.objects.filter(pk=entry.pk)
+        row.update(
+            status=Submission.SUBMITTING,
+            submitted_at=timezone.now()
+            - timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME + 1),
+        )
+        with self.assertRaisesRegex(CommandError, "multipart"):
+            call_command("check_challenge_updates")
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+        self.assertEqual(row.get().status, Submission.CANCELLED)
+
+    def test_renewal_cannot_turn_into_teardown_after_skipping_the_drain_check(
+        self,
+    ):
+        challenge = self.worker_update(workers=0, expired=False)
+        from jobs import challenge_updates
+
+        apply = challenge_updates.apply_change
+
+        def after_deadline(*args, **kwargs):
+            with patch(
+                "jobs.challenge_updates.timezone.now",
+                return_value=challenge.end_date + timedelta(seconds=1),
+            ):
+                return apply(*args, **kwargs)
+
+        with patch.object(
+            challenge_updates, "apply_change", side_effect=after_deadline
+        ):
+            apply_pending_challenge_update(self.pending.pk)
+        self.ecs.delete_service.assert_not_called()
+
     def test_reenable_retries_deferred_edits(self):
         challenge = self.worker_update(workers=1, disabled=True, expired=False)
         self.pending.operation = "restart"
@@ -1141,4 +1287,4 @@ class ChallengeCreationTests(TransactionTestCase):
         challenge.refresh_from_db()
         self.assertEqual(challenge.workers, 2)
         self.assertEqual(challenge.task_def_arn, "current")
-        self.ecs.describe_services.assert_not_called()
+        self.ecs.describe_services.assert_called_once()
