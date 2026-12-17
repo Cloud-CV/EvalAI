@@ -313,3 +313,16 @@ class EvaluationLease(models.Model):
 
     class Meta:
         app_label = "jobs"
+
+
+class PendingChallengeUpdate(models.Model):
+    """Reconcile the latest committed settings for a challenge."""
+
+    challenge = models.ForeignKey(
+        "challenges.Challenge", on_delete=models.CASCADE, related_name="+"
+    )
+    operation = models.CharField(max_length=32)
+    requested_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        unique_together = (("challenge", "operation"),)

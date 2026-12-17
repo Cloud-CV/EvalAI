@@ -3439,32 +3439,21 @@ class TestRestartWorkersSignalCallback(TestCase):
         self.assertIsNone(result)
 
     @patch("challenges.aws_utils.settings")
-    @patch("challenges.aws_utils.restart_workers")
-    @patch(
-        "challenges.models.on_challenge_field_commit",
-        lambda obj, field, callback: callback(obj),
-    )
-    def test_restart_workers_signal_callback_restarts_workers(
-        self, mock_restart_workers, mock_settings
+    @patch("jobs.challenge_updates.request_update")
+    def test_restart_workers_signal_callback_requests_restart(
+        self, request_update, mock_settings
     ):
         mock_settings.DEBUG = False
-
-        mock_challenge = MagicMock()
-        mock_challenge.pk = 1
-        mock_challenge.id = 1
-
-        mock_restart_workers.return_value = {"count": 1, "failures": []}
-
+        challenge = MagicMock(pk=1, workers=1)
         restart_workers_signal_callback(
             sender=None,
-            instance=mock_challenge,
+            instance=challenge,
             field_name="evaluation_script",
         )
-
-        mock_restart_workers.assert_called_once()
+        request_update.assert_called_once_with(1, "restart")
 
     @patch("challenges.aws_utils.settings")
-    @patch("challenges.aws_utils.restart_workers")
+    @patch("jobs.challenge_updates.request_update")
     @patch("challenges.aws_utils._file_content_changed")
     def test_restart_workers_signal_callback_identical_content_skips(
         self,
@@ -5898,8 +5887,7 @@ class TestScheduleChallengeCleanup(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2026, 12, 31, 23, 59, 59)
 
-        # Should not raise, just log
-        schedule_challenge_cleanup(challenge)
+        self.assertIs(schedule_challenge_cleanup(challenge), False)
 
     @patch("challenges.aws_utils.settings", DEBUG=True)
     def test_schedule_cleanup_skipped_in_debug(self, mock_settings):
@@ -6027,8 +6015,7 @@ class TestUpdateChallengeCleanupSchedule(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2027, 6, 15, 12, 0, 0)
 
-        # Should not raise, just log the exception
-        update_challenge_cleanup_schedule(challenge)
+        self.assertIs(update_challenge_cleanup_schedule(challenge), False)
 
         mock_scheduler.update_schedule.assert_called_once()
 
@@ -6076,10 +6063,6 @@ class TestDeleteChallengeCleanupSchedule(unittest.TestCase):
         delete_challenge_cleanup_schedule(challenge)
 
 
-@patch(
-    "challenges.models.on_challenge_field_commit",
-    lambda obj, field, callback: callback(obj),
-)
 class TestHandleEndDateChange(TestCase):
     @patch("challenges.aws_utils.start_workers")
     def test_end_date_extended_after_cleanup_recreates_workers(
@@ -6089,8 +6072,8 @@ class TestHandleEndDateChange(TestCase):
         recreate everything."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6103,9 +6086,7 @@ class TestHandleEndDateChange(TestCase):
 
         mock_start_workers.return_value = {"count": 1, "failures": []}
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date")
 
         mock_start_workers.assert_called_once_with([challenge])
 
@@ -6117,8 +6098,8 @@ class TestHandleEndDateChange(TestCase):
         just reschedule the cleanup."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6129,9 +6110,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date")
 
         mock_update_schedule.assert_called_once_with(challenge)
 
@@ -6140,8 +6119,8 @@ class TestHandleEndDateChange(TestCase):
         """When end_date is changed to the past, trigger cleanup."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6154,9 +6133,7 @@ class TestHandleEndDateChange(TestCase):
 
         mock_delete_workers.return_value = {"count": 1, "failures": []}
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date")
 
         mock_delete_workers.assert_called_once_with([challenge])
 
@@ -6164,8 +6141,8 @@ class TestHandleEndDateChange(TestCase):
         """Docker-based challenges should be skipped."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = True
@@ -6180,9 +6157,7 @@ class TestHandleEndDateChange(TestCase):
         with patch(
             "challenges.aws_utils.update_challenge_cleanup_schedule"
         ) as mock_update:
-            handle_end_date_change_for_challenge(
-                sender=None, instance=challenge, created=False
-            )
+            apply_change(challenge, "end_date")
             mock_update.assert_not_called()
 
     def test_end_date_change_skipped_for_unapproved_challenge_without_workers(
@@ -6191,8 +6166,8 @@ class TestHandleEndDateChange(TestCase):
         """Unapproved challenges with no workers should be skipped."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6204,9 +6179,7 @@ class TestHandleEndDateChange(TestCase):
         challenge.end_date = timezone.now() + timedelta(days=60)
 
         with patch("challenges.aws_utils.start_workers") as mock_start:
-            handle_end_date_change_for_challenge(
-                sender=None, instance=challenge, created=False
-            )
+            apply_change(challenge, "end_date")
             mock_start.assert_not_called()
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
@@ -6217,8 +6190,8 @@ class TestHandleEndDateChange(TestCase):
         testing) should still update the EventBridge schedule."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6229,9 +6202,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date")
 
         mock_update_schedule.assert_called_once_with(challenge)
 
@@ -6239,15 +6210,15 @@ class TestHandleEndDateChange(TestCase):
         """New challenge creation should not trigger end_date handler."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
+        from challenges.models import record_challenge_changes
         from django.utils import timezone
 
         challenge = MagicMock()
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        with patch("challenges.aws_utils.start_workers") as mock_start:
-            handle_end_date_change_for_challenge(
+        with patch("jobs.challenge_updates.request_update") as mock_start:
+            record_challenge_changes(
                 sender=None, instance=challenge, created=True
             )
             mock_start.assert_not_called()

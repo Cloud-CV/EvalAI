@@ -6,7 +6,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.postgres.fields import ArrayField, JSONField
 from django.core import serializers
-from django.db import models, transaction
+from django.db import models
 from django.db.models import signals
 from django.db.models.signals import pre_save
 from django.dispatch import receiver
@@ -885,67 +885,20 @@ def sync_eks_nodegroup_config_for_challenge(
     aws.eks_nodegroup_config_change_callback(instance)
 
 
-def on_challenge_field_commit(instance, field, callback):
-    # More saves may follow in this transaction. Mark this change as seen
-    # now and only act if the committed challenge still has the new value.
-    value = getattr(instance, field)
-    setattr(instance, f"_original_{field}", value)
-    model, pk = type(instance), instance.pk
-
-    def apply():
-        current = model.objects.filter(pk=pk, **{field: value}).first()
-        if current is not None:
-            callback(current)
-
-    transaction.on_commit(apply)
-
-
 @receiver(signals.post_save, sender="challenges.Challenge")
-def update_sqs_retention_period_for_challenge(
-    sender, instance, created, **kwargs
+def record_challenge_changes(
+    sender, instance, created, update_fields=None, **kwargs
 ):
-    import challenges.aws_utils as aws
-
-    def queue_update(challenge):
-        payload = serializers.serialize(
-            "json", [challenge], fields=("queue", "sqs_retention_period")
-        )
-        aws.update_sqs_retention_period_task.delay(payload)
-
-    field = "sqs_retention_period"
-    if not created and is_model_field_changed(instance, field):
-        on_challenge_field_commit(instance, field, queue_update)
-
-
-@receiver(signals.post_save, sender="challenges.Challenge")
-def handle_end_date_change_for_challenge(sender, instance, created, **kwargs):
-    if not created and is_model_field_changed(instance, "end_date"):
-        on_challenge_field_commit(instance, "end_date", _apply_end_date_change)
-
-
-def _apply_end_date_change(challenge):
-    """Reconcile workers and the cleanup schedule after a date change commits."""
-    import challenges.aws_utils as aws
-
-    if challenge.uses_ec2_worker or challenge.remote_evaluation:
+    if created:
         return
-    if challenge.is_docker_based:
-        aws.trigger_eks_node_autoscale(
-            challenge.pk,
-            trigger_source="challenge_end_date_changed",
-        )
-        return
+    from jobs.challenge_updates import request_update
 
-    # Host testing can start workers even before approval.
-    if not challenge.approved_by_admin and challenge.workers is None:
-        return
-    if challenge.end_date and challenge.end_date > timezone.now():
-        if challenge.workers is None:
-            aws.start_workers([challenge])
-        else:
-            aws.update_challenge_cleanup_schedule(challenge)
-    elif challenge.workers is not None:
-        aws.delete_workers([challenge])
+    for field in ("sqs_retention_period", "end_date"):
+        if update_fields is not None and field not in update_fields:
+            continue
+        if is_model_field_changed(instance, field):
+            request_update(instance.pk, field)
+            setattr(instance, f"_original_{field}", getattr(instance, field))
 
 
 class DatasetSplit(TimeStampedModel):

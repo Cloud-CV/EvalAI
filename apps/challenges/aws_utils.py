@@ -871,12 +871,11 @@ def schedule_challenge_cleanup(challenge):
             challenge.pk,
             challenge.end_date,
         )
-    except ClientError as e:
-        logger.exception(
-            "Failed to schedule cleanup for challenge %s: %s",
-            challenge.pk,
-            e,
+    except ClientError:
+        logger.warning(
+            "Could not schedule cleanup for challenge %s.", challenge.pk
         )
+        return False
 
 
 def update_challenge_cleanup_schedule(challenge):
@@ -937,13 +936,11 @@ def update_challenge_cleanup_schedule(challenge):
         error_code = e.response.get("Error", {}).get("Code")
         if error_code == "ResourceNotFoundException":
             # Schedule was already fired and auto-deleted; create a new one
-            schedule_challenge_cleanup(challenge)
-        else:
-            logger.exception(
-                "Failed to update cleanup schedule for challenge %s: %s",
-                challenge.pk,
-                e,
-            )
+            return schedule_challenge_cleanup(challenge)
+        logger.warning(
+            "Could not update cleanup for challenge %s.", challenge.pk
+        )
+        return False
 
 
 def delete_challenge_cleanup_schedule(challenge):
@@ -1107,12 +1104,11 @@ def trigger_eks_node_autoscale(
             InvocationType="Event",
             Payload=json.dumps(payload).encode("utf-8"),
         )
-    except (ClientError, BotoCoreError) as err:
-        logger.exception(
-            "Failed to invoke autoscale Lambda for challenge %s: %s",
-            challenge_pk,
-            err,
+    except (ClientError, BotoCoreError):
+        logger.warning(
+            "Could not request autoscaling for challenge %s.", challenge_pk
         )
+        return False
 
 
 def client_token_generator(challenge_pk):
@@ -1572,7 +1568,7 @@ def update_service_by_challenge_pk(
                         == HTTPStatus.OK
                     ):
                         challenge.workers = num_of_tasks
-                        challenge.save()
+                        challenge.save(update_fields=["workers"])
                     return response
                 except ClientError as retry_error:
                     logger.exception(retry_error)
@@ -1582,7 +1578,7 @@ def update_service_by_challenge_pk(
 
     if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
         challenge.workers = num_of_tasks
-        challenge.save()
+        challenge.save(update_fields=["workers"])
         if not force_new_deployment:
             _sync_challenge_task_def_from_service(
                 client, challenge, service_name
@@ -1631,7 +1627,7 @@ def delete_service_by_challenge_pk(challenge):
         response = client.delete_service(**kwargs)
         if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
             challenge.workers = None
-            challenge.save()
+            challenge.save(update_fields=["workers"])
             if challenge.task_def_arn:
                 try:
                     client.deregister_task_definition(
@@ -1650,7 +1646,7 @@ def delete_service_by_challenge_pk(challenge):
                         challenge.pk,
                     )
             challenge.task_def_arn = ""
-            challenge.save()
+            challenge.save(update_fields=["task_def_arn"])
         return response
     except ClientError as e:
         # Handle ServiceNotFoundException gracefully - if the service doesn't exist,
@@ -1663,7 +1659,7 @@ def delete_service_by_challenge_pk(challenge):
                 challenge.pk,
             )
             challenge.workers = None
-            challenge.save()
+            challenge.save(update_fields=["workers"])
             # Try to deregister task definition if it exists, but don't fail if
             # it doesn't
             if challenge.task_def_arn:
@@ -1674,7 +1670,7 @@ def delete_service_by_challenge_pk(challenge):
                 except ClientError:
                     pass  # Task definition may not exist either
             challenge.task_def_arn = ""
-            challenge.save()
+            challenge.save(update_fields=["task_def_arn"])
             # Return a success-like response
             return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
         logger.exception(e)
@@ -2122,7 +2118,7 @@ def start_workers(queryset):
             # Clear any OOM or evaluation module error on successful start
             if challenge.evaluation_module_error:
                 challenge.evaluation_module_error = None
-                challenge.save()
+                challenge.save(update_fields=["evaluation_module_error"])
             count += 1
         else:
             response = "Please select challenge with inactive workers only."
@@ -2503,45 +2499,27 @@ def _file_content_changed(old_field, new_field):
 
 
 def restart_workers_signal_callback(sender, instance, field_name, **kwargs):
-    """
-    Called when either evaluation_script or test_annotation_script for challenge
-    is updated, to restart the challenge workers.
-    """
+    """Record a single restart for a change in worker input content."""
     if settings.DEBUG:
         return
-
-    prev = getattr(instance, f"_original_{field_name}")
-    curr = getattr(instance, f"{field_name}")
-
-    if field_name == "evaluation_script":
-        instance._original_evaluation_script = curr
-    elif field_name == "test_annotation":
-        instance._original_test_annotation = curr
-
-    if not _file_content_changed(prev, curr):
+    fields = kwargs.get("update_fields")
+    if fields is not None and field_name not in fields:
+        return
+    previous = getattr(instance, f"_original_{field_name}")
+    current = getattr(instance, field_name)
+    setattr(instance, f"_original_{field_name}", current)
+    # Unchanged fields can still refer to unavailable storage. Only read
+    # file contents when the model actually received a replacement.
+    if previous is current or not _file_content_changed(previous, current):
         return
 
-    from .models import on_challenge_field_commit
+    from jobs.challenge_updates import request_update
 
-    def restart(current):
-        challenge = (
-            current.challenge if field_name == "test_annotation" else current
-        )
-        response = restart_workers([challenge])
-        if response["count"] != 1:
-            logger.warning(
-                "Could not restart workers for challenge %s after %s changed.",
-                challenge.pk,
-                field_name,
-            )
-        else:
-            logger.info(
-                "Workers restarted successfully for challenge %s after %s changed.",
-                challenge.pk,
-                field_name,
-            )
-
-    on_challenge_field_commit(instance, field_name, restart)
+    challenge = (
+        instance.challenge if field_name == "test_annotation" else instance
+    )
+    if challenge.workers not in (None, 0):
+        request_update(challenge.pk, "restart")
 
 
 def get_logs_from_cloudwatch(

@@ -4490,41 +4490,67 @@ def _process_github_upload(
     serializer.is_valid(raise_exception=True)
     written_files = []
     with tempfile.TemporaryDirectory() as folder:
-        response = _apply_github_upload(
-            request,
-            challenge_host_team,
-            challenge,
-            serializer.validated_data,
-            folder,
-            validate_only,
-            written_files,
-        )
+        try:
+            response = _apply_github_upload(
+                request,
+                challenge_host_team,
+                challenge,
+                serializer.validated_data,
+                folder,
+                validate_only,
+                written_files,
+            )
+        except Exception:
+            _discard_rolled_back_files(written_files)
+            raise
         if response.status_code >= 400:
             _discard_rolled_back_files(written_files)
         return response
 
 
+def _store_github_file(instance, name, upload, written_files):
+    # Store each validated upload explicitly. Model.save() can fail after
+    # one field has been written but before a second field or the row.
+    field = instance._meta.get_field(name)
+    stored = field.attr_class(instance, field, None)
+    stored.save(upload.name, upload, save=False)
+    written_files.append(stored)
+    return stored.name
+
+
 def _save_github_files(serializer, written_files):
-    instance = serializer.save()
-    # Track only files supplied by this request, never unchanged fields.
+    instance = serializer.instance or serializer.Meta.model()
+    saved = {}
     for name in ("image", "evaluation_script", "test_annotation"):
-        if serializer.validated_data.get(name):
-            written_files.append(getattr(instance, name))
+        upload = serializer.validated_data.get(name)
+        if upload:
+            saved[name] = _store_github_file(
+                instance, name, upload, written_files
+            )
+    serializer.save(**saved)
+
+
+def _save_github_archive(challenge, upload, written_files):
+    name = _store_github_file(
+        ChallengeConfiguration(challenge=challenge),
+        "zip_configuration",
+        upload["zip_configuration"],
+        written_files,
+    )
+    ChallengeConfiguration.objects.update_or_create(
+        challenge=challenge, defaults={**upload, "zip_configuration": name}
+    )
 
 
 def _discard_rolled_back_files(written_files):
-    # Storage writes survive a database rollback. Recheck the live references
+    # Storage writes survive a database rollback. Recheck live references
     # before deleting a generated file, including on a failed update.
     for field in written_files:
-        if (
-            not field
-            or field.field.model.objects.filter(
-                **{field.field.name: field.name}
-            ).exists()
-        ):
-            continue
         try:
-            field.storage.delete(field.name)
+            if not field.field.model.objects.filter(
+                **{field.field.name: field.name}
+            ).exists():
+                field.storage.delete(field.name)
         except Exception:
             logger.warning("Could not remove an unused challenge upload.")
 
@@ -4742,6 +4768,7 @@ def _apply_github_upload(
                                 "exist.".format(data["challenge_phase_id"])
                             )
                             response_data = {"error": message}
+                            transaction.set_rollback(True)
                             return Response(
                                 response_data, status.HTTP_406_NOT_ACCEPTABLE
                             )
@@ -4755,6 +4782,7 @@ def _apply_github_upload(
                                 )
                             )
                             response_data = {"error": message}
+                            transaction.set_rollback(True)
                             return Response(
                                 response_data, status.HTTP_406_NOT_ACCEPTABLE
                             )
@@ -4769,6 +4797,7 @@ def _apply_github_upload(
                                 "exist.".format(data["dataset_split_id"])
                             )
                             response_data = {"error": message}
+                            transaction.set_rollback(True)
                             return Response(
                                 response_data, status.HTTP_406_NOT_ACCEPTABLE
                             )
@@ -4807,10 +4836,7 @@ def _apply_github_upload(
                             error_messages = f"challenge phase split (phase:{data['challenge_phase_id']}, leaderboard:{data['leaderboard_id']}, dataset split: {data['dataset_split_id']}):{str(serializer.errors)}"
                             raise RuntimeError()
 
-                zip_config = ChallengeConfiguration.objects.create(
-                    challenge=challenge, **upload
-                )
-                written_files.append(zip_config.zip_configuration)
+                _save_github_archive(challenge, upload, written_files)
                 if not challenge.is_docker_based:
                     # Add the Challenge Host as a test participant.
                     emails = challenge_host_team.get_all_challenge_host_email()
@@ -5130,6 +5156,7 @@ def _apply_github_upload(
                             "exist.".format(data["challenge_phase_id"])
                         )
                         response_data = {"error": message}
+                        transaction.set_rollback(True)
                         return Response(
                             response_data, status.HTTP_406_NOT_ACCEPTABLE
                         )
@@ -5143,6 +5170,7 @@ def _apply_github_upload(
                             )
                         )
                         response_data = {"error": message}
+                        transaction.set_rollback(True)
                         return Response(
                             response_data, status.HTTP_406_NOT_ACCEPTABLE
                         )
@@ -5156,6 +5184,7 @@ def _apply_github_upload(
                             )
                         )
                         response_data = {"error": message}
+                        transaction.set_rollback(True)
                         return Response(
                             response_data, status.HTTP_406_NOT_ACCEPTABLE
                         )
@@ -5204,10 +5233,7 @@ def _apply_github_upload(
                         )
                         raise RuntimeError()
 
-                config, _ = ChallengeConfiguration.objects.update_or_create(
-                    challenge=challenge, defaults=upload
-                )
-                written_files.append(config.zip_configuration)
+                _save_github_archive(challenge, upload, written_files)
                 response_data = {
                     "Success": (
                         "The challenge {} has been updated "

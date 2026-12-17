@@ -1,4 +1,3 @@
-import json
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -8,16 +7,22 @@ from unittest import skipUnless
 from unittest.mock import Mock, patch
 
 from allauth.account.models import EmailAddress
-from challenges.models import Challenge, ChallengeConfiguration
-from challenges.views import extract_zip_file
+from challenges.models import Challenge, ChallengeConfiguration, ChallengePhase
+from challenges.views import extract_zip_file, validate_challenge_config_util
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.files.storage import FileSystemStorage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, transaction
 from django.test import TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 from hosts.models import ChallengeHost, ChallengeHostTeam
+from jobs.models import PendingChallengeUpdate
+from jobs.tasks import (
+    apply_pending_challenge_update,
+    retry_pending_challenge_updates,
+)
 from rest_framework.test import APIClient
 
 
@@ -330,8 +335,90 @@ class ChallengeCreationTests(TransactionTestCase):
                             "original.zip",
                         )
 
-    @patch("challenges.aws_utils.update_sqs_retention_period_task.delay")
+    def rejected_github_upload(self, challenge, expected):
+        response = self.upload(
+            "challenges:create_or_update_github_challenge",
+            lambda: None,
+            GITHUB_REPOSITORY="https://github.com/example/benchmark",
+        )
+        self.assertEqual(response.status_code, expected)
+        self.assertFalse(ChallengePhase.objects.exists())
+        if challenge is None:
+            self.assertFalse(Challenge.objects.exists())
+            self.assertFalse(ChallengeConfiguration.objects.exists())
+        else:
+            challenge.refresh_from_db()
+            self.assertEqual(challenge.title, "First challenge")
+            self.assertEqual(
+                ChallengeConfiguration.objects.get().zip_configuration.name,
+                "original.zip",
+            )
+
+    def test_missing_phase_split_references_roll_back_every_write(self):
+        for creating in (True, False):
+            challenge = None if creating else self.existing_challenge()
+            for reference in (
+                "challenge_phase_id",
+                "leaderboard_id",
+                "dataset_split_id",
+            ):
+
+                def missing_reference(*args, **kwargs):
+                    errors, config, files = validate_challenge_config_util(
+                        *args, **kwargs
+                    )
+                    config["challenge_phase_splits"][0][reference] = 999
+                    return errors, config, files
+
+                with self.subTest(
+                    creating=creating, reference=reference
+                ), patch(
+                    "challenges.views.validate_challenge_config_util",
+                    side_effect=missing_reference,
+                ):
+                    self.rejected_github_upload(challenge, 406)
+
+    def test_script_storage_failure_cleans_up_an_already_written_logo(self):
+        save = FileSystemStorage._save
+        writes = []
+
+        def save_image(storage, name, content):
+            if name.startswith("evaluation_scripts/"):
+                raise OSError("Write failed")
+            writes.append(name)
+            return save(storage, name, content)
+
+        with patch.object(FileSystemStorage, "_save", save_image):
+            self.rejected_github_upload(None, 400)
+        self.assertTrue(any(name.startswith("logos/") for name in writes))
+
+    def test_database_error_after_storing_file_removes_new_files(self):
+        for creating in (True, False):
+            challenge = None if creating else self.existing_challenge()
+            for model in (ChallengePhase, ChallengeConfiguration):
+                saved = []
+                save = model.save
+
+                def fail_after_save(instance, *args, **kwargs):
+                    save(instance, *args, **kwargs)
+                    saved.append(instance.pk)
+                    raise RuntimeError("Late database error")
+
+                with self.subTest(
+                    creating=creating, model=model
+                ), patch.object(model, "save", fail_after_save):
+                    self.rejected_github_upload(challenge, 400)
+                    self.assertEqual(len(saved), 1)
+
+    @patch(
+        "challenges.aws_utils.update_sqs_retention_period",
+        return_value={"message": "OK"},
+    )
     @patch("challenges.aws_utils.delete_workers")
+    @patch(
+        "jobs.tasks.apply_pending_challenge_update.delay",
+        lambda pk: apply_pending_challenge_update(pk),
+    )
     def test_queue_and_worker_changes_only_follow_committed_metadata(
         self, delete, retention
     ):
@@ -354,21 +441,23 @@ class ChallengeCreationTests(TransactionTestCase):
                 retention.assert_not_called()
         delete.assert_called_once_with([challenge])
         retention.assert_called_once()
-        (payload,) = json.loads(retention.call_args.args[0])
         self.assertEqual(
-            payload["fields"],
-            {
-                "queue": challenge.queue,
-                "sqs_retention_period": challenge.sqs_retention_period,
-            },
+            retention.call_args.args[0].sqs_retention_period,
+            challenge.sqs_retention_period,
         )
+        self.assertFalse(PendingChallengeUpdate.objects.exists())
 
     @patch(
         "challenges.aws_utils.restart_workers",
         return_value={"count": 1, "failures": []},
     )
+    @patch(
+        "jobs.tasks.apply_pending_challenge_update.delay",
+        lambda pk: apply_pending_challenge_update(pk),
+    )
     def test_worker_restart_waits_for_committed_script(self, restart):
         challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(workers=1)
         restart.reset_mock()
         with TemporaryDirectory() as media, self.settings(
             MEDIA_ROOT=media, DEBUG=False
@@ -388,6 +477,10 @@ class ChallengeCreationTests(TransactionTestCase):
         restart.assert_called_once_with([challenge])
 
     @patch("challenges.aws_utils.trigger_eks_node_autoscale")
+    @patch(
+        "jobs.tasks.apply_pending_challenge_update.delay",
+        lambda pk: apply_pending_challenge_update(pk),
+    )
     def test_rejected_docker_change_does_not_trigger_autoscale(
         self, autoscale
     ):
@@ -431,6 +524,10 @@ class ChallengeCreationTests(TransactionTestCase):
 
     @patch("challenges.aws_utils.delete_workers")
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch(
+        "jobs.tasks.apply_pending_challenge_update.delay",
+        lambda pk: apply_pending_challenge_update(pk),
+    )
     def test_only_the_final_date_in_a_transaction_has_an_effect(
         self, schedule, delete
     ):
@@ -445,3 +542,162 @@ class ChallengeCreationTests(TransactionTestCase):
             delete.assert_not_called()
         schedule.assert_called_once_with(challenge)
         delete.assert_not_called()
+
+    @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    def test_dispatch_failure_preserves_committed_changes_and_other_work(
+        self, schedule
+    ):
+        challenge = self.existing_challenge()
+        challenge.workers = 1
+        challenge.save(update_fields=["workers"])
+        with patch.object(
+            apply_pending_challenge_update,
+            "delay",
+            side_effect=RuntimeError("Broker offline"),
+        ) as dispatch:
+            with transaction.atomic():
+                challenge.sqs_retention_period += 10
+                challenge.end_date += timedelta(days=1)
+                challenge.save()
+                dispatch.assert_not_called()
+        self.assertEqual(dispatch.call_count, 2)
+        self.assertEqual(PendingChallengeUpdate.objects.count(), 2)
+        self.assertTrue(
+            Challenge.objects.filter(
+                pk=challenge.pk, end_date=challenge.end_date
+            ).exists()
+        )
+        PendingChallengeUpdate.objects.update(
+            requested_at=timezone.now() - timedelta(hours=1)
+        )
+        with patch.object(
+            apply_pending_challenge_update,
+            "delay",
+            side_effect=apply_pending_challenge_update,
+        ), patch(
+            "challenges.aws_utils.update_sqs_retention_period",
+            side_effect=[{"error": "Service unavailable"}, {"message": "OK"}],
+        ) as retention:
+            retry_pending_challenge_updates()
+            schedule.assert_called_once_with(challenge)
+            pending = PendingChallengeUpdate.objects.get()
+            apply_pending_challenge_update(pending.pk)
+            apply_pending_challenge_update(pending.pk)
+        self.assertEqual(retention.call_count, 2)
+        self.assertFalse(PendingChallengeUpdate.objects.exists())
+
+    @patch(
+        "challenges.aws_utils.restart_workers",
+        return_value={"count": 1, "failures": []},
+    )
+    def test_identical_reupload_still_restarts_the_changed_script(
+        self, restart
+    ):
+        challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(workers=1)
+        with TemporaryDirectory() as media, self.settings(
+            MEDIA_ROOT=media, DEBUG=False
+        ), patch.object(apply_pending_challenge_update, "delay"):
+            for filename in ("first.zip", "copy.zip"):
+                challenge = Challenge.objects.get(pk=challenge.pk)
+                challenge.evaluation_script = SimpleUploadedFile(
+                    filename, b"new content"
+                )
+                challenge.save(update_fields=["evaluation_script"])
+            current = challenge.evaluation_script.name
+            pending = PendingChallengeUpdate.objects.get()
+            apply_pending_challenge_update(pending.pk)
+            restart.assert_called_once_with([challenge])
+            self.assertEqual(
+                restart.call_args.args[0][0].evaluation_script.name, current
+            )
+            self.assertFalse(PendingChallengeUpdate.objects.exists())
+
+    @patch("challenges.aws_utils.delete_workers")
+    @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    def test_undelivered_teardown_rechecks_the_current_end_date(
+        self, schedule, delete
+    ):
+        challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(workers=1)
+        with patch.object(apply_pending_challenge_update, "delay"):
+            challenge = Challenge.objects.get(pk=challenge.pk)
+            challenge.end_date = timezone.now() - timedelta(days=1)
+            challenge.save(update_fields=["end_date"])
+            earlier = PendingChallengeUpdate.objects.get()
+            challenge.end_date = timezone.now() + timedelta(days=1)
+            challenge.save(update_fields=["end_date"])
+        apply_pending_challenge_update(earlier.pk)
+        delete.assert_not_called()
+        schedule.assert_called_once_with(challenge)
+        self.assertFalse(PendingChallengeUpdate.objects.exists())
+
+    @skipUnless(
+        connection.vendor == "postgresql", "Requires PostgreSQL row locks"
+    )
+    @patch("challenges.aws_utils.delete_workers")
+    def test_teardown_holds_challenge_lock_through_service_change(
+        self, delete
+    ):
+        from django.db import OperationalError
+
+        challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(workers=1)
+        with patch.object(apply_pending_challenge_update, "delay"):
+            challenge.end_date = timezone.now() - timedelta(days=1)
+            challenge.save(update_fields=["end_date"])
+        pending = PendingChallengeUpdate.objects.get()
+
+        def attempt_renewal():
+            try:
+                with transaction.atomic():
+                    Challenge.objects.select_for_update(nowait=True).get(
+                        pk=challenge.pk
+                    )
+            except OperationalError as exc:
+                return exc.__cause__.pgcode
+            finally:
+                connection.close()
+
+        results = []
+
+        def teardown(challenges):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                results.append(pool.submit(attempt_renewal).result(timeout=10))
+            return {"count": 1, "failures": []}
+
+        delete.side_effect = teardown
+        apply_pending_challenge_update(pending.pk)
+        self.assertEqual(results, ["55P03"])  # lock_not_available
+        self.assertFalse(PendingChallengeUpdate.objects.exists())
+
+    @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    def test_interrupted_callback_and_worker_failure_are_recoverable(
+        self, schedule
+    ):
+        challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(workers=1)
+        with patch("jobs.challenge_updates.transaction.on_commit"):
+            challenge.end_date = timezone.now() + timedelta(days=7)
+            challenge.save(update_fields=["end_date"])
+        pending = PendingChallengeUpdate.objects.get()
+        with patch.object(apply_pending_challenge_update, "delay") as dispatch:
+            retry_pending_challenge_updates()
+            dispatch.assert_not_called()
+            PendingChallengeUpdate.objects.update(
+                requested_at=timezone.now() - timedelta(hours=1)
+            )
+            retry_pending_challenge_updates()
+            dispatch.assert_called_once_with(pending.pk)
+        schedule.side_effect = [
+            RuntimeError("Private provider response"),
+            False,
+            None,
+        ]
+        with self.assertLogs("jobs", level="WARNING") as logs:
+            for _ in range(2):
+                apply_pending_challenge_update(pending.pk)
+                self.assertTrue(PendingChallengeUpdate.objects.exists())
+        self.assertNotIn("Private provider response", str(logs.output))
+        apply_pending_challenge_update(pending.pk)
+        self.assertFalse(PendingChallengeUpdate.objects.exists())
