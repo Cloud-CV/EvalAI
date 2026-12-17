@@ -6,6 +6,17 @@ from .models import ChallengeHost, ChallengeHostTeam
 ACTIVE_HOST_STATUSES = (ChallengeHost.SELF, ChallengeHost.ACCEPTED)
 
 
+def eligible_host_admins(team_id):
+    """An admin must be able to sign in and pass HasVerifiedEmail."""
+    return ChallengeHost.objects.filter(
+        team_name_id=team_id,
+        status__in=ACTIVE_HOST_STATUSES,
+        permissions=ChallengeHost.ADMIN,
+        user__is_active=True,
+        user__emailaddress__verified=True,
+    )
+
+
 def get_active_host_memberships(user):
     """Only the founding host and accepted members have team privileges."""
     return ChallengeHost.objects.filter(
