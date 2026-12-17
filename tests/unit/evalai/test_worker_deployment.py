@@ -1,5 +1,6 @@
 """Exercise the deployment and startup guards without starting services."""
 
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -56,8 +57,12 @@ def test_recovery_preflight_checks_the_django_environment_without_echo(case):
 @pytest.mark.parametrize("valid", [False, True])
 def test_django_startup_requires_separate_recovery_identity(valid, tmp_path):
     path = DEPLOY.parents[2] / "docker/prod/django/container-start.sh"
+    checker = path.with_name("check_worker_recovery.py")
+    copied = tmp_path / "recovery check.py"
+    copied.write_text(checker.read_text())
     script = path.read_text().replace(
-        "/code/docker/prod/django/", f"{path.parent}/"
+        "/code/docker/prod/django/check_worker_recovery.py",
+        shlex.quote(str(copied)),
     )
     stub = """
 python() { "$PYTHON" "$@"; }

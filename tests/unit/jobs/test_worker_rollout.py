@@ -865,8 +865,241 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             queue="example", end_date=timezone.now() - timedelta(minutes=1)
         )
         verify_new_worker_activations()
-        self.assertFalse(PendingWorkerStart.objects.exists())
+        self.assertTrue(PendingWorkerStart.objects.exists())
         create.assert_called_once()
+        rows.update(end_date=timezone.now() + timedelta(hours=1))
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        create.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        with patch(
+            "challenges.aws_utils.setup_auto_scaling_for_service"
+        ), patch("challenges.aws_utils.schedule_challenge_cleanup"):
+            verify_new_worker_activations()
+        self.assertEqual(create.call_count, 2)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    def verified_docker(self, *, definition="verified"):
+        from challenges.models import (
+            VerifiedWorker,
+            WorkerDeployment,
+            worker_fingerprint,
+        )
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            is_docker_based=True,
+            workers=None,
+            task_def_arn=definition,
+            queue="example",
+            evaluation_script="",
+        )
+        deployment = WorkerDeployment.objects.create(
+            commit_id=self.revision, checking=False
+        )
+        VerifiedWorker.objects.create(
+            challenge=self.challenge,
+            deployment=deployment,
+            fingerprint=worker_fingerprint(self.challenge.pk),
+        )
+        return rows
+
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_start_retries_after_client_failure_and_both_reconciliation_errors(
+        self, client, scaling, schedule
+    ):
+        from unittest.mock import Mock
+
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.management.commands.worker_rollout import Command
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker()
+        ecs = Mock()
+        client.side_effect = [None, ecs, ecs]
+        request_code_upload_start(self.challenge.pk)
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        ecs.create_service.side_effect = [
+            {"ResponseMetadata": {"HTTPStatusCode": 503}},
+            {"ResponseMetadata": {"HTTPStatusCode": 200}},
+        ]
+        with patch.object(
+            Command, "prepare_activations", side_effect=CommandError
+        ):
+            with self.assertRaises(CommandError):
+                self.run_rollout("activate")
+        ecs.create_service.assert_called_once()
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        from challenges.models import WorkerDeployment
+
+        with patch.object(
+            Command,
+            "reconcile",
+            side_effect=[(WorkerDeployment.latest(), 0), CommandError()],
+        ):
+            with self.assertRaises(CommandError):
+                self.run_rollout("deploy")
+        self.assertEqual(ecs.create_service.call_count, 2)
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        self.assertEqual(rows.get().workers, 1)
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_start_rechecks_a_staff_disable_before_creation(self, client):
+        from unittest.mock import Mock
+
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker()
+        ecs = Mock()
+
+        def disable(*args, **kwargs):
+            rows.update(is_disabled=True)
+            return ecs
+
+        client.side_effect = disable
+        request_code_upload_start(self.challenge.pk)
+        ecs.create_service.assert_not_called()
+        self.assertTrue(rows.get().is_disabled)
+        self.assertTrue(PendingWorkerStart.objects.exists())
+
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_start_does_not_overwrite_a_concurrent_disable(
+        self, client, scaling, schedule
+    ):
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker()
+
+        rows.update(evaluation_module_error="old diagnostic")
+
+        def disable(**kwargs):
+            rows.update(
+                is_disabled=True, evaluation_module_error="new diagnostic"
+            )
+            return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+        client.return_value.create_service.side_effect = disable
+        request_code_upload_start(self.challenge.pk)
+        self.assertTrue(rows.get().is_disabled)
+        self.assertEqual(rows.get().evaluation_module_error, "new diagnostic")
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        rows.update(is_disabled=False)
+        self.run_rollout("activate")
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        client.return_value.create_service.assert_called_once()
+
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch(
+        "challenges.aws_utils.build_task_definition_dict",
+        return_value=({}, None),
+    )
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_start_reuses_the_request_after_first_registration(
+        self, client, build, scaling, schedule
+    ):
+        from botocore.exceptions import ReadTimeoutError
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker(definition="")
+        ecs = client.return_value
+        ok = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        ecs.register_task_definition.return_value = {
+            **ok,
+            "taskDefinition": {"taskDefinitionArn": "registered"},
+        }
+        ecs.create_service.side_effect = [
+            ReadTimeoutError(endpoint_url="https://example.invalid"),
+            ok,
+        ]
+        request_code_upload_start(self.challenge.pk)
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        self.run_rollout("activate")
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        self.assertEqual(rows.get().workers, 1)
+        ecs.register_task_definition.assert_called_once()
+        self.assertEqual(ecs.create_service.call_count, 2)
+        self.assertEqual(
+            ecs.create_service.call_args_list[0],
+            ecs.create_service.call_args_list[1],
+        )
+        self.assertEqual(
+            ecs.create_service.call_args.kwargs["taskDefinition"], "registered"
+        )
+
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_start_checks_a_changed_definition_against_the_existing_service(
+        self, client, scaling, schedule
+    ):
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker()
+        ecs = client.return_value
+        ecs.create_service.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 503}
+        }
+        request_code_upload_start(self.challenge.pk)
+        rows.update(task_def_arn="new")
+        service = {
+            "status": "ACTIVE",
+            "desiredCount": 1,
+            "taskDefinition": "new",
+            "tags": [],
+        }
+        ecs.describe_services.return_value = {"services": [service]}
+        self.run_rollout("activate")
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        ecs.create_service.assert_called_once()
+        service["tags"] = [
+            {"key": "managed_by", "value": "evalai"},
+            {"key": "challenge_pk", "value": str(self.challenge.pk)},
+        ]
+        self.run_rollout("activate")
+        self.assertEqual(rows.get().workers, 1)
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        ecs.create_service.assert_called_once()
+        scaling.assert_called_once()
+        schedule.assert_called_once()
+
+    def test_start_rotates_past_locked_rows(self):
+        from contextlib import contextmanager
+
+        from challenges.aws_utils import retry_code_upload_starts
+        from challenges.models import PendingWorkerStart
+
+        self.verified_docker()
+        ids = [
+            Challenge.objects.create(
+                title=f"Busy {i}",
+                creator=self.challenge_host_team,
+                start_date=self.challenge.start_date,
+                end_date=self.challenge.end_date,
+            ).pk
+            for i in range(10)
+        ] + [self.challenge.pk]
+        for pk in ids:
+            PendingWorkerStart.objects.create(challenge_id=pk)
+        attempted = []
+
+        @contextmanager
+        def busy(pk):
+            attempted.append(pk)
+            yield False
+
+        with patch("challenges.aws_utils.worker_change", busy):
+            retry_code_upload_starts(self.revision)
+            self.assertNotIn(self.challenge.pk, attempted)
+            retry_code_upload_starts(self.revision)
+        self.assertIn(self.challenge.pk, attempted)
+        self.assertEqual(PendingWorkerStart.objects.count(), 11)
 
     @patch("challenges.aws_utils.get_boto3_client")
     def test_duplicate_provisioning_does_not_recreate_an_existing_service(
@@ -884,7 +1117,167 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertFalse(PendingWorkerStart.objects.exists())
         client.assert_not_called()
 
-    def test_independent_confirmation_covers_queue_routing(self):
+    @patch("challenges.worker_rollout.get_boto3_client")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_rollout_checks_expired_memory_proposals_before_rebuilding(
+        self, workers, client
+    ):
+        from challenges.models import WorkerRecovery
+
+        event = self.begin_recovery()
+        self.assertEqual(self.recovery_request(**event), 200)
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=event["recovery_id"],
+                proposed_task_def_arn="resized",
+            ),
+            200,
+        )
+        WorkerRecovery.objects.update(expires_at=timezone.now())
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "release"
+        manager.ready.return_value = True
+        ecs = client.return_value
+        service = {"status": "ACTIVE", "taskDefinition": "unexpected"}
+        ecs.describe_services.return_value = {"services": [service]}
+        self.run_rollout("prepare")
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        manager.deploy.assert_not_called()
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        service["taskDefinition"] = "resized"
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "taskDefinitionArn": "resized",
+                "memory": "4096",
+                "cpu": "1024",
+            }
+        }
+        self.run_rollout("deploy")
+        selected = manager.deploy.call_args.args[0]
+        self.assertEqual(
+            (
+                selected.task_def_arn,
+                selected.worker_memory,
+                selected.worker_cpu_cores,
+            ),
+            ("resized", 4096, 1024),
+        )
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.worker_memory, 4096)
+        self.assertFalse(WorkerRecovery.objects.exists())
+
+    @patch("challenges.worker_rollout.get_boto3_client")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_rollout_keeps_original_sizing_after_unapplied_proposal(
+        self, workers, client
+    ):
+        from challenges.models import WorkerRecovery
+
+        event = self.begin_recovery()
+        self.assertEqual(self.recovery_request(**event), 200)
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=event["recovery_id"],
+                proposed_task_def_arn="resized",
+            ),
+            200,
+        )
+        WorkerRecovery.objects.update(expires_at=timezone.now())
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "release"
+        manager.ready.return_value = True
+        ecs = client.return_value
+        ecs.describe_services.return_value = {
+            "services": [{"status": "ACTIVE", "taskDefinition": "original"}]
+        }
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        selected = manager.deploy.call_args.args[0]
+        self.assertEqual(selected.task_def_arn, "original")
+        self.assertEqual(selected.worker_memory, self.challenge.worker_memory)
+        ecs.describe_services.assert_called_once()
+        ecs.describe_task_definition.assert_not_called()
+        self.assertFalse(WorkerRecovery.objects.exists())
+
+    @patch("base.utils.get_sqs_queue")
+    def test_host_queue_receipt_uses_actual_destination_after_rotation(
+        self, lookup
+    ):
+        from challenges.models import VerifiedWorker
+        from jobs.sender import publish_submission_message
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(queue="test", remote_evaluation=True, use_host_sqs=True)
+        attrs = {"QueueArn": "first-destination"}
+        lookup.return_value.attributes = attrs
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        old = PendingWorkerRollout.objects.get().pk
+        attrs["QueueArn"] = "second-destination"
+        with self.assertRaises(CommandError):
+            self.run_rollout("confirm", hold_id=old)
+        self.run_rollout("deploy")
+        hold = PendingWorkerRollout.objects.get()
+        self.assertNotEqual(old, hold.pk)
+        self.run_rollout("confirm", hold_id=hold.pk)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertNotIn(
+            attrs["QueueArn"], repr(VerifiedWorker.objects.values().get())
+        )
+        # A refreshed connection to the same queue keeps its confirmation.
+        rows.update(aws_access_key_id=uuid4().hex)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        attrs["QueueArn"] = "third-destination"
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        attrs["QueueArn"] = "second-destination"
+        with patch("jobs.sender.get_or_create_sqs_queue") as get_queue:
+            queue = get_queue.return_value
+            queue.attributes = {"QueueArn": "different-at-send"}
+            with self.assertRaisesRegex(RuntimeError, "queue"):
+                publish_submission_message(
+                    {"challenge_pk": self.challenge.pk}, notify=False
+                )
+            queue.send_message.assert_not_called()
+        lookup.side_effect = RuntimeError("Unavailable")
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("base.utils.get_sqs_queue")
+    def test_manual_deployment_can_reverify_changed_queue_ownership(
+        self, lookup
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(queue="test", remote_evaluation=True, use_host_sqs=True)
+        queue = lookup.return_value
+        queue.attributes = {"QueueArn": "original-destination"}
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        initial = PendingWorkerRollout.objects.get().pk
+        self.run_rollout("confirm", hold_id=initial)
+        lookup.side_effect = RuntimeError("details for operator only")
+        self.run_rollout("status")
+        self.assertIn("queue lookup unavailable", self.output.getvalue())
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+        lookup.side_effect = None
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        queue.attributes = {"QueueArn": "changed-destination"}
+        self.run_rollout("status")
+        self.assertIn("queue destination changed", self.output.getvalue())
+        self.assertNotIn("changed-destination", self.output.getvalue())
+        self.assertNotIn("details for operator only", self.output.getvalue())
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+        self.run_rollout("deploy")
+        hold = PendingWorkerRollout.objects.get()
+        self.assertNotEqual(hold.pk, initial)
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.run_rollout("confirm", hold_id=hold.pk)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("base.utils.get_sqs_queue")
+    def test_independent_confirmation_covers_queue_routing(self, queue):
+        queue.return_value.attributes = {"QueueArn": "example-owner"}
         rows = Challenge.objects.filter(pk=self.challenge.pk)
         rows.update(
             remote_evaluation=True,

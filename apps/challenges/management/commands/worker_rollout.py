@@ -20,14 +20,21 @@ from challenges.models import (
     worker_fingerprint,
 )
 from challenges.worker_changes import reserve_worker_changes
+from challenges.worker_queue import (
+    QueueUnavailable,
+    queue_fingerprint,
+    same_queue_source,
+)
 from challenges.worker_rollout import (
     ManagedWorkers,
     RolloutError,
+    confirmed_replacement,
     independently_managed,
 )
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
+from django.utils import timezone
 from jobs.models import Submission
 from jobs.publication import lock_publications_for_rollout
 from jobs.scoring_outbox import SCORABLE_STATUSES
@@ -76,7 +83,7 @@ def reserve_candidates(query):
     ) from None
 
 
-def worker_config(challenge):
+def worker_config(challenge, destination):
     return (
         challenge.is_disabled,
         challenge.workers,
@@ -84,6 +91,7 @@ def worker_config(challenge):
         challenge.queue,
         challenge.use_host_sqs,
         challenge.queue_aws_region if challenge.use_host_sqs else None,
+        destination,
         challenge.ephemeral_storage,
         challenge.worker_memory,
         challenge.worker_cpu_cores,
@@ -97,10 +105,51 @@ def worker_config(challenge):
     )
 
 
-def confirmation_fingerprint(challenge):
+def confirmation_fingerprint(challenge, destination):
     return hashlib.sha256(
-        json.dumps(worker_config(challenge)).encode()
+        json.dumps(worker_config(challenge, destination)).encode()
     ).hexdigest()
+
+
+def check_host_queues(deployment):
+    """Revisit confirmed destinations outside the publication transaction."""
+    changed, unavailable = set(), set()
+    if not deployment:
+        return changed, unavailable
+    receipts = (
+        deployment.receipts()
+        .filter(
+            challenge_id__in=active_worker_challenges().values("pk"),
+            challenge__use_host_sqs=True,
+        )
+        .exclude(
+            challenge_id__in=PendingWorkerRollout.objects.values(
+                "challenge_id"
+            )
+        )
+    )
+    for receipt in receipts.select_related("challenge"):
+        try:
+            if receipt.queue_fingerprint != queue_fingerprint(
+                receipt.challenge
+            ):
+                changed.add(receipt.challenge_id)
+        except QueueUnavailable:
+            # Keep the receipt. A lookup failure already blocks publication.
+            unavailable.add(receipt.challenge_id)
+    return changed, unavailable
+
+
+def awaiting_confirmation(hold):
+    if not hold.confirmation_fingerprint:
+        return False
+    try:
+        destination = queue_fingerprint(hold.challenge)
+    except QueueUnavailable:
+        return False
+    return hold.confirmation_fingerprint == confirmation_fingerprint(
+        hold.challenge, destination
+    )
 
 
 class Command(BaseCommand):
@@ -150,7 +199,14 @@ class Command(BaseCommand):
             self.check_rollback()
         elif action in {"deploy", "activate"}:
             try:
-                self.deploy(revision, activations_only=action == "activate")
+                try:
+                    self.deploy(
+                        revision, activations_only=action == "activate"
+                    )
+                finally:
+                    # Preparation and the closing query can fail on an
+                    # unrelated lock after individual releases committed.
+                    retry_code_upload_starts(revision)
             except Exception:
                 # SDK errors and task definitions can include sensitive values.
                 raise CommandError(
@@ -166,6 +222,15 @@ class Command(BaseCommand):
             self.stdout.write(f"Challenge {pk}, waiting for service start")
         deployment = WorkerDeployment.latest()
         if deployment:
+            changed, unavailable = check_host_queues(deployment)
+            for pk in sorted(changed):
+                self.stdout.write(
+                    f"Challenge {pk}, queue destination changed. Run deploy."
+                )
+            for pk in sorted(unavailable):
+                self.stdout.write(
+                    f"Challenge {pk}, queue lookup unavailable. Retry verification."
+                )
             activated = deployment.unverified().exclude(
                 pk__in=PendingWorkerRollout.objects.values("challenge_id")
             )
@@ -185,9 +250,7 @@ class Command(BaseCommand):
                 state = "disabled, verify after reactivation"
             elif hold.challenge_id in recovering:
                 state = "waiting for memory recovery"
-            elif hold.confirmation_fingerprint == confirmation_fingerprint(
-                hold.challenge
-            ):
+            elif awaiting_confirmation(hold):
                 state = "awaiting independent confirmation"
             else:
                 state = "pending deployment"
@@ -239,8 +302,26 @@ class Command(BaseCommand):
         )
         self.stdout.write(f"Paused submissions for {len(ids)} challenges.")
 
-    @transaction.atomic
     def confirm(self, revision, hold_id):
+        snapshot = (
+            PendingWorkerRollout.objects.select_related("challenge")
+            .filter(pk=hold_id, commit_id=revision)
+            .first()
+        )
+        if not snapshot or not snapshot.confirmation_fingerprint:
+            raise CommandError(
+                "No matching hold awaiting independent verification."
+            )
+        try:
+            destination = queue_fingerprint(snapshot.challenge)
+        except QueueUnavailable as exc:
+            raise CommandError(str(exc)) from None
+        self.record_confirmation(
+            revision, hold_id, snapshot.challenge, destination
+        )
+
+    @transaction.atomic
+    def record_confirmation(self, revision, hold_id, snapshot, destination):
         hold = (
             PendingWorkerRollout.objects.select_related("challenge")
             .select_for_update()
@@ -250,9 +331,10 @@ class Command(BaseCommand):
         if (
             not hold
             or hold.challenge.is_disabled
+            or not same_queue_source(snapshot, hold.challenge)
             or not independently_managed(hold.challenge)
             or hold.confirmation_fingerprint
-            != confirmation_fingerprint(hold.challenge)
+            != confirmation_fingerprint(hold.challenge, destination)
         ):
             raise CommandError(
                 "No matching hold awaiting independent verification."
@@ -266,13 +348,16 @@ class Command(BaseCommand):
                 "deployment": deployment,
                 "images": {},
                 "fingerprint": worker_fingerprint(hold.challenge_id),
+                "queue_fingerprint": destination,
             },
         )
         hold.delete()
         self.stdout.write("Independent worker confirmation recorded.")
 
     @transaction.atomic
-    def reconcile(self, revision, *, finishing=None, failed=False):
+    def reconcile(
+        self, revision, *, finishing=None, failed=False, changed_queues=()
+    ):
         # The closing pass creates holds for activations during polling.
         # Only services without a receipt for this preparation need a retry.
         lock_publications_for_rollout()
@@ -287,12 +372,15 @@ class Command(BaseCommand):
             or (finishing and deployment.pk != finishing.pk)
         ):
             raise RolloutError
-        missing = reserve_candidates(
-            deployment.unverified()
-            .exclude(
-                pk__in=PendingWorkerRollout.objects.values("challenge_id")
+        unverified = deployment.unverified()
+        if changed_queues:
+            unverified = unverified | active_worker_challenges().filter(
+                pk__in=changed_queues
             )
-            .order_by("pk")
+        missing = reserve_candidates(
+            unverified.exclude(
+                pk__in=PendingWorkerRollout.objects.values("challenge_id")
+            ).order_by("pk")
         )
         PendingWorkerRollout.objects.bulk_create(
             [
@@ -342,14 +430,19 @@ class Command(BaseCommand):
 
     def deploy(self, revision, *, activations_only=False):
         pending = PendingWorkerRollout.objects.filter(commit_id=revision)
+        failed = 0
         if activations_only:
             deployment, activated = self.prepare_activations(revision)
             if not activated:
-                retry_code_upload_starts(revision)
                 return
             pending = pending.filter(challenge_id__in=activated)
         else:
-            deployment, _ = self.reconcile(revision)
+            latest = WorkerDeployment.latest()
+            if not latest or latest.commit_id != revision:
+                raise RolloutError
+            changed, unavailable = check_host_queues(latest)
+            deployment, _ = self.reconcile(revision, changed_queues=changed)
+            failed = len(unavailable)
         # Prepared holds prevent new recovery reservations. Check earlier
         # reservations before loading service configuration so a completed
         # recovery cannot leave us using its previous definition.
@@ -362,7 +455,7 @@ class Command(BaseCommand):
 
         workers = None
         targets = {}
-        failed = external = disabled = verified = 0
+        external = disabled = verified = 0
         for hold in holds:
             # A disabled service must not be restarted. Keep its hold for
             # verification if it is ever re-enabled.
@@ -377,6 +470,7 @@ class Command(BaseCommand):
                     self.release(hold, None, deployment)
                     external += 1
                 else:
+                    self.reconcile_recovery(hold)
                     if workers is None:
                         workers = ManagedWorkers(revision)
                     targets[hold] = workers.deploy(hold.challenge)
@@ -408,8 +502,6 @@ class Command(BaseCommand):
                 revision, finishing=deployment, failed=bool(failed)
             )
             failed += activated
-        # A failed hold must not strand an unrelated, verified start.
-        retry_code_upload_starts(revision)
         self.stdout.write(
             f"Verified {verified} managed workers. Remaining holds by reason — "
             f"independent confirmation {external}, disabled {disabled}, failed {failed}."
@@ -428,8 +520,63 @@ class Command(BaseCommand):
                     "Could not retire a previous worker definition."
                 )
 
-    @transaction.atomic
+    def reconcile_recovery(self, hold):
+        """Resolve a lost recovery result before rebuilding the definition."""
+        challenge = hold.challenge
+        recovery = (
+            WorkerRecovery.objects.filter(
+                challenge=challenge,
+                expires_at__lte=timezone.now(),
+            )
+            .exclude(proposed_task_def_arn="")
+            .first()
+        )
+        if not recovery:
+            return
+        if recovery.source_task_def_arn != challenge.task_def_arn:
+            raise RolloutError
+        # Inspect ECS with the rollout hold in place and no row lock.
+        sizing = confirmed_replacement(
+            challenge, recovery.proposed_task_def_arn, allow_original=True
+        )
+        with transaction.atomic():
+            current = Challenge.objects.select_for_update().get(
+                pk=challenge.pk
+            )
+            if (
+                current.is_disabled
+                or current.task_def_arn != recovery.source_task_def_arn
+                or not same_queue_source(challenge, current)
+                or worker_config(current, "") != worker_config(challenge, "")
+                or not PendingWorkerRollout.objects.filter(
+                    pk=hold.pk, challenge=current
+                ).exists()
+            ):
+                raise RolloutError
+            removed, _ = WorkerRecovery.objects.filter(
+                pk=recovery.pk,
+                recovery_id=recovery.recovery_id,
+                proposed_task_def_arn=recovery.proposed_task_def_arn,
+                expires_at__lte=timezone.now(),
+            ).delete()
+            if not removed:
+                raise RolloutError
+            if sizing is not None:
+                current.task_def_arn = recovery.proposed_task_def_arn
+                current.worker_memory, current.worker_cpu_cores = sizing
+                Challenge.objects.filter(pk=current.pk).update(
+                    task_def_arn=current.task_def_arn,
+                    worker_memory=current.worker_memory,
+                    worker_cpu_cores=current.worker_cpu_cores,
+                )
+        hold.challenge = current
+
     def release(self, hold, target, deployment, workers=None):
+        destination = queue_fingerprint(hold.challenge)
+        self.record_release(hold, target, deployment, workers, destination)
+
+    @transaction.atomic
+    def record_release(self, hold, target, deployment, workers, destination):
         # Lock in the same order as prepare. A newer deployment or a host
         # changing this service cannot invalidate unrelated verified workers.
         challenge = Challenge.objects.select_for_update().get(
@@ -440,10 +587,12 @@ class Command(BaseCommand):
             challenge_id=hold.challenge_id,
             commit_id=hold.commit_id,
         )
-        if worker_config(challenge) != worker_config(hold.challenge):
+        if not same_queue_source(hold.challenge, challenge) or worker_config(
+            challenge, destination
+        ) != worker_config(hold.challenge, destination):
             raise RolloutError
         if target is None:
-            fingerprint = confirmation_fingerprint(challenge)
+            fingerprint = confirmation_fingerprint(challenge, destination)
             if (
                 current.confirmation_fingerprint
                 and current.confirmation_fingerprint != fingerprint
@@ -480,6 +629,7 @@ class Command(BaseCommand):
                 "deployment": deployment,
                 "images": images,
                 "fingerprint": worker_fingerprint(hold.challenge_id),
+                "queue_fingerprint": destination,
             },
         )
         current.delete()

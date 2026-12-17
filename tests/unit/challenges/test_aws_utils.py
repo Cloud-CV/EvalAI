@@ -2046,11 +2046,14 @@ class TestStartWorkers(unittest.TestCase):
         queryset = [challenge]
 
         # Call the function
-        result = start_workers(queryset)
+        with patch("challenges.models.Challenge.objects.filter") as lookup:
+            result = start_workers(queryset)
 
         # Assert the error was cleared
         self.assertIsNone(challenge.evaluation_module_error)
-        challenge.save.assert_called()
+        lookup.return_value.update.assert_called_once_with(
+            evaluation_module_error=None
+        )
         self.assertEqual(result, {"count": 1, "failures": []})
 
     @patch("challenges.aws_utils.get_boto3_client")
@@ -3311,11 +3314,14 @@ class TestRestartWorkers(TestCase):
             "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}
         }
 
-        result = restart_workers(mock_queryset)
+        with patch("challenges.models.Challenge.objects.filter") as lookup:
+            result = restart_workers(mock_queryset)
 
         # Assert the error was cleared
         self.assertIsNone(challenge_with_workers.evaluation_module_error)
-        challenge_with_workers.save.assert_called()
+        lookup.return_value.update.assert_called_once_with(
+            evaluation_module_error=None
+        )
         self.assertEqual(result, {"count": 1, "failures": []})
 
     @patch("challenges.aws_utils.get_boto3_client")

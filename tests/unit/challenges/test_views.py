@@ -9935,6 +9935,26 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
     @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_confirmed_cleanup_normalizes_a_null_revision(self, client):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example",
+            workers=None,
+            task_def_arn=None,
+            end_date=timezone.now() - timedelta(days=1),
+        )
+        client.return_value.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            response = self.client.post(self.url, {}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["task_def_arn"], "")
+        self.assertEqual(rows.get().task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
     def test_expired_cleanup_preserves_an_active_dormant_definition(
         self, client
     ):

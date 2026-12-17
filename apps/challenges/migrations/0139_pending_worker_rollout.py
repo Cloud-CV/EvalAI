@@ -34,6 +34,14 @@ class Migration(migrations.Migration):
                     models.UUIDField(default=uuid.uuid4, editable=False),
                 ),
                 (
+                    "create_fingerprint",
+                    models.CharField(max_length=32, blank=True, default=""),
+                ),
+                (
+                    "service_name",
+                    models.CharField(max_length=255, blank=True, default=""),
+                ),
+                (
                     "last_attempt",
                     models.DateTimeField(default=django.utils.timezone.now),
                 ),
@@ -75,6 +83,10 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 ("fingerprint", models.CharField(max_length=64)),
+                (
+                    "queue_fingerprint",
+                    models.CharField(max_length=64, blank=True, default=""),
+                ),
                 (
                     "deployment",
                     models.ForeignKey(

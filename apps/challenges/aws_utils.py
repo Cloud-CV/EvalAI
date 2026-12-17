@@ -50,7 +50,7 @@ from .task_definitions import (
     task_definition_static_code_upload_worker,
     update_service_args,
 )
-from .worker_changes import worker_change
+from .worker_changes import clear_observed_worker_error, worker_change
 from .worker_utils import (
     ensure_challenge_worker_python_version,
     normalize_worker_python_version,
@@ -1284,7 +1284,7 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
         if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
             task_def_arn = response["taskDefinition"]["taskDefinitionArn"]
             challenge.task_def_arn = task_def_arn
-            challenge.save()
+            challenge.save(update_fields=["task_def_arn"])
         return response
     except ClientError as e:
         logger.exception(e)
@@ -1449,7 +1449,9 @@ def refresh_worker_task_definitions(
 
 
 @_guard_worker_change
-def create_service_by_challenge_pk(client, challenge, client_token):
+def create_service_by_challenge_pk(
+    client, challenge, client_token, *, pending_start=None
+):
     """
     Creates the worker service for a challenge, and sets the number of workers to one.
 
@@ -1522,10 +1524,17 @@ def create_service_by_challenge_pk(client, challenge, client_token):
             )
             definition = load_aws_api_kwargs(definition)
         try:
+            if pending_start is not None:
+                previous = _prepare_code_upload_create(
+                    client, challenge, definition, pending_start
+                )
+                if previous is not None:
+                    return previous
             response = client.create_service(**definition)
             if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
                 challenge.workers = 1
-                challenge.save()
+                challenge.save(update_fields=["workers"])
+                clear_observed_worker_error(challenge)
                 # Set up auto-scaling and schedule cleanup
                 setup_auto_scaling_for_service(challenge)
                 schedule_challenge_cleanup(challenge)
@@ -2211,6 +2220,7 @@ def start_workers(queryset):
     failures = []
     for challenge in queryset:
         if (challenge.workers == 0) or (challenge.workers is None):
+            previous_error = challenge.evaluation_module_error
             response = service_manager(
                 client, challenge=challenge, num_of_tasks=1
             )
@@ -2223,9 +2233,8 @@ def start_workers(queryset):
                 )
                 continue
             # Clear any OOM or evaluation module error on successful start
-            if challenge.evaluation_module_error:
-                challenge.evaluation_module_error = None
-                challenge.save(update_fields=["evaluation_module_error"])
+            if challenge.evaluation_module_error == previous_error:
+                clear_observed_worker_error(challenge)
             count += 1
         else:
             response = "Please select challenge with inactive workers only."
@@ -2572,9 +2581,7 @@ def restart_workers(queryset):
                 )
                 continue
             # Clear any OOM or evaluation module error on successful restart
-            if challenge.evaluation_module_error:
-                challenge.evaluation_module_error = None
-                challenge.save(update_fields=["evaluation_module_error"])
+            clear_observed_worker_error(challenge)
             count += 1
         else:
             response = "Please select challenges with active workers only."
@@ -3789,6 +3796,8 @@ def request_code_upload_start(challenge_id):
 
 def retry_code_upload_starts(revision):
     """Retry a bounded batch after verification and on activation ticks."""
+    from django.utils import timezone
+
     from .models import PendingWorkerStart, WorkerDeployment
 
     deployment = WorkerDeployment.latest()
@@ -3796,9 +3805,14 @@ def retry_code_upload_starts(revision):
     # checks the current receipt and hold under its own worker lock.
     if not deployment or deployment.commit_id != revision:
         return
-    ids = PendingWorkerStart.objects.order_by(
-        "last_attempt", "pk"
-    ).values_list("challenge_id", flat=True)[:10]
+    ids = (
+        PendingWorkerStart.objects.filter(
+            challenge__is_disabled=False,
+            challenge__end_date__gt=timezone.now(),
+        )
+        .order_by("last_attempt", "pk")
+        .values_list("challenge_id", flat=True)[:10]
+    )
     for challenge_id in ids:
         _start_code_upload_service(challenge_id)
 
@@ -3808,6 +3822,10 @@ def _start_code_upload_service(challenge_id):
 
     from .models import PendingWorkerRollout, PendingWorkerStart
 
+    # Rotate busy workers to the back of the batch as well.
+    PendingWorkerStart.objects.filter(challenge_id=challenge_id).update(
+        last_attempt=timezone.now()
+    )
     with worker_change(challenge_id) as acquired:
         if not acquired:
             return
@@ -3824,27 +3842,26 @@ def _start_code_upload_service(challenge_id):
             or challenge.uses_ec2_worker
             or challenge.remote_evaluation
             or not challenge.approved_by_admin
-            or (challenge.end_date and challenge.end_date <= timezone.now())
         ):
             pending.delete()
             return
-        pending.last_attempt = timezone.now()
-        pending.save(update_fields=["last_attempt"])
         if (
             challenge.is_disabled
             or not challenge.end_date
+            or challenge.end_date <= timezone.now()
             or PendingWorkerRollout.requires_verification(challenge_id)
         ):
             return
         if challenge.workers is None:
             try:
                 client = get_boto3_client("ecs", aws_keys)
-                # Redelivery of the same start must reuse the ECS token.
-                token = uuid.uuid5(
-                    pending.request_id, challenge.task_def_arn or ""
-                ).hex
+                if client is None:
+                    return
                 response = create_service_by_challenge_pk(
-                    client, challenge, token
+                    client,
+                    challenge,
+                    pending.request_id.hex,
+                    pending_start=pending,
                 )
                 if (
                     response["ResponseMetadata"]["HTTPStatusCode"]
@@ -3856,7 +3873,91 @@ def _start_code_upload_service(challenge_id):
                     "Worker start deferred for challenge %s.", challenge_id
                 )
                 return
-        pending.delete()
+        # A disable or expiry during the call must keep the request for
+        # reactivation. Never clear a newer request after a retry.
+        PendingWorkerStart.objects.filter(
+            pk=challenge_id,
+            request_id=pending.request_id,
+            challenge__is_disabled=False,
+            challenge__end_date__gt=timezone.now(),
+            challenge__workers__isnull=False,
+        ).delete()
+
+
+def _prepare_code_upload_create(client, challenge, definition, pending):
+    """Bind retries to the final ECS request, after definition registration."""
+    from django.utils import timezone
+
+    from .models import Challenge, PendingWorkerRollout
+
+    eligible = Challenge.objects.filter(
+        pk=challenge.pk,
+        queue=challenge.queue,
+        task_def_arn=challenge.task_def_arn,
+        workers__isnull=True,
+        is_disabled=False,
+        approved_by_admin=True,
+        is_docker_based=True,
+        remote_evaluation=False,
+        uses_ec2_worker=False,
+        use_fargate_spot=challenge.use_fargate_spot,
+    )
+    # The initial value is the request ID. Derive the final clientToken
+    # only once the actual task definition and network settings are known.
+    identity = uuid.uuid5(
+        pending.request_id, json.dumps(definition, sort_keys=True)
+    ).hex
+    name = definition["serviceName"]
+    if pending.create_fingerprint and pending.create_fingerprint != identity:
+        # A previous response may have been lost before another deployment
+        # replaced the definition. Do not create over an existing service.
+        result = client.describe_services(
+            cluster=definition["cluster"],
+            services=[pending.service_name],
+            include=["TAGS"],
+        )
+        services = result.get("services", [])
+        failures = result.get("failures", [])
+        if services:
+            if failures or len(services) != 1 or pending.service_name != name:
+                return _worker_change_conflict()
+            service = services[0]
+            tags = {
+                item["key"]: item["value"] for item in service.get("tags", [])
+            }
+            if (
+                service.get("status") != "ACTIVE"
+                or service.get("taskDefinition") != challenge.task_def_arn
+                or tags.get("managed_by") != "evalai"
+                or tags.get("challenge_pk") != str(challenge.pk)
+                or not eligible.filter(end_date__gt=timezone.now()).exists()
+            ):
+                return _worker_change_conflict()
+            if (
+                setup_auto_scaling_for_service(challenge) is False
+                or schedule_challenge_cleanup(challenge) is False
+            ):
+                return _worker_change_conflict()
+            if not eligible.filter(end_date__gt=timezone.now()).update(
+                workers=service["desiredCount"]
+            ):
+                return _worker_change_conflict()
+            challenge.workers = service["desiredCount"]
+            clear_observed_worker_error(challenge)
+            return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
+        if len(failures) != 1 or failures[0].get("reason") != "MISSING":
+            return _worker_change_conflict()
+    if pending.create_fingerprint != identity:
+        pending.create_fingerprint = identity
+        pending.service_name = name
+        pending.save(update_fields=["create_fingerprint", "service_name"])
+    definition["clientToken"] = identity
+    if (
+        PendingWorkerRollout.requires_verification(challenge.pk)
+        or not eligible.filter(end_date__gt=timezone.now()).exists()
+    ):
+        return _worker_change_conflict()
+    return None
 
 
 def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):

@@ -5,7 +5,7 @@ import logging
 import uuid
 
 from base.utils import get_or_create_sqs_queue, send_slack_notification
-from challenges.models import Challenge
+from challenges.models import Challenge, PendingWorkerRollout
 
 from .utils import get_submission_model
 
@@ -59,6 +59,10 @@ def publish_submission_message(message, *, notify=True):
     queue_name = challenge.queue
     slack_url = challenge.slack_webhook_url if notify else None
     queue = get_or_create_sqs_queue(queue_name, challenge)
+    if challenge.use_host_sqs is True and PendingWorkerRollout.blocks(
+        challenge.pk, accepted=True, queue=queue
+    ):
+        raise RuntimeError("The destination queue requires verification.")
     # FIFO grouping and Slack both need the submission; load once.
     submission = None
     if queue_name.endswith(".fifo") or slack_url:

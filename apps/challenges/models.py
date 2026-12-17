@@ -1076,6 +1076,7 @@ class VerifiedWorker(models.Model):
     deployment = models.ForeignKey(WorkerDeployment, on_delete=models.CASCADE)
     images = JSONField(default=dict)
     fingerprint = models.CharField(max_length=64)
+    queue_fingerprint = models.CharField(max_length=64, blank=True, default="")
 
 
 def active_worker_challenges():
@@ -1095,6 +1096,10 @@ class PendingWorkerStart(models.Model):
         Challenge, primary_key=True, on_delete=models.CASCADE, related_name="+"
     )
     request_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    create_fingerprint = models.CharField(
+        max_length=32, blank=True, default=""
+    )
+    service_name = models.CharField(max_length=255, blank=True, default="")
     last_attempt = models.DateTimeField(default=timezone.now)
 
 
@@ -1110,26 +1115,47 @@ class PendingWorkerRollout(models.Model):
     )
 
     @classmethod
-    def blocks(cls, challenge_id, *, accepted=False):
+    def blocks(cls, challenge_id, *, accepted=False, queue=None):
         return (
-            cls.requires_verification(challenge_id, accepted=accepted)
+            cls.requires_verification(
+                challenge_id, accepted=accepted, queue=queue
+            )
             or PendingWorkerStart.objects.filter(
                 challenge_id=challenge_id
             ).exists()
         )
 
     @classmethod
-    def requires_verification(cls, challenge_id, *, accepted=False):
+    def requires_verification(
+        cls, challenge_id, *, accepted=False, queue=None
+    ):
         if cls.objects.filter(challenge_id=challenge_id).exists():
             return True
         # A challenge can become eligible even after the final deployment
         # query. Keep the receipt requirement until the next preparation.
         latest = WorkerDeployment.latest()
-        if (
-            latest is None
-            or latest.receipts().filter(challenge_id=challenge_id).exists()
-        ):
+        if latest is None:
             return False
+        destination = (
+            latest.receipts()
+            .filter(challenge_id=challenge_id)
+            .values_list("queue_fingerprint", flat=True)
+            .first()
+        )
+        if destination == "":
+            return False
+        if destination:
+            from .worker_queue import QueueUnavailable, queue_fingerprint
+
+            try:
+                if destination == queue_fingerprint(
+                    Challenge.objects.get(pk=challenge_id), queue
+                ):
+                    return False
+            except (Challenge.DoesNotExist, QueueUnavailable):
+                # A transient lookup failure can be retried without replacing
+                # a valid confirmation.
+                return True
         if accepted:
             # The caller holds the shared publication lock. An outbox retry
             # can be the first contact after expiry. Make it selectable by

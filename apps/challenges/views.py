@@ -6181,7 +6181,7 @@ def clear_challenge_worker_state(request, challenge_pk):
 
     if not confirmed_teardown(challenge):
         return Response(status=status.HTTP_409_CONFLICT)
-    if challenge.workers is not None or challenge.task_def_arn:
+    if challenge.workers is not None or challenge.task_def_arn != "":
         challenge.workers = None
         challenge.task_def_arn = ""
         challenge.save(update_fields=["workers", "task_def_arn"])

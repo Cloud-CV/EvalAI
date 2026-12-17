@@ -69,7 +69,7 @@ def _digest(image):
     return digest
 
 
-def confirmed_replacement(challenge, proposed):
+def confirmed_replacement(challenge, proposed, *, allow_original=False):
     """Read back a previously reserved replacement after a lost callback."""
     ecs = get_boto3_client(
         "ecs",
@@ -86,7 +86,11 @@ def confirmed_replacement(challenge, proposed):
     if response.get("failures") or len(services) != 1:
         raise RolloutError
     service = services[0]
-    if service["status"] != "ACTIVE" or service["taskDefinition"] != proposed:
+    if service["status"] != "ACTIVE":
+        raise RolloutError
+    if allow_original and service["taskDefinition"] == challenge.task_def_arn:
+        return None
+    if service["taskDefinition"] != proposed:
         raise RolloutError
     definition = ecs.describe_task_definition(taskDefinition=proposed)[
         "taskDefinition"
