@@ -11,7 +11,7 @@ from base.utils import (
     mock_if_non_prod_aws,
     send_email,
 )
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
@@ -324,14 +324,19 @@ def generate_presigned_url(file_key_on_s3, challenge_pk):
         )
         response_data = {"presigned_url": response}
         return response_data
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not sign upload")
         response_data = {"error": "Could not fetch presigned url."}
         return response_data
 
 
 def generate_presigned_url_for_multipart_upload(
-    file_key_on_s3, challenge_pk, num_parts, s3_tags=None
+    file_key_on_s3,
+    challenge_pk,
+    num_parts,
+    s3_tags=None,
+    *,
+    upload_marker=None,
 ):
     """
     Function to get the presigned urls to upload a file to s3 in chunks
@@ -351,8 +356,11 @@ def generate_presigned_url_for_multipart_upload(
         create_multipart_upload_kwargs = {
             "Bucket": aws_keys["AWS_STORAGE_BUCKET_NAME"],
             "Key": file_key_on_s3,
-            "ACL": "public-read",
         }
+        if upload_marker:
+            create_multipart_upload_kwargs["Metadata"] = {
+                "evalai-upload": str(upload_marker)
+            }
         if s3_tags:
             from jobs.s3_retention import encode_s3_tagging
 
@@ -381,14 +389,14 @@ def generate_presigned_url_for_multipart_upload(
             "presigned_urls": presigned_urls,
             "upload_id": upload_id,
         }
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not start multipart upload")
         response_data = {"error": "Could not fetch presigned urls."}
     return response_data
 
 
 def complete_s3_multipart_file_upload(
-    parts, upload_id, file_key_on_s3, challenge_pk
+    parts, upload_id, file_key_on_s3, challenge_pk, *, upload_marker=None
 ):
     """
     Function to complete the multipart upload of s3 files using presigned urls
@@ -407,14 +415,57 @@ def complete_s3_multipart_file_upload(
         aws_keys = get_aws_credentials_for_challenge(challenge_pk)
 
         s3 = get_boto3_client("s3", aws_keys)
-        response_data = s3.complete_multipart_upload(
-            Bucket=aws_keys["AWS_STORAGE_BUCKET_NAME"],
-            Key=file_key_on_s3,
-            MultipartUpload={"Parts": parts},
-            UploadId=upload_id,
-        )
-    except Exception as e:
-        logger.exception(e)
+        location = {
+            "Bucket": aws_keys["AWS_STORAGE_BUCKET_NAME"],
+            "Key": file_key_on_s3,
+        }
+        try:
+            response_data = s3.complete_multipart_upload(
+                **location,
+                MultipartUpload={"Parts": parts},
+                UploadId=upload_id,
+            )
+        except (ClientError, ParamValidationError) as exc:
+            if not upload_marker:
+                raise
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+            if isinstance(exc, ParamValidationError) or code in {
+                "InvalidPart",
+                "InvalidPartOrder",
+                "EntityTooSmall",
+                "InvalidArgument",
+                "BadDigest",
+            }:
+                return {
+                    "error": "Invalid upload parts.",
+                    "invalid_parts": True,
+                }
+            if code != "NoSuchUpload":
+                raise
+            # S3 preserves initiation metadata on the completed object. The
+            # placeholder and other uploads at this key lack this marker.
+            try:
+                completed = s3.head_object(**location)
+            except ClientError as missing:
+                if missing.response.get("Error", {}).get("Code") not in {
+                    "404",
+                    "NotFound",
+                    "NoSuchKey",
+                }:
+                    raise
+                completed = {}
+            if (
+                completed.get("Metadata", {}).get("evalai-upload")
+                != str(upload_marker)
+                or completed.get("ContentLength", 0) <= 0
+            ):
+                return {
+                    "error": "Upload missing. Cancel this pending submission before starting a new upload.",
+                    "missing_upload": True,
+                }
+            return {}
+    except Exception:
+        logger.error("Could not complete multipart upload")
         response_data = {"error": "Could not fetch presigned urls."}
     return response_data
 

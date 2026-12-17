@@ -6,8 +6,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
-from botocore.exceptions import ClientError
-
 ENV_VARS = {
     "AWS_REGION": "us-east-1",
     "ECS_CLUSTER": "evalai-prod-cluster",
@@ -40,13 +38,6 @@ def _import_lambda_module():
     return module
 
 
-def _client_error(code):
-    return ClientError(
-        {"Error": {"Code": code, "Message": code}},
-        "DeleteService",
-    )
-
-
 class TestChallengeCleanupLambda(unittest.TestCase):
     def setUp(self):
         self.env_patcher = patch.dict(os.environ, ENV_VARS)
@@ -56,110 +47,62 @@ class TestChallengeCleanupLambda(unittest.TestCase):
     def tearDown(self):
         self.env_patcher.stop()
 
-    def _mock_aws_clients(self, mock_boto_client, *, delete_error=None):
-        mock_ecs = MagicMock()
-        mock_autoscaling = MagicMock()
-        mock_cloudwatch = MagicMock()
-        mock_logs = MagicMock()
-        mock_scheduler = MagicMock()
-
-        if delete_error is not None:
-            mock_ecs.delete_service.side_effect = delete_error
-        else:
-            mock_ecs.delete_service.return_value = {
-                "service": {
-                    "taskDefinition": (
-                        "arn:aws:ecs:us-east-1:123:task-definition/chal:1"
-                    )
-                }
-            }
-
-        def client_factory(service_name, **kwargs):
-            return {
-                "ecs": mock_ecs,
-                "application-autoscaling": mock_autoscaling,
-                "cloudwatch": mock_cloudwatch,
-                "logs": mock_logs,
-                "scheduler": mock_scheduler,
-            }[service_name]
-
-        mock_boto_client.side_effect = client_factory
-        return mock_ecs
-
     @patch("boto3.client")
-    @patch("challenge_cleanup_lambda.clear_challenge_worker_state")
-    @patch("challenge_cleanup_lambda.get_pending_submission_count")
-    def test_cleanup_clears_db_worker_state_after_delete(
-        self, mock_pending, mock_clear_state, mock_boto_client
-    ):
-        mock_pending.return_value = 0
-        self._mock_aws_clients(mock_boto_client)
-
-        response = self.module.handler(
-            {"challenge_pk": 42, "queue_name": "chal-queue"}, None
-        )
-
-        self.assertEqual(response["statusCode"], 200)
-        mock_clear_state.assert_called_once_with(42)
-
-    @patch("boto3.client")
-    @patch("challenge_cleanup_lambda.clear_challenge_worker_state")
-    @patch("challenge_cleanup_lambda.get_pending_submission_count")
-    def test_cleanup_clears_db_when_service_already_gone(
-        self, mock_pending, mock_clear_state, mock_boto_client
-    ):
-        mock_pending.return_value = 0
-        self._mock_aws_clients(
-            mock_boto_client,
-            delete_error=_client_error("ServiceNotFoundException"),
-        )
-
-        response = self.module.handler(
-            {"challenge_pk": 42, "queue_name": "chal-queue"}, None
-        )
-
-        self.assertEqual(response["statusCode"], 200)
-        mock_clear_state.assert_called_once_with(42)
-
-    @patch("boto3.client")
-    @patch("challenge_cleanup_lambda.clear_challenge_worker_state")
-    @patch("challenge_cleanup_lambda.get_pending_submission_count")
-    def test_cleanup_skips_db_clear_when_delete_fails(
-        self, mock_pending, mock_clear_state, mock_boto_client
-    ):
-        mock_pending.return_value = 0
-        self._mock_aws_clients(
-            mock_boto_client,
-            delete_error=_client_error("AccessDeniedException"),
-        )
-
-        with self.assertRaises(RuntimeError) as ctx:
-            self.module.handler(
-                {"challenge_pk": 42, "queue_name": "chal-queue"}, None
+    @patch("challenge_cleanup_lambda.request_worker_cleanup")
+    @patch(
+        "challenge_cleanup_lambda.get_pending_submission_count", return_value=0
+    )
+    def test_cleanup_delegates_the_locked_decision(self, pending, submit, aws):
+        for state in ("queued", "renewed", "skipped"):
+            submit.return_value = {"status": state}
+            result = self.module.handler(
+                {"challenge_pk": 42, "queue_name": "example"}, None
             )
-
-        self.assertIn("still exists", str(ctx.exception))
-        mock_clear_state.assert_not_called()
+            self.assertEqual(result["statusCode"], 200)
+        self.assertEqual(submit.call_count, 3)
+        submit.assert_called_with(42)
+        aws.assert_not_called()
 
     @patch("boto3.client")
-    @patch("challenge_cleanup_lambda.clear_challenge_worker_state")
-    @patch("challenge_cleanup_lambda.get_pending_submission_count")
-    def test_cleanup_raises_when_db_sync_fails(
-        self, mock_pending, mock_clear_state, mock_boto_client
+    @patch("challenge_cleanup_lambda.request_worker_cleanup")
+    @patch(
+        "challenge_cleanup_lambda.get_pending_submission_count", return_value=0
+    )
+    def test_handoff_failure_reschedules_without_provider_details(
+        self, pending, submit, aws
     ):
-        mock_pending.return_value = 0
-        self._mock_aws_clients(mock_boto_client)
-        mock_clear_state.side_effect = RuntimeError("API down")
+        submit.side_effect = [RuntimeError("Private provider response"), {}]
+        with self.assertLogs(level="WARNING") as logs:
+            for _ in range(2):
+                result = self.module.handler(
+                    {"challenge_pk": 42, "queue_name": "example"}, None
+                )
+                self.assertEqual(result["statusCode"], 200)
+        self.assertNotIn("Private provider response", str(logs.output))
+        self.assertEqual(aws.return_value.create_schedule.call_count, 2)
+        self.assertEqual(
+            [call.args[0] for call in aws.call_args_list],
+            ["scheduler", "scheduler"],
+        )
 
-        with self.assertRaises(RuntimeError) as ctx:
+    @patch("challenge_cleanup_lambda.reschedule_cleanup", return_value=False)
+    @patch(
+        "challenge_cleanup_lambda.request_worker_cleanup",
+        side_effect=RuntimeError("private"),
+    )
+    @patch(
+        "challenge_cleanup_lambda.get_pending_submission_count", return_value=0
+    )
+    def test_double_failure_is_retryable(self, pending, submit, retry):
+        with self.assertRaises(RuntimeError) as error:
             self.module.handler(
-                {"challenge_pk": 42, "queue_name": "chal-queue"}, None
+                {"challenge_pk": 42, "queue_name": "example"}, None
             )
-
-        self.assertIn("failed to clear DB worker state", str(ctx.exception))
+        self.assertNotIn("private", str(error.exception))
+        retry.assert_called_once()
 
     @patch("boto3.client")
-    @patch("challenge_cleanup_lambda.clear_challenge_worker_state")
+    @patch("challenge_cleanup_lambda.request_worker_cleanup")
     @patch("challenge_cleanup_lambda.get_pending_submission_count")
     def test_pending_submissions_skip_cleanup_and_db_clear(
         self, mock_pending, mock_clear_state, mock_boto_client
@@ -204,7 +147,7 @@ class TestChallengeCleanupLambda(unittest.TestCase):
         self.assertIn("chal-queue", kwargs["Target"]["Input"])
 
     @patch("boto3.client")
-    @patch("challenge_cleanup_lambda.clear_challenge_worker_state")
+    @patch("challenge_cleanup_lambda.request_worker_cleanup")
     @patch("challenge_cleanup_lambda.get_pending_submission_count")
     def test_pending_check_failure_reschedules_with_unique_name(
         self, mock_pending, mock_clear_state, mock_boto_client
@@ -226,18 +169,22 @@ class TestChallengeCleanupLambda(unittest.TestCase):
         )
 
     @patch("challenge_cleanup_lambda.urlopen")
-    def test_clear_challenge_worker_state_posts_to_api(self, mock_urlopen):
+    def test_request_worker_cleanup_posts_to_api(self, mock_urlopen):
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps(
-            {"message": "ok", "workers": None, "task_def_arn": ""}
+            {"status": "queued"}
         ).encode("utf-8")
         mock_response.__enter__.return_value = mock_response
         mock_response.__exit__.return_value = False
         mock_urlopen.return_value = mock_response
 
-        payload = self.module.clear_challenge_worker_state(7)
+        payload = self.module.request_worker_cleanup(7)
 
-        self.assertEqual(payload["workers"], None)
+        self.assertEqual(payload["status"], "queued")
+        self.assertIn(
+            "/v2/challenge/7/clear_worker_state/",
+            mock_urlopen.call_args[0][0].full_url,
+        )
         request = mock_urlopen.call_args[0][0]
         self.assertEqual(request.get_method(), "POST")
         self.assertIn("/clear_worker_state/", request.full_url)
@@ -246,9 +193,7 @@ class TestChallengeCleanupLambda(unittest.TestCase):
         )
 
     @patch("challenge_cleanup_lambda.urlopen")
-    def test_clear_challenge_worker_state_surfaces_http_error(
-        self, mock_urlopen
-    ):
+    def test_request_worker_cleanup_surfaces_http_error(self, mock_urlopen):
         mock_urlopen.side_effect = HTTPError(
             url="https://eval.ai/api/...",
             code=500,
@@ -258,6 +203,46 @@ class TestChallengeCleanupLambda(unittest.TestCase):
         )
 
         with self.assertRaises(RuntimeError) as ctx:
-            self.module.clear_challenge_worker_state(7)
+            self.module.request_worker_cleanup(7)
 
         self.assertIn("HTTP 500", str(ctx.exception))
+        self.assertNotIn("boom", str(ctx.exception))
+
+    @patch("challenge_cleanup_lambda.get_pending_submission_count")
+    def test_invalid_cleanup_payload_stops_before_the_api(self, pending):
+        for value in (0, "", "unknown", None, False):
+            result = self.module.handler(
+                {"challenge_pk": value, "queue_name": "example"}, None
+            )
+            self.assertEqual(result["statusCode"], 400)
+        pending.assert_not_called()
+
+    @patch("boto3.client")
+    @patch(
+        "challenge_cleanup_lambda.get_pending_submission_count", return_value=1
+    )
+    def test_unavailable_scheduler_surfaces_a_retryable_failure(
+        self, pending, client
+    ):
+        client.return_value.create_schedule.side_effect = RuntimeError(
+            "private scheduler response"
+        )
+        with self.assertLogs(level="WARNING") as logs, self.assertRaises(
+            RuntimeError
+        ):
+            self.module.handler(
+                {"challenge_pk": "42", "queue_name": "example"}, None
+            )
+        self.assertNotIn("private scheduler response", str(logs.output))
+        pending.assert_called_once_with(42)
+
+    @patch("challenge_cleanup_lambda.urlopen")
+    def test_connection_error_does_not_return_transport_details(
+        self, open_url
+    ):
+        from urllib.error import URLError
+
+        open_url.side_effect = URLError("private upstream response")
+        with self.assertRaises(RuntimeError) as error:
+            self.module.request_worker_cleanup(7)
+        self.assertNotIn("private upstream response", str(error.exception))

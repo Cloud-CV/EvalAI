@@ -32,6 +32,7 @@ class BaseTestClass(TestCase):
         self.data = {"test": "data"}
         self.headers = {"Authorization": "Token test_token"}
         self.testserver = "http://testserver"
+        self.headers["X-EvalAI-Worker-Files"] = "1"
 
     def make_request_url(self):
         return "/test/url"
@@ -277,7 +278,10 @@ class DownloadAndExtractFileTest(BaseTestClass):
     def test_download_and_extract_file_when_download_fails(self, mock_logger):
         error = "ExampleError: Example Error description"
         responses.add(responses.GET, self.req_url, body=Exception(error))
-        download_and_extract_file(self.req_url, self.download_location)
+        with self.assertRaisesRegex(
+            RuntimeError, "Worker file download failed"
+        ):
+            download_and_extract_file(self.req_url, self.download_location)
 
         mock_logger.assert_called_once_with(
             "Failed to fetch worker input (%s)", "Exception"

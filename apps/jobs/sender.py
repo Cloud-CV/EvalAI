@@ -5,14 +5,38 @@ import logging
 import uuid
 
 from base.utils import get_or_create_sqs_queue, send_slack_notification
-from challenges.models import Challenge
+from challenges.models import Challenge, PendingWorkerRollout, WorkerDeployment
 
 from .utils import get_submission_model
 
 logger = logging.getLogger(__name__)
 
 
-def publish_submission_message(message):
+def prepare_submission_dispatch(challenge):
+    """Pin the destination under the publication lock before changing state.
+
+    The returned keyword arguments stay in this process, outside the SQS
+    payload. None defers the operation before any status change or upload.
+    """
+    if not WorkerDeployment.objects.exists():
+        return None if PendingWorkerRollout.blocks(challenge.pk) else {}
+    current = Challenge.objects.get(pk=challenge.pk)
+    queue = None
+    if current.use_host_sqs:
+        from base.utils import get_sqs_queue
+
+        try:
+            queue = get_sqs_queue(current.queue, current)
+        except Exception:
+            return None
+        if queue is None:
+            return None
+    if PendingWorkerRollout.blocks(current.pk, queue=queue):
+        return None
+    return {"destination": (current, queue)}
+
+
+def publish_submission_message(message, *, notify=True, destination=None):
     """
     Publish a submission evaluation message to the challenge SQS queue.
 
@@ -35,6 +59,7 @@ def publish_submission_message(message):
     under the new strategy.
 
     Args:
+        notify: Send the challenge notification after queue acceptance.
         message: A Dict with following keys
             - "challenge_pk": int
             - "phase_pk": int
@@ -46,23 +71,43 @@ def publish_submission_message(message):
         Returns SQS response
     """
 
-    try:
-        challenge = Challenge.objects.get(pk=message["challenge_pk"])
-    except Challenge.DoesNotExist:
-        logger.exception(
-            "Challenge does not exist for the given id {}".format(
-                message["challenge_pk"]
+    queue = None
+    if destination is not None:
+        challenge, queue = destination
+        if challenge.pk != message["challenge_pk"]:
+            raise ValueError("Mismatched submission destination.")
+    else:
+        try:
+            challenge = Challenge.objects.get(pk=message["challenge_pk"])
+        except Challenge.DoesNotExist:
+            logger.exception(
+                "Challenge does not exist for the given id {}".format(
+                    message["challenge_pk"]
+                )
             )
-        )
-        return
+            return
     queue_name = challenge.queue
-    slack_url = challenge.slack_webhook_url
-    queue = get_or_create_sqs_queue(queue_name, challenge)
+    slack_url = challenge.slack_webhook_url if notify else None
+    if queue is None:
+        queue = get_or_create_sqs_queue(queue_name, challenge)
+    # Outbox callers can retain a retry mark on a late routing change.
+    if (
+        destination is None
+        and challenge.use_host_sqs is True
+        and PendingWorkerRollout.blocks(
+            challenge.pk, accepted=True, queue=queue
+        )
+    ):
+        raise RuntimeError("The destination queue requires verification.")
     # FIFO grouping and Slack both need the submission; load once.
     submission = None
     if queue_name.endswith(".fifo") or slack_url:
         submission = get_submission_model(message["submission_pk"])
-    send_kwargs = {"MessageBody": json.dumps(message)}
+    # Initial sends have no resume timestamp. Producers of subsequent runs
+    # supply the attempt they own, even if a newer run has since started.
+    send_kwargs = {
+        "MessageBody": json.dumps({"evaluation_attempt": 0, **message})
+    }
     if queue_name.endswith(".fifo"):
         # Group by phase + participant team so:
         # - submissions from the same team stay ordered within a phase
@@ -82,7 +127,14 @@ def publish_submission_message(message):
             message["submission_pk"], uuid.uuid4()
         )
     response = queue.send_message(**send_kwargs)
-    # send slack notification
+    if slack_url:
+        notify_submission(challenge, submission)
+    return response
+
+
+def notify_submission(challenge, submission):
+    """Send the optional notification after any post-dispatch changes."""
+    slack_url = challenge.slack_webhook_url
     if slack_url:
         challenge_name = challenge.title
         participant_team_name = submission.participant_team.team_name
@@ -104,10 +156,9 @@ def publish_submission_message(message):
                 },
                 {
                     "title": "Submission Id",
-                    "value": message["submission_pk"],
+                    "value": submission.pk,
                     "short": True,
                 },
             ],
         }
         send_slack_notification(slack_url, slack_message)
-    return response

@@ -1,17 +1,13 @@
-import os
 import unittest
 from unittest import TestCase, mock
 from unittest.mock import MagicMock, Mock, patch
-from urllib.error import HTTPError
 
 from jobs.utils import (
     calculate_distinct_sorted_leaderboard_data,
-    get_file_from_url,
     get_leaderboard_data_model,
     get_remaining_submission_for_a_phase,
     handle_submission_rerun,
     handle_submission_resume,
-    is_url_valid,
     reorder_submissions_comparator_to_key,
     response_if_submissions_paused,
 )
@@ -20,28 +16,6 @@ from rest_framework import status
 
 
 class TestUtils(unittest.TestCase):
-    @patch("urllib.request.urlopen")
-    def test_is_url_valid(self, mock_urlopen):
-        # Test with a valid URL
-        mock_urlopen.return_value = True
-        self.assertTrue(is_url_valid("http://example.com"))
-
-        # Test with an invalid URL
-        mock_urlopen.side_effect = HTTPError(
-            None, 404, "Not Found", None, None
-        )
-        self.assertFalse(is_url_valid("http://invalid-url.com"))
-
-    @patch("requests.get")
-    def test_get_file_from_url(self, mock_get):
-        mock_response = MagicMock()
-        mock_response.iter_content = lambda chunk_size: [b"test data"]
-        mock_get.return_value = mock_response
-
-        file_obj = get_file_from_url("http://example.com/file.txt")
-        self.assertEqual(file_obj["name"], "file.txt")
-        self.assertTrue(os.path.exists(file_obj["temp_dir_path"]))
-
     @patch("challenges.models.LeaderboardData.objects.exclude")
     @patch("challenges.models.LeaderboardData.objects.filter")
     def test_calculate_distinct_sorted_leaderboard_data(
@@ -412,6 +386,7 @@ class TestHandleSubmissionResume(unittest.TestCase):
     ):
         # Set up mock objects
         mock_submission = mock.Mock()
+        mock_submission.evaluation_attempt = 123
         mock_submission.challenge_phase.challenge.is_docker_based = True
         mock_submission.challenge_phase.challenge.is_static_dataset_code_upload = False
         mock_submission.input_file.url = "http://example.com/input_file"
@@ -450,6 +425,7 @@ class TestHandleSubmissionResume(unittest.TestCase):
                 "challenge_pk": 3,
                 "phase_pk": 2,
                 "submission_pk": 1,
+                "evaluation_attempt": 123,
                 "is_static_dataset_code_upload_submission": False,
                 "submitted_image_uri": "http://example.com/image_uri",
             },
@@ -1351,12 +1327,14 @@ class TestComputeRemainingLimits(unittest.TestCase):
 
 
 class TestResponseIfSubmissionsPaused(unittest.TestCase):
-    def test_returns_none_when_not_paused(self):
-        challenge = MagicMock()
+    @patch("jobs.utils.PendingWorkerRollout.blocks", return_value=False)
+    def test_returns_none_when_not_paused(self, blocked):
+        challenge = MagicMock(pk=1)
         challenge.is_submission_paused = False
         phase = MagicMock()
         phase.is_submission_paused = False
         self.assertIsNone(response_if_submissions_paused(challenge, phase))
+        blocked.assert_called_once_with(challenge.pk)
 
     def test_challenge_paused_returns_406_body(self):
         challenge = MagicMock()

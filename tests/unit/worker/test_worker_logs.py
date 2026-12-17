@@ -30,6 +30,7 @@ from scripts.workers.submission_worker import MultiOut
         "key " + "ASIA" + "X" * 16,
         "key " + "abcdEFGH/+" * 4,
     ],
+    ids=lambda _: "diagnostic",
 )
 def test_historical_diagnostics_are_filtered_without_knowing_the_old_value(
     message,

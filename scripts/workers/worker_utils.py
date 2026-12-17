@@ -28,8 +28,12 @@ class EvalAI_Interface:
         headers = {"Authorization": "Bearer {}".format(self.AUTH_TOKEN)}
         return headers
 
-    def make_request(self, url, method, data=None, timeout=None):
+    def make_request(
+        self, url, method, data=None, timeout=None, *, metadata_only=False
+    ):
         headers = self.get_request_headers()
+        if metadata_only:
+            headers["X-EvalAI-Worker"] = "code-upload"
         # Without a timeout, requests waits for as long as the server does.
         options = {} if timeout is None else {"timeout": timeout}
         try:
@@ -52,7 +56,7 @@ class EvalAI_Interface:
     def get_message_from_sqs_queue(self):
         url = URLS.get("get_message_from_sqs_queue").format(self.QUEUE_NAME)
         url = self.return_url_per_environment(url)
-        response = self.make_request(url, "GET")
+        response = self.make_request(url, "GET", metadata_only=True)
         return response
 
     def delete_message_from_sqs_queue(self, receipt_handle):
@@ -65,7 +69,7 @@ class EvalAI_Interface:
     def get_submission_by_pk(self, submission_pk):
         url = URLS.get("get_submission_by_pk").format(submission_pk)
         url = self.return_url_per_environment(url)
-        response = self.make_request(url, "GET")
+        response = self.make_request(url, "GET", metadata_only=True)
         return response
 
     def get_challenge_phases_by_challenge_pk(self, challenge_pk):

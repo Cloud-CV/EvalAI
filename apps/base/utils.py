@@ -362,7 +362,10 @@ def get_boto3_client(resource, aws_keys, config=None):
         )
         return client
     except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.exception(e)
+        # Provider errors can contain configuration values.
+        logger.error(
+            "Could not initialize the AWS client (%s).", type(e).__name__
+        )
     return None
 
 
@@ -499,12 +502,12 @@ def send_slack_notification(webhook=settings.SLACK_WEB_HOOK_URL, message=""):
             webhook,
             data=json.dumps(data),
             headers={"Content-Type": "application/json"},
+            timeout=(3, 5),
         )
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.exception(
-            "Exception raised while sending slack notification. "
-            "Exception message: %s",
-            e,
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        # Request errors may include the webhook URL or payload.
+        logger.error(
+            "Could not send Slack notification (%s).", type(exc).__name__
         )
     return None
 

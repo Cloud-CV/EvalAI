@@ -351,6 +351,11 @@ urlpatterns = [
         views.clear_challenge_worker_state,
         name="clear_challenge_worker_state",
     ),
+    url(
+        r"^v2/challenge/(?P<challenge_pk>[0-9]+)/clear_worker_state/$",
+        views.request_worker_cleanup,
+        name="request_worker_cleanup",
+    ),
 ]
 
 app_name = "challenges"

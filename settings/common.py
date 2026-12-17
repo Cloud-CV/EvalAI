@@ -53,7 +53,6 @@ DEFAULT_APPS = [
 ]
 
 OUR_APPS = [
-    "accounts",
     "analytics",
     "base",
     "challenges",
@@ -81,7 +80,9 @@ THIRD_PARTY_APPS = [
     "rest_framework_simplejwt.token_blacklist",
 ]
 
-INSTALLED_APPS = DEFAULT_APPS + OUR_APPS + THIRD_PARTY_APPS
+# Django finds management commands in app order. The transactional
+# changepassword command must take precedence over django.contrib.auth.
+INSTALLED_APPS = ["accounts"] + DEFAULT_APPS + OUR_APPS + THIRD_PARTY_APPS
 
 MIDDLEWARE = [
     # Must stay first. It answers the load balancer health check on path
@@ -214,9 +215,9 @@ ACCOUNT_EMAIL_CONFIRMATION_AUTHENTICATED_REDIRECT_URL = (
 
 AUTHENTICATION_BACKENDS = (
     # Needed to login by username in Django admin, regardless of `allauth`
-    "django.contrib.auth.backends.ModelBackend",
+    "accounts.backends.AccountModelBackend",
     # `allauth` specific authentication methods, such as login by e-mail
-    "allauth.account.auth_backends.AuthenticationBackend",
+    "accounts.backends.AccountAllauthBackend",
 )
 
 AWS_STORAGE_BUCKET_NAME = os.environ.get("AWS_STORAGE_BUCKET_NAME")
@@ -273,6 +274,10 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 # whose email bounced, and scout.tasks.send_daily_outreach, which emails
 # challenge organizers.
 CELERY_BEAT_SCHEDULE = {
+    "verify-new-worker-activations": {
+        "task": "jobs.tasks.verify_new_worker_activations",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Fails code-upload submissions stuck in a pending status, which would
     # otherwise keep their challenge's GPU node up, and alerts on challenges
     # with waiting submissions but no worker.
@@ -280,8 +285,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.fail_stale_code_upload_submissions",
         "schedule": datetime.timedelta(minutes=30),
     },
-    # Queues static code-upload predictions for scoring when the upload
-    # that saved them did not confirm queueing them.
+    "retry-pending-challenge-updates": {
+        "task": "jobs.tasks.retry_pending_challenge_updates",
+        "schedule": datetime.timedelta(minutes=5),
+    },
+    # Recover interrupted dispatch of downloaded inputs and static predictions.
     "queue-pending-scoring-messages": {
         "task": "jobs.tasks.queue_pending_scoring_messages",
         "schedule": datetime.timedelta(minutes=5),
@@ -375,6 +383,12 @@ DATA_UPLOAD_MAX_NUMBER_FIELDS = 100_000
 REST_AUTH_SERIALIZERS = {
     "USER_DETAILS_SERIALIZER": "accounts.serializers.ProfileSerializer",
     "PASSWORD_RESET_SERIALIZER": "accounts.serializers.CustomPasswordResetSerializer",
+    "PASSWORD_CHANGE_SERIALIZER": (
+        "accounts.serializers.CustomPasswordChangeSerializer"
+    ),
+    "PASSWORD_RESET_CONFIRM_SERIALIZER": (
+        "accounts.serializers.CustomPasswordResetConfirmSerializer"
+    ),
 }
 
 # Default email for sending emails..
@@ -426,6 +440,7 @@ DJANGO_SERVER = os.environ.get("DJANGO_SERVER")
 DJANGO_SERVER_PORT = os.environ.get("DJANGO_SERVER_PORT")
 
 HOSTNAME = os.environ.get("HOSTNAME")
+FRONTEND_ORIGIN = os.environ.get("EVALAI_FRONTEND_ORIGIN")
 
 # Yutori scout integration
 YUTORI_API_KEY = os.environ.get("YUTORI_API_KEY", "")

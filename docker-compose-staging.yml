@@ -14,6 +14,9 @@ services:
     restart: unless-stopped
     env_file:
       - docker/prod/docker_staging.env
+    # Keep the recovery identity out of the shared worker environment file.
+    environment:
+      WORKER_RECOVERY_AUTH_TOKEN: ${STAGING_WORKER_RECOVERY_AUTH_TOKEN:-}
     build:
       context: ./
       dockerfile: docker/prod/django/Dockerfile

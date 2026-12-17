@@ -34,9 +34,11 @@ class TestExpiringTokenAuthenticationCredentials(TestCase):
 
     def test_authenticate_credentials_inactive_user_raises(self):
         """Inactive user raises AuthenticationFailed."""
-        token = ExpiringToken.objects.create(user=self.user)
         self.user.is_active = False
         self.user.save()
+        # Deactivation now deletes tokens. Model an older retained row so
+        # authentication still has to check the account's current status.
+        token = ExpiringToken.objects.create(user=self.user)
         try:
             with self.assertRaises(exceptions.AuthenticationFailed) as ctx:
                 self.auth.authenticate_credentials(token.key)

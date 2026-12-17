@@ -11,6 +11,7 @@ from io import BytesIO
 from os.path import join
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import parse_qs
 
 import boto3
 import mock
@@ -26,7 +27,9 @@ from challenges.models import (
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
+from django.core.files.storage import Storage
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
 from jobs.models import Submission
@@ -428,13 +431,39 @@ class DownloadAndExtractFileTest(BaseAPITestClass):
         with open(self.download_location, "rb") as f:
             self.assertEqual(f.read(), self.file_content)
 
+    @patch("scripts.workers.submission_worker.requests.get")
+    def test_deadline_covers_a_stream_that_keeps_sending_data(self, get):
+        response = get.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_content.return_value = [b"first", b"second"]
+        with patch(
+            "scripts.workers.submission_worker.monotonic",
+            side_effect=[0, 1, 10000],
+        ), self.assertRaisesRegex(RuntimeError, "Worker file download failed"):
+            download_and_extract_file(self.req_url, self.download_location)
+        self.assertIn("timeout", get.call_args[1])
+        get.return_value.__exit__.assert_called_once()
+
+    @responses.activate
+    def test_failed_annotation_fetch_stops_processing_with_a_stale_file(self):
+        with open(self.download_location, "wb") as previous:
+            previous.write(b"earlier annotation")
+        responses.add(responses.GET, self.req_url, status=403)
+        with self.assertRaisesRegex(
+            RuntimeError, "Worker file download failed"
+        ):
+            download_and_extract_file(self.req_url, self.download_location)
+
     @responses.activate
     @mock.patch("scripts.workers.submission_worker.logger.error")
     def test_download_and_extract_file_when_download_fails(self, mock_logger):
         error = "request failed: X-Amz-Signature=private-download"
         responses.add(responses.GET, self.req_url, body=Exception(error))
 
-        download_and_extract_file(self.req_url, self.download_location)
+        with self.assertRaisesRegex(
+            RuntimeError, "Worker file download failed"
+        ):
+            download_and_extract_file(self.req_url, self.download_location)
 
         mock_logger.assert_called_once_with(
             "Failed to fetch worker input (%s)", "Exception"
@@ -1042,6 +1071,136 @@ class RunSubmissionLeaderboardDataReevalTest(BaseAPITestClass):
             is_disabled=False,
         )
 
+    def check_rejected_result(self, result, *, previous=True):
+        if not previous:
+            LeaderboardData.objects.filter(submission=self.submission).delete()
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        PHASE_ANNOTATION_FILE_NAME_MAP[self.challenge.pk] = {
+            self.challenge_phase.pk: "labels.txt"
+        }
+        with patch(
+            "scripts.workers.submission_worker.EVALUATION_SCRIPTS"
+        ) as scripts:
+            scripts.__getitem__.return_value.evaluate.return_value = {
+                "result": [{"split_codename_1": result}]
+            }
+            run_submission(
+                self.challenge.pk,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        kept_score = previous and result is not None
+        self.assertEqual(
+            self.submission.status,
+            Submission.FINISHED if kept_score else Submission.FAILED,
+        )
+        self.assertIsNotNone(self.submission.completed_at)
+        active = LeaderboardData.objects.filter(
+            submission=self.submission,
+            is_disabled=False,
+        )
+        if previous:
+            self.assertEqual(active.get().result, {"key1": 1})
+            self.assertEqual(
+                active.filter(submission__status=Submission.FINISHED).exists(),
+                kept_score,
+            )
+        else:
+            self.assertFalse(active.exists())
+
+    def test_null_split_is_rejected_before_uploading_results(self):
+        self.check_rejected_result(None)
+        self.assertFalse(self.submission.submission_result_file)
+        self.assertFalse(self.submission.submission_metadata_file)
+
+    def test_rejected_leaderboard_insert_rolls_back_and_records_failure(self):
+        self.challenge_phase.disable_logs = False
+        self.submission.output = "previous result"
+        self.submission.submission_result_file = "previous-result.json"
+        self.submission.submission_metadata_file = "previous-metadata.json"
+        self.submission.save()
+        with patch.object(
+            LeaderboardData.objects,
+            "bulk_create",
+            side_effect=IntegrityError("internal database detail"),
+        ):
+            self.check_rejected_result({"key1": 42})
+        self.assertEqual(self.submission.output, "previous result")
+        self.assertEqual(
+            self.submission.submission_result_file.name, "previous-result.json"
+        )
+        self.assertEqual(
+            self.submission.submission_metadata_file.name,
+            "previous-metadata.json",
+        )
+        with self.submission.stderr_file.open("rb") as stderr:
+            self.assertEqual(
+                stderr.read(),
+                b"The leaderboard rejected the score. Please contact the challenge host.\n",
+            )
+
+    def test_rejected_first_score_never_publishes_results(self):
+        self.challenge_phase.disable_logs = False
+        with patch.object(
+            LeaderboardData.objects, "bulk_create", side_effect=IntegrityError
+        ):
+            self.check_rejected_result({"key1": 42}, previous=False)
+        self.assertFalse(self.submission.output)
+        self.assertFalse(self.submission.submission_result_file)
+        self.assertFalse(self.submission.submission_metadata_file)
+        self.assertTrue(self.submission.stderr_file)
+
+    def test_rejected_insert_respects_disabled_logs(self):
+        self.challenge_phase.disable_logs = True
+        with patch.object(
+            LeaderboardData.objects, "bulk_create", side_effect=IntegrityError
+        ):
+            self.check_rejected_result({"key1": 42}, previous=False)
+        self.assertFalse(self.submission.stderr_file)
+
+    def test_rejected_insert_records_failure_when_diagnostic_upload_fails(
+        self,
+    ):
+        self.challenge_phase.disable_logs = False
+        with patch.object(
+            LeaderboardData.objects, "bulk_create", side_effect=IntegrityError
+        ), patch.object(
+            self.submission.stderr_file, "save", side_effect=OSError
+        ) as upload:
+            self.check_rejected_result({"key1": 42})
+        upload.assert_called_once()
+        self.assertFalse(self.submission.stderr_file)
+
+    @patch("scripts.workers.submission_worker.extract_submission_data")
+    @patch(
+        "scripts.workers.submission_worker.run_submission",
+        side_effect=RuntimeError("obsolete"),
+    )
+    def test_rejected_attempt_cleans_up_only_its_local_files(
+        self, run, extract
+    ):
+        extract.return_value = self.submission
+        with tempfile.TemporaryDirectory() as root, patch(
+            "scripts.workers.submission_worker.SUBMISSION_DATA_DIR",
+            join(root, "worker", "{submission_id}"),
+        ):
+            local = join(root, "worker", str(self.submission.pk))
+            other = join(root, "replacement", str(self.submission.pk))
+            os.makedirs(join(local, "run"))
+            os.makedirs(other)
+            with self.assertRaisesRegex(RuntimeError, "obsolete"):
+                process_submission_message(
+                    {
+                        "challenge_pk": self.challenge.pk,
+                        "phase_pk": self.challenge_phase.pk,
+                        "submission_pk": self.submission.pk,
+                    }
+                )
+            self.assertFalse(os.path.exists(local))
+            self.assertTrue(os.path.isdir(other))
+
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.MultiOut")
     @patch(
@@ -1191,6 +1350,37 @@ class RunSubmissionEvaluationExceptionTest(BaseAPITestClass):
 
 class MainFunctionTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.GracefulKiller")
+    @patch("scripts.workers.submission_worker.delete_old_temp_directories")
+    @patch("scripts.workers.submission_worker.create_dir_as_python_package")
+    @patch(
+        "scripts.workers.submission_worker.load_challenge_and_return_max_submissions"
+    )
+    @patch("scripts.workers.submission_worker.get_or_create_sqs_queue")
+    @patch("scripts.workers.submission_worker.process_submission_message")
+    def test_acknowledge_only_after_successful_processing(
+        self, process, get_queue, load, create, clean, killer
+    ):
+        killer.return_value.kill_now = True
+        load.return_value = (10, self.challenge)
+        failed, succeeded = MagicMock(), MagicMock()
+        failed.body = succeeded.body = json.dumps(
+            {"submission_pk": self.submission.pk}
+        )
+        get_queue.return_value.receive_messages.return_value = [
+            failed,
+            succeeded,
+        ]
+        process.side_effect = [
+            RuntimeError("Worker file download failed"),
+            None,
+        ]
+        with self.settings(DEBUG=False, TEST=False):
+            main()
+        self.assertEqual(process.call_count, 2)
+        failed.delete.assert_not_called()
+        succeeded.delete.assert_called_once_with()
+
+    @patch("scripts.workers.submission_worker.GracefulKiller")
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.delete_old_temp_directories")
     @patch("scripts.workers.submission_worker.create_dir_as_python_package")
@@ -1199,10 +1389,8 @@ class MainFunctionTest(BaseAPITestClass):
     )
     @patch("scripts.workers.submission_worker.get_or_create_sqs_queue")
     @patch("scripts.workers.submission_worker.process_submission_callback")
-    @patch("scripts.workers.submission_worker.Submission")
     def test_main_debug_limit_concurrent(
         self,
-        mock_Submission,
         mock_process_submission_callback,
         mock_get_or_create_sqs_queue,
         mock_load_challenge_and_return_max_submissions,
@@ -1244,8 +1432,6 @@ class MainFunctionTest(BaseAPITestClass):
                 )
                 mock_queue.receive_messages.return_value = [mock_message]
                 mock_get_or_create_sqs_queue.return_value = mock_queue
-                mock_Submission.objects.filter.return_value.count.return_value = 0
-
                 main()
 
                 # A CHALLENGE_PK-pinned lookup must not filter by end_date,
@@ -1264,7 +1450,7 @@ class MainFunctionTest(BaseAPITestClass):
                     WaitTimeSeconds=20
                 )
                 mock_process_submission_callback.assert_called_with(
-                    mock_message.body
+                    mock_message.body, limited_challenge_id=self.challenge.pk
                 )
 
     @patch("scripts.workers.submission_worker.GracefulKiller")
@@ -1392,6 +1578,36 @@ class MainFunctionTest(BaseAPITestClass):
                 mock_message.body
             )
 
+    @patch("scripts.workers.submission_worker.run_submission")
+    @patch("scripts.workers.submission_worker.download_and_extract_file")
+    @patch("scripts.workers.submission_worker.create_dir_as_python_package")
+    def test_completed_and_superseded_attempts_are_not_replayed(
+        self, create, download, run
+    ):
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+            "evaluation_attempt": 0,
+        }
+        records = Submission.objects.filter(pk=self.submission.pk)
+        for status in (
+            Submission.FINISHED,
+            Submission.FAILED,
+            Submission.PARTIALLY_EVALUATED,
+        ):
+            records.update(status=status)
+            process_submission_message(message)
+        records.update(
+            status=Submission.RESUMING, rerun_resumed_at=timezone.now()
+        )
+        process_submission_message(message)
+        run.assert_not_called()
+        download.assert_not_called()
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.RESUMING)
+        self.assertGreater(self.submission.evaluation_attempt, 0)
+
 
 class DeleteOldTempDirectoriesTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.logger.info")
@@ -1425,6 +1641,136 @@ class DeleteOldTempDirectoriesTest(BaseAPITestClass):
 
 
 class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
+    @patch("scripts.workers.submission_worker.GracefulKiller")
+    @patch("scripts.workers.submission_worker.delete_old_temp_directories")
+    @patch("scripts.workers.submission_worker.create_dir_as_python_package")
+    @patch(
+        "scripts.workers.submission_worker.load_challenge_and_return_max_submissions"
+    )
+    @patch("scripts.workers.submission_worker.get_or_create_sqs_queue")
+    @patch("scripts.workers.submission_worker.download_and_extract_file")
+    @patch("scripts.workers.submission_worker.trigger_eks_node_autoscale")
+    @patch(
+        "scripts.workers.submission_worker.delete_submission_data_directory"
+    )
+    @patch("scripts.workers.submission_worker.run_submission")
+    def test_lost_worker_does_not_occupy_the_only_evaluation_slot(
+        self, run, cleanup, scale, download, queue, load, create, clean, killer
+    ):
+        Submission.objects.filter(pk=self.submission.pk).update(
+            status=Submission.RUNNING,
+            started_at=timezone.now() - timedelta(minutes=5),
+        )
+        killer.return_value.kill_now = True
+        load.return_value = (1, self.challenge)
+        message = MagicMock()
+        message.body = json.dumps(
+            {
+                "challenge_pk": self.challenge.pk,
+                "phase_pk": self.challenge_phase.pk,
+                "submission_pk": self.submission.pk,
+            }
+        )
+        queue.return_value.receive_messages.return_value = [message]
+        with self.settings(DEBUG=False, TEST=False):
+            main()
+        run.assert_called_once()
+        cleanup.assert_called_once_with(
+            SUBMISSION_DATA_DIR.format(submission_id=self.submission.pk)
+        )
+        message.delete.assert_called_once_with()
+
+    @mock.patch("scripts.workers.submission_worker.extract_submission_data")
+    @mock.patch("scripts.workers.submission_worker.run_submission")
+    @mock.patch(
+        "scripts.workers.submission_worker.delete_submission_data_directory"
+    )
+    def test_a_delivery_cannot_claim_a_completed_or_resumed_run(
+        self, cleanup, run, extract
+    ):
+        extract.return_value = self.submission
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+        }
+        rows = Submission.objects.filter(pk=self.submission.pk)
+        rows.update(status=Submission.FINISHED)
+        process_submission_message(message)
+        run.assert_not_called()
+        self.assertEqual(rows.get().status, Submission.FINISHED)
+        rows.update(
+            status=Submission.RESUMING, rerun_resumed_at=timezone.now()
+        )
+        process_submission_message(message)
+        run.assert_not_called()
+        self.assertEqual(rows.get().status, Submission.RESUMING)
+
+    @mock.patch("scripts.workers.submission_worker.download_and_extract_file")
+    @mock.patch("scripts.workers.submission_worker.run_submission")
+    def test_replayed_evaluation_does_not_change_terminal_rows(
+        self, run, download
+    ):
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+        }
+        for status in (
+            Submission.FINISHED,
+            Submission.FAILED,
+            Submission.CANCELLED,
+            Submission.PARTIALLY_EVALUATED,
+            Submission.ARCHIVED,
+        ):
+            with self.subTest(status=status):
+                Submission.objects.filter(pk=self.submission.pk).update(
+                    status=status
+                )
+                process_submission_message(message)
+                run.assert_not_called()
+                download.assert_not_called()
+                self.submission.refresh_from_db()
+                self.assertEqual(self.submission.status, status)
+
+    @mock.patch(
+        "scripts.workers.submission_worker.delete_submission_data_directory"
+    )
+    @mock.patch("scripts.workers.submission_worker.trigger_eks_node_autoscale")
+    @mock.patch("scripts.workers.submission_worker.extract_submission_data")
+    @mock.patch("scripts.workers.submission_worker.run_submission")
+    def test_only_one_delivery_can_claim_a_downloaded_input(
+        self, run, extract, scale, cleanup
+    ):
+        message = {
+            "challenge_pk": self.challenge.pk,
+            "phase_pk": self.challenge_phase.pk,
+            "submission_pk": self.submission.pk,
+        }
+        rows = Submission.objects.filter(pk=self.submission.pk)
+        for status in (
+            Submission.SUBMITTED,
+            Submission.QUEUED,
+            Submission.RESUMING,
+            Submission.RUNNING,
+        ):
+            with self.subTest(status=status):
+                rows.update(status=status, started_at=None)
+                # Two consumers each read a pending row before evaluation.
+                extract.side_effect = [rows.get(), rows.get()]
+                expected = SUBMISSION_DATA_DIR.format(
+                    submission_id=self.submission.pk
+                )
+                process_submission_message(message)
+                cleanup.assert_called_once_with(expected)
+                cleanup.reset_mock()
+                process_submission_message(message)
+                run.assert_called_once()
+                cleanup.assert_called_once_with(expected)
+                self.assertEqual(rows.get().status, Submission.RUNNING)
+                run.reset_mock()
+                cleanup.reset_mock()
+
     @patch("scripts.workers.submission_worker.logger.info")
     @patch("scripts.workers.submission_worker.Submission.objects")
     def test_extract_submission_data_cancelled(
@@ -1737,6 +2083,166 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         }
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_interruption_during_artifact_upload_leaves_recoverable_run(
+        self, scripts
+    ):
+        self._setup_phase_map()
+        self.challenge_phase.disable_logs = True
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        scorer = scripts.__getitem__.return_value.evaluate
+        scorer.return_value = {"result": [], "submission_result": {"score": 1}}
+        with patch.object(
+            self.submission.submission_metadata_file,
+            "save",
+            side_effect=SystemExit,
+        ), self.assertRaises(SystemExit):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assertIsNone(self.submission.completed_at)
+        self.assertTrue(self.submission.submission_result_file)
+        self.assertFalse(self.submission.submission_metadata_file)
+        run_submission(
+            self.challenge.id, self.challenge_phase, self.submission, "example"
+        )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.assertTrue(self.submission.submission_result_file)
+        self.assertTrue(self.submission.submission_metadata_file)
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_partial_artifact_failure_keeps_each_completed_upload(
+        self, scripts
+    ):
+        self._setup_phase_map()
+        self.challenge_phase.disable_logs = False
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        scorer = scripts.__getitem__.return_value.evaluate
+        scorer.return_value = {"result": [], "submission_result": {"score": 1}}
+        with patch.object(
+            self.submission.submission_metadata_file,
+            "save",
+            side_effect=OSError,
+        ):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FINISHED)
+        self.assertTrue(self.submission.submission_result_file)
+        self.assertTrue(self.submission.output)
+        self.assertFalse(self.submission.submission_metadata_file)
+
+        self.submission.stdout_file = None
+        self.submission.status = Submission.SUBMITTED
+        self.submission.save()
+        scorer.side_effect = ValueError
+        with patch.object(
+            self.submission.stderr_file, "save", side_effect=OSError
+        ):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FAILED)
+        self.assertTrue(self.submission.stdout_file)
+        self.assertFalse(self.submission.stderr_file)
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_managed_outputs_carry_retention_before_terminal_commit(
+        self, scripts
+    ):
+        self._setup_phase_map()
+        self.challenge_phase.disable_logs = False
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        writes = []
+
+        class CaptureStorage(Storage):
+            headers = {"existing": "preserved"}
+
+            def exists(self, name):
+                return False
+
+            def _save(self, name, content):
+                writes.append(self.headers)
+                return name
+
+        storage = CaptureStorage()
+        for field in (
+            self.submission.stdout_file,
+            self.submission.submission_result_file,
+            self.submission.submission_metadata_file,
+        ):
+            field.storage = storage
+        scripts.__getitem__.return_value.evaluate.return_value = {"result": []}
+
+        def stop_after_uploads(*args, **kwargs):
+            if "completed_at" in kwargs.get("update_fields", ()):
+                raise RuntimeError("interrupted")
+            return original(*args, **kwargs)
+
+        original = self.submission.save
+        with patch(
+            "jobs.s3_retention.should_tag_submission_artifacts",
+            return_value=True,
+        ), patch.object(
+            self.submission, "save", side_effect=stop_after_uploads
+        ), self.assertRaisesRegex(RuntimeError, "interrupted"):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.assertEqual(len(writes), 3)
+        for headers in writes:
+            tags = parse_qs(headers["x-amz-tagging"])
+            self.assertEqual(tags["submission-id"], [str(self.submission.pk)])
+            self.assertEqual(
+                tags["retention-tier"],
+                [self.challenge_phase.submission_artifact_retention_policy],
+            )
+            self.assertEqual(headers["existing"], "preserved")
+        self.assertEqual(storage.headers, {"existing": "preserved"})
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
+    def test_replaced_run_cannot_publish_a_late_result(self, scripts):
+        self._setup_phase_map()
+        self.submission.challenge_phase.challenge.remote_evaluation = False
+        self.challenge_phase.disable_logs = True
+        replacement = timezone.now() + timedelta(seconds=1)
+
+        def score(*args, **kwargs):
+            Submission.objects.filter(pk=self.submission.pk).update(
+                started_at=replacement
+            )
+            return {"result": []}
+
+        scripts.__getitem__.return_value.evaluate.side_effect = score
+        with self.assertRaisesRegex(RuntimeError, "changed during evaluation"):
+            run_submission(
+                self.challenge.id,
+                self.challenge_phase,
+                self.submission,
+                "example",
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.started_at, replacement)
+        self.assertEqual(self.submission.status, Submission.RUNNING)
+        self.assertFalse(self.submission.submission_result_file)
+
+    @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     @patch("scripts.workers.submission_worker.shutil.rmtree")
     @patch("scripts.workers.submission_worker.LeaderboardData")
     @patch("scripts.workers.submission_worker.ChallengePhaseSplit.objects.get")
@@ -1777,7 +2283,14 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
 
         evaluator = mock_evaluation_scripts.__getitem__.return_value.evaluate
 
+        submission.is_public = False
+        submission.save(update_fields=["is_public"])
+        selected_at = timezone.now()
+
         def score(*args, stdout, **kwargs):
+            Submission.objects.filter(pk=submission.pk).update(
+                is_public=True, when_made_public=selected_at
+            )
             stdout.write("eval stdout")
             return evaluator.return_value
 
@@ -1792,6 +2305,8 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
 
         submission.refresh_from_db()
         self.assertEqual(submission.status, Submission.FINISHED)
+        self.assertTrue(submission.is_public)
+        self.assertEqual(submission.when_made_public, selected_at)
         self.assertTrue(bool(submission.stdout_file.name))
         self.assertTrue(bool(submission.submission_result_file.name))
         self.assertTrue(bool(submission.submission_metadata_file.name))

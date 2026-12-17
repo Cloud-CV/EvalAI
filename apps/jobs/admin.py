@@ -5,14 +5,15 @@ from challenges.aws_utils import (
     ensure_workers_for_submission,
     trigger_eks_node_autoscale,
 )
-from django.contrib import admin
+from django.contrib import admin, messages
 
 from .admin_filters import (
     ActiveChallengePhaseFilter,
     TopActiveChallengesFilter,
 )
 from .models import Submission
-from .sender import publish_submission_message
+from .publication import submission_publication
+from .sender import prepare_submission_dispatch, publish_submission_message
 from .utils import handle_submission_rerun
 
 logger = logging.getLogger(__name__)
@@ -74,18 +75,33 @@ class SubmissionAdmin(ImportExportTimeStampedAdmin):
 
     def submit_job_to_worker(self, request, queryset):
         challenges_checked = set()
+        skipped = 0
         for submission in queryset:
             challenge = submission.challenge_phase.challenge
-            if challenge.pk not in challenges_checked:
-                ensure_workers_for_submission(challenge)
-                challenges_checked.add(challenge.pk)
-            message = handle_submission_rerun(submission, Submission.CANCELLED)
-            publish_submission_message(message)
+            with submission_publication():
+                dispatch = prepare_submission_dispatch(challenge)
+                if dispatch is None:
+                    skipped += 1
+                    continue
+                if challenge.pk not in challenges_checked:
+                    ensure_workers_for_submission(challenge)
+                    challenges_checked.add(challenge.pk)
+                message = handle_submission_rerun(
+                    submission, Submission.CANCELLED
+                )
+                publish_submission_message(message, **dispatch)
             trigger_eks_node_autoscale(
                 challenge.pk,
                 trigger_source="submission_created",
                 submission_pk=message.get("submission_pk"),
                 submission_status=Submission.SUBMITTED,
+            )
+
+        if skipped:
+            self.message_user(
+                request,
+                f"Skipped {skipped} submissions while workers are being updated.",
+                level=messages.WARNING,
             )
 
     submit_job_to_worker.short_description = "Re-run selected submissions (will set the status to canceled for existing submissions)"

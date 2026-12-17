@@ -190,6 +190,19 @@ class TestSeeding(BaseAPITestClass):
 
 
 class TestSlackNotification(BaseAPITestClass):
+    @patch("base.utils.requests.post")
+    def test_notification_failure_has_a_timeout_and_sanitized_log(self, post):
+        marker = "private-notification-data"
+        post.side_effect = requests.Timeout(marker)
+        with self.assertLogs("base.utils", level="ERROR") as logs:
+            result = send_slack_notification(
+                "https://notify.example.invalid/",
+                {"text": marker, "fields": []},
+            )
+        self.assertIsNone(result)
+        self.assertNotIn(marker, str(logs.output))
+        self.assertEqual(post.call_args.kwargs["timeout"], (3, 5))
+
     @responses.activate
     def test_if_slack_notification_works(self):
         message = {"text": "Testing slack functionality", "fields": []}
@@ -966,10 +979,10 @@ class TestGetBoto3Client(unittest.TestCase):
         }
 
         get_boto3_client("s3", aws_keys)
-        mock_logger.exception.assert_called_once()
-        args, kwargs = mock_logger.exception.call_args
-        self.assertIsInstance(args[0], Exception)
-        self.assertEqual(str(args[0]), "Boto3 error")
+        mock_logger.exception.assert_not_called()
+        mock_logger.error.assert_called_once_with(
+            "Could not initialize the AWS client (%s).", "Exception"
+        )
 
 
 class TestDataEncoding(unittest.TestCase):

@@ -95,26 +95,25 @@
                                 <td class="align-center">
                                     {{key.execution_time > 0 ? key.execution_time : "None"}}</td>
 
-                                <td><a href="{{key.input_file}}" target="_blank" class="blue-text"><i
+                                <td><span ng-if="!key.input_file">None</span><a ng-if="key.input_file" ui-sref="get-submission-related-files({submission: key.id, field: 'input_file'})" rel="noopener noreferrer" target="_blank" class="blue-text"><i
                                             class="fa fa-external-link"></i> Link</a></td>
 
-                                <td ng-if="key.submission_result_file"><a href="{{key.submission_result_file}}"
-                                        target="_blank" class="blue-text"><i class="fa fa-external-link"></i>
+                                <td ng-if="key.submission_result_file"><a ui-sref="get-submission-related-files({submission: key.id, field: 'submission_result_file'})" rel="noopener noreferrer" target="_blank" class="blue-text"><i class="fa fa-external-link"></i>
                                         Link</a>
                                 </td>
                                 <td ng-if="!key.submission_result_file">None</td>
 
-                                <td ng-if="key.stdout_file"><a href="{{key.stdout_file}}" target="_blank"
+                                <td ng-if="key.stdout_file"><a ui-sref="get-submission-related-files({submission: key.id, field: 'stdout_file'})" rel="noopener noreferrer" target="_blank"
                                         class="blue-text"><i class="fa fa-external-link"></i> Link</a></td>
                                 <td ng-if="!key.stdout_file">None</td>
 
-                                <td ng-if="key.stderr_file"><a href="{{key.stderr_file}}" target="_blank"
+                                <td ng-if="key.stderr_file"><a ui-sref="get-submission-related-files({submission: key.id, field: 'stderr_file'})" rel="noopener noreferrer" target="_blank"
                                         class="blue-text"><i class="fa fa-external-link"></i> Link</a></td>
                                 <td ng-if="!key.stderr_file">None</td>
 
                                 <td ng-if="key.environment_log_file && challenge.isChallengeHost && challenge.isDockerBased &&
                                         !challenge.isStaticCodeUploadChallenge">
-                                    <a href="{{key.environment_log_file}}" target="_blank"
+                                    <a ui-sref="get-submission-related-files({submission: key.id, field: 'environment_log_file'})" rel="noopener noreferrer" target="_blank"
                                         class="blue-text"><i class="fa fa-external-link"></i> Link</a></td>
                                 <td ng-if="!key.environment_log_file && challenge.isChallengeHost && challenge.isDockerBased &&
                                         !challenge.isStaticCodeUploadChallenge">None</td>

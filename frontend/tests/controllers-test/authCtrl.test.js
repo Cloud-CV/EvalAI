@@ -471,7 +471,8 @@ describe('Unit tests for auth controller', function () {
             spyOn(utilities, 'storeData');
             spyOn(vm, 'setRefreshJWT');
             spyOn($state, 'go');
-            $rootScope.previousState = 'web.somewhere';
+            $rootScope.previousState = 'get-submission-related-files';
+            $rootScope.previousStateParams = {submission: '42', field: 'input_file'};
             utilities.sendRequest = function (parameters, header) {
                 parameters.callback.onSuccess({ status: 200, data: { token: 'userToken' } });
             };
@@ -479,7 +480,11 @@ describe('Unit tests for auth controller', function () {
             vm.userLogin(true);
             expect(utilities.storeData).toHaveBeenCalledWith('userKey', 'userToken');
             expect(vm.setRefreshJWT).toHaveBeenCalled();
-            expect($state.go).toHaveBeenCalledWith('web.somewhere');
+            expect($state.go).toHaveBeenCalledWith('get-submission-related-files', {
+                submission: '42', field: 'input_file'
+            });
+            expect($rootScope.previousStateParams).toBeUndefined();
+            expect($rootScope.previousState).toBeUndefined();
         });
 
         it('should handle successful login and redirect to dashboard if no previousState', function () {
@@ -700,6 +705,7 @@ describe('Unit tests for auth controller', function () {
         var resetConfirm = 'password reset confirmed';
 
         beforeEach(function () {
+            spyOn(utilities, 'resetStorage');
             utilities.sendRequest = function (parameters) {
                 if (success) {
                     parameters.callback.onSuccess({
@@ -720,12 +726,15 @@ describe('Unit tests for auth controller', function () {
             vm.resetPasswordConfirm(true);
             expect(vm.isResetPassword).toEqual(true);
             expect(vm.deliveredMsg).toEqual(resetConfirm);
+            expect(utilities.resetStorage).toHaveBeenCalled();
+            expect($rootScope.isAuth).toBe(false);
         });
 
         it('backend error', function () {
             $state.params.user_id = 42;
             success = false;
             vm.resetPasswordConfirm(true);
+            expect(utilities.resetStorage).not.toHaveBeenCalled();
             expect(vm.isFormError).toEqual(true);
         });
 
