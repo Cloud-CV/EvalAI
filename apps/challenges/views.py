@@ -78,6 +78,7 @@ from drf_spectacular.utils import (
 )
 from hosts.models import ChallengeHost, ChallengeHostTeam
 from hosts.utils import (
+    eligible_host_admins,
     get_challenge_host_team_model,
     get_challenge_host_teams_for_user,
     is_user_a_host_of_challenge,
@@ -197,11 +198,69 @@ except NameError:
     xrange = range  # Python 3
 
 
+def _lock_challenge_creator(request, team_pk):
+    # Membership changes lock this same row. Hold it from the final
+    # membership check until the new challenge is visible to other requests.
+    try:
+        team = ChallengeHostTeam.objects.select_for_update().get(pk=team_pk)
+    except ChallengeHostTeam.DoesNotExist:
+        return None, Response(
+            {"error": "ChallengeHostTeam does not exist"},
+            status=status.HTTP_406_NOT_ACCEPTABLE,
+        )
+    error = get_challenge_host_team_membership_error(request, team.pk)
+    if error:
+        return None, error
+    if not eligible_host_admins(team.pk).exists():
+        return None, Response(
+            {"error": "Choose an active admin with a verified email first."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return team, None
+
+
+def _discard_rejected_upload(upload):
+    archive = upload.zip_configuration
+    deleted, _ = ChallengeConfiguration.objects.filter(
+        pk=upload.pk, challenge__isnull=True, zip_configuration=archive.name
+    ).delete()
+    if not deleted:
+        return
+
+    def delete_archive():
+        try:
+            archive.delete(save=False)
+        except Exception:
+            logger.warning(
+                "Could not delete rejected challenge upload %s", upload.pk
+            )
+
+    transaction.on_commit(delete_archive)
+
+
 @api_view(["GET", "POST"])
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def challenge_list(request, challenge_host_team_pk):
+    if request.method == "POST":
+        with transaction.atomic():
+            team, error = _lock_challenge_creator(
+                request, challenge_host_team_pk
+            )
+            if error:
+                return error
+            serializer = ZipChallengeSerializer(
+                data=request.data,
+                context={"challenge_host_team": team, "request": request},
+            )
+            serializer.is_valid(raise_exception=True)
+            challenge = serializer.save()
+        serializer = ChallengeSerializer(
+            get_challenge_model(challenge.pk), context={"request": request}
+        )
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
     try:
         challenge_host_team = ChallengeHostTeam.objects.get(
             pk=challenge_host_team_pk
@@ -210,40 +269,14 @@ def challenge_list(request, challenge_host_team_pk):
         response_data = {"error": "ChallengeHostTeam does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
-    if request.method == "GET":
-        challenge = Challenge.objects.filter(
-            creator=challenge_host_team, is_disabled=False
-        ).order_by("-id")
-        paginator, result_page = paginated_queryset(challenge, request)
-        serializer = ChallengeSerializer(
-            result_page, many=True, context={"request": request}
-        )
-        response_data = serializer.data
-        return paginator.get_paginated_response(response_data)
-
-    elif request.method == "POST":
-        membership_error = get_challenge_host_team_membership_error(
-            request, challenge_host_team_pk
-        )
-        if membership_error:
-            return membership_error
-
-        serializer = ZipChallengeSerializer(
-            data=request.data,
-            context={
-                "challenge_host_team": challenge_host_team,
-                "request": request,
-            },
-        )
-        if serializer.is_valid():
-            serializer.save()
-            challenge = get_challenge_model(serializer.instance.pk)
-            serializer = ChallengeSerializer(
-                challenge, context={"request": request}
-            )
-            response_data = serializer.data
-            return Response(response_data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    challenge = Challenge.objects.filter(
+        creator=challenge_host_team, is_disabled=False
+    ).order_by("-id")
+    paginator, result_page = paginated_queryset(challenge, request)
+    serializer = ChallengeSerializer(
+        result_page, many=True, context={"request": request}
+    )
+    return paginator.get_paginated_response(serializer.data)
 
 
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
@@ -1958,6 +1991,13 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
                 )
     try:
         with transaction.atomic():
+            challenge_host_team, error = _lock_challenge_creator(
+                request, challenge_host_team_pk
+            )
+            if error:
+                _discard_rejected_upload(uploaded_zip_file)
+                shutil.rmtree(BASE_LOCATION, ignore_errors=True)
+                return error
             serializer = ZipChallengeSerializer(
                 data=yaml_file_data,
                 context={
@@ -4558,6 +4598,12 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
             error_messages = None
             try:
                 with transaction.atomic():
+                    challenge_host_team, error = _lock_challenge_creator(
+                        request, challenge_host_team_pk
+                    )
+                    if error:
+                        _discard_rejected_upload(uploaded_zip_file)
+                        return error
                     worker_image_url = yaml_file_data.get(
                         "worker_image_url", None
                     )
@@ -4851,10 +4897,9 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                 try:
                     shutil.rmtree(BASE_LOCATION)
                     logger.info("Zip folder is removed")
-                except:  # noqa: E722
-                    logger.exception(
-                        "Zip folder for challenge {} is not removed from {} "
-                        "location".format(challenge.pk, BASE_LOCATION)
+                except OSError:
+                    logger.warning(
+                        "Could not remove the challenge zip folder."
                     )
 
         else:
