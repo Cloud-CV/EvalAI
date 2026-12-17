@@ -1014,12 +1014,48 @@ class WorkerDeployment(models.Model):
     def latest(cls):
         return cls.objects.order_by("-pk").first()
 
+    def receipts(self):
+        return VerifiedWorker.objects.filter(
+            deployment=self,
+            fingerprint=worker_identity("challenge__"),
+        )
+
     def unverified(self):
         return active_worker_challenges().exclude(
-            pk__in=VerifiedWorker.objects.filter(deployment=self).values(
-                "challenge_id"
-            )
+            pk__in=self.receipts().values("challenge_id")
         )
+
+
+def worker_identity(prefix=""):
+    """Compare worker selection even after bulk updates that bypass signals.
+
+    Use the same PostgreSQL expression on both reads. Keep only a digest,
+    never a second copy of a custom image URL. Resource scaling and memory
+    recovery may legitimately replace a managed task definition.
+    """
+    fields = (
+        "queue",
+        "remote_evaluation",
+        "uses_ec2_worker",
+        "ec2_instance_id",
+        "worker_image_url",
+        "worker_python_version",
+        "is_docker_based",
+        "is_static_dataset_code_upload",
+    )
+    return models.Func(
+        *(prefix + field for field in fields),
+        template="encode(sha256(convert_to(jsonb_build_array(%(expressions)s)::text, 'UTF8')), 'hex')",
+        output_field=models.CharField(max_length=64),
+    )
+
+
+def worker_fingerprint(challenge_id):
+    return (
+        Challenge.objects.annotate(fingerprint=worker_identity())
+        .values_list("fingerprint", flat=True)
+        .get(pk=challenge_id)
+    )
 
 
 class VerifiedWorker(models.Model):
@@ -1030,6 +1066,7 @@ class VerifiedWorker(models.Model):
     )
     deployment = models.ForeignKey(WorkerDeployment, on_delete=models.CASCADE)
     images = JSONField(default=dict)
+    fingerprint = models.CharField(max_length=64)
 
 
 def active_worker_challenges():
@@ -1049,19 +1086,32 @@ class PendingWorkerRollout(models.Model):
         Challenge, on_delete=models.CASCADE, related_name="+"
     )
     commit_id = models.CharField(max_length=40)
-    awaiting_confirmation = models.BooleanField(default=False)
+    confirmation_fingerprint = models.CharField(
+        max_length=64, blank=True, default=""
+    )
 
     @classmethod
-    def blocks(cls, challenge_id):
+    def blocks(cls, challenge_id, *, accepted=False):
         if cls.objects.filter(challenge_id=challenge_id).exists():
             return True
         # A challenge can become eligible even after the final deployment
         # query. Keep the receipt requirement until the next preparation.
         latest = WorkerDeployment.latest()
-        return (
-            latest is not None
-            and latest.unverified().filter(pk=challenge_id).exists()
-        )
+        if (
+            latest is None
+            or latest.receipts().filter(challenge_id=challenge_id).exists()
+        ):
+            return False
+        if accepted:
+            # The caller holds the shared publication lock. An outbox retry
+            # can be the first contact after expiry. Make it selectable by
+            # deploy without scanning every submission on the intake path.
+            cls.objects.get_or_create(
+                challenge_id=challenge_id,
+                defaults={"commit_id": latest.commit_id},
+            )
+            return True
+        return active_worker_challenges().filter(pk=challenge_id).exists()
 
 
 class DatasetSplit(TimeStampedModel):

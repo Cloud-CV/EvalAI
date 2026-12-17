@@ -1,7 +1,9 @@
 """Run only the Compose portion of the SSH script, with no external binaries."""
 
 import subprocess
+import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import yaml
@@ -21,7 +23,43 @@ def test_recovery_identity_is_scoped_to_django(stage):
     assert key not in str(services)
 
 
-@pytest.mark.parametrize("fail", ["", "prepare", "up", "celery", "deploy"])
+@pytest.mark.parametrize(
+    "case", ["missing", "empty", "shared", "spaces", "distinct"]
+)
+def test_recovery_preflight_checks_the_django_environment_without_echo(case):
+    shared = str(uuid4())
+    dedicated = str(uuid4())
+    key = "WORKER_RECOVERY_AUTH_TOKEN"
+    env = {"LAMBDA_AUTH_TOKEN": shared}
+    if case != "missing":
+        env[key] = {
+            "empty": "",
+            "shared": shared,
+            "spaces": " ",
+            "distinct": dedicated,
+        }[case]
+    path = DEPLOY.parents[2] / "docker/prod/django/check_worker_recovery.py"
+    result = subprocess.run(
+        [sys.executable, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=env,
+    )
+    assert (result.returncode == 0) == (case == "distinct")
+    assert all(
+        value not in result.stdout + result.stderr
+        for value in (shared, dedicated)
+    )
+    assert (
+        "check_worker_recovery.py"
+        in path.with_name("container-start.sh").read_text()
+    )
+
+
+@pytest.mark.parametrize(
+    "fail", ["", "identity", "prepare", "up", "celery", "deploy"]
+)
 def test_rollout_order_and_exit_status(fail, tmp_path):
     script = DEPLOY.read_text()
     start = script.rindex(
@@ -36,6 +74,7 @@ def test_rollout_order_and_exit_status(fail, tmp_path):
 set -euo pipefail
 docker() {
     case "$*" in
+        *" django python /code/docker/prod/django/check_worker_recovery.py") step=identity ;;
         *" manage.py migrate "*) step=migrate ;;
         *" worker_rollout prepare --commit-id $COMMIT_ID"*) step=prepare ;;
         *" up -d --force-recreate "*) step=up ;;
@@ -60,23 +99,26 @@ docker() {
         text=True,
         timeout=5,
     )
-    expected = ["migrate", "prepare", "up", "celery", "deploy"]
+    expected = ["identity", "migrate", "prepare", "up", "celery", "deploy"]
     if fail:
         expected = expected[: expected.index(fail) + 1]
     assert result.stdout.splitlines() == expected
     assert bool(result.returncode) == bool(fail)
 
 
+@pytest.mark.parametrize("revision", ["b" * 40, ""])
 @pytest.mark.parametrize("fail", ["", "preflight", "image"])
-def test_standalone_celery_requires_current_checks(fail, tmp_path):
+def test_standalone_celery_requires_current_checks(fail, revision, tmp_path):
     stub = """
 docker() {
     case "$*" in
         *" exec -T django python manage.py worker_rollout check-rollback") step=preflight ;;
+        *" exec -T django python -c "*"EVALAI_GIT_REVISION"*) echo "$CURRENT"; return ;;
         *" run --rm --no-deps celery python -c "*" $COMMIT_ID"*) step=image ;;
-        *" up -d celery"*) step=start ;;
+        *" up -d --no-deps celery"*) step=start ;;
         *) return 2 ;;
     esac
+    if [[ "$step" != preflight && "$COMMIT_ID" != "$CURRENT" ]]; then return 3; fi
     echo "called-$step"
     [[ "$step" != "$FAIL" ]]
 }
@@ -91,7 +133,12 @@ docker() {
             "staging",
         ],
         cwd=tmp_path,
-        env={"PATH": str(tmp_path), "COMMIT_ID": "b" * 40, "FAIL": fail},
+        env={
+            "PATH": str(tmp_path),
+            "COMMIT_ID": revision,
+            "CURRENT": revision or "c" * 40,
+            "FAIL": fail,
+        },
         capture_output=True,
         text=True,
         timeout=5,

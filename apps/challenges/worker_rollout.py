@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 
 from base.utils import get_boto3_client
 from botocore.config import Config
 
+from . import aws_utils
 from .aws_utils import (
     COMMON_SETTINGS_DICT,
     aws_keys,
@@ -179,6 +181,16 @@ class ManagedWorkers:
             images[key] = container["image"] = self._pin(container["image"])
         if set(images) != expected:
             raise RolloutError
+        if not challenge.task_def_arn:
+            for group, region in aws_utils.get_task_definition_log_groups(
+                definition
+            ):
+                try:
+                    aws_utils.set_log_group_retention(group, region)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Worker log retention could not be set."
+                    )
         registered = self.ecs.register_task_definition(**definition)
         arn = registered["taskDefinition"]["taskDefinitionArn"]
         if not arn or arn == challenge.task_def_arn:

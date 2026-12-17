@@ -75,6 +75,8 @@ prepare_release_for_environment() {
     aws_login
     echo "Pulling django image (COMMIT_ID=${COMMIT_ID})..."
     docker compose -f "docker-compose-${environment}.yml" pull django
+    docker compose -f "docker-compose-${environment}.yml" run --rm --no-deps \
+        django python /code/docker/prod/django/check_worker_recovery.py </dev/null
 
     # Detach stdin so compose cannot swallow the caller's remaining input.
     echo "Applying database migrations..."
@@ -267,6 +269,8 @@ if [[ "\${DRY_RUN_DEPLOYMENT}" == "true" ]]; then
 fi
 
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" pull django nodejs celery memcached
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm --no-deps \
+  django python /code/docker/prod/django/check_worker_recovery.py </dev/null
 # Release steps run once here, before any application container starts, because
 # container-start.sh no longer runs them per container. Detach stdin so compose
 # cannot consume the remaining commands from the SSH heredoc.
@@ -345,11 +349,22 @@ case "${operation_name}" in
         # can replay deferred work before the receiving workers are ready.
         docker compose -f "docker-compose-${target_environment}.yml" exec -T \
             django python manage.py worker_rollout check-rollback </dev/null
+        if [[ "${COMMIT_ID}" == "latest" ]]; then
+            # The default follows the checked application, even if a newer
+            # build has moved the registry's latest tag since deployment.
+            COMMIT_ID="$(docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+                django python -c 'import os; print(os.environ["EVALAI_GIT_REVISION"])' </dev/null)"
+            export COMMIT_ID
+        fi
+        if [[ ! "${COMMIT_ID}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "A full revision is required to deploy Celery." >&2
+            exit 1
+        fi
         docker compose -f "docker-compose-${target_environment}.yml" run --rm --no-deps celery \
             python -c 'import os, sys; sys.exit(os.getenv("EVALAI_GIT_REVISION") != sys.argv[1])' \
             "${COMMIT_ID}" </dev/null
         echo "Deploying celery docker container..."
-        docker compose -f "docker-compose-${target_environment}.yml" up -d celery
+        docker compose -f "docker-compose-${target_environment}.yml" up -d --no-deps celery
         echo "Completed deploy operation."
         ;;
     deploy-worker)

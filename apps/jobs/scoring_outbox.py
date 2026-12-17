@@ -57,7 +57,9 @@ def queue_for_scoring(submission, pending_since):
     publishing raises, and the mark then stays for queue_pending_scoring.
     Returns False when a rollout defers publication to the next run.
     """
-    if PendingWorkerRollout.blocks(submission.challenge_phase.challenge_id):
+    if PendingWorkerRollout.blocks(
+        submission.challenge_phase.challenge_id, accepted=True
+    ):
         return False
     message = {
         "challenge_pk": submission.challenge_phase.challenge_id,

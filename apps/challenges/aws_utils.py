@@ -11,6 +11,7 @@ import uuid
 from datetime import timedelta
 from functools import wraps
 from http import HTTPStatus
+from inspect import signature
 
 import botocore
 import yaml
@@ -49,6 +50,7 @@ from .task_definitions import (
     task_definition_static_code_upload_worker,
     update_service_args,
 )
+from .worker_changes import worker_change
 from .worker_utils import (
     ensure_challenge_worker_python_version,
     normalize_worker_python_version,
@@ -381,29 +383,36 @@ def _worker_change_conflict():
 
 def _guard_worker_change(change):
     """Serialize host changes with recovery reservation and deployment holds."""
+    parameters = signature(change)
 
     @wraps(change)
-    def guarded(challenge, *args, **kwargs):
+    def guarded(*args, **kwargs):
         from .models import Challenge, PendingWorkerRollout, WorkerRecovery
 
+        call = parameters.bind(*args, **kwargs)
+        challenge = call.arguments["challenge"]
         if not isinstance(challenge, Challenge) or not challenge.pk:
-            return change(challenge, *args, **kwargs)
-        with transaction.atomic():
-            current = Challenge.objects.select_for_update().get(
-                pk=challenge.pk
-            )
+            return change(*args, **kwargs)
+        with worker_change(challenge.pk) as acquired:
+            if not acquired:
+                return _worker_change_conflict()
+            current = Challenge.objects.get(pk=challenge.pk)
             if (
-                current.task_def_arn != challenge.task_def_arn
-                or current.worker_image_url != challenge.worker_image_url
+                current.workers != challenge.workers
                 or WorkerRecovery.active().filter(challenge=current).exists()
                 or PendingWorkerRollout.blocks(current.pk)
             ):
                 return _worker_change_conflict()
+            # In particular, start must use the definition verified at
+            # release even if the caller loaded the old one before prepare.
+            call.arguments["challenge"] = current
             try:
-                response = change(current, *args, **kwargs)
+                response = change(*call.args, **call.kwargs)
             except WorkerImageConflict:
                 return _worker_change_conflict()
             for field in (
+                "workers",
+                "worker_python_version",
                 "task_def_arn",
                 "worker_image_url",
                 "worker_cpu_cores",
@@ -1439,6 +1448,7 @@ def refresh_worker_task_definitions(
     return {"count": count, "failures": failures}
 
 
+@_guard_worker_change
 def create_service_by_challenge_pk(client, challenge, client_token):
     """
     Creates the worker service for a challenge, and sets the number of workers to one.
@@ -1681,6 +1691,7 @@ def update_service_by_challenge_pk(
     return response
 
 
+@_guard_worker_change
 def delete_service_by_challenge_pk(challenge):
     """
     Deletes the workers service of a challenge.
@@ -1772,6 +1783,7 @@ def delete_service_by_challenge_pk(challenge):
         return e.response
 
 
+@_guard_worker_change
 def service_manager(
     client, challenge, num_of_tasks=None, force_new_deployment=False
 ):
@@ -2213,7 +2225,7 @@ def start_workers(queryset):
             # Clear any OOM or evaluation module error on successful start
             if challenge.evaluation_module_error:
                 challenge.evaluation_module_error = None
-                challenge.save()
+                challenge.save(update_fields=["evaluation_module_error"])
             count += 1
         else:
             response = "Please select challenge with inactive workers only."
@@ -2562,7 +2574,7 @@ def restart_workers(queryset):
             # Clear any OOM or evaluation module error on successful restart
             if challenge.evaluation_module_error:
                 challenge.evaluation_module_error = None
-                challenge.save()
+                challenge.save(update_fields=["evaluation_module_error"])
             count += 1
         else:
             response = "Please select challenges with active workers only."
@@ -2740,7 +2752,7 @@ def set_log_group_retention(log_group_name, region):
             retentionInDays=settings.CHALLENGE_WORKER_LOG_RETENTION_DAYS,
         )
     except (ClientError, BotoCoreError) as e:
-        logger.exception(e)
+        logger.warning("Worker log retention failed (%s)", type(e).__name__)
 
 
 def delete_log_group(log_group_name):

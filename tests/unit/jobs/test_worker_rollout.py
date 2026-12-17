@@ -648,6 +648,183 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         manager.deploy.assert_called_once_with(other)
         self.assertFalse(PendingWorkerRollout.blocks(other.pk))
 
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_automatic_activation_verifies_only_newly_eligible_workers(
+        self, workers
+    ):
+        from django.conf import settings
+        from jobs.tasks import verify_new_worker_activations
+
+        self.assertIn(
+            verify_new_worker_activations.name,
+            {task["task"] for task in settings.CELERY_BEAT_SCHEDULE.values()},
+        )
+        # An unprepared or still deploying application cannot start updates.
+        verify_new_worker_activations()
+        self.run_rollout("prepare")
+        verify_new_worker_activations()
+        workers.assert_not_called()
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "first"
+        manager.ready.return_value = True
+        self.run_rollout("deploy")
+        manager.reset_mock()
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_python_version="3.8"
+        )
+        other = self.another_challenge()
+        with patch.dict("os.environ", EVALAI_GIT_REVISION="c" * 40):
+            verify_new_worker_activations()
+        manager.deploy.assert_not_called()
+        self.assertTrue(PendingWorkerRollout.blocks(other.pk))
+        manager.deploy.return_value.definition = "new"
+        verify_new_worker_activations()
+        verify_new_worker_activations()
+        manager.deploy.assert_called_once_with(other)
+        self.assertFalse(PendingWorkerRollout.blocks(other.pk))
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_background_verification_never_releases_a_failed_or_independent_hold(
+        self, workers
+    ):
+        from jobs.tasks import verify_new_worker_activations
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(is_disabled=True)
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        rows.update(is_disabled=False)
+        other = self.another_challenge()
+        Challenge.objects.filter(pk=other.pk).update(remote_evaluation=True)
+        manager = workers.return_value
+        manager.deploy.side_effect = RuntimeError("unavailable")
+        verify_new_worker_activations()
+        hold = PendingWorkerRollout.objects.get(challenge=other)
+        self.assertTrue(hold.confirmation_fingerprint)
+        verify_new_worker_activations()
+        manager.deploy.assert_called_once_with(self.challenge)
+        self.assertTrue(PendingWorkerRollout.blocks(other.pk))
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    def test_confirmation_is_bound_to_the_inspected_worker(self):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(worker_image_url="custom.invalid/worker:first")
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        original = PendingWorkerRollout.objects.get().pk
+        rows.update(worker_image_url="custom.invalid/worker:next")
+        with self.assertRaises(CommandError):
+            self.run_rollout("confirm", hold_id=original)
+        self.run_rollout("deploy")
+        replacement = PendingWorkerRollout.objects.get().pk
+        self.assertNotEqual(replacement, original)
+        with self.assertRaises(CommandError):
+            self.run_rollout("confirm", hold_id=original)
+        self.run_rollout("confirm", hold_id=replacement)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        rows.update(worker_image_url="custom.invalid/worker:changed")
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_independent_receipt_cannot_authorize_managed_service(
+        self, workers
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(remote_evaluation=True)
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        self.run_rollout(
+            "confirm", hold_id=PendingWorkerRollout.objects.get().pk
+        )
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        rows.update(remote_evaluation=False)
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "managed"
+        manager.ready.return_value = True
+        self.run_rollout("deploy")
+        manager.deploy.assert_called_once_with(self.challenge)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        rows.update(uses_ec2_worker=True)
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("jobs.scoring_outbox.publish_submission_message")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_late_scoring_stays_held_through_expiry(self, workers, send):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(is_disabled=True)
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        rows.update(is_disabled=False)
+        since = timezone.now()
+        submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.user1,
+            scoring_publish_pending_since=since,
+            status=Submission.SUBMITTED,
+        )
+        self.assertFalse(queue_for_scoring(submission, since))
+        self.assertEqual(
+            PendingWorkerRollout.objects.get().challenge_id, self.challenge.pk
+        )
+        rows.update(end_date=since)
+        self.assertFalse(queue_for_scoring(submission, since))
+        send.assert_not_called()
+        submission.refresh_from_db()
+        self.assertEqual(submission.scoring_publish_pending_since, since)
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+        manager.ready.return_value = True
+        self.run_rollout("deploy")
+        manager.deploy.assert_called_once_with(self.challenge)
+        self.assertTrue(queue_for_scoring(submission, since))
+        send.assert_called_once()
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_host_start_respects_hold_and_reloads_verified_definition(
+        self, client
+    ):
+        from challenges.aws_utils import start_workers
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(workers=None, task_def_arn="old")
+        stale = rows.get()
+        self.run_rollout("prepare")
+        with self.settings(DEBUG=False), patch(
+            "challenges.aws_utils.create_service_by_challenge_pk"
+        ) as create:
+            create.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+            self.assertEqual(start_workers([stale])["count"], 0)
+            create.assert_not_called()
+            with patch(
+                "challenges.management.commands.worker_rollout.ManagedWorkers"
+            ) as workers:
+                workers.return_value.deploy.return_value.definition = (
+                    "verified"
+                )
+                workers.return_value.ready.return_value = True
+                self.run_rollout("deploy")
+            self.assertEqual(start_workers([stale])["count"], 1)
+            self.assertEqual(create.call_args.args[1].task_def_arn, "verified")
+
+    def test_resource_endpoint_returns_conflict_during_rollout(self):
+        self.run_rollout("prepare")
+        Challenge.objects.filter(pk=self.challenge.pk).update(workers=1)
+        self.client.force_authenticate(user=self.user)
+        url = reverse(
+            "challenges:scale_resources_by_challenge_pk",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+        response = self.client.put(
+            url,
+            {"worker_cpu_cores": 256, "worker_memory": 1024},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertIn("rollout", response.data["error"])
+
     def recovery_request(self, **data):
         url = reverse(
             "challenges:update_evaluation_module_error",
@@ -771,6 +948,32 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             ),
             409,
         )
+
+    def test_error_after_proposal_preserves_reconciliation_evidence(self):
+        from challenges.models import WorkerRecovery
+
+        recovery = self.begin_recovery()
+        self.assertEqual(self.recovery_request(**recovery), 200)
+        key = recovery["recovery_id"]
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=key, proposed_task_def_arn="resized"
+            ),
+            200,
+        )
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=key, evaluation_module_error="Interrupted"
+            ),
+            200,
+        )
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.evaluation_module_error, "Interrupted")
+        self.assertEqual(self.challenge.task_def_arn, "original")
+        self.assertEqual(
+            WorkerRecovery.active().get().proposed_task_def_arn, "resized"
+        )
+        self.assertEqual(self.recovery_request(**recovery), 409)
 
     def test_recovery_cannot_replace_the_verified_definition_without_a_reservation(
         self,
@@ -936,6 +1139,59 @@ class PublicationDuringRolloutTest(TransactionTestCase):
         self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
         command("prepare")
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch(
+        "challenges.aws_utils.build_task_definition_dict",
+        return_value=({}, None),
+    )
+    def test_busy_host_change_does_not_block_publishers(self, build, client):
+        from challenges.aws_utils import scale_resources
+        from django.db import transaction
+        from jobs.publication import submission_publication
+
+        challenge_pk = self.challenge.pk
+        Challenge.objects.filter(pk=challenge_pk).update(
+            task_def_arn="current"
+        )
+        self.challenge.refresh_from_db()
+
+        def prepare():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout TO '2s'")
+                with transaction.atomic():
+                    Challenge.objects.select_for_update(nowait=True).get(
+                        pk=challenge_pk
+                    )
+                with self.assertRaises(CommandError):
+                    call_command(
+                        "worker_rollout",
+                        "prepare",
+                        commit_id=self.revision,
+                        stdout=StringIO(),
+                    )
+                with submission_publication():
+                    self.assertFalse(PendingWorkerRollout.objects.exists())
+            finally:
+                connection.close()
+
+        def register():
+            self.assertFalse(connection.in_atomic_block)
+            pool.submit(prepare).result(timeout=5)
+            return {"ResponseMetadata": {"HTTPStatusCode": 400}}
+
+        client.return_value.register_task_definition.side_effect = register
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            scale_resources(self.challenge, 1024, 8192)
+        client.return_value.register_task_definition.assert_called_once()
+        call_command(
+            "worker_rollout",
+            "prepare",
+            commit_id=self.revision,
+            stdout=StringIO(),
+        )
+        self.assertTrue(PendingWorkerRollout.blocks(challenge_pk))
 
     def test_prepare_waits_for_in_flight_publication(self):
         backend = Future()

@@ -9963,15 +9963,30 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
             queue="example", end_date=timezone.now() + timedelta(hours=1)
         )
         service = client.return_value.describe_services
+        service.return_value = {"failures": [{"reason": "MISSING"}]}
+        client.return_value.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "ACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
         with mock.patch.dict(os.environ, LAMBDA_AUTH_TOKEN=self.auth_token):
             api = self._client_with_auth()
             self.assertEqual(
                 api.post(self.url, {}, format="json").status_code, 409
             )
-            service.assert_not_called()
+            service.assert_called_once()
+            service.reset_mock()
             rows.update(end_date=timezone.now() - timedelta(hours=1))
             service.side_effect = [
-                {"services": [{"status": "ACTIVE"}]},
+                {
+                    "services": [
+                        {
+                            "status": "ACTIVE",
+                            "taskDefinition": self.challenge.task_def_arn,
+                        }
+                    ]
+                },
                 {
                     "services": [
                         {"status": "DRAINING", "taskDefinition": "previous"}
@@ -9988,3 +10003,34 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
         current = rows.get()
         self.assertEqual(current.workers, 2)
         self.assertEqual(current.task_def_arn, self.challenge.task_def_arn)
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_renewal_can_rebuild_only_after_the_exact_old_definition_retired(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(days=1)
+        )
+        ecs = client.return_value
+        ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        definition = {"status": "INACTIVE", "taskDefinitionArn": "previous"}
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": definition
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 409
+            )
+            self.assertEqual(rows.get().workers, 2)
+            definition["taskDefinitionArn"] = self.challenge.task_def_arn
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 200
+            )
+        current = rows.get()
+        self.assertIsNone(current.workers)
+        self.assertEqual(current.task_def_arn, "")

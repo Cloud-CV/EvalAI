@@ -3967,12 +3967,18 @@ def scale_resources_by_challenge_pk(request, challenge_pk):
         and worker_memory == 2048
     ):
         response = scale_resources(challenge, worker_cpu_cores, worker_memory)
+        if (
+            response["ResponseMetadata"]["HTTPStatusCode"]
+            == status.HTTP_409_CONFLICT
+        ):
+            return Response(
+                {"error": response["Error"]}, status=status.HTTP_409_CONFLICT
+            )
         if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
+            error = response.get("Error")
             if (
-                response.get(
-                    "Error", {"Message": "No error", "Code": "No error"}
-                ).get("Code", "No error code")
-                == "ClientException"
+                isinstance(error, dict)
+                and error.get("Code") == "ClientException"
             ):
                 response_data = {
                     "error": "Challenge workers are inactive or do not exist."
@@ -6050,12 +6056,15 @@ def update_evaluation_module_error(request, challenge_pk):
     # The deployment command takes this same challenge lock before it
     # establishes a hold. One writer can own the ECS change at a time.
     if starting:
+        from .worker_changes import reserve_worker_changes
+
         remaining = request.data["remaining_ms"]
         if type(remaining) is not int or not 0 < remaining <= 7200000:
             return Response(status=status.HTTP_400_BAD_REQUEST)
         if (
             not challenge.task_def_arn
             or challenge.is_disabled
+            or not reserve_worker_changes([challenge.pk])
             or PendingWorkerRollout.blocks(challenge.pk)
             or WorkerRecovery.active().filter(challenge=challenge).exists()
         ):
@@ -6100,8 +6109,11 @@ def update_evaluation_module_error(request, challenge_pk):
             current = current.exclude(proposed_task_def_arn="").filter(
                 proposed_task_def_arn=request.data["task_def_arn"]
             )
-        completed, _ = current.delete()
-        if not completed:
+        # A failed ECS response does not establish that the change failed.
+        # Retain any proposal until completion or expiry for reconciliation.
+        elif current.exclude(proposed_task_def_arn="").exists():
+            current = None
+        if current is not None and not current.delete()[0]:
             return Response(status=status.HTTP_409_CONFLICT)
     elif request.data.get("task_def_arn") is not None:
         # A delayed response from an older Lambda cannot overwrite a

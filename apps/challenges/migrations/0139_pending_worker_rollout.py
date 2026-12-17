@@ -49,6 +49,7 @@ class Migration(migrations.Migration):
                         default=dict
                     ),
                 ),
+                ("fingerprint", models.CharField(max_length=64)),
                 (
                     "deployment",
                     models.ForeignKey(
@@ -93,7 +94,10 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 ("commit_id", models.CharField(max_length=40)),
-                ("awaiting_confirmation", models.BooleanField(default=False)),
+                (
+                    "confirmation_fingerprint",
+                    models.CharField(blank=True, default="", max_length=64),
+                ),
                 (
                     "challenge",
                     models.OneToOneField(

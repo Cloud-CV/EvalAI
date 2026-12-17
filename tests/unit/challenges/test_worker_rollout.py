@@ -199,6 +199,35 @@ class ManagedWorkersTest(TestCase):
         self.assertEqual(target.definition, "current")
         self.ecs.update_service.assert_not_called()
 
+    def test_dormant_registration_attempts_retention_without_blocking_start(
+        self,
+    ):
+        self.challenge.workers = None
+        self.challenge.task_def_arn = ""
+        self.ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        definition, _ = self.definition(
+            self.challenge, self.challenge.queue, {}
+        )
+        definition["containerDefinitions"][0]["logConfiguration"] = {
+            "logDriver": "awslogs",
+            "options": {
+                "awslogs-group": "test-group",
+                "awslogs-region": "test-region",
+            },
+        }
+        with patch(
+            "challenges.worker_rollout.build_task_definition_dict",
+            return_value=(definition, None),
+        ), patch(
+            "challenges.aws_utils.set_log_group_retention",
+            side_effect=RuntimeError("unavailable"),
+        ) as retention:
+            target = self.manager.deploy(self.challenge)
+        retention.assert_called_once_with("test-group", "test-region")
+        self.assertEqual(target.definition, "current")
+
     def test_service_disappearing_after_update_fails_closed(self):
         target = self.manager.deploy(self.challenge)
         self.ecs.describe_services.return_value = {

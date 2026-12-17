@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import re
 import time
@@ -11,14 +13,16 @@ from challenges.models import (
     WorkerDeployment,
     WorkerRecovery,
     active_worker_challenges,
+    worker_fingerprint,
 )
+from challenges.worker_changes import reserve_worker_changes
 from challenges.worker_rollout import (
     ManagedWorkers,
     RolloutError,
     independently_managed,
 )
 from django.core.management.base import BaseCommand, CommandError
-from django.db import connection, transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from jobs.models import Submission
 from jobs.publication import lock_publications_for_rollout
@@ -50,9 +54,29 @@ def candidates():
     return Challenge.objects.filter(active | held).order_by("pk")
 
 
+def reserve_candidates(query):
+    # Never wait on a challenge row or an in-flight worker change while
+    # holding the exclusive publication lock. Retry the short batch instead.
+    try:
+        ids = list(
+            query.select_for_update(nowait=True).values_list("pk", flat=True)
+        )
+    except DatabaseError as error:
+        if getattr(error.__cause__, "pgcode", None) != "55P03":
+            raise
+    else:
+        if reserve_worker_changes(ids):
+            return ids
+    raise CommandError(
+        "A challenge is being updated. Retry the worker rollout."
+    ) from None
+
+
 def worker_config(challenge):
     return (
         challenge.is_disabled,
+        challenge.workers,
+        challenge.ec2_instance_id,
         challenge.queue,
         challenge.ephemeral_storage,
         challenge.worker_memory,
@@ -67,6 +91,12 @@ def worker_config(challenge):
     )
 
 
+def confirmation_fingerprint(challenge):
+    return hashlib.sha256(
+        json.dumps(worker_config(challenge)).encode()
+    ).hexdigest()
+
+
 class Command(BaseCommand):
     help = "Coordinate submission intake with the deployed worker revision."
 
@@ -76,6 +106,7 @@ class Command(BaseCommand):
             choices=(
                 "prepare",
                 "deploy",
+                "activate",
                 "status",
                 "confirm",
                 "check-rollback",
@@ -111,9 +142,9 @@ class Command(BaseCommand):
             self.prepare(revision)
         elif action == "check-rollback":
             self.check_rollback()
-        elif action == "deploy":
+        elif action in {"deploy", "activate"}:
             try:
-                self.deploy(revision)
+                self.deploy(revision, activations_only=action == "activate")
             except Exception:
                 # SDK errors and task definitions can include sensitive values.
                 raise CommandError(
@@ -144,7 +175,9 @@ class Command(BaseCommand):
                 state = "disabled, verify after reactivation"
             elif hold.challenge_id in recovering:
                 state = "waiting for memory recovery"
-            elif hold.awaiting_confirmation:
+            elif hold.confirmation_fingerprint == confirmation_fingerprint(
+                hold.challenge
+            ):
                 state = "awaiting independent confirmation"
             else:
                 state = "pending deployment"
@@ -182,9 +215,7 @@ class Command(BaseCommand):
         lock_publications_for_rollout()
         WorkerDeployment.objects.filter(checking=True).update(checking=False)
         WorkerDeployment.objects.create(commit_id=revision)
-        ids = list(
-            candidates().select_for_update().values_list("pk", flat=True)
-        )
+        ids = reserve_candidates(candidates())
         # Replace holds even on a retry of the same SHA. A stale process
         # cannot release a later deployment's hold by challenge ID.
         PendingWorkerRollout.objects.filter(challenge_id__in=ids).delete()
@@ -201,13 +232,15 @@ class Command(BaseCommand):
         hold = (
             PendingWorkerRollout.objects.select_related("challenge")
             .select_for_update()
-            .filter(pk=hold_id, commit_id=revision, awaiting_confirmation=True)
+            .filter(pk=hold_id, commit_id=revision)
             .first()
         )
         if (
             not hold
             or hold.challenge.is_disabled
             or not independently_managed(hold.challenge)
+            or hold.confirmation_fingerprint
+            != confirmation_fingerprint(hold.challenge)
         ):
             raise CommandError(
                 "No matching hold awaiting independent verification."
@@ -217,7 +250,11 @@ class Command(BaseCommand):
             raise CommandError("The deployment was superseded.")
         VerifiedWorker.objects.update_or_create(
             challenge_id=hold.challenge_id,
-            defaults={"deployment": deployment, "images": {}},
+            defaults={
+                "deployment": deployment,
+                "images": {},
+                "fingerprint": worker_fingerprint(hold.challenge_id),
+            },
         )
         hold.delete()
         self.stdout.write("Independent worker confirmation recorded.")
@@ -238,14 +275,12 @@ class Command(BaseCommand):
             or (finishing and deployment.pk != finishing.pk)
         ):
             raise RolloutError
-        missing = list(
+        missing = reserve_candidates(
             deployment.unverified()
             .exclude(
                 pk__in=PendingWorkerRollout.objects.values("challenge_id")
             )
             .order_by("pk")
-            .select_for_update()
-            .values_list("pk", flat=True)
         )
         PendingWorkerRollout.objects.bulk_create(
             [
@@ -257,8 +292,51 @@ class Command(BaseCommand):
         deployment.save(update_fields=["checking"])
         return deployment, len(missing)
 
-    def deploy(self, revision):
-        deployment, _ = self.reconcile(revision)
+    @transaction.atomic
+    def prepare_activations(self, revision):
+        # The scheduler may discover new workers only after a successful
+        # deployment. Never retry failed holds, replace a current receipt
+        # after configuration drift, or take over an operator's rollout.
+        deployment = WorkerDeployment.latest()
+        if (
+            not deployment
+            or deployment.checking
+            or deployment.commit_id != revision
+        ):
+            return None, []
+        new = (
+            active_worker_challenges()
+            .exclude(
+                pk__in=PendingWorkerRollout.objects.values("challenge_id")
+            )
+            .exclude(
+                pk__in=VerifiedWorker.objects.filter(
+                    deployment=deployment
+                ).values("challenge_id")
+            )
+            .order_by("pk")[:10]
+        )
+        if not new.exists():
+            return deployment, []
+        lock_publications_for_rollout()
+        ids = reserve_candidates(new)
+        PendingWorkerRollout.objects.bulk_create(
+            [
+                PendingWorkerRollout(challenge_id=pk, commit_id=revision)
+                for pk in ids
+            ]
+        )
+        return deployment, ids
+
+    def deploy(self, revision, *, activations_only=False):
+        pending = PendingWorkerRollout.objects.filter(commit_id=revision)
+        if activations_only:
+            deployment, activated = self.prepare_activations(revision)
+            if not activated:
+                return
+            pending = pending.filter(challenge_id__in=activated)
+        else:
+            deployment, _ = self.reconcile(revision)
         # Prepared holds prevent new recovery reservations. Check earlier
         # reservations before loading service configuration so a completed
         # recovery cannot leave us using its previous definition.
@@ -266,9 +344,7 @@ class Command(BaseCommand):
             WorkerRecovery.active().values_list("challenge_id", flat=True)
         )
         holds = list(
-            PendingWorkerRollout.objects.select_related("challenge")
-            .filter(commit_id=revision)
-            .order_by("challenge_id")
+            pending.select_related("challenge").order_by("challenge_id")
         )
 
         workers = None
@@ -314,10 +390,11 @@ class Command(BaseCommand):
                     break
                 time.sleep(10)
 
-        _, activated = self.reconcile(
-            revision, finishing=deployment, failed=bool(failed)
-        )
-        failed += activated
+        if not activations_only:
+            _, activated = self.reconcile(
+                revision, finishing=deployment, failed=bool(failed)
+            )
+            failed += activated
         self.stdout.write(
             f"Verified {verified} managed workers. Remaining holds by reason — "
             f"independent confirmation {external}, disabled {disabled}, failed {failed}."
@@ -351,8 +428,22 @@ class Command(BaseCommand):
         if worker_config(challenge) != worker_config(hold.challenge):
             raise RolloutError
         if target is None:
-            current.awaiting_confirmation = True
-            current.save(update_fields=["awaiting_confirmation"])
+            fingerprint = confirmation_fingerprint(challenge)
+            if (
+                current.confirmation_fingerprint
+                and current.confirmation_fingerprint != fingerprint
+            ):
+                # An operator may still have the old hold ID. Never reuse it
+                # when presenting a different configuration for approval.
+                current.delete()
+                PendingWorkerRollout.objects.create(
+                    challenge=challenge,
+                    commit_id=hold.commit_id,
+                    confirmation_fingerprint=fingerprint,
+                )
+            else:
+                current.confirmation_fingerprint = fingerprint
+                current.save(update_fields=["confirmation_fingerprint"])
             return
         if not workers.matches(challenge, target):
             raise RolloutError
@@ -367,6 +458,10 @@ class Command(BaseCommand):
         }
         VerifiedWorker.objects.update_or_create(
             challenge_id=hold.challenge_id,
-            defaults={"deployment": deployment, "images": images},
+            defaults={
+                "deployment": deployment,
+                "images": images,
+                "fingerprint": worker_fingerprint(hold.challenge_id),
+            },
         )
         current.delete()

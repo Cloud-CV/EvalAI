@@ -12,7 +12,6 @@ def confirmed_teardown(challenge):
         or challenge.uses_ec2_worker
         or challenge.is_docker_based
         or not challenge.end_date
-        or challenge.end_date > timezone.now()
         or not challenge.queue
     ):
         return False
@@ -28,6 +27,20 @@ def confirmed_teardown(challenge):
             cluster=aws.COMMON_SETTINGS_DICT["CLUSTER"],
             services=[aws.get_ecs_service_name(challenge.queue)],
         )
+        if challenge.end_date > timezone.now():
+            # A legacy deletion can finish after renewal. A missing service
+            # alone is not enough: a new dormant definition may already be
+            # ready to start. Require retirement of this exact revision.
+            if not challenge.task_def_arn or challenge.workers is None:
+                return False
+            definition = client.describe_task_definition(
+                taskDefinition=challenge.task_def_arn
+            )["taskDefinition"]
+            if (
+                definition.get("taskDefinitionArn") != challenge.task_def_arn
+                or definition.get("status") != "INACTIVE"
+            ):
+                return False
     except Exception:
         # Keep the stored definition when the service cannot be checked.
         return False

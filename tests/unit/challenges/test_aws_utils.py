@@ -9702,7 +9702,10 @@ class TestSetLogGroupRetention:
         )
 
         mock_client.put_retention_policy.assert_not_called()
-        mock_logger.exception.assert_called_once_with(error)
+        mock_logger.exception.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Worker log retention failed (%s)", "ClientError"
+        )
 
     def test_logs_and_continues_when_retention_cannot_be_set(
         self, mock_settings, mock_get_boto3_client, mock_logger
@@ -9717,7 +9720,10 @@ class TestSetLogGroupRetention:
             "challenge-pk-1-production-workers", "us-east-1"
         )
 
-        mock_logger.exception.assert_called_once_with(error)
+        mock_logger.exception.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Worker log retention failed (%s)", "ClientError"
+        )
 
     def test_does_nothing_without_a_client(
         self, mock_settings, mock_get_boto3_client, mock_logger
