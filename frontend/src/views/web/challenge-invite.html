@@ -17,9 +17,17 @@
                 <div class="ev-md-container ev-card-body new-team-card">
                     <div class="pd-btm-20">
                         You have been invited to participate in <strong>{{challenge_invitation.challengeTitle}}</strong> hosted by <strong>{{challenge_invitation.host}}</strong> on EvalAI.
-                        Please enter your personal information below to participate in the challenge.
+                        <span ng-if="challenge_invitation.requiresLogin === false">Please enter your personal information below to participate in the challenge.</span>
                     </div>
-                    <div class="col s8 m8 offset-m2">
+                    <div ng-if="challenge_invitation.requiresLogin">
+                        <p ng-if="!challenge_invitation.signedIn">
+                            <a ui-sref="auth.login">Sign in with the invited account</a>, then reopen this invitation to accept it.
+                        </p>
+                        <button ng-if="challenge_invitation.signedIn" type="button"
+                            class="waves-effect waves-dark btn grad-btn ev-btn-dark w-300 fs-14"
+                            ng-click="challenge_invitation.registerChallengeParticipant()">Accept Invitation</button>
+                    </div>
+                    <div class="col s8 m8 offset-m2" ng-if="challenge_invitation.requiresLogin === false">
                             <form name="registerChallengeParticipantForm" ng-submit="challenge_invitation.registerChallengeParticipant(registerChallengeParticipantForm.$valid)" novalidate>
                                 <div class="row">
                                     <div class="col s12 m12">

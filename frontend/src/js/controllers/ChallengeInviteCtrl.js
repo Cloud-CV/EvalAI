@@ -13,13 +13,19 @@
 
         var vm = this;
         vm.invitationKey = $stateParams.invitationKey;
+        vm.signedIn = !!utilities.getData('userKey');
 
         vm.registerChallengeParticipant = function () {
+            var session = vm.requiresLogin ? utilities.getData('userKey') : null;
+            if (vm.requiresLogin && !session) {
+                vm.signedIn = false;
+                return;
+            }
             var parameters = {};
             parameters.url = 'challenges/' + vm.invitationKey + '/accept-invitation/';
             parameters.method = 'PATCH';
-            parameters.token = null;
-            parameters.data = {
+            parameters.token = session;
+            parameters.data = vm.requiresLogin ? {} : {
                 "first_name": vm.first_name,
                 "last_name": vm.last_name,
                 "password": vm.password,
@@ -28,12 +34,13 @@
                 onSuccess: function (response) {
                     var status = response.status;
                     if (status == 200) {
-                        $state.go('auth.login');
+                        $state.go(vm.requiresLogin ? 'web.dashboard' : 'auth.login');
                         $rootScope.notify("success", "You've successfully accepted the challenge invitation.");
                     }
                 },
                 onError: function (response) {
-                    var error = response.error;
+                    var error = (response.data && response.data.error) || response.error ||
+                        "Unable to accept this invitation. Check your account and try again.";
                     $rootScope.notify("error", error);
                 }
             };
@@ -49,6 +56,7 @@
                 vm.data = response.data;
                 var status = response.status;
                 if (status === 200) {
+                    vm.requiresLogin = !!vm.data.requires_login;
                     vm.challengeTitle = vm.data.challenge_title;
                     vm.host = vm.data.challenge_host_team_name;
                     vm.email = vm.data.email;

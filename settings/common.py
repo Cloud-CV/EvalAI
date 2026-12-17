@@ -53,7 +53,6 @@ DEFAULT_APPS = [
 ]
 
 OUR_APPS = [
-    "accounts",
     "analytics",
     "base",
     "challenges",
@@ -81,7 +80,9 @@ THIRD_PARTY_APPS = [
     "rest_framework_simplejwt.token_blacklist",
 ]
 
-INSTALLED_APPS = DEFAULT_APPS + OUR_APPS + THIRD_PARTY_APPS
+# Django finds management commands in app order. The transactional
+# changepassword command must take precedence over django.contrib.auth.
+INSTALLED_APPS = ["accounts"] + DEFAULT_APPS + OUR_APPS + THIRD_PARTY_APPS
 
 MIDDLEWARE = [
     # Must stay first. It answers the load balancer health check on path
@@ -214,9 +215,9 @@ ACCOUNT_EMAIL_CONFIRMATION_AUTHENTICATED_REDIRECT_URL = (
 
 AUTHENTICATION_BACKENDS = (
     # Needed to login by username in Django admin, regardless of `allauth`
-    "django.contrib.auth.backends.ModelBackend",
+    "accounts.backends.AccountModelBackend",
     # `allauth` specific authentication methods, such as login by e-mail
-    "allauth.account.auth_backends.AuthenticationBackend",
+    "accounts.backends.AccountAllauthBackend",
 )
 
 AWS_STORAGE_BUCKET_NAME = os.environ.get("AWS_STORAGE_BUCKET_NAME")
@@ -374,6 +375,12 @@ DATA_UPLOAD_MAX_NUMBER_FIELDS = 100_000
 REST_AUTH_SERIALIZERS = {
     "USER_DETAILS_SERIALIZER": "accounts.serializers.ProfileSerializer",
     "PASSWORD_RESET_SERIALIZER": "accounts.serializers.CustomPasswordResetSerializer",
+    "PASSWORD_CHANGE_SERIALIZER": (
+        "accounts.serializers.CustomPasswordChangeSerializer"
+    ),
+    "PASSWORD_RESET_CONFIRM_SERIALIZER": (
+        "accounts.serializers.CustomPasswordResetConfirmSerializer"
+    ),
 }
 
 # Default email for sending emails..
