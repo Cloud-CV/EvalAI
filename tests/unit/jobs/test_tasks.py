@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
 from jobs.models import Submission
 from jobs.tasks import (
     download_file_and_publish_submission_message,
@@ -12,19 +14,14 @@ from jobs.tasks import (
 @patch("jobs.tasks.User.objects.get")
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_file_from_url")
-@patch("jobs.tasks.SimpleUploadedFile")
 @patch("jobs.tasks.SubmissionSerializer")
-@patch("jobs.tasks.publish_submission_message")
-@patch("jobs.tasks.shutil.rmtree")
-@patch("jobs.s3_retention.enqueue_submission_artifact_retention_tagging")
-@patch("jobs.tasks.open", create=True)
+@patch("jobs.scoring_outbox.publish_submission_message")
+@patch("jobs.tasks.attach_artifact_retention_tags")
+@pytest.mark.django_db
 def test_download_file_and_publish_submission_message_success(
-    mock_open,
-    mock_enqueue_tagging,
-    mock_rmtree,
+    attach_tags,
     mock_publish,
     mock_serializer,
-    mock_simple_uploaded_file,
     mock_get_file_from_url,
     mock_challenge_phase_get,
     mock_user_get,
@@ -45,16 +42,14 @@ def test_download_file_and_publish_submission_message_success(
     mock_participant_team = MagicMock()
     mock_participant_team_get.return_value = mock_participant_team
 
-    mock_get_file_from_url.return_value = {
-        "temp_dir_path": "/tmp/test",
-        "name": "file.txt",
-    }
-
-    mock_file = MagicMock()
-    mock_open.return_value.__enter__.return_value = mock_file
+    upload = SimpleUploadedFile("file.txt", b"example")
+    mock_get_file_from_url.return_value = upload
 
     mock_serializer_instance = MagicMock()
     mock_serializer_instance.is_valid.return_value = True
+    mock_serializer_instance.save.return_value = (
+        mock_serializer_instance.instance
+    )
     mock_serializer_instance.instance.pk = 123
     mock_serializer_instance.instance.input_file.name = (
         "submission_files/foo/bar.txt"
@@ -74,12 +69,15 @@ def test_download_file_and_publish_submission_message_success(
     )
 
     mock_serializer.assert_called()
-    mock_enqueue_tagging.assert_called_once_with(
+    attach_tags.assert_called_once_with(
         mock_serializer_instance.instance,
-        ["submission_files/foo/bar.txt"],
+        mock_serializer_instance.instance.input_file,
     )
+    mock_serializer_instance.save.assert_called_once_with(input_file="")
+    assert mock_serializer_instance.instance.input_file is upload
     mock_publish.assert_called()
-    mock_rmtree.assert_called()
+    assert upload.closed
+    assert mock_serializer.call_args.kwargs["data"]["input_file"] is upload
 
 
 @patch("jobs.s3_retention.tag_submission_artifacts_for_retention")
@@ -125,11 +123,9 @@ def test_tag_submission_artifact_retention_tags_handles_missing_submission(
 @patch("jobs.tasks.User.objects.get")
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_file_from_url")
-@patch("jobs.tasks.shutil.rmtree")
 @patch("jobs.tasks.logger")
 def test_download_file_and_publish_submission_message_exception(
     mock_logger,
-    mock_rmtree,
     mock_get_file_from_url,
     mock_challenge_phase_get,
     mock_user_get,
@@ -150,7 +146,7 @@ def test_download_file_and_publish_submission_message_exception(
     mock_participant_team = MagicMock()
     mock_participant_team_get.return_value = mock_participant_team
 
-    mock_get_file_from_url.side_effect = Exception("Download failed")
+    mock_get_file_from_url.side_effect = ValueError("sensitive-url-fixture")
 
     request_data = {
         "file_url": "http://test/file.txt",
@@ -164,8 +160,9 @@ def test_download_file_and_publish_submission_message_exception(
         request_data, user_pk=1, request_method="POST", challenge_phase_id=2
     )
 
-    mock_logger.exception.assert_called()
-    mock_rmtree.assert_not_called()
+    mock_logger.error.assert_called_once()
+    assert "sensitive-url-fixture" not in str(mock_logger.mock_calls)
+    mock_logger.exception.assert_not_called()
 
 
 @patch("jobs.tasks.get_participant_team_id_of_user_for_a_challenge")
@@ -173,13 +170,12 @@ def test_download_file_and_publish_submission_message_exception(
 @patch("jobs.tasks.User.objects.get")
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_file_from_url")
-@patch("jobs.tasks.shutil.rmtree")
 @patch("jobs.tasks.logger")
-@patch("jobs.tasks.open", create=True)
-def test_download_file_and_publish_submission_message_exception_with_temp_dir(
-    mock_open,
+@patch("jobs.tasks.SubmissionSerializer")
+@pytest.mark.django_db
+def test_worker_closes_download_after_a_failed_save(
+    mock_serializer,
     mock_logger,
-    mock_rmtree,
     mock_get_file_from_url,
     mock_challenge_phase_get,
     mock_user_get,
@@ -200,11 +196,9 @@ def test_download_file_and_publish_submission_message_exception_with_temp_dir(
     mock_participant_team = MagicMock()
     mock_participant_team_get.return_value = mock_participant_team
 
-    mock_get_file_from_url.return_value = {
-        "temp_dir_path": "/tmp/test",
-        "name": "file.txt",
-    }
-    mock_open.side_effect = Exception("File open failed")
+    upload = SimpleUploadedFile("file.txt", b"example")
+    mock_get_file_from_url.return_value = upload
+    mock_serializer.return_value.save.side_effect = IOError("save failed")
 
     request_data = {
         "file_url": "http://test/file.txt",
@@ -218,15 +212,16 @@ def test_download_file_and_publish_submission_message_exception_with_temp_dir(
         request_data, user_pk=1, request_method="POST", challenge_phase_id=2
     )
 
-    mock_rmtree.assert_called_once_with("/tmp/test")
-    assert mock_logger.exception.call_count == 1
+    mock_serializer.return_value.save.assert_called_once()
+    assert upload.closed
+    mock_logger.error.assert_called_once()
 
 
 @patch("jobs.tasks.User.objects.get")
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_participant_team_id_of_user_for_a_challenge")
 @patch("jobs.tasks.ParticipantTeam.objects.get")
-@patch("jobs.tasks.publish_submission_message")
+@patch("jobs.scoring_outbox.publish_submission_message")
 @patch("jobs.tasks.logger")
 def test_download_file_and_publish_submission_message_skipped_when_challenge_paused(
     mock_logger,
@@ -266,7 +261,7 @@ def test_download_file_and_publish_submission_message_skipped_when_challenge_pau
 @patch("jobs.tasks.ChallengePhase.objects.get")
 @patch("jobs.tasks.get_participant_team_id_of_user_for_a_challenge")
 @patch("jobs.tasks.ParticipantTeam.objects.get")
-@patch("jobs.tasks.publish_submission_message")
+@patch("jobs.scoring_outbox.publish_submission_message")
 @patch("jobs.tasks.logger")
 def test_download_file_and_publish_submission_message_skipped_when_phase_paused(
     mock_logger,

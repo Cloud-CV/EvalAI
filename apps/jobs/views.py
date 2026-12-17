@@ -89,6 +89,7 @@ from .code_upload_pending import (
     is_move_to_on_demand,
 )
 from .constants import submission_status_to_exclude
+from .downloads import is_url_valid
 from .filters import SubmissionFilter
 from .models import Submission
 from .s3_retention import (
@@ -113,7 +114,6 @@ from .utils import (
     handle_submission_rerun,
     handle_submission_resume,
     is_job_failure_superseded,
-    is_url_valid,
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
     response_if_submissions_paused,
@@ -423,15 +423,20 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
             if not is_url_valid(request.data["file_url"]):
-                response_data = {"error": "The file URL does not exists!"}
+                response_data = {
+                    "error": "Provide a direct, publicly accessible HTTP or HTTPS file URL."
+                }
                 return Response(
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
-            download_file_and_publish_submission_message.delay(
-                request.data,
-                request.user.id,
-                request.method,
-                challenge_phase_id,
+            download_file_and_publish_submission_message.apply_async(
+                args=(
+                    request.data,
+                    request.user.id,
+                    request.method,
+                    challenge_phase_id,
+                ),
+                argsrepr="(submission URL and metadata omitted)",
             )
             response_data = {
                 "message": "Please wait while your submission being evaluated!"

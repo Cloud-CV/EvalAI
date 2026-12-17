@@ -288,7 +288,7 @@ class BaseAPITestClass(SubmissionAPIFixtures):
         self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
 
     @mock.patch(
-        "jobs.views.download_file_and_publish_submission_message.delay"
+        "jobs.views.download_file_and_publish_submission_message.apply_async"
     )
     @mock.patch("jobs.views.is_url_valid", return_value=True)
     def test_challenge_submission_file_url_not_queued_when_challenge_paused(
@@ -733,6 +733,34 @@ class BaseAPITestClass(SubmissionAPIFixtures):
         )
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @mock.patch(
+        "jobs.views.download_file_and_publish_submission_message.apply_async"
+    )
+    @mock.patch("jobs.views.is_url_valid")
+    def test_only_approved_file_urls_enter_the_queue(self, validate, enqueue):
+        self.client.force_authenticate(user=self.user1)
+        self.challenge.participant_teams.add(self.participant_team)
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": self.challenge_phase.pk,
+            },
+        )
+        data = {
+            "status": "submitting",
+            "file_url": "https://files.example.org/entry.zip",
+        }
+        validate.return_value = False
+        self.assertEqual(self.client.post(url, data).status_code, 400)
+        enqueue.assert_not_called()
+        validate.return_value = True
+        self.assertEqual(self.client.post(url, data).status_code, 200)
+        enqueue.assert_called_once()
+        kwargs = enqueue.call_args.kwargs
+        self.assertEqual(kwargs["args"][0]["file_url"], data["file_url"])
+        self.assertNotIn(data["file_url"], kwargs["argsrepr"])
 
 
 class GetChallengeSubmissionTest(BaseAPITestClass):

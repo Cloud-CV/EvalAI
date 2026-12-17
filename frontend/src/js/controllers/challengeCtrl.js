@@ -690,15 +690,26 @@
                     parameters.method = 'POST';
                     var formData = new FormData();
                     if (vm.isSubmissionUsingUrl) {
-                        var urlRegex = /(ftp|http|https):\/\/(\w+:{0,1}\w*@)?(\S+)(:[0-9]+)?(\/|\/([\w#!:.?+=&%@!\-/]))?/;
                         var validExtensions = vm.currentPhaseAllowedSubmissionFileTypes;
-                        var isUrlValid = urlRegex.test(vm.fileUrl);
-                        var extension = vm.fileUrl.split(".").pop();
-                        if (isUrlValid && validExtensions.includes(extension)) {
+                        var fileUrl;
+                        try {
+                            fileUrl = new URL(vm.fileUrl);
+                        } catch (error) {
+                            fileUrl = null;
+                        }
+                        var isUrlValid = fileUrl && /^https?:$/.test(fileUrl.protocol) &&
+                            !fileUrl.username && !fileUrl.password && !fileUrl.port && !fileUrl.hash;
+                        var filename = isUrlValid && fileUrl.pathname.split('/').pop();
+                        var allowed = filename && String(validExtensions || '').split(',').some(function (type) {
+                            var suffix = type.trim().replace(/^\./, '').toLowerCase();
+                            return suffix && filename.length > suffix.length + 1 &&
+                                filename.toLowerCase().endsWith('.' + suffix);
+                        });
+                        if (allowed) {
                             formData.append("file_url", vm.fileUrl);
                         } else {
                             vm.stopLoader();
-                            vm.subErrors.msg = "Please enter a valid URL which ends in " + validExtensions + " file extension!";
+                            vm.subErrors.msg = "Enter a direct HTTP or HTTPS file URL ending in " + validExtensions;
                             return false;
                         }
                     } else {
