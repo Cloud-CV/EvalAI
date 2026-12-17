@@ -1364,6 +1364,26 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
 
         self.assertEqual(alert_on_failed_spot_launches(), 1)
 
+    def test_a_check_that_outlived_its_lock_leaves_the_key(
+        self, mock_slack, mock_failures
+    ):
+        # Past its lock, the key may be another run's: it must stay.
+        lock_key = "spot-launch-check-{}".format(self.challenge.pk)
+
+        def slow_check(challenge, since):
+            cache.set(lock_key, "another run", 60)
+            return True, None
+
+        mock_failures.side_effect = slow_check
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch(
+            "jobs.tasks.time.monotonic", side_effect=[0.0, 5 * 60.0]
+        ):
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(cache.get(lock_key), "another run")
+
     def test_an_error_on_one_challenge_is_logged_not_raised(
         self, mock_slack, mock_failures
     ):

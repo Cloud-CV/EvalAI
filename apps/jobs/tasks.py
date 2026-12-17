@@ -1,4 +1,5 @@
 import logging
+import time
 from datetime import timedelta
 
 from base.utils import send_slack_notification
@@ -154,6 +155,9 @@ SPOT_LAUNCH_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
 # How long one check of a challenge's Spot launches holds its lock: one
 # interval of the task, so a check that dies cannot hold it longer.
 SPOT_LAUNCH_CHECK_LOCK_SECONDS = 5 * 60
+# A check releases its lock only if it ended this long before the lock
+# expires, so it cannot release one another run took after its own expired.
+SPOT_LAUNCH_CHECK_RELEASE_MARGIN_SECONDS = 30
 
 SPOT_QUOTA_ADVICE = (
     "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
@@ -450,10 +454,19 @@ def _alert_if_spot_cannot_start(challenge, now):
     lock_key = "spot-launch-check-{}".format(challenge.pk)
     if not cache.add(lock_key, True, SPOT_LAUNCH_CHECK_LOCK_SECONDS):
         return False
+    started = time.monotonic()
     try:
         return _check_spot_launches(challenge, now)
     finally:
-        cache.delete(lock_key)
+        # A check that ran past its lock leaves the key: the lock has expired
+        # and the key may be another run's now. The cache offers no atomic
+        # "delete if mine", so it is released only while it cannot be.
+        elapsed = time.monotonic() - started
+        if elapsed < (
+            SPOT_LAUNCH_CHECK_LOCK_SECONDS
+            - SPOT_LAUNCH_CHECK_RELEASE_MARGIN_SECONDS
+        ):
+            cache.delete(lock_key)
 
 
 def _check_spot_launches(challenge, now):
