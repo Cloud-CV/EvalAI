@@ -8,15 +8,8 @@ from .models import ChallengeHost, ChallengeHostTeam
 
 class ChallengeHostTeamSerializer(serializers.ModelSerializer):
     created_by = serializers.SlugRelatedField(
-        slug_field="username", queryset=User.objects.all()
+        slug_field="username", read_only=True
     )
-
-    def __init__(self, *args, **kwargs):
-        super(ChallengeHostTeamSerializer, self).__init__(*args, **kwargs)
-        context = kwargs.get("context")
-        if context:
-            request = context.get("request")
-            kwargs["data"]["created_by"] = request.user.username
 
     class Meta:
         model = ChallengeHostTeam
@@ -28,22 +21,12 @@ class ChallengeHostSerializer(serializers.ModelSerializer):
     permissions = serializers.ChoiceField(
         choices=ChallengeHost.PERMISSION_OPTIONS
     )
-    user = serializers.SlugRelatedField(
-        slug_field="username", queryset=User.objects.all()
-    )
-
-    def __init__(self, *args, **kwargs):
-        super(ChallengeHostSerializer, self).__init__(*args, **kwargs)
-        context = kwargs.get("context")
-        if context:
-            challenge_host_team = context.get("challenge_host_team")
-            request = context.get("request")
-            kwargs["data"]["team_name"] = challenge_host_team.pk
-            kwargs["data"]["user"] = request.user.username
+    user = serializers.SlugRelatedField(slug_field="username", read_only=True)
 
     class Meta:
         model = ChallengeHost
         fields = ("id", "user", "team_name", "status", "permissions")
+        read_only_fields = ("team_name",)
 
 
 class InviteHostToTeamSerializer(serializers.Serializer):
@@ -96,7 +79,7 @@ class HostTeamDetailSerializer(serializers.ModelSerializer):
 
     members = serializers.SerializerMethodField()
     created_by = serializers.SlugRelatedField(
-        slug_field="username", queryset=User.objects.all()
+        slug_field="username", read_only=True
     )
 
     class Meta:
