@@ -2518,34 +2518,30 @@ def restart_workers_signal_callback(sender, instance, field_name, **kwargs):
     elif field_name == "test_annotation":
         instance._original_test_annotation = curr
 
-    if _file_content_changed(prev, curr):
-        challenge = None
-        if field_name == "test_annotation":
-            challenge = instance.challenge
-        else:
-            challenge = instance
+    if not _file_content_changed(prev, curr):
+        return
 
-        response = restart_workers([challenge])
+    from .models import on_challenge_field_commit
 
-        count, failures = response["count"], response["failures"]
-
-        logger.info(
-            f"The worker service for challenge {challenge.pk} was restarted, "
-            f"as {field_name} was changed."
+    def restart(current):
+        challenge = (
+            current.challenge if field_name == "test_annotation" else current
         )
-
-        if count != 1:
+        response = restart_workers([challenge])
+        if response["count"] != 1:
             logger.warning(
-                f"Worker(s) for challenge {challenge.id} couldn't restart! "
-                f"Error: {failures[0]['message']}"
+                "Could not restart workers for challenge %s after %s changed.",
+                challenge.pk,
+                field_name,
             )
         else:
             logger.info(
-                "Workers restarted successfully for challenge %s "
-                "after %s change.",
-                challenge.id,
+                "Workers restarted successfully for challenge %s after %s changed.",
+                challenge.pk,
                 field_name,
             )
+
+    on_challenge_field_commit(instance, field_name, restart)
 
 
 def get_logs_from_cloudwatch(

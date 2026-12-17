@@ -8260,9 +8260,7 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             "challenges:create_or_update_github_challenge",
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
-        with mock.patch("challenges.views.requests.get") as download:
-            download.return_value.status_code = 200
-            download.return_value.content = self.test_zip_file.read()
+        with mock.patch("challenges.views.extract_zip_file") as extract:
             response = self.client.post(
                 url,
                 {
@@ -8272,7 +8270,7 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
                 format="multipart",
             )
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
-        download.assert_not_called()
+        extract.assert_not_called()
         self.assertFalse(ChallengeConfiguration.objects.exists())
 
     def test_create_challenge_using_github_success(self):
@@ -8281,25 +8279,19 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "Success": "Challenge Challenge Title has been created successfully and sent for review to EvalAI Admin."  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "Success": "Challenge Challenge Title has been created successfully and sent for review to EvalAI Admin."  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json(), expected)
         self.assertEqual(Challenge.objects.count(), 1)
         self.assertEqual(DatasetSplit.objects.count(), 1)
         self.assertEqual(Leaderboard.objects.count(), 1)
@@ -8326,21 +8318,15 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         github_repository = "https://github.com/yourusername/repository"
 
         # First push - create challenge
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            self.assertEqual(response.status_code, 201)
-
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
         # Verify challenge and ChallengeConfiguration were created
         challenge = Challenge.objects.get(github_repository=github_repository)
         initial_challenge_configs = ChallengeConfiguration.objects.filter(
@@ -8364,33 +8350,21 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
                 content_type="application/zip",
             )
 
-        input_zip_file_2 = SimpleUploadedFile(
-            "test_sample.zip",
-            b"Dummy File Content",
-            content_type="application/zip",
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": test_zip_file_2,
+            },
+            format="multipart",
         )
-
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = test_zip_file_2.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": input_zip_file_2,
-                },
-                format="multipart",
+        self.assertEqual(response.status_code, 200)
+        expected = {
+            "Success": (
+                "The challenge Challenge Title has been updated successfully"
             )
-            self.assertEqual(response.status_code, 200)
-            expected = {
-                "Success": (
-                    "The challenge Challenge Title has been updated successfully"
-                )
-            }
-            self.assertEqual(response.json(), expected)
-
+        }
+        self.assertEqual(response.json(), expected)
         # Verify that there's still only one ChallengeConfiguration
         # and it's the same one (updated, not a new one)
         updated_challenge_configs = ChallengeConfiguration.objects.filter(
@@ -8438,19 +8412,14 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             )
 
         # First push - create challenge with 4 phase splits
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = test_zip_multi_splits.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": test_zip_multi_splits,
+            },
+            format="multipart",
+        )
         self.assertEqual(
             response.status_code,
             201,
@@ -8474,24 +8443,14 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             )
 
         with CaptureQueriesContext(connection) as context:
-            with mock.patch("challenges.views.requests.get") as m:
-                resp = mock.Mock()
-                resp.content = test_zip_multi_splits_2.read()
-                resp.status_code = 200
-                m.return_value = resp
-                response = self.client.post(
-                    self.url,
-                    {
-                        "GITHUB_REPOSITORY": github_repository,
-                        "zip_configuration": SimpleUploadedFile(
-                            "test_sample.zip",
-                            b"Dummy File Content",
-                            content_type="application/zip",
-                        ),
-                    },
-                    format="multipart",
-                )
-
+            response = self.client.post(
+                self.url,
+                {
+                    "GITHUB_REPOSITORY": github_repository,
+                    "zip_configuration": test_zip_multi_splits_2,
+                },
+                format="multipart",
+            )
         self.assertEqual(response.status_code, 200)
 
         cps_select_queries = [
@@ -8609,26 +8568,20 @@ class ValidateChallengeTest(APITestCase):  # pylint: disable=attribute-defined-o
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "GITHUB_BRANCH_NAME": "refs/heads/challenge",
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "Success": "The challenge config has been validated successfully"  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "GITHUB_BRANCH_NAME": "refs/heads/challenge",
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "Success": "The challenge config has been validated successfully"  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
 
     def test_validate_challenge_using_failure(self):
         self.maxDiff = None  # pylint: disable=attribute-defined-outside-init
@@ -8637,43 +8590,36 @@ class ValidateChallengeTest(APITestCase):  # pylint: disable=attribute-defined-o
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_incorrect_file.read()
-            resp.status_code = 200
-
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "error": "Please add the challenge title\n"
-                "Please add the challenge description\n"
-                "Please add the evaluation details\n"
-                "Please add the terms and conditions.\n"
-                "Please add the submission guidelines.\n"
-                "ERROR: There is no key for the evaluation script in the YAML file. Please add it and then try again!\n"  # noqa: C0301
-                "ERROR: Please add the start_date and end_date.\n"  # noqa: C0301
-                "ERROR: The 'default_order_by' value 'aa' in the schema for the leaderboard with ID: 1 is not a valid label.\n"  # noqa: C0301
-                "ERROR: No codename found for the challenge phase. Please add a codename and try again!\n"  # noqa: C0301
-                " ERROR: There is no key for description in phase Dev Phase.\n"  # noqa: C0301
-                "ERROR: Please add the start_date and end_date in challenge phase 1.\n"  # noqa: C0301
-                "ERROR: Please enter the following fields for the submission meta attribute in challenge phase 1: description, type\n"  # noqa: C0301
-                "ERROR: Challenge phase 1 has the following schema errors:\n"  # noqa: C0301
-                " {'description': [ErrorDetail(string='This field is required.', code='required')], 'max_submissions_per_month': [ErrorDetail(string='This field may not be null.', code='null')]}\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 1.\n"  # noqa: C0301
-                "ERROR: Invalid phased id 1 found in challenge phase split 1.\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 2.\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 3."  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 400)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "zip_configuration": self.test_zip_incorrect_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "error": "Please add the challenge title\n"
+            "Please add the challenge description\n"
+            "Please add the evaluation details\n"
+            "Please add the terms and conditions.\n"
+            "Please add the submission guidelines.\n"
+            "ERROR: There is no key for the evaluation script in the YAML file. Please add it and then try again!\n"  # noqa: C0301
+            "ERROR: Please add the start_date and end_date.\n"  # noqa: C0301
+            "ERROR: The 'default_order_by' value 'aa' in the schema for the leaderboard with ID: 1 is not a valid label.\n"  # noqa: C0301
+            "ERROR: No codename found for the challenge phase. Please add a codename and try again!\n"  # noqa: C0301
+            " ERROR: There is no key for description in phase Dev Phase.\n"  # noqa: C0301
+            "ERROR: Please add the start_date and end_date in challenge phase 1.\n"  # noqa: C0301
+            "ERROR: Please enter the following fields for the submission meta attribute in challenge phase 1: description, type\n"  # noqa: C0301
+            "ERROR: Challenge phase 1 has the following schema errors:\n"  # noqa: C0301
+            " {'description': [ErrorDetail(string='This field is required.', code='required')], 'max_submissions_per_month': [ErrorDetail(string='This field may not be null.', code='null')]}\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 1.\n"  # noqa: C0301
+            "ERROR: Invalid phased id 1 found in challenge phase split 1.\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 2.\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 3."  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), expected)
 
 
 class TestLeaderboardData(BaseAPITestClass):

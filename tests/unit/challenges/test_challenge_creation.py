@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from allauth.account.models import EmailAddress
 from challenges.models import Challenge, ChallengeConfiguration
+from challenges.views import extract_zip_file
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -130,7 +132,7 @@ class ChallengeCreationTests(TransactionTestCase):
         )
         self.assertEqual(self.create_challenge().status_code, 201)
 
-    def upload(self, view, during_download, team_pk=None, **data):
+    def upload(self, view, during_processing, team_pk=None, **data):
         url = reverse(
             view, kwargs={"challenge_host_team_pk": team_pk or self.team_pk}
         )
@@ -141,15 +143,25 @@ class ChallengeCreationTests(TransactionTestCase):
             / "test_zip_file.zip"
         ).read_bytes()
 
+        def extract(*args, **kwargs):
+            result = extract_zip_file(*args, **kwargs)
+            during_processing()
+            return result
+
         def download(*args, **kwargs):
-            during_download()
+            during_processing()
             return Mock(status_code=200, content=archive)
 
+        processing = (
+            patch("challenges.views.requests.get", side_effect=download)
+            if view == "challenges:create_challenge_using_zip_file"
+            else patch(
+                "challenges.views.extract_zip_file", side_effect=extract
+            )
+        )
         with TemporaryDirectory() as media, self.settings(
             MEDIA_ROOT=media
-        ), patch("challenges.views.requests.get", side_effect=download), patch(
-            "challenges.views.send_slack_notification"
-        ):
+        ), processing, patch("challenges.views.send_slack_notification"):
             response = self.client_for_host().post(
                 url,
                 {
@@ -165,20 +177,20 @@ class ChallengeCreationTests(TransactionTestCase):
             self.assertFalse(any(p.is_file() for p in Path(media).rglob("*")))
             return response
 
-    def leave_during_download(self):
+    def leave_during_processing(self):
         self.assertEqual(self.leave_team().status_code, 204)
 
-    def test_zip_creation_rechecks_membership_after_download(self):
+    def test_zip_creation_rechecks_membership_after_processing(self):
         response = self.upload(
             "challenges:create_challenge_using_zip_file",
-            self.leave_during_download,
+            self.leave_during_processing,
         )
         self.assertEqual(response.status_code, 401)
 
-    def test_github_creation_rechecks_membership_after_download(self):
+    def test_github_creation_rechecks_membership_after_processing(self):
         response = self.upload(
             "challenges:create_or_update_github_challenge",
-            self.leave_during_download,
+            self.leave_during_processing,
             GITHUB_REPOSITORY="https://github.com/example/benchmark",
         )
         self.assertEqual(response.status_code, 401)
@@ -213,7 +225,7 @@ class ChallengeCreationTests(TransactionTestCase):
             with self.subTest(route=route):
                 response = self.upload(
                     "challenges:" + route,
-                    lambda: self.fail("Unexpected download"),
+                    lambda: self.fail("Unexpected processing"),
                     team_pk=other.pk,
                     GITHUB_REPOSITORY=challenge.github_repository,
                 )
@@ -225,7 +237,7 @@ class ChallengeCreationTests(TransactionTestCase):
             "original.zip",
         )
 
-    def test_github_update_does_not_reenable_a_challenge_disabled_during_download(
+    def test_github_update_does_not_reenable_a_challenge_disabled_during_processing(
         self,
     ):
         challenge = self.existing_challenge()
@@ -236,7 +248,7 @@ class ChallengeCreationTests(TransactionTestCase):
                 kwargs={"challenge_pk": challenge.pk},
             )
             self.assertEqual(self.client_for_host().post(url).status_code, 204)
-            self.leave_during_download()
+            self.leave_during_processing()
 
         response = self.upload(
             "challenges:create_or_update_github_challenge",
@@ -317,3 +329,119 @@ class ChallengeCreationTests(TransactionTestCase):
                             ChallengeConfiguration.objects.get().zip_configuration.name,
                             "original.zip",
                         )
+
+    @patch("challenges.aws_utils.update_sqs_retention_period_task.delay")
+    @patch("challenges.aws_utils.delete_workers")
+    def test_queue_and_worker_changes_only_follow_committed_metadata(
+        self, delete, retention
+    ):
+        challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(workers=1)
+        for rollback in (True, False):
+            challenge = Challenge.objects.get(pk=challenge.pk)
+            with transaction.atomic():
+                challenge.end_date = timezone.now() - timedelta(days=1)
+                challenge.sqs_retention_period += 60
+                challenge.save()
+                # Later metadata saves must not duplicate either operation.
+                challenge.save()
+                delete.assert_not_called()
+                retention.assert_not_called()
+                if rollback:
+                    transaction.set_rollback(True)
+            if rollback:
+                delete.assert_not_called()
+                retention.assert_not_called()
+        delete.assert_called_once_with([challenge])
+        retention.assert_called_once()
+        (payload,) = json.loads(retention.call_args.args[0])
+        self.assertEqual(
+            payload["fields"],
+            {
+                "queue": challenge.queue,
+                "sqs_retention_period": challenge.sqs_retention_period,
+            },
+        )
+
+    @patch(
+        "challenges.aws_utils.restart_workers",
+        return_value={"count": 1, "failures": []},
+    )
+    def test_worker_restart_waits_for_committed_script(self, restart):
+        challenge = self.existing_challenge()
+        restart.reset_mock()
+        with TemporaryDirectory() as media, self.settings(
+            MEDIA_ROOT=media, DEBUG=False
+        ):
+            for rollback in (True, False):
+                challenge = Challenge.objects.get(pk=challenge.pk)
+                with transaction.atomic():
+                    challenge.evaluation_script = SimpleUploadedFile(
+                        "evaluate.zip", b"test"
+                    )
+                    challenge.save()
+                    restart.assert_not_called()
+                    if rollback:
+                        transaction.set_rollback(True)
+                if rollback:
+                    restart.assert_not_called()
+        restart.assert_called_once_with([challenge])
+
+    @patch("challenges.aws_utils.trigger_eks_node_autoscale")
+    def test_rejected_docker_change_does_not_trigger_autoscale(
+        self, autoscale
+    ):
+        challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(is_docker_based=True)
+        for rollback in (True, False):
+            challenge = Challenge.objects.get(pk=challenge.pk)
+            with transaction.atomic():
+                challenge.end_date = timezone.now() - timedelta(days=1)
+                challenge.save()
+                autoscale.assert_not_called()
+                if rollback:
+                    transaction.set_rollback(True)
+            if rollback:
+                autoscale.assert_not_called()
+        autoscale.assert_called_once_with(
+            challenge.pk, trigger_source="challenge_end_date_changed"
+        )
+
+    def test_no_unlinked_database_row_during_github_validation(self):
+        from challenges.views import validate_challenge_config_util
+
+        def validate(*args, **kwargs):
+            self.assertFalse(
+                ChallengeConfiguration.objects.filter(
+                    challenge__isnull=True
+                ).exists()
+            )
+            return validate_challenge_config_util(*args, **kwargs)
+
+        with patch(
+            "challenges.views.validate_challenge_config_util",
+            side_effect=validate,
+        ):
+            response = self.upload(
+                "challenges:validate_challenge_config",
+                lambda: None,
+                GITHUB_REPOSITORY="https://github.com/example/benchmark",
+            )
+        self.assertEqual(response.status_code, 200)
+
+    @patch("challenges.aws_utils.delete_workers")
+    @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    def test_only_the_final_date_in_a_transaction_has_an_effect(
+        self, schedule, delete
+    ):
+        challenge = self.existing_challenge()
+        Challenge.objects.filter(pk=challenge.pk).update(workers=1)
+        with transaction.atomic():
+            challenge.end_date = timezone.now() - timedelta(days=1)
+            challenge.save(update_fields=["end_date"])
+            challenge.end_date = timezone.now() + timedelta(days=5)
+            challenge.save(update_fields=["end_date"])
+            schedule.assert_not_called()
+            delete.assert_not_called()
+        schedule.assert_called_once_with(challenge)
+        delete.assert_not_called()

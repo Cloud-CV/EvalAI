@@ -180,6 +180,9 @@ class ChallengeTestCase(BaseTestCase):
             self.challenge.end_date, self.challenge.get_end_date()
         )
 
+    @patch(
+        "challenges.models.transaction.on_commit", lambda callback: callback()
+    )
     @patch("challenges.aws_utils.trigger_eks_node_autoscale")
     def test_end_date_change_triggers_eks_autoscale_for_docker_challenge(
         self, mock_trigger_eks_node_autoscale

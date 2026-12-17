@@ -3440,6 +3440,10 @@ class TestRestartWorkersSignalCallback(TestCase):
 
     @patch("challenges.aws_utils.settings")
     @patch("challenges.aws_utils.restart_workers")
+    @patch(
+        "challenges.models.on_challenge_field_commit",
+        lambda obj, field, callback: callback(obj),
+    )
     def test_restart_workers_signal_callback_restarts_workers(
         self, mock_restart_workers, mock_settings
     ):
@@ -6072,6 +6076,10 @@ class TestDeleteChallengeCleanupSchedule(unittest.TestCase):
         delete_challenge_cleanup_schedule(challenge)
 
 
+@patch(
+    "challenges.models.on_challenge_field_commit",
+    lambda obj, field, callback: callback(obj),
+)
 class TestHandleEndDateChange(TestCase):
     @patch("challenges.aws_utils.start_workers")
     def test_end_date_extended_after_cleanup_recreates_workers(

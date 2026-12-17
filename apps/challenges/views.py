@@ -33,7 +33,6 @@ from base.zip_utils import (
     safe_join_under_root,
 )
 from challenges.challenge_config_utils import (
-    download_and_write_file,
     extract_zip_file,
     validate_challenge_config_util,
 )
@@ -4483,32 +4482,26 @@ def _process_github_upload(
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    # Keep the current configuration intact while downloading and validating.
-    # Only an authorized update can attach the staged archive.
+    # Validate the incoming file locally. An unlinked configuration in shared
+    # storage could be selected for cleanup before we attach it to a challenge.
     serializer = ChallengeConfigSerializer(
         data=request.data, context={"request": request}
     )
     serializer.is_valid(raise_exception=True)
-    upload = serializer.save()
     written_files = []
-    try:
-        with tempfile.TemporaryDirectory() as folder:
-            response = _apply_github_upload(
-                request,
-                challenge_host_team,
-                challenge,
-                upload,
-                serializer.data["zip_configuration"],
-                folder,
-                validate_only,
-                written_files,
-            )
-            if response.status_code >= 400:
-                _discard_rolled_back_files(written_files)
-            return response
-    finally:
-        if upload.pk:
-            _discard_rejected_upload(upload)
+    with tempfile.TemporaryDirectory() as folder:
+        response = _apply_github_upload(
+            request,
+            challenge_host_team,
+            challenge,
+            serializer.validated_data,
+            folder,
+            validate_only,
+            written_files,
+        )
+        if response.status_code >= 400:
+            _discard_rolled_back_files(written_files)
+        return response
 
 
 def _save_github_files(serializer, written_files):
@@ -4536,50 +4529,28 @@ def _discard_rolled_back_files(written_files):
             logger.warning("Could not remove an unused challenge upload.")
 
 
-def _attach_github_upload(challenge, upload):
-    existing = ChallengeConfiguration.objects.filter(
-        challenge=challenge
-    ).first()
-    if existing:
-        existing.user = upload.user
-        existing.zip_configuration = upload.zip_configuration
-        existing.save(
-            update_fields=["user", "zip_configuration", "modified_at"]
-        )
-        # The existing row now owns the archive. Remove only the staging row.
-        upload.delete()
-    else:
-        upload.challenge = challenge
-        upload.save(update_fields=["challenge", "modified_at"])
-
-
 def _apply_github_upload(
     request,
     challenge_host_team,
     challenge,
-    uploaded_zip_file,
-    uploaded_zip_file_path,
+    upload,
     base_location,
     validate_only,
     written_files,
 ):
     response_data = {}
     unique_folder_name = get_unique_alpha_numeric_key(10)
-    CHALLENGE_ZIP_DOWNLOAD_LOCATION = join(
-        base_location, "{}.zip".format(unique_folder_name)
-    )
-    is_success, error_description = download_and_write_file(
-        uploaded_zip_file_path, True, CHALLENGE_ZIP_DOWNLOAD_LOCATION, "wb"
-    )
-
-    if not is_success:
-        response_data["error"] = error_description
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
+    archive_path = join(base_location, "challenge.zip")
+    archive = upload["zip_configuration"]
+    with open(archive_path, "wb") as destination:
+        for chunk in archive.chunks():
+            destination.write(chunk)
+    archive.seek(0)
 
     # Extract zip file
     try:
         zip_ref = extract_zip_file(
-            CHALLENGE_ZIP_DOWNLOAD_LOCATION,
+            archive_path,
             "r",
             join(base_location, unique_folder_name),
         )
@@ -4836,65 +4807,58 @@ def _apply_github_upload(
                             error_messages = f"challenge phase split (phase:{data['challenge_phase_id']}, leaderboard:{data['leaderboard_id']}, dataset split: {data['dataset_split_id']}):{str(serializer.errors)}"
                             raise RuntimeError()
 
-                zip_config = ChallengeConfiguration.objects.get(
-                    pk=uploaded_zip_file.pk
+                zip_config = ChallengeConfiguration.objects.create(
+                    challenge=challenge, **upload
                 )
-                if zip_config:
-                    if not challenge.is_docker_based:
-                        # Add the Challenge Host as a test participant.
-                        emails = (
-                            challenge_host_team.get_all_challenge_host_email()
-                        )
-                        team_name = "Host_{}_Team".format(
-                            random.randint(1, 100000)
-                        )
-                        participant_host_team = ParticipantTeam(
-                            team_name=team_name,
-                            created_by=challenge_host_team.created_by,
-                        )
-                        participant_host_team.save()
-                        for email in emails:
-                            user = get_user_by_email(email)
-                            host = Participant(
-                                user=user,
-                                status=Participant.ACCEPTED,
-                                team=participant_host_team,
-                            )
-                            host.save()
-                        challenge.participant_teams.add(participant_host_team)
-
-                    zip_config.challenge = challenge
-                    zip_config.save()
-
-                    if not settings.DEBUG:
-                        message = {
-                            "text": "A *new challenge* has been created on EvalAI.",
-                            "fields": [
-                                {
-                                    "title": "Email",
-                                    "value": request.user.email,
-                                    "short": False,
-                                },
-                                {
-                                    "title": "Challenge title",
-                                    "value": challenge.title,
-                                    "short": False,
-                                },
-                            ],
-                        }
-                        send_slack_notification(message=message)
-
-                    response_data = {
-                        "Success": (
-                            "Challenge {} has been created successfully and "
-                            "sent for review to EvalAI Admin.".format(
-                                challenge.title
-                            )
-                        )
-                    }
-                    return Response(
-                        response_data, status=status.HTTP_201_CREATED
+                written_files.append(zip_config.zip_configuration)
+                if not challenge.is_docker_based:
+                    # Add the Challenge Host as a test participant.
+                    emails = challenge_host_team.get_all_challenge_host_email()
+                    team_name = "Host_{}_Team".format(
+                        random.randint(1, 100000)
                     )
+                    participant_host_team = ParticipantTeam(
+                        team_name=team_name,
+                        created_by=challenge_host_team.created_by,
+                    )
+                    participant_host_team.save()
+                    for email in emails:
+                        user = get_user_by_email(email)
+                        host = Participant(
+                            user=user,
+                            status=Participant.ACCEPTED,
+                            team=participant_host_team,
+                        )
+                        host.save()
+                    challenge.participant_teams.add(participant_host_team)
+
+                if not settings.DEBUG:
+                    message = {
+                        "text": "A *new challenge* has been created on EvalAI.",
+                        "fields": [
+                            {
+                                "title": "Email",
+                                "value": request.user.email,
+                                "short": False,
+                            },
+                            {
+                                "title": "Challenge title",
+                                "value": challenge.title,
+                                "short": False,
+                            },
+                        ],
+                    }
+                    send_slack_notification(message=message)
+
+                response_data = {
+                    "Success": (
+                        "Challenge {} has been created successfully and "
+                        "sent for review to EvalAI Admin.".format(
+                            challenge.title
+                        )
+                    )
+                }
+                return Response(response_data, status=status.HTTP_201_CREATED)
 
             except Exception:
                 transaction.set_rollback(True)
@@ -5240,7 +5204,10 @@ def _apply_github_upload(
                         )
                         raise RuntimeError()
 
-                _attach_github_upload(challenge, uploaded_zip_file)
+                config, _ = ChallengeConfiguration.objects.update_or_create(
+                    challenge=challenge, defaults=upload
+                )
+                written_files.append(config.zip_configuration)
                 response_data = {
                     "Success": (
                         "The challenge {} has been updated "
