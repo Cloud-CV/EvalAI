@@ -372,8 +372,16 @@ case "${operation_name}" in
         lock_deployment_checkout
         # These checks need the current schema and running application.
         # They cannot pause external producers or drain queues themselves.
+        rollback_check=(worker_rollout check-rollback)
+        for hold in "${@:3}"; do
+            if [[ ! "$hold" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Expected a numeric disabled hold ID from worker_rollout status." >&2
+                exit 1
+            fi
+            rollback_check+=(--disabled-hold-id "$hold")
+        done
         docker compose -f "docker-compose-${target_environment}.yml" exec -T \
-            django python manage.py worker_rollout check-rollback </dev/null
+            django python manage.py "${rollback_check[@]}" </dev/null
         docker compose -f "docker-compose-${target_environment}.yml" exec -T \
             django python manage.py check_challenge_updates </dev/null
         echo "Database checks passed. Keep intake, scheduled work and recovery paused until workers are verified."
@@ -525,6 +533,7 @@ case "${operation_name}" in
         echo "Usage: $0 {auto_deploy|pull|prepare-release|deploy-django|deploy-nodejs|deploy-nodejs-v2|deploy-celery|check-rollback|deploy-worker|deploy-worker-py3-8|deploy-remote-worker|deploy-workers|scale|clean} [environment]"
         echo
         echo "Examples:"
+        echo "  ./scripts/deployment/deploy.sh check-rollback <environment> [disabled-hold-id ...]"
         echo "  ./scripts/deployment/deploy.sh auto_deploy"
         echo "  ./scripts/deployment/deploy.sh pull production"
         echo "  ./scripts/deployment/deploy.sh prepare-release production"

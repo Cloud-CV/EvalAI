@@ -310,3 +310,44 @@ docker() {
         s for s in result.stdout.splitlines() if s.startswith("called-")
     ] == expected
     assert bool(result.returncode) == bool(fail)
+
+
+@pytest.mark.parametrize("ids", [["7", "18"], ["--help"], ["0"], ["7", "bad"]])
+def test_rollback_forwards_only_explicit_numeric_disabled_hold_ids(
+    ids, tmp_path
+):
+    stub = """
+flock() { return 0; }
+docker() {
+    case "$*" in
+        *"worker_rollout check-rollback --disabled-hold-id 7 --disabled-hold-id 18") echo holds ;;
+        *"manage.py check_challenge_updates") echo updates ;;
+        *) echo unexpected; return 2 ;;
+    esac
+}
+"""
+    command = [
+        "/bin/bash",
+        "-c",
+        stub + DEPLOY.read_text(),
+        "deploy.sh",
+        "check-rollback",
+        "staging",
+        *ids,
+    ]
+    result = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "unexpected" not in result.stdout
+    if ids == ["7", "18"]:
+        assert result.returncode == 0
+        assert result.stdout.splitlines()[:2] == ["holds", "updates"]
+    else:
+        assert result.returncode != 0
+        assert "holds" not in result.stdout
+        assert "updates" not in result.stdout

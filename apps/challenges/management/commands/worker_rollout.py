@@ -36,6 +36,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
+from jobs.code_upload_pending import PENDING_STATUSES
 from jobs.models import Submission
 from jobs.publication import lock_publications_for_rollout
 from jobs.scoring_outbox import SCORABLE_STATUSES
@@ -150,6 +151,13 @@ class Command(BaseCommand):
         parser.add_argument("--commit-id")
         parser.add_argument("--challenge-id", type=int)
         parser.add_argument(
+            "--disabled-hold-id",
+            type=int,
+            action="append",
+            default=[],
+            help="Acknowledge a drained disabled hold for this rollback check only.",
+        )
+        parser.add_argument(
             "--request-id", help="Suspended start ID shown by status."
         )
         parser.add_argument(
@@ -171,9 +179,17 @@ class Command(BaseCommand):
             raise CommandError(
                 "The running image must match the deployment commit."
             )
+        if options["disabled_hold_id"] and action != "check-rollback":
+            raise CommandError(
+                "Disabled hold IDs apply only to check-rollback."
+            )
         if action == "status":
             return self.status(revision)
         with exclusive_rollout():
+            if action == "check-rollback":
+                return self.check_rollback(
+                    revision, set(options["disabled_hold_id"])
+                )
             if action == "cancel-start":
                 return self.cancel_start(
                     revision, options["challenge_id"], options["request_id"]
@@ -183,8 +199,6 @@ class Command(BaseCommand):
     def change(self, action, revision, hold_id):
         if action == "prepare":
             self.prepare(revision)
-        elif action == "check-rollback":
-            self.check_rollback(revision)
         elif action in {"deploy", "activate"}:
             foreground = action == "deploy"
             try:
@@ -345,17 +359,48 @@ class Command(BaseCommand):
             f"Cancelled suspended start for challenge {challenge_id}."
         )
 
+    def check_disabled_holds(self, revision, acknowledged):
+        # Do not release a hold, create a receipt or change eligibility.
+        # A subsequent check must explicitly acknowledge the same IDs.
+        holds = PendingWorkerRollout.objects.all()
+        if holds.exclude(pk__in=acknowledged).exists():
+            raise CommandError(
+                "Verify workers or identify each disabled hold first."
+            )
+        if not acknowledged:
+            return
+        ids = reserve_candidates(
+            Challenge.objects.filter(
+                is_disabled=True,
+                pk__in=holds.filter(
+                    commit_id=revision, pk__in=acknowledged
+                ).values("challenge_id"),
+            ).order_by("pk")
+        )
+        if len(ids) != len(acknowledged):
+            raise CommandError("A hold changed or its challenge is enabled.")
+        if (
+            WorkerRecovery.objects.filter(challenge_id__in=ids)
+            .exclude(proposed_task_def_arn="")
+            .exists()
+        ):
+            raise CommandError("Reconcile outstanding worker recovery first.")
+        if Submission.objects.filter(
+            challenge_phase__challenge_id__in=ids,
+            status__in=(*PENDING_STATUSES, Submission.SUBMITTING),
+        ).exists():
+            raise CommandError(
+                "Drain outstanding work on disabled challenges first."
+            )
+
     @transaction.atomic
-    def check_rollback(self, revision):
+    def check_rollback(self, revision, acknowledged):
         # A snapshot for a quiesced deployment. Old beat processes cannot
         # see holds and would replay deferred submissions as soon as they start.
         lock_publications_for_rollout()
         if PendingWorkerStart.objects.exists():
             raise CommandError("Reconcile pending worker starts first.")
-        if PendingWorkerRollout.objects.exists():
-            raise CommandError(
-                "Verify workers and clear all rollout holds first."
-            )
+        self.check_disabled_holds(revision, acknowledged)
         if WorkerRecovery.active().exists():
             raise CommandError("Wait for worker recovery to finish first.")
         if Submission.objects.filter(
@@ -366,14 +411,16 @@ class Command(BaseCommand):
                 "Drain pending scoring before reverting Celery."
             )
         latest = WorkerDeployment.latest()
-        if latest and latest.commit_id != revision:
+        if (acknowledged and not latest) or (
+            latest and latest.commit_id != revision
+        ):
             raise CommandError(
                 "The latest worker deployment has a different revision."
             )
         if latest and (latest.checking or latest.unverified().exists()):
             raise CommandError("Finish worker verification before rollback.")
         self.stdout.write(
-            "No rollout holds or pending scoring. Keep producers stopped during rollback."
+            f"Rollback checks passed. Retained {len(acknowledged)} disabled holds. Keep producers stopped during rollback."
         )
 
     @transaction.atomic
