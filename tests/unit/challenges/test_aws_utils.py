@@ -2046,11 +2046,14 @@ class TestStartWorkers(unittest.TestCase):
         queryset = [challenge]
 
         # Call the function
-        result = start_workers(queryset)
+        with patch("challenges.models.Challenge.objects.filter") as lookup:
+            result = start_workers(queryset)
 
         # Assert the error was cleared
         self.assertIsNone(challenge.evaluation_module_error)
-        challenge.save.assert_called()
+        lookup.return_value.update.assert_called_once_with(
+            evaluation_module_error=None
+        )
         self.assertEqual(result, {"count": 1, "failures": []})
 
     @patch("challenges.aws_utils.get_boto3_client")
@@ -2322,7 +2325,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_no_current_workers(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2360,7 +2363,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_same_num_of_tasks(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2398,7 +2401,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_success(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2435,7 +2438,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_failure(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2480,7 +2483,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_raises_auto_scaling_ceiling(
         self,
         mock_service_manager,
@@ -2514,7 +2517,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_aborts_when_auto_scaling_update_fails(
         self,
         mock_service_manager,
@@ -2543,7 +2546,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_rolls_back_ceiling_on_ecs_failure(
         self,
         mock_service_manager,
@@ -2577,7 +2580,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_logs_warning_when_rollback_fails(
         self,
         mock_service_manager,
@@ -2612,7 +2615,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_to_zero_preserves_ceiling(
         self,
         mock_service_manager,
@@ -2640,7 +2643,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_lowers_auto_scaling_ceiling(
         self,
         mock_service_manager,
@@ -2673,7 +2676,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_skips_auto_scaling_when_ceiling_unchanged(
         self,
         mock_service_manager,
@@ -3311,11 +3314,14 @@ class TestRestartWorkers(TestCase):
             "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}
         }
 
-        result = restart_workers(mock_queryset)
+        with patch("challenges.models.Challenge.objects.filter") as lookup:
+            result = restart_workers(mock_queryset)
 
         # Assert the error was cleared
         self.assertIsNone(challenge_with_workers.evaluation_module_error)
-        challenge_with_workers.save.assert_called()
+        lookup.return_value.update.assert_called_once_with(
+            evaluation_module_error=None
+        )
         self.assertEqual(result, {"count": 1, "failures": []})
 
     @patch("challenges.aws_utils.get_boto3_client")
@@ -3439,28 +3445,21 @@ class TestRestartWorkersSignalCallback(TestCase):
         self.assertIsNone(result)
 
     @patch("challenges.aws_utils.settings")
-    @patch("challenges.aws_utils.restart_workers")
-    def test_restart_workers_signal_callback_restarts_workers(
-        self, mock_restart_workers, mock_settings
+    @patch("jobs.challenge_updates.request_update")
+    def test_restart_workers_signal_callback_requests_restart(
+        self, request_update, mock_settings
     ):
         mock_settings.DEBUG = False
-
-        mock_challenge = MagicMock()
-        mock_challenge.pk = 1
-        mock_challenge.id = 1
-
-        mock_restart_workers.return_value = {"count": 1, "failures": []}
-
+        challenge = MagicMock(pk=1, workers=1)
         restart_workers_signal_callback(
             sender=None,
-            instance=mock_challenge,
+            instance=challenge,
             field_name="evaluation_script",
         )
-
-        mock_restart_workers.assert_called_once()
+        request_update.assert_called_once_with(1, "restart")
 
     @patch("challenges.aws_utils.settings")
-    @patch("challenges.aws_utils.restart_workers")
+    @patch("jobs.challenge_updates.request_update")
     @patch("challenges.aws_utils._file_content_changed")
     def test_restart_workers_signal_callback_identical_content_skips(
         self,
@@ -3777,14 +3776,9 @@ class TestGetLogsFromCloudwatch(TestCase):
             logGroupName="test-log-group"
         )
 
-        # Retrieve the actual arguments passed to logger.exception
-        args, kwargs = mock_logger.exception.call_args
-
-        # Check if the first argument of logger.exception contains the correct
-        # message
-        self.assertTrue(
-            "Delete failed" in str(args[0]),
-            f"Expected 'Delete failed' in {args[0]}",
+        mock_logger.exception.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Could not delete the worker log group."
         )
 
     @patch("challenges.aws_utils.get_boto3_client")
@@ -5894,8 +5888,7 @@ class TestScheduleChallengeCleanup(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2026, 12, 31, 23, 59, 59)
 
-        # Should not raise, just log
-        schedule_challenge_cleanup(challenge)
+        self.assertIs(schedule_challenge_cleanup(challenge), False)
 
     @patch("challenges.aws_utils.settings", DEBUG=True)
     def test_schedule_cleanup_skipped_in_debug(self, mock_settings):
@@ -6023,8 +6016,7 @@ class TestUpdateChallengeCleanupSchedule(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2027, 6, 15, 12, 0, 0)
 
-        # Should not raise, just log the exception
-        update_challenge_cleanup_schedule(challenge)
+        self.assertIs(update_challenge_cleanup_schedule(challenge), False)
 
         mock_scheduler.update_schedule.assert_called_once()
 
@@ -6074,6 +6066,9 @@ class TestDeleteChallengeCleanupSchedule(unittest.TestCase):
 
 class TestHandleEndDateChange(TestCase):
     @patch("challenges.aws_utils.start_workers")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_extended_after_cleanup_recreates_workers(
         self, mock_start_workers
     ):
@@ -6081,8 +6076,8 @@ class TestHandleEndDateChange(TestCase):
         recreate everything."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6095,13 +6090,14 @@ class TestHandleEndDateChange(TestCase):
 
         mock_start_workers.return_value = {"count": 1, "failures": []}
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date", expired=False)
 
         mock_start_workers.assert_called_once_with([challenge])
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_extended_with_active_workers_reschedules(
         self, mock_update_schedule
     ):
@@ -6109,8 +6105,8 @@ class TestHandleEndDateChange(TestCase):
         just reschedule the cleanup."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6121,9 +6117,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date", expired=False)
 
         mock_update_schedule.assert_called_once_with(challenge)
 
@@ -6132,8 +6126,8 @@ class TestHandleEndDateChange(TestCase):
         """When end_date is changed to the past, trigger cleanup."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6146,18 +6140,21 @@ class TestHandleEndDateChange(TestCase):
 
         mock_delete_workers.return_value = {"count": 1, "failures": []}
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
+        with patch(
+            "challenges.aws_utils.reconcile_worker_service", return_value=True
+        ) as reconcile:
+            apply_change(challenge, "end_date", expired=True)
+        reconcile.assert_called_once_with(
+            challenge, renewing=False, pending=None
         )
-
         mock_delete_workers.assert_called_once_with([challenge])
 
-    def test_end_date_change_skipped_for_docker_based(self):
-        """Docker-based challenges should be skipped."""
+    def test_docker_deadline_reschedules_ecs_separately_from_eks(self):
+        """Docker workers need the same ECS cleanup schedule."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = True
@@ -6168,14 +6165,20 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        # Should not call any AWS functions
         with patch(
+            "challenges.aws_utils.reconcile_worker_service", return_value=True
+        ), patch(
             "challenges.aws_utils.update_challenge_cleanup_schedule"
-        ) as mock_update:
-            handle_end_date_change_for_challenge(
-                sender=None, instance=challenge, created=False
+        ) as update, patch(
+            "challenges.aws_utils.trigger_eks_node_autoscale"
+        ) as scale:
+            apply_change(challenge, "end_date", expired=False)
+            update.assert_called_once_with(challenge)
+            scale.assert_not_called()
+            apply_change(challenge, "eks", expired=False)
+            scale.assert_called_once_with(
+                challenge.pk, trigger_source="challenge_end_date_changed"
             )
-            mock_update.assert_not_called()
 
     def test_end_date_change_skipped_for_unapproved_challenge_without_workers(
         self,
@@ -6183,8 +6186,8 @@ class TestHandleEndDateChange(TestCase):
         """Unapproved challenges with no workers should be skipped."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6196,12 +6199,13 @@ class TestHandleEndDateChange(TestCase):
         challenge.end_date = timezone.now() + timedelta(days=60)
 
         with patch("challenges.aws_utils.start_workers") as mock_start:
-            handle_end_date_change_for_challenge(
-                sender=None, instance=challenge, created=False
-            )
+            apply_change(challenge, "end_date", expired=False)
             mock_start.assert_not_called()
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_change_proceeds_for_unapproved_challenge_with_workers(
         self, mock_update_schedule
     ):
@@ -6209,8 +6213,8 @@ class TestHandleEndDateChange(TestCase):
         testing) should still update the EventBridge schedule."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6221,9 +6225,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date", expired=False)
 
         mock_update_schedule.assert_called_once_with(challenge)
 
@@ -6238,7 +6240,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        with patch("challenges.aws_utils.start_workers") as mock_start:
+        with patch("jobs.challenge_updates.request_update") as mock_start:
             handle_end_date_change_for_challenge(
                 sender=None, instance=challenge, created=True
             )

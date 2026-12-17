@@ -281,6 +281,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.fail_stale_code_upload_submissions",
         "schedule": datetime.timedelta(minutes=30),
     },
+    "retry-pending-challenge-updates": {
+        "task": "jobs.tasks.retry_pending_challenge_updates",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Recover interrupted dispatch of downloaded inputs and static predictions.
     "queue-pending-scoring-messages": {
         "task": "jobs.tasks.queue_pending_scoring_messages",

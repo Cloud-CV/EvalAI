@@ -149,6 +149,18 @@ perform_auto_deploy() {
 
     chmod 600 "${ssh_private_key_path}"
 
+    # The release job checks out and builds this exact revision. Replace the
+    # legacy handler before deploying Django. The new handler reschedules
+    # cleanup while the versioned API is unavailable.
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+        if [[ "${COMMIT_ID}" != "$(git rev-parse HEAD)" ]]; then
+            echo "Cleanup and application revisions must match." >&2
+            exit 1
+        fi
+        DEPLOYMENT_BRANCH_NAME="${target_environment}" DRY_RUN_DEPLOYMENT="${dry_run_deployment}" \
+            python3 ./scripts/lambda/release_challenge_cleanup.py
+    fi
+
     # The instance ID and User ubuntu live only in a short-lived chmod 600 SSH client config so
     # the ssh command line shows the Host alias evalai-deploy-target, not the instance or user.
     # HostKeyAlias keeps the known_hosts entry under that alias, so it does not depend on how

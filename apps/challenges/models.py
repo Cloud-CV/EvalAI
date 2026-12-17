@@ -887,75 +887,37 @@ def sync_eks_nodegroup_config_for_challenge(
 
 @receiver(signals.post_save, sender="challenges.Challenge")
 def update_sqs_retention_period_for_challenge(
-    sender, instance, created, **kwargs
+    sender, instance, created, update_fields=None, **kwargs
 ):
     field_name = "sqs_retention_period"
-    import challenges.aws_utils as aws
+    if created or (
+        update_fields is not None and field_name not in update_fields
+    ):
+        return
+    if is_model_field_changed(instance, field_name):
+        from jobs.challenge_updates import request_update
 
-    if not created and is_model_field_changed(instance, field_name):
-        serialized_obj = serializers.serialize("json", [instance])
-        aws.update_sqs_retention_period_task.delay(serialized_obj)
+        request_update(instance.pk, field_name)
         # Update challenge
-        curr = getattr(instance, "{}".format(field_name))
-        challenge = instance
-        challenge._original_sqs_retention_period = curr
-        challenge.save()
+        instance._original_sqs_retention_period = instance.sqs_retention_period
 
 
 @receiver(signals.post_save, sender="challenges.Challenge")
-def handle_end_date_change_for_challenge(sender, instance, created, **kwargs):
-    """
-    When a challenge's end_date changes, update or recreate the EventBridge
-    cleanup schedule and, if needed, recreate the full worker infrastructure.
-    """
-    field_name = "end_date"
-    import challenges.aws_utils as aws
+def handle_end_date_change_for_challenge(
+    sender, instance, created, update_fields=None, **kwargs
+):
+    if created or (
+        update_fields is not None and "end_date" not in update_fields
+    ):
+        return
+    if is_model_field_changed(instance, "end_date"):
+        from jobs.challenge_updates import request_update
 
-    if not created and is_model_field_changed(instance, field_name):
-        challenge = instance
-        new_end_date = challenge.end_date
-
-        # For docker-based EKS challenges, trigger an autoscale check when
-        # end_date changes (for example, if moved into the past).
-        if (
-            challenge.is_docker_based
-            and not challenge.remote_evaluation
-            and not challenge.uses_ec2_worker
-        ):
-            aws.trigger_eks_node_autoscale(
-                challenge.pk,
-                trigger_source="challenge_end_date_changed",
-            )
-            challenge._original_end_date = new_end_date
-            return
-
-        challenge._original_end_date = new_end_date
-
-        # Skip if not a Fargate-managed challenge
-        if (
-            challenge.is_docker_based
-            or challenge.uses_ec2_worker
-            or challenge.remote_evaluation
-        ):
-            return
-
-        # Skip if the challenge was never approved and has no workers
-        # (workers may exist from host testing before approval)
-        if not challenge.approved_by_admin and challenge.workers is None:
-            return
-
-        if new_end_date and new_end_date > timezone.now():
-            if challenge.workers is None:
-                # Resources were cleaned up (Lambda already fired).
-                # Recreate everything: service + auto-scaling + schedule.
-                aws.start_workers([challenge])
-            else:
-                # Resources still exist; just reschedule the cleanup.
-                aws.update_challenge_cleanup_schedule(challenge)
-        else:
-            # New end_date is in the past; trigger cleanup if resources exist.
-            if challenge.workers is not None:
-                aws.delete_workers([challenge])
+        request_update(instance.pk, "end_date")
+        if instance.is_docker_based:
+            # Node scaling and ECS worker cleanup can fail independently.
+            request_update(instance.pk, "eks")
+        instance._original_end_date = instance.end_date
 
 
 class DatasetSplit(TimeStampedModel):

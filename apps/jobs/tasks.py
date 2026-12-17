@@ -282,6 +282,26 @@ def _alert_if_waiting_without_worker(challenge, now):
 
 
 @app.task
+def apply_pending_challenge_update(pk):
+    from .challenge_updates import process_update
+
+    try:
+        process_update(pk)
+    except Exception:
+        # The pending row remains available on an interrupted delivery.
+        logger.warning(
+            "Could not apply challenge update %s. Retrying later.", pk
+        )
+
+
+@app.task
+def retry_pending_challenge_updates():
+    from .challenge_updates import retry_updates
+
+    retry_updates()
+
+
+@app.task
 def queue_pending_scoring_messages():
     """
     Retry interrupted handoffs for URL inputs and static predictions.
