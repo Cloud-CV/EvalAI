@@ -151,7 +151,6 @@ class Command(BaseCommand):
         elif action in {"deploy", "activate"}:
             try:
                 self.deploy(revision, activations_only=action == "activate")
-                retry_code_upload_starts(revision)
             except Exception:
                 # SDK errors and task definitions can include sensitive values.
                 raise CommandError(
@@ -346,6 +345,7 @@ class Command(BaseCommand):
         if activations_only:
             deployment, activated = self.prepare_activations(revision)
             if not activated:
+                retry_code_upload_starts(revision)
                 return
             pending = pending.filter(challenge_id__in=activated)
         else:
@@ -408,6 +408,8 @@ class Command(BaseCommand):
                 revision, finishing=deployment, failed=bool(failed)
             )
             failed += activated
+        # A failed hold must not strand an unrelated, verified start.
+        retry_code_upload_starts(revision)
         self.stdout.write(
             f"Verified {verified} managed workers. Remaining holds by reason — "
             f"independent confirmation {external}, disabled {disabled}, failed {failed}."

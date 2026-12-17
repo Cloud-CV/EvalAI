@@ -3792,11 +3792,9 @@ def retry_code_upload_starts(revision):
     from .models import PendingWorkerStart, WorkerDeployment
 
     deployment = WorkerDeployment.latest()
-    if (
-        not deployment
-        or deployment.checking
-        or deployment.commit_id != revision
-    ):
+    # Outstanding holds can keep a deployment open. Each start still
+    # checks the current receipt and hold under its own worker lock.
+    if not deployment or deployment.commit_id != revision:
         return
     ids = PendingWorkerStart.objects.order_by(
         "last_attempt", "pk"

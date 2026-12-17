@@ -776,6 +776,60 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertEqual(rows.get().workers, 1)
         self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
 
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_verified_start_retries_while_another_deployment_is_failing(
+        self, workers, client, scaling, schedule
+    ):
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart, WorkerDeployment
+        from challenges.worker_rollout import RolloutError, Target
+        from jobs.tasks import verify_new_worker_activations
+
+        other = self.another_challenge()
+        for challenge in (self.challenge, other):
+            Challenge.objects.filter(pk=challenge.pk).update(
+                approved_by_admin=True,
+                is_docker_based=True,
+                workers=None,
+                queue=f"example-{challenge.pk}",
+            )
+        self.run_rollout("prepare")
+        request_code_upload_start(self.challenge.pk)
+        request_code_upload_start(other.pk)
+        client.assert_not_called()
+        manager = workers.return_value
+        manager.deploy.side_effect = [
+            Target("service", "family", "verified", {}, True, b"inputs"),
+            RolloutError(),
+        ]
+        manager.ready.return_value = True
+        create = client.return_value.create_service
+        create.side_effect = [
+            {"ResponseMetadata": {"HTTPStatusCode": 503}},
+            {"ResponseMetadata": {"HTTPStatusCode": 200}},
+        ]
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        self.assertTrue(WorkerDeployment.latest().checking)
+        create.assert_called_once()
+        self.assertEqual(create.call_args.kwargs["taskDefinition"], "verified")
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        verify_new_worker_activations()
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(create.call_args_list[0], create.call_args_list[1])
+        self.assertEqual(manager.deploy.call_count, 2)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertTrue(PendingWorkerRollout.blocks(other.pk))
+        self.assertEqual(
+            PendingWorkerStart.objects.get().challenge_id, other.pk
+        )
+        self.assertTrue(WorkerDeployment.latest().checking)
+        scaling.assert_called_once()
+        schedule.assert_called_once()
+
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
     def test_preparation_releases_only_current_code_upload_starts(
