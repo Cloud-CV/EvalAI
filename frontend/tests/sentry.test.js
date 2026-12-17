@@ -229,6 +229,27 @@ describe('Unit tests for Sentry reporting', function () {
             });
         });
 
+        it('drops errors from GitHub\'s star button script, not from EvalAI\'s own', function () {
+            sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
+            var denyUrls = Sentry.init.calls.mostRecent().args[0].denyUrls;
+
+            function denied(url) {
+                return denyUrls.some(function (pattern) { return pattern.test(url); });
+            }
+            expect(denied('https://buttons.github.io/buttons.js')).toBe(true);
+            expect(denied('https://eval.ai/dist/js/controllers.min.js')).toBe(false);
+            expect(denied('https://eval.ai/dist/vendors/vendor.js')).toBe(false);
+            expect(denied('https://github.com/Cloud-CV/EvalAI')).toBe(false);
+        });
+
+        it('drops a script that fails to parse, which a desktop app ran in the page', function () {
+            sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
+
+            expect(Sentry.init.calls.mostRecent().args[0].ignoreErrors).toEqual([
+                'SyntaxError: Illegal return statement'
+            ]);
+        });
+
         it('sends trace headers to the API only, not to other hosts such as S3', function () {
             sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
 
@@ -270,6 +291,65 @@ describe('Unit tests for Sentry reporting', function () {
 
             expect($delegate).toHaveBeenCalled();
             expect(Sentry.captureException).not.toHaveBeenCalled();
+        });
+
+        it('does not report a state change replaced by a newer one, or cancelled on purpose', function () {
+            ['transition superseded', 'transition prevented', 'transition aborted'].forEach(function (message) {
+                var error = new Error(message);
+
+                handler(error, 'Possibly unhandled rejection: {}');
+
+                expect($delegate).toHaveBeenCalledWith(error, 'Possibly unhandled rejection: {}');
+            });
+            expect(Sentry.captureException).not.toHaveBeenCalled();
+        });
+
+        it('reports a state change that failed', function () {
+            var error = new Error('transition failed');
+
+            handler(error, 'Possibly unhandled rejection: {}');
+
+            expect(Sentry.captureException).toHaveBeenCalledWith(error, {
+                extra: { cause: 'Possibly unhandled rejection: {}' }
+            });
+        });
+
+        it('reports a thrown error with a routine state change\'s message', function () {
+            var error = new Error('transition superseded');
+
+            handler(error, '<a ui-sref="web.dashboard">');
+
+            expect(Sentry.captureException).toHaveBeenCalled();
+        });
+
+        it('does not report a template that got no response, as when the page is left', function () {
+            [
+                // The minified AngularJS, as on eval.ai.
+                '[$templateRequest:tpload] http://errors.angularjs.org/1.7.0/$templateRequest/tpload?' +
+                    'p0=dist%2Fviews%2Fweb%2Fpartials%2Ffooter.html&p1=-1&p2=',
+                // The full one.
+                '[$templateRequest:tpload] Failed to load template: dist/views/web/partials/footer.html ' +
+                    '(HTTP status: -1 )\nhttp://errors.angularjs.org/1.7.0/$templateRequest/tpload?' +
+                    'p0=dist%2Fviews%2Fweb%2Fpartials%2Ffooter.html&p1=-1&p2='
+            ].forEach(function (message) {
+                handler(new Error(message));
+            });
+
+            expect($delegate).toHaveBeenCalledTimes(2);
+            expect(Sentry.captureException).not.toHaveBeenCalled();
+        });
+
+        it('reports a template the server refused, or that is missing', function () {
+            [
+                '[$templateRequest:tpload] http://errors.angularjs.org/1.7.0/$templateRequest/tpload?' +
+                    'p0=dist%2Fviews%2Fweb%2Fold.html&p1=404&p2=Not%20Found',
+                '[$templateRequest:tpload] Failed to load template: dist/views/web/old.html ' +
+                    '(HTTP status: 502 Bad Gateway)'
+            ].forEach(function (message) {
+                handler(new Error(message));
+            });
+
+            expect(Sentry.captureException).toHaveBeenCalledTimes(2);
         });
 
         it('reports any other unhandled rejection', function () {

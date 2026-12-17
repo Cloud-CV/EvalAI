@@ -10,6 +10,21 @@
     // $exceptionHandler as this, followed by the reason as JSON.
     var UNHANDLED_REJECTION = 'Possibly unhandled rejection: ';
 
+    // What ui-router rejects a state change with when it is replaced by a
+    // newer one, or cancelled on purpose, as route-config does to send it
+    // elsewhere. Neither is an error. 'transition failed' still is.
+    var ROUTINE_TRANSITION_ENDS = [
+        'transition superseded',
+        'transition prevented',
+        'transition aborted'
+    ];
+
+    // A template that got no response (HTTP status -1): the request was cut
+    // off, as when the page is left or closed, or the browser is offline.
+    // The minified AngularJS gives the status as the p1 parameter of an
+    // error URL, the full one in words.
+    var TEMPLATE_WITHOUT_RESPONSE = /^\[\$templateRequest:tpload\][\s\S]*(?:[?&]p1=-1(?:&|$)|HTTP status: -1\b)/;
+
     var sentryReporting = {
         setUp: setUp,
         reportingExceptionHandler: reportingExceptionHandler,
@@ -69,6 +84,14 @@
             // Other hosts, such as S3 for submission uploads, would refuse
             // the extra headers.
             tracePropagationTargets: [config.API],
+            // Not EvalAI's errors:
+            // - GitHub's star button script, loaded by the footers, throws
+            //   when the page it changes has moved on.
+            // - Code that a desktop app runs in the page, such as an Electron
+            //   wrapper's, can fail to parse. EvalAI's own scripts are files
+            //   that parse (ESLint checks them).
+            denyUrls: [/^https?:\/\/buttons\.github\.io\//],
+            ignoreErrors: ['SyntaxError: Illegal return statement'],
             // A replay only of sessions with an error.
             replaysSessionSampleRate: 0,
             replaysOnErrorSampleRate: 1.0
@@ -94,11 +117,28 @@
     function reportingExceptionHandler(Sentry, $delegate) {
         return function(exception, cause) {
             $delegate(exception, cause);
-            if (typeof exception === 'string' && isUnreportedRejection(exception)) {
+            if (isUnreported(exception, cause)) {
                 return;
             }
             Sentry.captureException(exception, { extra: { cause: cause } });
         };
+    }
+
+    // Whether an error AngularJS caught is routine, not worth sending.
+    function isUnreported(exception, cause) {
+        if (typeof exception === 'string') {
+            return isUnreportedRejection(exception);
+        }
+        if (!(exception instanceof Error)) {
+            return false;
+        }
+        // AngularJS passes a rejection with an Error as the Error, and says
+        // so in the cause.
+        if (typeof cause === 'string' && cause.indexOf(UNHANDLED_REJECTION) === 0 &&
+                ROUTINE_TRANSITION_ENDS.indexOf(exception.message) !== -1) {
+            return true;
+        }
+        return TEMPLATE_WITHOUT_RESPONSE.test(exception.message);
     }
 
     // Whether an unhandled rejection is one of two kinds not worth sending:
