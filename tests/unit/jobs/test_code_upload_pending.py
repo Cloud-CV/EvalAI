@@ -1336,6 +1336,34 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         mock_failures.assert_not_called()
         mock_slack.assert_not_called()
 
+    def test_a_challenge_another_run_is_checking_is_skipped(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+        lock_key = "spot-launch-check-{}".format(self.challenge.pk)
+        cache.add(lock_key, True, 60)
+
+        self.assertEqual(alert_on_failed_spot_launches(), 0)
+        mock_failures.assert_not_called()
+
+        cache.delete(lock_key)
+        self.assertEqual(alert_on_failed_spot_launches(), 1)
+
+    def test_the_check_lock_is_released_when_a_check_fails(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.side_effect = [
+            RuntimeError("AWS is down"),
+            (True, QUOTA_FAILURE),
+        ]
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch("jobs.tasks.logger"):
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(alert_on_failed_spot_launches(), 1)
+
     def test_an_error_on_one_challenge_is_logged_not_raised(
         self, mock_slack, mock_failures
     ):

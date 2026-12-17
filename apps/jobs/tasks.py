@@ -151,6 +151,10 @@ SPOT_LAUNCH_LOOKBACK = timedelta(minutes=30)
 # How often the "Spot nodes cannot start" alert may repeat for one challenge.
 SPOT_LAUNCH_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
 
+# How long one check of a challenge's Spot launches holds its lock: one
+# interval of the task, so a check that dies cannot hold it longer.
+SPOT_LAUNCH_CHECK_LOCK_SECONDS = 5 * 60
+
 SPOT_QUOTA_ADVICE = (
     "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
     "for this instance family is too small for one node: raise it in "
@@ -441,6 +445,19 @@ def _alert_if_spot_cannot_start(challenge, now):
     next run may see none. Its text is written again for each attempt, so
     that what it says about the fallback is current.
     """
+    # One check of a challenge at a time: two overlapping runs could
+    # otherwise record an older reading of its launches over a newer one.
+    lock_key = "spot-launch-check-{}".format(challenge.pk)
+    if not cache.add(lock_key, True, SPOT_LAUNCH_CHECK_LOCK_SECONDS):
+        return False
+    try:
+        return _check_spot_launches(challenge, now)
+    finally:
+        cache.delete(lock_key)
+
+
+def _check_spot_launches(challenge, now):
+    """The body of _alert_if_spot_cannot_start, run under its lock."""
     conclusive, failures = read_spot_launch_failures(
         challenge, now - SPOT_LAUNCH_LOOKBACK
     )
