@@ -7,6 +7,7 @@ from unittest import skipUnless
 from unittest.mock import Mock, patch
 
 from allauth.account.models import EmailAddress
+from challenges.models import Challenge, ChallengeConfiguration
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -129,8 +130,10 @@ class ChallengeCreationTests(TransactionTestCase):
         )
         self.assertEqual(self.create_challenge().status_code, 201)
 
-    def upload_after_leaving(self, view, **data):
-        url = reverse(view, kwargs={"challenge_host_team_pk": self.team_pk})
+    def upload(self, view, during_download, team_pk=None, **data):
+        url = reverse(
+            view, kwargs={"challenge_host_team_pk": team_pk or self.team_pk}
+        )
         archive = (
             Path(settings.BASE_DIR)
             / "examples"
@@ -139,7 +142,7 @@ class ChallengeCreationTests(TransactionTestCase):
         ).read_bytes()
 
         def download(*args, **kwargs):
-            self.assertEqual(self.leave_team().status_code, 204)
+            during_download()
             return Mock(status_code=200, content=archive)
 
         with TemporaryDirectory() as media, self.settings(
@@ -162,15 +165,155 @@ class ChallengeCreationTests(TransactionTestCase):
             self.assertFalse(any(p.is_file() for p in Path(media).rglob("*")))
             return response
 
+    def leave_during_download(self):
+        self.assertEqual(self.leave_team().status_code, 204)
+
     def test_zip_creation_rechecks_membership_after_download(self):
-        response = self.upload_after_leaving(
-            "challenges:create_challenge_using_zip_file"
+        response = self.upload(
+            "challenges:create_challenge_using_zip_file",
+            self.leave_during_download,
         )
         self.assertEqual(response.status_code, 401)
 
     def test_github_creation_rechecks_membership_after_download(self):
-        response = self.upload_after_leaving(
+        response = self.upload(
             "challenges:create_or_update_github_challenge",
+            self.leave_during_download,
             GITHUB_REPOSITORY="https://github.com/example/benchmark",
         )
         self.assertEqual(response.status_code, 401)
+
+    def existing_challenge(self):
+        self.assertEqual(self.create_challenge().status_code, 201)
+        challenge = Challenge.objects.get()
+        challenge.github_repository = "https://github.com/example/benchmark"
+        challenge.save(update_fields=["github_repository"])
+        ChallengeConfiguration.objects.create(
+            challenge=challenge,
+            user=self.user,
+            zip_configuration="original.zip",
+        )
+        return challenge
+
+    def test_github_update_does_not_transfer_between_two_host_teams(self):
+        challenge = self.existing_challenge()
+        other = ChallengeHostTeam.objects.create(
+            team_name="Other", created_by=self.user
+        )
+        ChallengeHost.objects.create(
+            team_name=other,
+            user=self.user,
+            permissions=ChallengeHost.ADMIN,
+            status=ChallengeHost.SELF,
+        )
+        for route in (
+            "create_or_update_github_challenge",
+            "validate_challenge_config",
+        ):
+            with self.subTest(route=route):
+                response = self.upload(
+                    "challenges:" + route,
+                    lambda: self.fail("Unexpected download"),
+                    team_pk=other.pk,
+                    GITHUB_REPOSITORY=challenge.github_repository,
+                )
+                self.assertEqual(response.status_code, 403)
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.creator_id, self.team_pk)
+        self.assertEqual(
+            ChallengeConfiguration.objects.get().zip_configuration.name,
+            "original.zip",
+        )
+
+    def test_github_update_does_not_reenable_a_challenge_disabled_during_download(
+        self,
+    ):
+        challenge = self.existing_challenge()
+
+        def disable():
+            url = reverse(
+                "challenges:disable_challenge",
+                kwargs={"challenge_pk": challenge.pk},
+            )
+            self.assertEqual(self.client_for_host().post(url).status_code, 204)
+            self.leave_during_download()
+
+        response = self.upload(
+            "challenges:create_or_update_github_challenge",
+            disable,
+            GITHUB_REPOSITORY=challenge.github_repository,
+        )
+        self.assertEqual(response.status_code, 401)
+        challenge.refresh_from_db()
+        self.assertTrue(challenge.is_disabled)
+        self.assertEqual(challenge.title, "First challenge")
+        self.assertEqual(
+            ChallengeConfiguration.objects.get().zip_configuration.name,
+            "original.zip",
+        )
+
+    def test_current_host_update_checks_enabled_state_and_owner_again(self):
+        challenge = self.existing_challenge()
+        other = ChallengeHostTeam.objects.create(
+            team_name="Other", created_by=self.user
+        )
+        for change in ({"is_disabled": True}, {"creator": other}):
+            with self.subTest(change=change):
+                current = Challenge.objects.filter(pk=challenge.pk)
+                current.update(is_disabled=False, creator_id=self.team_pk)
+                response = self.upload(
+                    "challenges:create_or_update_github_challenge",
+                    lambda: current.update(**change),
+                    GITHUB_REPOSITORY=challenge.github_repository,
+                )
+                self.assertEqual(response.status_code, 409)
+                self.assertTrue(
+                    current.filter(title=challenge.title, **change).exists()
+                )
+                self.assertEqual(
+                    ChallengeConfiguration.objects.get().zip_configuration.name,
+                    "original.zip",
+                )
+
+    def test_validation_alone_never_changes_the_live_configuration(self):
+        challenge = self.existing_challenge()
+        response = self.upload(
+            "challenges:validate_challenge_config",
+            lambda: None,
+            GITHUB_REPOSITORY=challenge.github_repository,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            ChallengeConfiguration.objects.get().zip_configuration.name,
+            "original.zip",
+        )
+
+    def test_late_upload_errors_roll_back_creation_and_update(self):
+        for creating in (True, False):
+            challenge = None if creating else self.existing_challenge()
+            for failure in (
+                {"return_value": {"error": "Invalid prize"}},
+                {"side_effect": RuntimeError},
+            ):
+                with self.subTest(creating=creating, failure=failure), patch(
+                    "challenges.views.add_prizes_to_challenge", **failure
+                ) as prize:
+                    response = self.upload(
+                        "challenges:create_or_update_github_challenge",
+                        lambda: None,
+                        GITHUB_REPOSITORY="https://github.com/example/benchmark",
+                    )
+                    prize.assert_called_once()
+                    self.assertEqual(response.status_code, 400)
+                    if creating:
+                        self.assertFalse(Challenge.objects.exists())
+                        self.assertFalse(
+                            ChallengeConfiguration.objects.exists()
+                        )
+                    else:
+                        challenge.refresh_from_db()
+                        self.assertEqual(challenge.title, "First challenge")
+                        self.assertEqual(
+                            ChallengeConfiguration.objects.get().zip_configuration.name,
+                            "original.zip",
+                        )
