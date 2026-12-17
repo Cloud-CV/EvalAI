@@ -1134,17 +1134,21 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
     def test_an_alert_that_fails_to_be_written_is_tried_again(
         self, mock_slack, mock_failures
     ):
-        mock_failures.return_value = (True, QUOTA_FAILURE)
+        # The second run no longer sees the failure: it is kept for it.
+        mock_failures.side_effect = [(True, QUOTA_FAILURE), (True, None)]
         self.make_submission(Submission.SUBMITTED)
 
         with mock.patch(
             "jobs.tasks._has_on_demand_fallback",
             side_effect=[DatabaseError("connection lost"), False],
-        ), mock.patch("jobs.tasks.logger"):
+        ), mock.patch("jobs.tasks.logger") as mock_logger:
             alert_on_failed_spot_launches()
             alert_on_failed_spot_launches()
 
+        mock_logger.exception.assert_called_once()
         mock_slack.assert_called_once()
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", value)
 
     def test_capacity_failures_are_alerted_without_the_quota_advice(
         self, mock_slack, mock_failures

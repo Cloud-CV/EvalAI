@@ -4448,8 +4448,12 @@ def read_spot_launch_failures(challenge_obj, since):
 
 
 _SPOT_QUOTA_EXCEEDED_KEY = "spot-quota-exceeded-{}"
-# Three runs of the task that records it: a late run does not clear it, and
-# once launches stop failing it goes within a quarter of an hour.
+# Three runs of the task that records it, so a late run does not let it
+# lapse. Each run that still finds the refused launch within the task's
+# lookback (30 minutes) records it again, so a refusal stands until up to 45
+# minutes after it unless a run sees it end: no evidence since says
+# otherwise. A successful launch, or a failure that tells a lack of capacity,
+# clears it on the next run.
 SPOT_QUOTA_EXCEEDED_TTL_SECONDS = 15 * 60
 
 

@@ -457,8 +457,14 @@ def _alert_if_spot_cannot_start(challenge, now):
             return False
     # Written before the slot is taken: if writing it fails (it reads the
     # fallback state), the next run tries again rather than being held off
-    # for the interval.
-    text = _spot_launch_alert_text(challenge, failures)
+    # for the interval, with the failures kept, as it may no longer see them.
+    try:
+        text = _spot_launch_alert_text(challenge, failures)
+    except Exception:
+        cache.set(
+            undelivered_key, failures, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS
+        )
+        raise
     # As for the no-worker alert: at most once per interval, and two runs at
     # once cannot both send it.
     alert_key = "spot-launch-failure-alert-{}".format(challenge.pk)
