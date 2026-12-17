@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from os.path import basename, isfile, join
 
@@ -33,7 +34,6 @@ from base.zip_utils import (
     safe_join_under_root,
 )
 from challenges.challenge_config_utils import (
-    download_and_write_file,
     extract_zip_file,
     validate_challenge_config_util,
 )
@@ -70,6 +70,7 @@ from django.db import transaction
 from django.db.models import Count, Prefetch
 from django.http import HttpResponse
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.views.decorators.cache import never_cache
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -154,9 +155,11 @@ from .models import (
     ChallengeSponsor,
     ChallengeTemplate,
     LeaderboardData,
+    PendingWorkerRollout,
     PWCChallengeLeaderboard,
     StarChallenge,
     UserInvitation,
+    WorkerRecovery,
 )
 from .permissions import IsChallengeCreator
 from .queryset import get_submissions_queryset
@@ -201,7 +204,7 @@ except NameError:
 
 def _lock_challenge_creator(request, team_pk):
     # Membership changes lock this same row. Hold it from the final
-    # membership check until the new challenge is visible to other requests.
+    # membership check until the challenge write is visible to other requests.
     try:
         team = ChallengeHostTeam.objects.select_for_update().get(pk=team_pk)
     except ChallengeHostTeam.DoesNotExist:
@@ -286,6 +289,7 @@ def challenge_list(request, challenge_host_team_pk):
     (permissions.IsAuthenticated, HasVerifiedEmail, IsChallengeCreator)
 )
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def challenge_detail(request, challenge_host_team_pk, challenge_pk):
     try:
         challenge_host_team = ChallengeHostTeam.objects.get(
@@ -296,7 +300,11 @@ def challenge_detail(request, challenge_host_team_pk, challenge_pk):
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     try:
-        challenge = Challenge.objects.get(
+        challenges = Challenge.objects
+        if request.method in ("PUT", "PATCH"):
+            # Metadata saves must not restore an earlier disable flag.
+            challenges = challenges.select_for_update()
+        challenge = challenges.get(
             pk=challenge_pk, creator=challenge_host_team
         )
     except Challenge.DoesNotExist:
@@ -896,7 +904,7 @@ def disable_challenge(request, challenge_pk):
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     challenge.is_disabled = True
-    challenge.save()
+    challenge.save(update_fields=["is_disabled", "modified_at"])
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -3164,7 +3172,9 @@ def update_challenge_tags_and_domain(request, challenge_pk):
         valid_domains = [choice[0] for choice in challenge.DOMAIN_OPTIONS]
         if domain_value in valid_domains:
             challenge.domain = domain_value
-            challenge.save()
+            challenge.save(
+                update_fields=["domain", "list_tags", "modified_at"]
+            )
             return Response(status=status.HTTP_200_OK)
         else:
             message = f"Invalid domain value:{domain_value}"
@@ -3800,76 +3810,9 @@ def get_challenge_evaluation_cluster_details(request, challenge_pk):
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def validate_challenge_config(request, challenge_host_team_pk):
-    challenge_host_team = get_challenge_host_team_model(challenge_host_team_pk)
-
-    membership_error = get_challenge_host_team_membership_error(
-        request, challenge_host_team_pk
+    return _process_github_upload(
+        request, challenge_host_team_pk, validate_only=True
     )
-    if membership_error:
-        return membership_error
-
-    response_data = {}
-
-    BASE_LOCATION = tempfile.mkdtemp()
-    unique_folder_name = get_unique_alpha_numeric_key(10)
-    CHALLENGE_ZIP_DOWNLOAD_LOCATION = join(
-        BASE_LOCATION, "{}.zip".format(unique_folder_name)
-    )
-
-    challenge_queryset = Challenge.objects.filter(
-        github_repository=request.data["GITHUB_REPOSITORY"]
-    )
-
-    challenge_config_serializer = ChallengeConfigSerializer.get_config(
-        challenge_queryset, request.data, request
-    )
-    if challenge_config_serializer.is_valid():
-        challenge_config_serializer.save()
-        uploaded_zip_file_path = challenge_config_serializer.data[
-            "zip_configuration"
-        ]
-    else:
-        response_data["error"] = challenge_config_serializer.errors
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    is_success, error_description = download_and_write_file(
-        uploaded_zip_file_path, True, CHALLENGE_ZIP_DOWNLOAD_LOCATION, "wb"
-    )
-
-    if not is_success:
-        response_data["error"] = error_description
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    # Extract zip file
-    try:
-        zip_ref = extract_zip_file(
-            CHALLENGE_ZIP_DOWNLOAD_LOCATION,
-            "r",
-            join(BASE_LOCATION, unique_folder_name),
-        )
-    except zipfile.BadZipfile:
-        message = "The zip file contents cannot be extracted. Please check the format!"
-        response_data["error"] = message
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    error_messages, _yaml_file_data, _files = validate_challenge_config_util(
-        request,
-        challenge_host_team,
-        BASE_LOCATION,
-        unique_folder_name,
-        zip_ref,
-        challenge_queryset[0] if challenge_queryset else None,
-    )
-
-    shutil.rmtree(BASE_LOCATION)
-
-    if len(error_messages):
-        response_data["error"] = "\n".join(error_messages)
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-    else:
-        message = "The challenge config has been validated successfully"
-        response_data = {"Success": message}
-        return Response(response_data, status=status.HTTP_200_OK)
 
 
 @api_view(["GET"])
@@ -3970,12 +3913,18 @@ def scale_resources_by_challenge_pk(request, challenge_pk):
         and worker_memory == 2048
     ):
         response = scale_resources(challenge, worker_cpu_cores, worker_memory)
+        if (
+            response["ResponseMetadata"]["HTTPStatusCode"]
+            == status.HTTP_409_CONFLICT
+        ):
+            return Response(
+                {"error": response["Error"]}, status=status.HTTP_409_CONFLICT
+            )
         if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
+            error = response.get("Error")
             if (
-                response.get(
-                    "Error", {"Message": "No error", "Code": "No error"}
-                ).get("Code", "No error code")
-                == "ClientException"
+                isinstance(error, dict)
+                and error.get("Code") == "ClientException"
             ):
                 response_data = {
                     "error": "Challenge workers are inactive or do not exist."
@@ -4520,6 +4469,12 @@ def finish_annotation_file_upload(request, challenge_phase_pk):
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def create_or_update_github_challenge(request, challenge_host_team_pk):
+    return _process_github_upload(request, challenge_host_team_pk)
+
+
+def _process_github_upload(
+    request, challenge_host_team_pk, validate_only=False
+):
     try:
         challenge_host_team = get_challenge_host_team_model(
             challenge_host_team_pk
@@ -4534,56 +4489,112 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
     if membership_error:
         return membership_error
 
-    challenge_queryset = Challenge.objects.filter(
+    challenge = Challenge.objects.filter(
         github_repository=request.data["GITHUB_REPOSITORY"], is_disabled=False
+    ).first()
+    if challenge and challenge.creator_id != challenge_host_team.pk:
+        return Response(
+            {"error": "This team does not own this challenge."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    # Validate the incoming file locally. An unlinked configuration in shared
+    # storage could be selected for cleanup before we attach it to a challenge.
+    serializer = ChallengeConfigSerializer(
+        data=request.data, context={"request": request}
+    )
+    serializer.is_valid(raise_exception=True)
+    written_files = []
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            response = _apply_github_upload(
+                request,
+                challenge_host_team,
+                challenge,
+                serializer.validated_data,
+                folder,
+                validate_only,
+                written_files,
+            )
+        except Exception:
+            _discard_rolled_back_files(written_files)
+            raise
+        if response.status_code >= 400:
+            _discard_rolled_back_files(written_files)
+        return response
+
+
+def _store_github_file(instance, name, upload, written_files):
+    # Store each validated upload explicitly. Model.save() can fail after
+    # one field has been written but before a second field or the row.
+    field = instance._meta.get_field(name)
+    stored = field.attr_class(instance, field, None)
+    stored.save(upload.name, upload, save=False)
+    written_files.append(stored)
+    return stored.name
+
+
+def _save_github_files(serializer, written_files):
+    instance = serializer.instance or serializer.Meta.model()
+    saved = {}
+    for name in ("image", "evaluation_script", "test_annotation"):
+        upload = serializer.validated_data.get(name)
+        if upload:
+            saved[name] = _store_github_file(
+                instance, name, upload, written_files
+            )
+    serializer.save(**saved)
+
+
+def _save_github_archive(challenge, upload, written_files):
+    name = _store_github_file(
+        ChallengeConfiguration(challenge=challenge),
+        "zip_configuration",
+        upload["zip_configuration"],
+        written_files,
+    )
+    ChallengeConfiguration.objects.update_or_create(
+        challenge=challenge, defaults={**upload, "zip_configuration": name}
     )
 
-    if challenge_queryset:
-        challenge = challenge_queryset[0]
-        if not is_user_a_host_of_challenge(request.user, challenge.pk):
-            response_data = {
-                "error": (
-                    "Sorry, you are not a host for this challenge. Please "
-                    "check your user access token"
-                )
-            }
-            return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
+def _discard_rolled_back_files(written_files):
+    # Storage writes survive a database rollback. Recheck live references
+    # before deleting a generated file, including on a failed update.
+    for field in written_files:
+        try:
+            if not field.field.model.objects.filter(
+                **{field.field.name: field.name}
+            ).exists():
+                field.storage.delete(field.name)
+        except Exception:
+            logger.warning("Could not remove an unused challenge upload.")
+
+
+def _apply_github_upload(
+    request,
+    challenge_host_team,
+    challenge,
+    upload,
+    base_location,
+    validate_only,
+    written_files,
+):
     response_data = {}
-
-    BASE_LOCATION = tempfile.mkdtemp()
     unique_folder_name = get_unique_alpha_numeric_key(10)
-    CHALLENGE_ZIP_DOWNLOAD_LOCATION = join(
-        BASE_LOCATION, "{}.zip".format(unique_folder_name)
-    )
-
-    # Get serializer for creating or updating ChallengeConfiguration
-    challenge_config_serializer = ChallengeConfigSerializer.get_config(
-        challenge_queryset, request.data, request
-    )
-    if challenge_config_serializer.is_valid():
-        uploaded_zip_file = challenge_config_serializer.save()
-        uploaded_zip_file_path = challenge_config_serializer.data[
-            "zip_configuration"
-        ]
-    else:
-        response_data["error"] = challenge_config_serializer.errors
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    is_success, error_description = download_and_write_file(
-        uploaded_zip_file_path, True, CHALLENGE_ZIP_DOWNLOAD_LOCATION, "wb"
-    )
-
-    if not is_success:
-        response_data["error"] = error_description
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
+    archive_path = join(base_location, "challenge.zip")
+    archive = upload["zip_configuration"]
+    with open(archive_path, "wb") as destination:
+        for chunk in archive.chunks():
+            destination.write(chunk)
+    archive.seek(0)
 
     # Extract zip file
     try:
         zip_ref = extract_zip_file(
-            CHALLENGE_ZIP_DOWNLOAD_LOCATION,
+            archive_path,
             "r",
-            join(BASE_LOCATION, unique_folder_name),
+            join(base_location, unique_folder_name),
         )
     except zipfile.BadZipfile:
         message = "The zip file contents cannot be extracted. Please check the format!"
@@ -4593,23 +4604,31 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
     error_messages, yaml_file_data, files = validate_challenge_config_util(
         request,
         challenge_host_team,
-        BASE_LOCATION,
+        base_location,
         unique_folder_name,
         zip_ref,
-        challenge_queryset[0] if challenge_queryset else None,
+        challenge,
     )
+    if error_messages:
+        return Response(
+            {"error": "\n".join(error_messages)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if validate_only:
+        return Response(
+            {"Success": "The challenge config has been validated successfully"}
+        )
 
-    if not len(error_messages):
-        if not challenge_queryset:
+    with transaction.atomic():
+        challenge_host_team, error = _lock_challenge_creator(
+            request, challenge_host_team.pk
+        )
+        if error:
+            return error
+        if challenge is None:
             error_messages = None
             try:
                 with transaction.atomic():
-                    challenge_host_team, error = _lock_challenge_creator(
-                        request, challenge_host_team_pk
-                    )
-                    if error:
-                        _discard_rejected_upload(uploaded_zip_file)
-                        return error
                     worker_image_url = yaml_file_data.get(
                         "worker_image_url", None
                     )
@@ -4629,7 +4648,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                         },
                     )
                     if serializer.is_valid():
-                        serializer.save()
+                        _save_github_files(serializer, written_files)
                     challenge = serializer.instance
                     queue_name = get_queue_name(
                         challenge.title,
@@ -4647,6 +4666,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                         yaml_file_data, challenge
                     )
                     if verify_complete is not None:
+                        transaction.set_rollback(True)
                         return Response(
                             verify_complete, status=status.HTTP_400_BAD_REQUEST
                         )
@@ -4656,6 +4676,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                         yaml_file_data, challenge
                     )
                     if error_messages is not None:
+                        transaction.set_rollback(True)
                         return Response(
                             error_messages, status=status.HTTP_400_BAD_REQUEST
                         )
@@ -4665,6 +4686,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                         yaml_file_data, challenge
                     )
                     if error_messages is not None:
+                        transaction.set_rollback(True)
                         return Response(
                             error_messages, status=status.HTTP_400_BAD_REQUEST
                         )
@@ -4720,7 +4742,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                                 },
                             )
                         if serializer.is_valid():
-                            serializer.save()
+                            _save_github_files(serializer, written_files)
                         else:
                             error_messages = f"challenge phase {data['id']} :{str(serializer.errors)}"
                             raise RuntimeError()
@@ -4762,6 +4784,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                                 "exist.".format(data["challenge_phase_id"])
                             )
                             response_data = {"error": message}
+                            transaction.set_rollback(True)
                             return Response(
                                 response_data, status.HTTP_406_NOT_ACCEPTABLE
                             )
@@ -4775,6 +4798,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                                 )
                             )
                             response_data = {"error": message}
+                            transaction.set_rollback(True)
                             return Response(
                                 response_data, status.HTTP_406_NOT_ACCEPTABLE
                             )
@@ -4789,6 +4813,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                                 "exist.".format(data["dataset_split_id"])
                             )
                             response_data = {"error": message}
+                            transaction.set_rollback(True)
                             return Response(
                                 response_data, status.HTTP_406_NOT_ACCEPTABLE
                             )
@@ -4827,67 +4852,58 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                             error_messages = f"challenge phase split (phase:{data['challenge_phase_id']}, leaderboard:{data['leaderboard_id']}, dataset split: {data['dataset_split_id']}):{str(serializer.errors)}"
                             raise RuntimeError()
 
-                zip_config = ChallengeConfiguration.objects.get(
-                    pk=uploaded_zip_file.pk
-                )
-                if zip_config:
-                    if not challenge.is_docker_based:
-                        # Add the Challenge Host as a test participant.
-                        emails = (
-                            challenge_host_team.get_all_challenge_host_email()
-                        )
-                        team_name = "Host_{}_Team".format(
-                            random.randint(1, 100000)
-                        )
-                        participant_host_team = ParticipantTeam(
-                            team_name=team_name,
-                            created_by=challenge_host_team.created_by,
-                        )
-                        participant_host_team.save()
-                        for email in emails:
-                            user = get_user_by_email(email)
-                            host = Participant(
-                                user=user,
-                                status=Participant.ACCEPTED,
-                                team=participant_host_team,
-                            )
-                            host.save()
-                        challenge.participant_teams.add(participant_host_team)
-
-                    zip_config.challenge = challenge
-                    zip_config.save()
-
-                    if not settings.DEBUG:
-                        message = {
-                            "text": "A *new challenge* has been created on EvalAI.",
-                            "fields": [
-                                {
-                                    "title": "Email",
-                                    "value": request.user.email,
-                                    "short": False,
-                                },
-                                {
-                                    "title": "Challenge title",
-                                    "value": challenge.title,
-                                    "short": False,
-                                },
-                            ],
-                        }
-                        send_slack_notification(message=message)
-
-                    response_data = {
-                        "Success": (
-                            "Challenge {} has been created successfully and "
-                            "sent for review to EvalAI Admin.".format(
-                                challenge.title
-                            )
-                        )
-                    }
-                    return Response(
-                        response_data, status=status.HTTP_201_CREATED
+                _save_github_archive(challenge, upload, written_files)
+                if not challenge.is_docker_based:
+                    # Add the Challenge Host as a test participant.
+                    emails = challenge_host_team.get_all_challenge_host_email()
+                    team_name = "Host_{}_Team".format(
+                        random.randint(1, 100000)
                     )
+                    participant_host_team = ParticipantTeam(
+                        team_name=team_name,
+                        created_by=challenge_host_team.created_by,
+                    )
+                    participant_host_team.save()
+                    for email in emails:
+                        user = get_user_by_email(email)
+                        host = Participant(
+                            user=user,
+                            status=Participant.ACCEPTED,
+                            team=participant_host_team,
+                        )
+                        host.save()
+                    challenge.participant_teams.add(participant_host_team)
 
-            except:  # noqa: E722
+                if not settings.DEBUG:
+                    message = {
+                        "text": "A *new challenge* has been created on EvalAI.",
+                        "fields": [
+                            {
+                                "title": "Email",
+                                "value": request.user.email,
+                                "short": False,
+                            },
+                            {
+                                "title": "Challenge title",
+                                "value": challenge.title,
+                                "short": False,
+                            },
+                        ],
+                    }
+                    send_slack_notification(message=message)
+
+                response_data = {
+                    "Success": (
+                        "Challenge {} has been created successfully and "
+                        "sent for review to EvalAI Admin.".format(
+                            challenge.title
+                        )
+                    )
+                }
+                return Response(response_data, status=status.HTTP_201_CREATED)
+
+            except Exception:
+                transaction.set_rollback(True)
                 response_data = {
                     "error": (
                         f"Error in creating challenge: {error_messages}. "
@@ -4899,32 +4915,27 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                 return Response(
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
-            finally:
-                try:
-                    shutil.rmtree(BASE_LOCATION)
-                    logger.info("Zip folder is removed")
-                except OSError:
-                    logger.warning(
-                        "Could not remove the challenge zip folder."
-                    )
 
         else:
+            # Never save the instance read before the upload. A disable,
+            # owner change or repository change may have committed meanwhile.
+            challenge = (
+                Challenge.objects.select_for_update()
+                .filter(
+                    pk=challenge.pk,
+                    creator=challenge_host_team,
+                    github_repository=request.data["GITHUB_REPOSITORY"],
+                    is_disabled=False,
+                )
+                .first()
+            )
+            if not challenge:
+                return Response(
+                    {"error": "Challenge changed during upload."},
+                    status=status.HTTP_409_CONFLICT,
+                )
             try:
                 error_messages = None
-                # Updating ChallengeConfiguration object
-                challenge_configuration = (
-                    ChallengeConfiguration.objects.filter(
-                        challenge=challenge.pk
-                    ).first()
-                )
-                serializer = ChallengeConfigSerializer(
-                    challenge_configuration,
-                    data=request.data,
-                    context={"request": request},
-                )
-                if serializer.is_valid():
-                    serializer.save()
-
                 # Updating Challenge object
                 worker_image_url = yaml_file_data.get("worker_image_url", None)
                 serializer = ZipChallengeSerializer(
@@ -4941,7 +4952,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                     },
                 )
                 if serializer.is_valid():
-                    serializer.save()
+                    _save_github_files(serializer, written_files)
                 else:
                     error_messages = f"challenge :{str(serializer.errors)}"
                     raise RuntimeError()
@@ -4955,6 +4966,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                     yaml_file_data, challenge
                 )
                 if verify_complete is not None:
+                    transaction.set_rollback(True)
                     return Response(
                         verify_complete, status=status.HTTP_400_BAD_REQUEST
                     )
@@ -4964,6 +4976,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                     yaml_file_data, challenge
                 )
                 if error_messages is not None:
+                    transaction.set_rollback(True)
                     return Response(
                         error_messages, status=status.HTTP_400_BAD_REQUEST
                     )
@@ -4973,6 +4986,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                     yaml_file_data, challenge
                 )
                 if error_messages is not None:
+                    transaction.set_rollback(True)
                     return Response(
                         error_messages, status=status.HTTP_400_BAD_REQUEST
                     )
@@ -5105,7 +5119,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                             },
                         )
                     if serializer.is_valid():
-                        serializer.save()
+                        _save_github_files(serializer, written_files)
                         challenge_phase_ids[str(data["id"])] = (
                             serializer.instance.pk
                         )
@@ -5158,6 +5172,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                             "exist.".format(data["challenge_phase_id"])
                         )
                         response_data = {"error": message}
+                        transaction.set_rollback(True)
                         return Response(
                             response_data, status.HTTP_406_NOT_ACCEPTABLE
                         )
@@ -5171,6 +5186,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                             )
                         )
                         response_data = {"error": message}
+                        transaction.set_rollback(True)
                         return Response(
                             response_data, status.HTTP_406_NOT_ACCEPTABLE
                         )
@@ -5184,6 +5200,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                             )
                         )
                         response_data = {"error": message}
+                        transaction.set_rollback(True)
                         return Response(
                             response_data, status.HTTP_406_NOT_ACCEPTABLE
                         )
@@ -5232,6 +5249,7 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                         )
                         raise RuntimeError()
 
+                _save_github_archive(challenge, upload, written_files)
                 response_data = {
                     "Success": (
                         "The challenge {} has been updated "
@@ -5239,7 +5257,8 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                     )
                 }
                 return Response(response_data, status=status.HTTP_200_OK)
-            except:  # noqa: E722
+            except Exception:
+                transaction.set_rollback(True)
                 response_data = {
                     "error": (
                         f"Error in creating challenge: {error_messages}. "
@@ -5251,11 +5270,6 @@ def create_or_update_github_challenge(request, challenge_host_team_pk):
                 return Response(
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
-    else:
-        shutil.rmtree(BASE_LOCATION)
-        logger.info("Challenge config validation failed. Zip folder removed")
-        response_data["error"] = "\n".join(error_messages)
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
 
 @api_view(["GET"])
@@ -5746,6 +5760,7 @@ def update_challenge_attributes(request):
         "sqs_retention_period",
     }
 
+    fields = set()
     for key, value in request.data.items():
         if key == "challenge_pk":
             continue
@@ -5755,11 +5770,20 @@ def update_challenge_attributes(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         setattr(challenge, key, value)
+        fields.add(key)
 
+    # An unrelated edit must not restore old capacity, task settings or
+    # diagnostics loaded before an in-flight worker operation completed.
+    if "title" in fields:
+        fields.add("slug")
     try:
-        challenge.save()
-    except Exception as e:
-        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        if fields:
+            challenge.save(update_fields=fields | {"modified_at"})
+    except Exception:
+        return Response(
+            {"error": "Unable to update challenge attributes."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     response_data = {
         "message": f"Challenge attributes updated successfully for challenge with primary key {challenge_pk}!"
@@ -5826,11 +5850,21 @@ def modify_leaderboard_data(request):
         return Response(response_data, status=status.HTTP_200_OK)
 
 
-def _authenticate_lambda_request(request):
+def _authenticate_lambda_request(request, *, worker_recovery=False):
     """
     Authenticate internal Lambda requests via shared bearer token.
     """
     expected_token = os.environ.get("LAMBDA_AUTH_TOKEN")
+    if worker_recovery:
+        dedicated = os.environ.get("WORKER_RECOVERY_AUTH_TOKEN")
+        if not dedicated or constant_time_compare(
+            dedicated, expected_token or ""
+        ):
+            return Response(
+                {"error": "Worker recovery is not configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        expected_token = dedicated
     if not expected_token:
         return Response(
             {"error": "Server misconfiguration: LAMBDA_AUTH_TOKEN not set."},
@@ -5845,7 +5879,7 @@ def _authenticate_lambda_request(request):
         )
 
     token = auth_header[len("Bearer ") :]
-    if token != expected_token:
+    if not constant_time_compare(token, expected_token):
         return Response(
             {"error": "Invalid auth token."},
             status=status.HTTP_403_FORBIDDEN,
@@ -5950,6 +5984,36 @@ def get_challenge_pending_submission_count(request, challenge_pk):
     )
 
 
+@api_view(["POST"])
+@throttle_classes([])
+@permission_classes(())
+@authentication_classes(())
+@transaction.atomic
+def request_worker_cleanup(request, challenge_pk):
+    """Record an expired Fargate deadline for the same consumer as renewals."""
+    from jobs.challenge_updates import request_update
+
+    auth_error = _authenticate_lambda_request(request)
+    if auth_error:
+        return auth_error
+    challenge = (
+        Challenge.objects.select_for_update()
+        .filter(
+            pk=challenge_pk,
+            uses_ec2_worker=False,
+            remote_evaluation=False,
+            end_date__isnull=False,
+        )
+        .first()
+    )
+    if not challenge:
+        return Response({"status": "skipped"})
+    if challenge.end_date > timezone.now():
+        return Response({"status": "renewed"})
+    request_update(challenge.pk, "end_date")
+    return Response({"status": "queued"}, status=status.HTTP_202_ACCEPTED)
+
+
 @api_view(["GET"])
 @throttle_classes([WorkerRateThrottle])
 @permission_classes(())
@@ -6000,6 +6064,7 @@ def get_autoscale_eligible_challenges(request):
 @throttle_classes([])
 @permission_classes(())
 @authentication_classes(())
+@transaction.atomic
 def update_evaluation_module_error(request, challenge_pk):
     """
     Internal API endpoint for Lambda functions to update evaluation_module_error
@@ -6009,25 +6074,108 @@ def update_evaluation_module_error(request, challenge_pk):
     Used by the OOM handler Lambda to notify challenge hosts when a worker
     is killed due to OutOfMemoryError.
     """
-    auth_error = _authenticate_lambda_request(request)
+    if not isinstance(request.data, Mapping):
+        return Response(status=status.HTTP_400_BAD_REQUEST)
+    starting = "remaining_ms" in request.data
+    proposing = "proposed_task_def_arn" in request.data
+    recovery_request = starting or proposing or "recovery_id" in request.data
+    auth_error = _authenticate_lambda_request(
+        request, worker_recovery=recovery_request
+    )
     if auth_error:
         return auth_error
 
-    # Validate request body
     error_message = request.data.get("evaluation_module_error")
-    if error_message is None:
+    recovery_id = request.data.get("recovery_id")
+    if recovery_request:
+        try:
+            recovery_id = uuid.UUID(str(recovery_id))
+        except ValueError:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+    if not starting and not proposing and error_message is None:
         return Response(
             {"error": "evaluation_module_error field is required."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
     try:
-        challenge = Challenge.objects.get(pk=challenge_pk)
+        challenge = Challenge.objects.select_for_update().get(pk=challenge_pk)
     except Challenge.DoesNotExist:
         return Response(
             {"error": f"Challenge with pk {challenge_pk} not found."},
             status=status.HTTP_404_NOT_FOUND,
         )
+
+    # The deployment command takes this same challenge lock before it
+    # establishes a hold. One writer can own the ECS change at a time.
+    if starting:
+        from .worker_changes import reserve_worker_changes
+
+        remaining = request.data["remaining_ms"]
+        if type(remaining) is not int or not 0 < remaining <= 7200000:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        if (
+            not challenge.task_def_arn
+            or challenge.is_disabled
+            or not reserve_worker_changes([challenge.pk])
+            or PendingWorkerRollout.blocks(challenge.pk)
+            or WorkerRecovery.active().filter(challenge=challenge).exists()
+        ):
+            return Response(status=status.HTTP_409_CONFLICT)
+        source = request.data.get("source_task_def_arn")
+        # Even an event for the stored source can predate a replacement
+        # applied by an invocation whose callback never arrived.
+        if (
+            not WorkerRecovery.reconcile(challenge)
+            or source != challenge.task_def_arn
+        ):
+            return Response(status=status.HTTP_409_CONFLICT)
+        WorkerRecovery.objects.update_or_create(
+            challenge=challenge,
+            defaults={
+                "recovery_id": recovery_id,
+                "source_task_def_arn": challenge.task_def_arn,
+                "proposed_task_def_arn": "",
+                "expires_at": timezone.now()
+                + timedelta(milliseconds=remaining, minutes=1),
+            },
+        )
+        return Response({"reserved": True})
+
+    if recovery_id is not None:
+        current = WorkerRecovery.active().filter(
+            challenge=challenge,
+            recovery_id=recovery_id,
+            source_task_def_arn=challenge.task_def_arn,
+        )
+        if proposing:
+            target = request.data["proposed_task_def_arn"]
+            if (
+                not isinstance(target, str)
+                or not target
+                or len(target) > 2048
+                or target == challenge.task_def_arn
+            ):
+                return Response(status=status.HTTP_400_BAD_REQUEST)
+            if not current.filter(
+                proposed_task_def_arn__in=("", target)
+            ).update(proposed_task_def_arn=target):
+                return Response(status=status.HTTP_409_CONFLICT)
+            return Response({"recorded": True})
+        if request.data.get("task_def_arn") is not None:
+            current = current.exclude(proposed_task_def_arn="").filter(
+                proposed_task_def_arn=request.data["task_def_arn"]
+            )
+        # A failed ECS response does not establish that the change failed.
+        # Retain any proposal until completion or expiry for reconciliation.
+        elif current.exclude(proposed_task_def_arn="").exists():
+            current = None
+        if current is not None and not current.delete()[0]:
+            return Response(status=status.HTTP_409_CONFLICT)
+    elif request.data.get("task_def_arn") is not None:
+        # A delayed response from an older Lambda cannot overwrite a
+        # verified definition, even after its rollout hold has cleared.
+        return Response(status=status.HTTP_409_CONFLICT)
 
     redact = WorkerLogRedactor(
         (challenge.aws_access_key_id, challenge.aws_secret_access_key)
@@ -6035,18 +6183,22 @@ def update_evaluation_module_error(request, challenge_pk):
     challenge.evaluation_module_error = redact(str(error_message))
 
     # Update optional worker config fields from the OOM auto-retry Lambda
+    fields = ["evaluation_module_error", "modified_at"]
     worker_memory = request.data.get("worker_memory")
     worker_cpu_cores = request.data.get("worker_cpu_cores")
     task_def_arn = request.data.get("task_def_arn")
 
     if worker_memory is not None:
         challenge.worker_memory = int(worker_memory)
+        fields.append("worker_memory")
     if worker_cpu_cores is not None:
         challenge.worker_cpu_cores = int(worker_cpu_cores)
+        fields.append("worker_cpu_cores")
     if task_def_arn is not None:
         challenge.task_def_arn = task_def_arn
+        fields.append("task_def_arn")
 
-    challenge.save()
+    challenge.save(update_fields=fields)
 
     return Response(
         {
@@ -6060,6 +6212,7 @@ def update_evaluation_module_error(request, challenge_pk):
 @throttle_classes([])
 @permission_classes(())
 @authentication_classes(())
+@transaction.atomic
 def clear_challenge_worker_state(request, challenge_pk):
     """
     Internal API for the challenge-cleanup Lambda to clear DB worker state
@@ -6070,25 +6223,42 @@ def clear_challenge_worker_state(request, challenge_pk):
     this sync, stale ``workers > 0`` blocks start/recreate paths after the
     Lambda has already deleted the ECS service.
     """
+    from .worker_cleanup import confirmed_teardown
+
     auth_error = _authenticate_lambda_request(request)
     if auth_error:
         return auth_error
 
     try:
-        challenge = Challenge.objects.get(pk=challenge_pk)
+        challenge = Challenge.objects.select_for_update().get(pk=challenge_pk)
     except Challenge.DoesNotExist:
         return Response(
             {"error": f"Challenge with pk {challenge_pk} not found."},
             status=status.HTTP_404_NOT_FOUND,
         )
 
+    if not confirmed_teardown(challenge):
+        return Response(status=status.HTTP_409_CONFLICT)
+    if challenge.workers is None and challenge.task_def_arn == "":
+        return _cleared_worker_response(challenge)
+
     challenge.workers = None
+    if WorkerRecovery.active().filter(challenge=challenge).exists():
+        return Response(status=status.HTTP_409_CONFLICT)
+    WorkerRecovery.objects.filter(
+        challenge=challenge,
+        source_task_def_arn=challenge.task_def_arn,
+        expires_at__lte=timezone.now(),
+    ).delete()
     challenge.task_def_arn = ""
     challenge.save(update_fields=["workers", "task_def_arn"])
+    return _cleared_worker_response(challenge)
 
+
+def _cleared_worker_response(challenge):
     return Response(
         {
-            "message": (f"Worker state cleared for challenge {challenge_pk}."),
+            "message": (f"Worker state cleared for challenge {challenge.pk}."),
             "challenge_pk": challenge.pk,
             "workers": challenge.workers,
             "task_def_arn": challenge.task_def_arn,

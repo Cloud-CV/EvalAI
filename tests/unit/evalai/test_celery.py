@@ -34,6 +34,7 @@ class CeleryBeatScheduleTest(SimpleTestCase):
             {
                 "jobs.tasks.fail_stale_code_upload_submissions",
                 "jobs.tasks.queue_pending_scoring_messages",
+                "jobs.tasks.retry_pending_challenge_updates",
             },
             self.scheduled_tasks(),
         )

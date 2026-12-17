@@ -14,6 +14,9 @@ services:
     restart: unless-stopped
     env_file:
       - docker/prod/docker_staging.env
+    # Keep the recovery identity out of the shared worker environment file.
+    environment:
+      WORKER_RECOVERY_AUTH_TOKEN: ${STAGING_WORKER_RECOVERY_AUTH_TOKEN:-}
     build:
       context: ./
       dockerfile: docker/prod/django/Dockerfile
@@ -82,6 +85,18 @@ services:
       dockerfile: docker/prod/nodejs/Dockerfile
       args:
         NODE_ENV: staging
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          code=$$(curl --silent --show-error --max-time 4 --noproxy '*'
+          --resolve staging.eval.ai:443:127.0.0.1 --output /dev/null
+          --write-out '%{http_code}' https://staging.eval.ai/index.html)
+          && test "$$code" = 200
+      interval: 5s
+      timeout: 5s
+      retries: 8
+      start_period: 10s
     ports:
       - '80:80'
       - "443:443"

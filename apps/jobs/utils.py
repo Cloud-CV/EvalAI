@@ -3,7 +3,11 @@ import logging
 
 import requests
 from base.utils import get_model_object, suppress_autotime
-from challenges.models import ChallengePhaseSplit, LeaderboardData
+from challenges.models import (
+    ChallengePhaseSplit,
+    LeaderboardData,
+    PendingWorkerRollout,
+)
 from challenges.utils import get_challenge_phase_model
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -26,6 +30,19 @@ get_challenge_phase_split_model = get_model_object(ChallengePhaseSplit)
 logger = logging.getLogger(__name__)
 
 
+def response_if_workers_updating(challenge):
+    if PendingWorkerRollout.blocks(challenge.pk):
+        return workers_updating_response()
+
+
+def workers_updating_response():
+    return Response(
+        {"error": "Workers are being updated. Please try again later."},
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        headers={"Retry-After": "60"},
+    )
+
+
 def response_if_submissions_paused(challenge, challenge_phase):
     """
     Return HTTP 406 if new submissions are paused at challenge or phase level.
@@ -41,7 +58,7 @@ def response_if_submissions_paused(challenge, challenge_phase):
             "error": "Submissions are currently paused for this challenge phase. Please try again later."
         }
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
-    return None
+    return response_if_workers_updating(challenge)
 
 
 def get_remaining_submission_for_a_phase(

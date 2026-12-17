@@ -274,12 +274,20 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 # whose email bounced, and scout.tasks.send_daily_outreach, which emails
 # challenge organizers.
 CELERY_BEAT_SCHEDULE = {
+    "verify-new-worker-activations": {
+        "task": "jobs.tasks.verify_new_worker_activations",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Fails code-upload submissions stuck in a pending status, which would
     # otherwise keep their challenge's GPU node up, and alerts on challenges
     # with waiting submissions but no worker.
     "fail-stale-code-upload-submissions": {
         "task": "jobs.tasks.fail_stale_code_upload_submissions",
         "schedule": datetime.timedelta(minutes=30),
+    },
+    "retry-pending-challenge-updates": {
+        "task": "jobs.tasks.retry_pending_challenge_updates",
+        "schedule": datetime.timedelta(minutes=5),
     },
     # Recover interrupted dispatch of downloaded inputs and static predictions.
     "queue-pending-scoring-messages": {

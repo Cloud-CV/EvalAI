@@ -4998,6 +4998,379 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
     def setUp(self):
         super(PresignedURLSubmissionTest, self).setUp()
 
+    def prepare_multipart(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            approved_by_admin=True, published=True
+        )
+        self.challenge.participant_teams.add(self.participant_team)
+        self.challenge_phase.is_public = True
+        self.challenge_phase.save()
+        return reverse_lazy(
+            "jobs:get_submission_file_presigned_url",
+            kwargs={"challenge_phase_pk": self.challenge_phase.pk},
+        )
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    def test_multipart_preserves_validated_files_and_uses_the_signing_time(
+        self, presign, ensure
+    ):
+        start = self.prepare_multipart()
+        uploads = {
+            "submission_input_file": SimpleUploadedFile(
+                "extra.txt", b"secondary"
+            )
+        }
+        signed = []
+
+        def issue(*args, **kwargs):
+            signed.append(timezone.now())
+            return {"upload_id": "new-upload", "presigned_urls": []}
+
+        presign.side_effect = issue
+        result = self.client.post(
+            start,
+            {"file_name": "input.txt", "status": "submitting", **uploads},
+            format="multipart",
+        )
+        self.assertEqual(result.status_code, 201)
+        row = Submission.objects.get(pk=result.data["submission_pk"])
+        with row.submission_input_file.open("rb") as saved:
+            self.assertEqual(saved.read(), b"secondary")
+        self.assertGreaterEqual(
+            row.multipart_expires_at,
+            signed[0] + timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME),
+        )
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    def test_cancelled_reservation_does_not_return_part_urls(
+        self, presign, ensure
+    ):
+        rows = Submission.objects.filter(challenge_phase=self.challenge_phase)
+
+        def cancel(*args, **kwargs):
+            self.assertEqual(
+                rows.filter(status=Submission.SUBMITTING).update(
+                    status=Submission.CANCELLED
+                ),
+                1,
+            )
+            return {"upload_id": "new-upload", "presigned_urls": ["unused"]}
+
+        presign.side_effect = cancel
+        result = self.client.post(
+            self.prepare_multipart(),
+            {"file_name": "input.txt", "status": "submitting"},
+        )
+        self.assertEqual(result.status_code, 406)
+        self.assertNotIn("presigned_urls", result.data)
+        self.assertIsNone(rows.get().multipart_upload_marker)
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    def test_multipart_reservations_cannot_supply_worker_output(
+        self, presign, ensure
+    ):
+        start = self.prepare_multipart()
+        for field in (
+            "stdout_file",
+            "stderr_file",
+            "environment_log_file",
+            "submission_result_file",
+        ):
+            with self.subTest(field=field):
+                response = self.client.post(
+                    start,
+                    {
+                        "file_name": "input.txt",
+                        "status": "submitting",
+                        field: SimpleUploadedFile("output.txt", b"output"),
+                    },
+                    format="multipart",
+                )
+                self.assertEqual(response.status_code, 400)
+        presign.assert_not_called()
+        self.assertFalse(
+            Submission.objects.filter(
+                challenge_phase=self.challenge_phase
+            ).exists()
+        )
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    @mock.patch(
+        "jobs.scoring_outbox.publish_submission_message",
+        side_effect=RuntimeError,
+    )
+    def test_multipart_keeps_an_accepted_submission_on_publication_failure(
+        self, send, presign, ensure
+    ):
+        presign.return_value = {
+            "upload_id": "new-upload",
+            "presigned_urls": [],
+        }
+        result = self.client.post(
+            self.prepare_multipart(),
+            {"status": "submitting", "file_name": "input.txt"},
+        )
+        self.assertEqual(result.status_code, 201)
+        pk = result.data["submission_pk"]
+        rows = Submission.objects.filter(pk=pk)
+        rows.update(multipart_completed_at=timezone.now())
+        url = reverse_lazy(
+            "jobs:send_submission_message",
+            kwargs={
+                "challenge_phase_pk": self.challenge_phase.pk,
+                "submission_pk": pk,
+            },
+        )
+        self.assertEqual(self.client.post(url, {}).status_code, 202)
+        self.assertEqual(rows.get().status, Submission.SUBMITTED)
+        self.assertIsNotNone(rows.get().scoring_publish_pending_since)
+        self.assertEqual(self.client.post(url, {}).status_code, 202)
+        send.assert_called_once()
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch(
+        "challenges.utils.get_aws_credentials_for_challenge",
+        return_value={"AWS_STORAGE_BUCKET_NAME": "example-bucket"},
+    )
+    @mock.patch("challenges.utils.get_boto3_client")
+    def test_multipart_retry_requires_the_original_completed_upload(
+        self, client, config, ensure
+    ):
+        from botocore.exceptions import ClientError
+
+        provider = client.return_value
+        provider.create_multipart_upload.return_value = {"UploadId": "upload"}
+        provider.generate_presigned_url.return_value = "part"
+        response = self.client.post(
+            self.prepare_multipart(),
+            {"status": "submitting", "file_name": "input.txt"},
+        )
+        self.assertEqual(response.status_code, 201)
+        pk = response.data["submission_pk"]
+        rows = Submission.objects.filter(pk=pk)
+        url = reverse_lazy(
+            "jobs:finish_submission_file_upload",
+            kwargs={
+                "challenge_phase_pk": self.challenge_phase.pk,
+                "submission_pk": pk,
+            },
+        )
+        data = {
+            "parts": json.dumps([{"ETag": "first", "PartNumber": 1}]),
+            "upload_id": response.data["upload_id"],
+        }
+        missing = ClientError(
+            {"Error": {"Code": "NoSuchUpload"}}, "CompleteMultipartUpload"
+        )
+        provider.complete_multipart_upload.side_effect = [
+            ClientError(
+                {"Error": {"Code": "InvalidPart"}}, "CompleteMultipartUpload"
+            ),
+            TimeoutError(),
+            missing,
+            missing,
+            missing,
+            missing,
+            missing,
+        ]
+        rejected = {
+            **data,
+            "parts": json.dumps([{"ETag": "rejected", "PartNumber": 1}]),
+        }
+        self.assertEqual(self.client.post(url, rejected).status_code, 400)
+        self.assertIsNone(rows.get().multipart_manifest)
+        self.assertEqual(self.client.post(url, data).status_code, 400)
+        self.assertIsNone(rows.get().multipart_completed_at)
+        self.assertTrue(rows.get().multipart_manifest)
+        # A timeout can mean S3 committed but the acknowledgement was lost.
+        # Expiry can release the workers while the owner retains the retry.
+        from jobs.challenge_updates import process_update
+        from jobs.models import PendingChallengeUpdate
+
+        challenges = Challenge.objects.filter(pk=self.challenge.pk)
+        past = timezone.now() - timedelta(days=1)
+        challenges.update(end_date=past, workers=0)
+        rows.update(multipart_expires_at=past)
+        pending = PendingChallengeUpdate.objects.create(
+            challenge=self.challenge, operation="end_date"
+        )
+        with mock.patch(
+            "challenges.aws_utils.delete_workers",
+            return_value={"count": 1, "failures": []},
+        ) as cleanup:
+            process_update(pending.pk)
+        cleanup.assert_called_once()
+        self.assertEqual(rows.get().status, Submission.SUBMITTING)
+        self.assertIsNone(rows.get().multipart_completed_at)
+        challenges.update(end_date=self.challenge.end_date)
+        cancel = reverse_lazy(
+            "jobs:update_submission_meta",
+            kwargs={"challenge_pk": self.challenge.pk, "submission_pk": pk},
+        )
+        provider.head_object.side_effect = [
+            ClientError({"Error": {"Code": "AccessDenied"}}, "HeadObject"),
+            ClientError({"Error": {"Code": "404"}}, "HeadObject"),
+        ]
+        uncertain = self.client.post(url, data)
+        self.assertEqual(uncertain.status_code, 400)
+        self.assertNotIn("cancel_url", uncertain.data)
+        absent = self.client.post(url, data)
+        self.assertEqual(absent.status_code, 400)
+        self.assertEqual(absent.data.get("cancel_url"), cancel)
+        self.assertEqual(rows.get().status, Submission.SUBMITTING)
+        provider.head_object.side_effect = None
+        provider.head_object.return_value = {
+            "ContentLength": 12,
+            "Metadata": {},
+        }
+        self.assertEqual(
+            self.client.post(url, data).data.get("cancel_url"), cancel
+        )
+        self.assertIsNone(rows.get().multipart_completed_at)
+        provider.head_object.return_value = {
+            "ContentLength": 12,
+            "Metadata": {"evalai-upload": "another"},
+        }
+        self.assertEqual(self.client.post(url, data).status_code, 400)
+        self.assertIsNone(rows.get().multipart_completed_at)
+        created = provider.create_multipart_upload.call_args.kwargs
+        marker = created["Metadata"]
+        self.assertTrue(marker.get("evalai-upload"))
+        provider.head_object.return_value = {
+            "ContentLength": 12,
+            "Metadata": marker,
+        }
+        different = {
+            **data,
+            "parts": json.dumps([{"ETag": "other", "PartNumber": 1}]),
+        }
+        self.assertEqual(self.client.post(url, different).status_code, 400)
+        self.assertIsNone(rows.get().multipart_completed_at)
+        self.assertEqual(self.client.post(url, data).status_code, 201)
+        provider.head_object.assert_called_with(
+            Bucket=created["Bucket"], Key=created["Key"]
+        )
+        self.assertIsNotNone(rows.get().multipart_completed_at)
+        self.assertEqual(self.client.post(url, data).status_code, 201)
+        self.assertEqual(provider.complete_multipart_upload.call_count, 7)
+        rows.update(status=Submission.SUBMITTED)
+        self.assertEqual(self.client.post(url, different).status_code, 400)
+        self.assertEqual(self.client.post(url, data).status_code, 201)
+        self.assertEqual(provider.complete_multipart_upload.call_count, 7)
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    def test_deadline_closing_during_validation_prevents_a_reservation(
+        self, presign, ensure
+    ):
+        from django.utils import timezone
+        from jobs.serializers import SubmissionSerializer
+
+        start = self.prepare_multipart()
+        presign.return_value = {
+            "upload_id": "new-upload",
+            "presigned_urls": [],
+        }
+        validate = SubmissionSerializer.is_valid
+
+        def close(serializer, *args, **kwargs):
+            ok = validate(serializer, *args, **kwargs)
+            Challenge.objects.filter(pk=self.challenge.pk).update(
+                end_date=timezone.now()
+            )
+            return ok
+
+        with mock.patch.object(SubmissionSerializer, "is_valid", close):
+            result = self.client.post(
+                start, {"status": "submitting", "file_name": "input.txt"}
+            )
+        self.assertEqual(result.status_code, 406)
+        presign.assert_not_called()
+        self.assertFalse(
+            Submission.objects.filter(
+                challenge_phase=self.challenge_phase
+            ).exists()
+        )
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    @mock.patch("jobs.scoring_outbox.publish_submission_message")
+    @mock.patch(
+        "jobs.views.complete_s3_multipart_file_upload", return_value={}
+    )
+    def test_multipart_reservation_is_pending_only_until_handoff(
+        self, complete, send, presign, ensure
+    ):
+        start = self.prepare_multipart()
+        presign.return_value = {
+            "upload_id": "new-upload",
+            "presigned_urls": [],
+        }
+        result = self.client.post(
+            start, {"status": "submitted", "file_name": "input.txt"}
+        )
+        self.assertEqual(result.status_code, 201)
+        row = Submission.objects.get(pk=result.data["submission_pk"])
+        self.assertEqual(row.status, Submission.SUBMITTING)
+        url = reverse_lazy(
+            "jobs:send_submission_message",
+            kwargs={
+                "challenge_phase_pk": self.challenge_phase.pk,
+                "submission_pk": row.pk,
+            },
+        )
+        self.assertEqual(self.client.post(url, {}).status_code, 406)
+        send.assert_not_called()
+        finish = reverse_lazy(
+            "jobs:finish_submission_file_upload",
+            kwargs={
+                "challenge_phase_pk": self.challenge_phase.pk,
+                "submission_pk": row.pk,
+            },
+        )
+        response = self.client.post(
+            finish, {"parts": "[]", "upload_id": result.data["upload_id"]}
+        )
+        self.assertEqual(response.status_code, 201)
+        complete.assert_called_once()
+
+        def publish(message):
+            row.refresh_from_db()
+            self.assertEqual(row.status, Submission.SUBMITTED)
+            self.assertIsNotNone(row.scoring_publish_pending_since)
+            return True
+
+        send.side_effect = publish
+        self.assertEqual(self.client.post(url, {}).status_code, 200)
+        send.assert_called_once()
+        row.refresh_from_db()
+        self.assertIsNone(row.scoring_publish_pending_since)
+        self.assertEqual(self.client.post(url, {}).status_code, 200)
+        send.assert_called_once()
+        Submission.objects.filter(pk=row.pk).update(
+            status=Submission.CANCELLED
+        )
+        self.assertEqual(self.client.post(url, {}).status_code, 406)
+        send.assert_called_once()
+
+    @mock.patch("jobs.views.ensure_workers_for_submission")
+    @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
+    def test_failed_multipart_setup_releases_the_reservation(
+        self, presign, ensure
+    ):
+        start = self.prepare_multipart()
+        presign.return_value = {"error": "unavailable"}
+        result = self.client.post(
+            start, {"status": "submitting", "file_name": "input.txt"}
+        )
+        self.assertEqual(result.status_code, 400)
+        row = Submission.objects.get(challenge_phase=self.challenge_phase)
+        self.assertEqual(row.status, Submission.CANCELLED)
+
     @mock.patch("jobs.views.ensure_workers_for_submission")
     @mock.patch("jobs.views.generate_presigned_url_for_multipart_upload")
     @mock.patch("jobs.views.complete_s3_multipart_file_upload")

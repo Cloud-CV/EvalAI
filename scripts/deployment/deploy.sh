@@ -36,6 +36,15 @@ validate_target_environment() {
     fi
 }
 
+lock_deployment_checkout() {
+    # Use the same directory and descriptor as the remote deployment.
+    exec 9<.
+    if ! flock -n 9; then
+        echo "Could not acquire the deployment lock." >&2
+        exit 1
+    fi
+}
+
 resolve_deployment_instance_id() {
     if [[ -n "${TARGET_INSTANCE_ID:-}" ]]; then
         echo "${TARGET_INSTANCE_ID}"
@@ -75,6 +84,8 @@ prepare_release_for_environment() {
     aws_login
     echo "Pulling django image (COMMIT_ID=${COMMIT_ID})..."
     docker compose -f "docker-compose-${environment}.yml" pull django
+    docker compose -f "docker-compose-${environment}.yml" run --rm --no-deps \
+        django python /code/docker/prod/django/check_worker_recovery.py </dev/null
 
     # Detach stdin so compose cannot swallow the caller's remaining input.
     echo "Applying database migrations..."
@@ -117,6 +128,8 @@ fetch_all_challenge_queue_names() {
 }
 
 perform_auto_deploy() {
+    # Reserve exit 75 for the explicit readiness result from the remote shell.
+    trap 'exit 1' ERR
     validate_target_environment
     require_variable AWS_ACCOUNT_ID
 
@@ -148,6 +161,18 @@ perform_auto_deploy() {
     fi
 
     chmod 600 "${ssh_private_key_path}"
+
+    # The release job checks out and builds this exact revision. Replace the
+    # legacy handler before deploying Django. The new handler reschedules
+    # cleanup while the versioned API is unavailable.
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+        if [[ "${COMMIT_ID}" != "$(git rev-parse HEAD)" ]]; then
+            echo "Cleanup and application revisions must match." >&2
+            exit 1
+        fi
+        DEPLOYMENT_BRANCH_NAME="${target_environment}" DRY_RUN_DEPLOYMENT="${dry_run_deployment}" \
+            python3 ./scripts/lambda/release_challenge_cleanup.py
+    fi
 
     # The instance ID and User ubuntu live only in a short-lived chmod 600 SSH client config so
     # the ssh command line shows the Host alias evalai-deploy-target, not the instance or user.
@@ -182,10 +207,19 @@ perform_auto_deploy() {
             "    ProxyCommand ${ssh_proxy_via_session_manager}"
     } >"${ssh_deploy_client_config}"
 
+    trap - ERR
     ssh -F "${ssh_deploy_client_config}" evalai-deploy-target <<ENDSSH
 set -euo pipefail
+trap 'exit 1' ERR
 
 cd ~/Projects/EvalAI
+# GitHub can cancel a job while the remote Bash process is still running.
+# Serialize checkout, startup and verification on this deployment host.
+exec 9<.
+if ! flock -n 9; then
+    echo "Could not acquire the deployment lock." >&2
+    exit 1
+fi
 export AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID}"
 export COMMIT_ID="${COMMIT_ID}"
 export AWS_DEFAULT_REGION="${aws_region}"
@@ -236,6 +270,15 @@ if ! git merge-base --is-ancestor "\${deploy_checkout_commit}" "\${deploy_branch
     echo "ERROR: commit \${deploy_checkout_commit} is not on origin/\${TARGET_ENVIRONMENT}." >&2
     exit 1
 fi
+# Older images cannot prepare holds or verify running workers. Keep the
+# current checkout intact for its rollback checks and a coordinated switch.
+if ! git cat-file -e "\${deploy_checkout_commit}:apps/challenges/management/commands/worker_rollout.py" ||
+   ! git cat-file -e "\${deploy_checkout_commit}:apps/jobs/management/commands/check_challenge_updates.py" ||
+   ! git cat-file -e "\${deploy_checkout_commit}:docker/prod/django/check_worker_recovery.py"; then
+    echo "Automatic deployment requires a release with worker verification." >&2
+    echo "Pause intake and recovery, drain deliveries and stop scheduled work. Run scripts/deployment/deploy.sh check-rollback \${TARGET_ENVIRONMENT} on the running release before a manual rollback." >&2
+    exit 1
+fi
 # The image pulls and the worker refresh below select images by COMMIT_ID. Pin
 # it to the commit the copy moves to, so that a deploy run without a commit ID
 # (COMMIT_ID=latest) cannot pair one commit's compose file with another
@@ -260,6 +303,12 @@ if [[ "\${DRY_RUN_DEPLOYMENT}" == "true" ]]; then
 fi
 
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" pull django nodejs celery memcached
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm --no-deps \
+  django python /code/docker/prod/django/check_worker_recovery.py </dev/null
+# A rollback must also cover accepted uploads and host updates. Check
+# command discovery here without requiring the new tables before migration.
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm --no-deps \
+  django python manage.py help check_challenge_updates </dev/null >/dev/null
 # Release steps run once here, before any application container starts, because
 # container-start.sh no longer runs them per container. Detach stdin so compose
 # cannot consume the remaining commands from the SSH heredoc.
@@ -269,15 +318,32 @@ docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
   django python manage.py collectstatic --noinput \
   </dev/null
+# Keep intake closed independently of challenge hosts' own pause settings.
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
+  django python manage.py worker_rollout prepare --commit-id "\${COMMIT_ID}" \
+  </dev/null
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --force-recreate --remove-orphans django nodejs celery memcached
 
-# Refresh challenge workers only after the core application has been deployed.
-# A stale or missing ECS service is challenge-specific and must not prevent the
-# independently managed application containers from being rolled out.
-if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
-  django python manage.py refresh_worker_task_definitions --commit-id "\${COMMIT_ID}" \
+# Beat runs inside the Celery worker. Check the running containers, since
+# a one-off container alone does not establish which revision was started.
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T celery \
+  python -c 'import os, sys; sys.exit(os.getenv("EVALAI_GIT_REVISION") != sys.argv[1])' \
+  "\${COMMIT_ID}" </dev/null
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T \
+  django python manage.py help check_challenge_updates </dev/null >/dev/null
+if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T \
+  django python manage.py worker_rollout deploy --commit-id "\${COMMIT_ID}" \
   </dev/null; then
-    echo "WARNING: Core services deployed, but one or more worker task definitions failed to refresh." >&2
+    echo "Worker verification failed. Check pending submission holds." >&2
+    exit 1
+fi
+
+# A failed web readiness check must fail the release without skipping the
+# independent worker refresh or replacing the containers a second time.
+if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --no-recreate --no-deps --wait --wait-timeout 90 nodejs; then
+    # Report this specific failure to CI after core startup and refresh.
+    echo "ERROR: Frontend did not become ready after deployment." >&2
+    exit 75
 fi
 ENDSSH
 }
@@ -316,7 +382,7 @@ case "${operation_name}" in
     deploy-nodejs)
         validate_target_environment
         echo "Deploying nodejs docker container..."
-        docker compose -f "docker-compose-${target_environment}.yml" up -d nodejs
+        docker compose -f "docker-compose-${target_environment}.yml" up -d --wait --wait-timeout 90 nodejs
         echo "Completed deploy operation."
         ;;
     deploy-nodejs-v2)
@@ -325,10 +391,50 @@ case "${operation_name}" in
         docker compose -f "docker-compose-${target_environment}.yml" up -d nodejs_v2
         echo "Completed deploy operation."
         ;;
+    check-rollback)
+        validate_target_environment
+        lock_deployment_checkout
+        # These checks need the current schema and running application.
+        # They cannot pause external producers or drain queues themselves.
+        rollback_check=(worker_rollout check-rollback)
+        for hold in "${@:3}"; do
+            if [[ ! "$hold" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Expected a numeric disabled hold ID from worker_rollout status." >&2
+                exit 1
+            fi
+            rollback_check+=(--disabled-hold-id "$hold")
+        done
+        docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python manage.py "${rollback_check[@]}" </dev/null
+        docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python manage.py check_challenge_updates </dev/null
+        echo "Database checks passed. Keep intake, scheduled work and recovery paused until workers are verified."
+        ;;
     deploy-celery)
         validate_target_environment
+        lock_deployment_checkout
+        # A standalone replacement must not start an older scheduler that
+        # can replay deferred work before the receiving workers are ready.
+        docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python manage.py worker_rollout check-rollback </dev/null
+        # The scheduler verifies new activations only for its own revision.
+        running_revision="$(docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python -c 'import os; print(os.environ["EVALAI_GIT_REVISION"])' </dev/null)"
+        if [[ "${COMMIT_ID}" == "latest" ]]; then
+            export COMMIT_ID="${running_revision}"
+        elif [[ "${COMMIT_ID}" != "${running_revision}" ]]; then
+            echo "Deploy Celery and Django at the same revision." >&2
+            exit 1
+        fi
+        if [[ ! "${COMMIT_ID}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "A full revision is required to deploy Celery." >&2
+            exit 1
+        fi
+        docker compose -f "docker-compose-${target_environment}.yml" run --rm --no-deps celery \
+            python -c 'import os, sys; sys.exit(os.getenv("EVALAI_GIT_REVISION") != sys.argv[1])' \
+            "${COMMIT_ID}" </dev/null
         echo "Deploying celery docker container..."
-        docker compose -f "docker-compose-${target_environment}.yml" up -d celery
+        docker compose -f "docker-compose-${target_environment}.yml" up -d --no-deps celery
         echo "Completed deploy operation."
         ;;
     deploy-worker)
@@ -448,9 +554,10 @@ case "${operation_name}" in
         ;;
     *)
         echo "EvalAI deployment utility script"
-        echo "Usage: $0 {auto_deploy|pull|prepare-release|deploy-django|deploy-nodejs|deploy-nodejs-v2|deploy-celery|deploy-worker|deploy-worker-py3-8|deploy-remote-worker|deploy-workers|scale|clean} [environment]"
+        echo "Usage: $0 {auto_deploy|pull|prepare-release|deploy-django|deploy-nodejs|deploy-nodejs-v2|deploy-celery|check-rollback|deploy-worker|deploy-worker-py3-8|deploy-remote-worker|deploy-workers|scale|clean} [environment]"
         echo
         echo "Examples:"
+        echo "  ./scripts/deployment/deploy.sh check-rollback <environment> [disabled-hold-id ...]"
         echo "  ./scripts/deployment/deploy.sh auto_deploy"
         echo "  ./scripts/deployment/deploy.sh pull production"
         echo "  ./scripts/deployment/deploy.sh prepare-release production"

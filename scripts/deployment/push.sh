@@ -59,6 +59,12 @@ build_and_push_images() {
         --build-arg EVALAI_GIT_REVISION="${COMMIT_ID}" \
         --build-arg AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID}" \
         --compress
+    # Check the effective config and certificates with the built nginx.
+    # The build host has no compose DNS or running application services.
+    local frontend_image
+    frontend_image=$(docker compose -f "${compose_file_path}" config --images nodejs)
+    docker run --rm --network none --add-host django:127.0.0.1 \
+        --entrypoint nginx "${frontend_image}" -t -q
     docker compose -f "${compose_file_path}" push
 
     # Tag and push all ECR images with the latest tag.

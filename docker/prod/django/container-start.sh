@@ -1,4 +1,6 @@
 #!/bin/sh
+python /code/docker/prod/django/check_worker_recovery.py || exit 1
+
 # Set uWSGI processes based on environment (staging: 1, production: 2)
 if [ -z "$UWSGI_PROCESSES" ]; then
     # Default: 2 for production, 1 for staging (check via DJANGO_SETTINGS_MODULE or ENVIRONMENT)

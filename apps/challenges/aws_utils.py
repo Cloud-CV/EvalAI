@@ -9,7 +9,9 @@ import string
 import time
 import uuid
 from datetime import timedelta
+from functools import wraps
 from http import HTTPStatus
+from inspect import signature
 
 import botocore
 import yaml
@@ -49,6 +51,7 @@ from .task_definitions import (
     task_definition_static_code_upload_worker,
     update_service_args,
 )
+from .worker_changes import clear_observed_worker_error, worker_change
 from .worker_utils import (
     ensure_challenge_worker_python_version,
     normalize_worker_python_version,
@@ -317,17 +320,110 @@ def get_worker_image_for_challenge(challenge, commit_id=None):
     return get_evalai_submission_worker_ecr_image(python_version, commit_id)
 
 
-def get_image_settings_for_challenge(challenge, commit_id=None):
+class WorkerImageConflict(Exception):
+    """Changing an already verified image requires a coordinated rollout."""
+
+
+def get_image_settings_for_challenge(
+    challenge, commit_id=None, *, rollout=False
+):
     """
     Build WORKER_IMAGE and CODE_UPLOAD_WORKER_IMAGE settings for task defs.
     """
+    from .models import Challenge, VerifiedWorker
+
+    verified = None
+    if not rollout and isinstance(challenge, Challenge) and challenge.pk:
+        verified = (
+            VerifiedWorker.objects.select_related("deployment")
+            .filter(challenge_id=challenge.pk)
+            .first()
+        )
+        if verified and verified.images:
+            revision = verified.deployment.commit_id
+            if commit_id and commit_id != revision:
+                raise WorkerImageConflict
+            if challenge.worker_image_url and (
+                not is_evalai_managed_submission_worker_image(
+                    challenge.worker_image_url
+                )
+                or get_evalai_worker_image_tag(challenge.worker_image_url)
+                != revision
+            ):
+                raise WorkerImageConflict
+            commit_id = revision
+
+    def pinned(image, required):
+        if not verified or not verified.images:
+            return image
+        digest = verified.images.get(image.rsplit(":", 1)[0])
+        if required and not digest:
+            raise WorkerImageConflict
+        return digest or image
+
     return {
         **COMMON_SETTINGS_DICT,
-        "WORKER_IMAGE": get_worker_image_for_challenge(challenge, commit_id),
-        "CODE_UPLOAD_WORKER_IMAGE": get_evalai_code_upload_worker_ecr_image(
-            commit_id
+        "WORKER_IMAGE": pinned(
+            get_worker_image_for_challenge(challenge, commit_id),
+            not challenge.is_docker_based
+            or challenge.is_static_dataset_code_upload,
+        ),
+        "CODE_UPLOAD_WORKER_IMAGE": pinned(
+            get_evalai_code_upload_worker_ecr_image(commit_id),
+            challenge.is_docker_based,
         ),
     }
+
+
+def _worker_change_conflict():
+    return {
+        "Error": "Worker settings changed or are reserved. Verify the worker rollout before retrying.",
+        "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.CONFLICT},
+    }
+
+
+def _guard_worker_change(change):
+    """Serialize host changes with recovery reservation and deployment holds."""
+    parameters = signature(change)
+
+    @wraps(change)
+    def guarded(*args, **kwargs):
+        from .models import Challenge, PendingWorkerRollout, WorkerRecovery
+
+        call = parameters.bind(*args, **kwargs)
+        challenge = call.arguments["challenge"]
+        if not isinstance(challenge, Challenge) or not challenge.pk:
+            return change(*args, **kwargs)
+        with worker_change(challenge.pk) as acquired:
+            if not acquired:
+                return _worker_change_conflict()
+            current = Challenge.objects.get(pk=challenge.pk)
+            if (
+                current.workers != challenge.workers
+                or WorkerRecovery.active().filter(challenge=current).exists()
+                or PendingWorkerRollout.requires_verification(current.pk)
+                or not WorkerRecovery.reconcile(current)
+            ):
+                return _worker_change_conflict()
+            # In particular, start must use the definition verified at
+            # release even if the caller loaded the old one before prepare.
+            call.arguments["challenge"] = current
+            try:
+                response = change(*call.args, **call.kwargs)
+            except WorkerImageConflict:
+                return _worker_change_conflict()
+            for field in (
+                "workers",
+                "worker_python_version",
+                "task_def_arn",
+                "worker_image_url",
+                "worker_cpu_cores",
+                "worker_memory",
+            ):
+                setattr(challenge, field, getattr(current, field))
+            return response
+
+    return guarded
 
 
 def build_task_definition_dict(
@@ -374,9 +470,12 @@ def build_task_definition_dict(
     log_group_name = get_log_group_name(challenge.pk)
     AWS_SES_REGION_NAME = getattr(settings, "AWS_SES_REGION_NAME", "")
     AWS_SES_REGION_ENDPOINT = getattr(settings, "AWS_SES_REGION_ENDPOINT", "")
-    updated_settings = image_settings or get_image_settings_for_challenge(
-        challenge
-    )
+    try:
+        updated_settings = image_settings or get_image_settings_for_challenge(
+            challenge
+        )
+    except WorkerImageConflict:
+        return None, _worker_change_conflict()
     updated_settings = {
         **updated_settings,
         "CELERY_QUEUE_NAME": celery_queue_name,
@@ -566,6 +665,14 @@ def get_log_group_name(challenge_pk):
     return log_group_name
 
 
+def _ecs_worker_bounds(challenge):
+    # The scale-up policy uses ExactCapacity. A zero ceiling would keep
+    # the service permanently off, even when the queue has work.
+    maximum = max(challenge.max_ecs_workers or 1, 1)
+    minimum = min(max(challenge.min_ecs_workers or 0, 0), maximum)
+    return minimum, maximum
+
+
 def setup_auto_scaling_for_service(challenge):
     """
     Registers the ECS service as a scalable target with Application Auto Scaling
@@ -600,24 +707,12 @@ def setup_auto_scaling_for_service(challenge):
     service_name = get_ecs_service_name(queue_name)
     cluster = COMMON_SETTINGS_DICT["CLUSTER"]
     resource_id = f"service/{cluster}/{service_name}"
-    # A ceiling of 0 would leave the service permanently switched off, since the
-    # scale-up policy sets ExactCapacity to this value.
-    max_ecs_workers = max(challenge.max_ecs_workers or 1, 1)
-    min_ecs_workers = min(
-        max(
-            (
-                challenge.min_ecs_workers
-                if challenge.min_ecs_workers is not None
-                else 0
-            ),
-            0,
-        ),
-        max_ecs_workers,
-    )
-
-    autoscaling_client = get_boto3_client("application-autoscaling", aws_keys)
+    min_ecs_workers, max_ecs_workers = _ecs_worker_bounds(challenge)
 
     try:
+        autoscaling_client = get_boto3_client(
+            "application-autoscaling", aws_keys
+        )
         # Register the ECS service as a scalable target
         autoscaling_client.register_scalable_target(
             ServiceNamespace="ecs",
@@ -749,11 +844,9 @@ def setup_auto_scaling_for_service(challenge):
             max_ecs_workers,
         )
         return True
-    except ClientError as e:
-        logger.exception(
-            "Failed to setup auto-scaling for challenge %s: %s",
-            challenge.pk,
-            e,
+    except (ClientError, BotoCoreError):
+        logger.warning(
+            "Could not set up auto-scaling for challenge %s.", challenge.pk
         )
         return False
 
@@ -872,12 +965,11 @@ def schedule_challenge_cleanup(challenge):
             challenge.pk,
             challenge.end_date,
         )
-    except ClientError as e:
-        logger.exception(
-            "Failed to schedule cleanup for challenge %s: %s",
-            challenge.pk,
-            e,
+    except (ClientError, BotoCoreError):
+        logger.warning(
+            "Could not schedule cleanup for challenge %s.", challenge.pk
         )
+        return False
 
 
 def update_challenge_cleanup_schedule(challenge):
@@ -938,13 +1030,11 @@ def update_challenge_cleanup_schedule(challenge):
         error_code = e.response.get("Error", {}).get("Code")
         if error_code == "ResourceNotFoundException":
             # Schedule was already fired and auto-deleted; create a new one
-            schedule_challenge_cleanup(challenge)
-        else:
-            logger.exception(
-                "Failed to update cleanup schedule for challenge %s: %s",
-                challenge.pk,
-                e,
-            )
+            return schedule_challenge_cleanup(challenge)
+        logger.warning(
+            "Could not update cleanup for challenge %s.", challenge.pk
+        )
+        return False
 
 
 def delete_challenge_cleanup_schedule(challenge):
@@ -1108,12 +1198,11 @@ def trigger_eks_node_autoscale(
             InvocationType="Event",
             Payload=json.dumps(payload).encode("utf-8"),
         )
-    except (ClientError, BotoCoreError) as err:
-        logger.exception(
-            "Failed to invoke autoscale Lambda for challenge %s: %s",
-            challenge_pk,
-            err,
+    except (ClientError, BotoCoreError):
+        logger.warning(
+            "Could not request autoscaling for challenge %s.", challenge_pk
         )
+        return False
 
 
 def client_token_generator(challenge_pk):
@@ -1187,15 +1276,21 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
         if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
             task_def_arn = response["taskDefinition"]["taskDefinitionArn"]
             challenge.task_def_arn = task_def_arn
-            challenge.save()
+            challenge.save(update_fields=["task_def_arn"])
         return response
     except ClientError as e:
         logger.exception(e)
         return e.response
 
 
+@_guard_worker_change
 def refresh_task_definition_for_challenge(
-    challenge, commit_id=None, force_redeploy=True, client=None
+    challenge,
+    commit_id=None,
+    force_redeploy=True,
+    client=None,
+    *,
+    update_stopped=False,
 ):
     """
     Re-register the ECS task definition for a challenge with updated images.
@@ -1203,6 +1298,19 @@ def refresh_task_definition_for_challenge(
     Deregisters the previous task definition revision after registering a new one,
     and optionally forces the ECS service to redeploy.
     """
+    return _with_current_worker(
+        challenge,
+        _refresh_task_definition,
+        commit_id=commit_id,
+        force_redeploy=force_redeploy,
+        client=client,
+        update_stopped=update_stopped,
+    )
+
+
+def _refresh_task_definition(
+    challenge, *, commit_id, force_redeploy, client, update_stopped
+):
     if challenge.uses_ec2_worker or challenge.remote_evaluation:
         return {
             "skipped": True,
@@ -1242,6 +1350,7 @@ def refresh_task_definition_for_challenge(
         resolved_worker_image = image_settings["WORKER_IMAGE"]
         if (
             challenge.worker_image_url
+            and "@sha256:" not in resolved_worker_image
             and is_evalai_managed_submission_worker_image(
                 challenge.worker_image_url
             )
@@ -1271,7 +1380,11 @@ def refresh_task_definition_for_challenge(
                 e,
             )
 
-        if force_redeploy and challenge.workers and challenge.workers > 0:
+        if (
+            force_redeploy
+            and challenge.workers is not None
+            and (challenge.workers > 0 or update_stopped)
+        ):
             return service_manager(
                 client,
                 challenge,
@@ -1349,7 +1462,10 @@ def refresh_worker_task_definitions(
     return {"count": count, "failures": failures}
 
 
-def create_service_by_challenge_pk(client, challenge, client_token):
+@_guard_worker_change
+def create_service_by_challenge_pk(
+    client, challenge, client_token, *, pending_start=None
+):
     """
     Creates the worker service for a challenge, and sets the number of workers to one.
 
@@ -1422,16 +1538,39 @@ def create_service_by_challenge_pk(client, challenge, client_token):
             )
             definition = load_aws_api_kwargs(definition)
         try:
+            if pending_start is not None:
+                previous = _prepare_code_upload_create(
+                    client, challenge, definition, pending_start
+                )
+                if previous is not None:
+                    return previous
+                # The pending-start owner records creation and retries setup.
+                return client.create_service(**definition)
             response = client.create_service(**definition)
             if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
                 challenge.workers = 1
-                challenge.save()
+                challenge.save(update_fields=["workers"])
+                clear_observed_worker_error(challenge)
                 # Set up auto-scaling and schedule cleanup
-                setup_auto_scaling_for_service(challenge)
-                schedule_challenge_cleanup(challenge)
+                scaling = setup_auto_scaling_for_service(challenge)
+                scheduled = schedule_challenge_cleanup(challenge)
+                if scaling is False or scheduled is False:
+                    # Submissions and admin starts can also create a service
+                    # outside a renewal job. Persist their remaining work.
+                    from jobs.challenge_updates import request_update
+
+                    request_update(challenge.pk, "end_date", replace=False)
+                    return {
+                        "Error": "Service created. Worker setup is pending.",
+                        "ResponseMetadata": {
+                            "HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE
+                        },
+                    }
             return response
         except ClientError as e:
-            logger.exception(e)
+            logger.warning(
+                "Could not create service for challenge %s.", challenge.pk
+            )
             return e.response
     else:
         message = (
@@ -1573,7 +1712,7 @@ def update_service_by_challenge_pk(
                         == HTTPStatus.OK
                     ):
                         challenge.workers = num_of_tasks
-                        challenge.save()
+                        challenge.save(update_fields=["workers"])
                     return response
                 except ClientError as retry_error:
                     logger.exception(retry_error)
@@ -1583,7 +1722,7 @@ def update_service_by_challenge_pk(
 
     if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
         challenge.workers = num_of_tasks
-        challenge.save()
+        challenge.save(update_fields=["workers"])
         if not force_new_deployment:
             _sync_challenge_task_def_from_service(
                 client, challenge, service_name
@@ -1591,6 +1730,7 @@ def update_service_by_challenge_pk(
     return response
 
 
+@_guard_worker_change
 def delete_service_by_challenge_pk(challenge):
     """
     Deletes the workers service of a challenge.
@@ -1606,6 +1746,7 @@ def delete_service_by_challenge_pk(challenge):
     dict: The response returned by the delete_service method from boto3
     """
     client = get_boto3_client("ecs", aws_keys)
+    stored = challenge.task_def_arn
     queue_name = challenge.queue
     service_name = get_ecs_service_name(queue_name)
     kwargs = delete_service_args.format(
@@ -1630,60 +1771,304 @@ def delete_service_by_challenge_pk(challenge):
                     return response
 
         response = client.delete_service(**kwargs)
-        if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
-            challenge.workers = None
-            challenge.save()
-            if challenge.task_def_arn:
-                try:
-                    client.deregister_task_definition(
-                        taskDefinition=challenge.task_def_arn
-                    )
-                except ClientError as deregister_error:
-                    if not _is_inactive_task_definition_error(
-                        deregister_error
-                    ):
-                        logger.exception(deregister_error)
-                        return deregister_error.response
-                    logger.warning(
-                        "Task definition %s for challenge %s was already "
-                        "inactive; treating deregistration as successful",
-                        challenge.task_def_arn,
-                        challenge.pk,
-                    )
-            challenge.task_def_arn = ""
-            challenge.save()
+    except ClientError as exc:
+        if (
+            exc.response.get("Error", {}).get("Code")
+            != "ServiceNotFoundException"
+        ):
+            logger.warning(
+                "Could not delete service for challenge %s.", challenge.pk
+            )
+            return exc.response
+        response = {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
+
+    if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
         return response
-    except ClientError as e:
-        # Handle ServiceNotFoundException gracefully - if the service doesn't exist,
-        # the deletion goal is achieved. Clean up challenge state and return
-        # success.
-        error_code = e.response.get("Error", {}).get("Code")
-        if error_code == "ServiceNotFoundException":
-            logger.info(
-                "Service for challenge %s does not exist, treating delete as success",
+    challenge.workers = None
+    # Scaling may have synchronized another revision. Deletion can also
+    # report a final attachment that raced the last read. Preserve both for
+    # the expiry job even if retirement of the stored revision fails.
+    detached = [
+        revision
+        for revision in (
+            challenge.task_def_arn,
+            response.get("service", {}).get("taskDefinition"),
+        )
+        if revision != stored
+        and _same_worker_family(challenge, stored, revision)
+    ]
+    if stored and stored != challenge.task_def_arn:
+        challenge.task_def_arn = stored
+        challenge.save(update_fields=["workers", "task_def_arn"])
+    else:
+        challenge.save(update_fields=["workers"])
+    result = retire_worker_definition(challenge, client) or response
+    if detached:
+        return {**result, "detached": detached}
+    return result
+
+
+def _same_worker_family(challenge, stored, attached):
+    if not stored or not attached or not challenge.queue:
+        return False
+    family, _, revision = stored.rpartition(":")
+    other, _, version = attached.rpartition(":")
+    expected = sanitize_ecs_resource_name(challenge.queue)
+    return (
+        family == other
+        and family.startswith("arn:")
+        and family.endswith(f":task-definition/{expected}")
+        and re.fullmatch("[1-9][0-9]*", revision) is not None
+        and re.fullmatch("[1-9][0-9]*", version) is not None
+    )
+
+
+def _retire_detached(challenge, revisions, client=None):
+    """Return only definitions whose retirement still needs confirmation."""
+    return [
+        revision
+        for revision in dict.fromkeys(revisions)
+        if revision != challenge.task_def_arn
+        and _retire_definition(challenge, revision, client)
+    ]
+
+
+def _observed_service(client, challenge):
+    """An empty mapping means confirmed absence. None means unknown."""
+    try:
+        result = client.describe_services(
+            cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+            services=[get_ecs_service_name(challenge.queue)],
+            include=["TAGS"],
+        )
+    except (BotoCoreError, ClientError):
+        return None
+    services, failures = result.get("services", []), result.get("failures", [])
+    if (
+        not services
+        and len(failures) == 1
+        and failures[0].get("reason") == "MISSING"
+    ):
+        return {}
+    if len(services) != 1 or failures:
+        return None
+    service = services[0]
+    if service.get("status") == "INACTIVE":
+        return {}
+    if _owns_worker_service(challenge, service) and service.get(
+        "taskDefinition"
+    ):
+        return service
+    return None
+
+
+def retry_retirement(challenge, pending):
+    if settings.DEBUG or not challenge.queue:
+        return False
+    client = get_boto3_client("ecs", aws_keys)
+    service = _observed_service(client, challenge)
+    if service is None:
+        return False
+    # The challenge may have been renewed since deletion. Never retire
+    # the definition used by a replacement or its in-flight deployments.
+    protected = {service.get("taskDefinition"), challenge.task_def_arn}
+    protected.update(
+        d.get("taskDefinition") for d in service.get("deployments", [])
+    )
+    revisions = pending.retiring_task_definitions
+    if protected.intersection(revisions):
+        return False
+    remaining = _retire_detached(challenge, revisions, client)
+    if remaining:
+        pending.retiring_task_definitions = remaining
+        pending.save(update_fields=["retiring_task_definitions"])
+        return False
+    return True
+
+
+def retire_worker_definition(challenge, client=None):
+    """Keep the previous revision for a retry until ECS confirms retirement."""
+    if not challenge.task_def_arn:
+        return None
+    failure = _retire_definition(challenge, challenge.task_def_arn, client)
+    if failure:
+        return failure
+    challenge.task_def_arn = ""
+    challenge.save(update_fields=["task_def_arn"])
+    return None
+
+
+def _retire_definition(challenge, revision, client):
+    if settings.DEBUG:
+        return {
+            "Error": "Worker management disabled.",
+            "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.BAD_REQUEST},
+        }
+    if client is None:
+        client = get_boto3_client("ecs", aws_keys)
+    try:
+        client.deregister_task_definition(taskDefinition=revision)
+    except BotoCoreError:
+        return {
+            "Error": "Worker definition retirement is unconfirmed.",
+            "ResponseMetadata": {
+                "HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE
+            },
+        }
+    except ClientError as exc:
+        if not _is_inactive_task_definition_error(exc) and (
+            exc.response.get("Error", {}).get("Code")
+            != "TaskDefinitionNotFound"
+        ):
+            logger.warning(
+                "Could not retire worker definition for challenge %s.",
                 challenge.pk,
             )
-            challenge.workers = None
-            challenge.save()
-            # Try to deregister task definition if it exists, but don't fail if
-            # it doesn't
-            if challenge.task_def_arn:
-                try:
-                    client.deregister_task_definition(
-                        taskDefinition=challenge.task_def_arn
-                    )
-                except ClientError:
-                    pass  # Task definition may not exist either
-            challenge.task_def_arn = ""
-            challenge.save()
-            # Return a success-like response
-            return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
-        logger.exception(e)
-        return e.response
+            return exc.response
+    return None
 
 
+def _owns_worker_service(challenge, service):
+    tags = {tag["key"]: tag["value"] for tag in service.get("tags", [])}
+    return (
+        service.get("status") == "ACTIVE"
+        and tags.get("managed_by") == "evalai"
+        and tags.get("challenge_pk") == str(challenge.pk)
+    )
+
+
+def reconcile_worker_service(challenge, *, renewing=True, pending=None):
+    """Reconcile ECS writes that may have outlived a rolled-back transaction."""
+    if settings.DEBUG:
+        return True
+    if not challenge.queue:
+        return False
+    client = get_boto3_client("ecs", aws_keys)
+    name = get_ecs_service_name(challenge.queue)
+    try:
+        result = client.describe_services(
+            cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+            services=[name],
+            include=["TAGS"],
+        )
+    except ClientError as exc:
+        if (
+            exc.response.get("Error", {}).get("Code")
+            != "ServiceNotFoundException"
+        ):
+            return False
+        result = {"failures": [{"reason": "MISSING"}]}
+    services = result.get("services", [])
+    failures = result.get("failures", [])
+    if len(services) == 1 and not failures:
+        service = services[0]
+        if service.get("status") == "ACTIVE":
+            if not _owns_worker_service(challenge, service):
+                return False
+            if not renewing and challenge.task_def_arn:
+                # Bulk refresh can register a new revision without attaching
+                # it to a stopped service. Only retire siblings of the stored
+                # definition and only after the owned service is deleted.
+                attached = service.get("taskDefinition")
+                if attached != challenge.task_def_arn:
+                    if pending is None or not _same_worker_family(
+                        challenge, challenge.task_def_arn, attached
+                    ):
+                        return False
+                    if attached not in pending.retiring_task_definitions:
+                        pending.retiring_task_definitions.append(attached)
+                if challenge.workers is None:
+                    challenge.workers = service["desiredCount"]
+                    challenge.save(update_fields=["workers"])
+                return True
+            # An interrupted teardown may have removed scaling before the
+            # service was deleted. Reapply the current policy on renewal.
+            if renewing:
+                if setup_auto_scaling_for_service(challenge) is False:
+                    return False
+                # Registering the target can move the desired count inside
+                # the configured bounds. Recheck identity and capacity.
+                result = client.describe_services(
+                    cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+                    services=[name],
+                    include=["TAGS"],
+                )
+                services = result.get("services", [])
+                if result.get("failures") or len(services) != 1:
+                    return False
+                service = services[0]
+                if not _owns_worker_service(challenge, service):
+                    return False
+                # The service read may still predate registration. Leave
+                # this renewal pending until ECS reports a count in range.
+                minimum, maximum = _ecs_worker_bounds(challenge)
+                if not minimum <= service["desiredCount"] <= maximum:
+                    return False
+            if challenge.workers is None:
+                # Adopt a service that survived a transaction rollback.
+                challenge.workers = service["desiredCount"]
+                challenge.task_def_arn = service["taskDefinition"]
+                challenge.save(update_fields=["workers", "task_def_arn"])
+            elif challenge.workers != service["desiredCount"]:
+                # A rollout or recovery owns any pending definition change.
+                challenge.workers = service["desiredCount"]
+                challenge.save(update_fields=["workers"])
+            return True
+        if service.get("status") != "INACTIVE":
+            return False
+    elif (
+        services
+        or len(failures) != 1
+        or failures[0].get("reason") != "MISSING"
+    ):
+        return False
+
+    if challenge.workers is not None:
+        if not renewing:
+            # Finish the existing deletion path, including log cleanup.
+            return True
+        # The old definition may already be inactive after an interrupted
+        # teardown. Finish retirement before recreating with a fresh revision.
+        if retire_worker_definition(challenge, client):
+            return False
+        challenge.workers = None
+        challenge.save(update_fields=["workers"])
+    elif renewing and challenge.task_def_arn:
+        # A previous retirement may have succeeded just before rollback.
+        # Preserve a valid dormant revision, including a pinned image.
+        try:
+            definition = client.describe_task_definition(
+                taskDefinition=challenge.task_def_arn
+            )["taskDefinition"]
+        except ClientError as exc:
+            if (
+                exc.response.get("Error", {}).get("Code")
+                != "TaskDefinitionNotFound"
+            ):
+                return False
+        else:
+            if definition.get("taskDefinitionArn") != challenge.task_def_arn:
+                return False
+            if definition.get("status") == "ACTIVE":
+                return True
+            if definition.get("status") not in {
+                "INACTIVE",
+                "DELETE_IN_PROGRESS",
+            }:
+                return False
+        challenge.task_def_arn = ""
+        challenge.save(update_fields=["task_def_arn"])
+    return True
+
+
+@_guard_worker_change
 def service_manager(
-    client, challenge, num_of_tasks=None, force_new_deployment=False
+    client,
+    challenge,
+    num_of_tasks=None,
+    force_new_deployment=False,
+    *,
+    adjust_ceiling=False,
 ):
     """
     This method determines if the challenge is new or not,
@@ -1702,6 +2087,62 @@ def service_manager(
     dict: The response returned by the respective functions
         update_service_by_challenge_pk or create_service_by_challenge_pk
     """
+    if adjust_ceiling:
+        return _with_current_worker(
+            challenge, _scale_service, client=client, num_of_tasks=num_of_tasks
+        )
+    return _with_current_worker(
+        challenge,
+        _manage_service,
+        client=client,
+        num_of_tasks=num_of_tasks,
+        force_new_deployment=force_new_deployment,
+    )
+
+
+def _with_current_worker(challenge, change, **options):
+    """Own the worker from the first revision read through attachment."""
+    from .models import Challenge
+
+    if not isinstance(challenge, Challenge) or not challenge.pk:
+        return change(challenge=challenge, **options)
+    with worker_change(challenge.pk) as acquired:
+        current = (
+            Challenge.objects.filter(
+                pk=challenge.pk, workers=challenge.workers
+            ).first()
+            if acquired
+            else None
+        )
+        if current is None:
+            return {
+                "Error": "Worker settings changed or are busy. Retry the operation.",
+                "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.CONFLICT},
+            }
+        result = change(challenge=current, **options)
+        # Keep the caller's diagnostic snapshot for the conditional clear.
+        for field in (
+            "workers",
+            "max_ecs_workers",
+            "task_def_arn",
+            "worker_image_url",
+            "worker_python_version",
+        ):
+            setattr(challenge, field, getattr(current, field))
+        return result
+
+
+_UNCHANGED_CEILING = object()  # Older challenges can have a null ceiling.
+
+
+def _manage_service(
+    client,
+    challenge,
+    num_of_tasks,
+    force_new_deployment=False,
+    *,
+    previous_ceiling=_UNCHANGED_CEILING,
+):
     if challenge.workers is not None:
         response = update_service_by_challenge_pk(
             client, challenge, num_of_tasks, force_new_deployment
@@ -1713,15 +2154,37 @@ def service_manager(
         if error_code == "ServiceNotFoundException":
             if num_of_tasks == 0:
                 challenge.workers = 0
-                challenge.save()
+                challenge.save(update_fields=["workers"])
                 return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
             # num_of_tasks > 0: create the service
             challenge.workers = None
-            challenge.save()
+            # A guarded create rereads the challenge. Persist the limit
+            # already applied to the provider with the missing-service state.
+            fields = ["workers"]
+            if previous_ceiling is not _UNCHANGED_CEILING:
+                fields.append("max_ecs_workers")
+            challenge.save(update_fields=fields)
             client_token = client_token_generator(challenge.pk)
-            return create_service_by_challenge_pk(
+            response = create_service_by_challenge_pk(
                 client, challenge, client_token
             )
+            if (
+                num_of_tasks is not None
+                and num_of_tasks > 1
+                and response["ResponseMetadata"]["HTTPStatusCode"]
+                == HTTPStatus.OK
+            ):
+                # A new service starts at one. Restore the requested count.
+                response = update_service_by_challenge_pk(
+                    client, challenge, num_of_tasks
+                )
+            if (
+                previous_ceiling is not _UNCHANGED_CEILING
+                and response["ResponseMetadata"]["HTTPStatusCode"]
+                != HTTPStatus.OK
+            ):
+                challenge.max_ecs_workers = previous_ceiling
+                challenge.save(update_fields=["max_ecs_workers"])
         return response
     else:
         client_token = client_token_generator(challenge.pk)
@@ -2109,6 +2572,7 @@ def start_workers(queryset):
     failures = []
     for challenge in queryset:
         if (challenge.workers == 0) or (challenge.workers is None):
+            previous_error = challenge.evaluation_module_error
             response = service_manager(
                 client, challenge=challenge, num_of_tasks=1
             )
@@ -2121,9 +2585,8 @@ def start_workers(queryset):
                 )
                 continue
             # Clear any OOM or evaluation module error on successful start
-            if challenge.evaluation_module_error:
-                challenge.evaluation_module_error = None
-                challenge.save()
+            if challenge.evaluation_module_error == previous_error:
+                clear_observed_worker_error(challenge)
             count += 1
         else:
             response = "Please select challenge with inactive workers only."
@@ -2182,11 +2645,139 @@ def stop_workers(queryset):
     return {"count": count, "failures": failures}
 
 
+def _scale_snapshot(challenge):
+    return {
+        "queue": challenge.queue,
+        "definition": challenge.task_def_arn,
+        "workers": challenge.workers,
+        "ceiling": challenge.max_ecs_workers,
+    }
+
+
+def _confirmed_count(service, challenge):
+    if (
+        service
+        and challenge.task_def_arn
+        and service["taskDefinition"] == challenge.task_def_arn
+        and type(service.get("desiredCount")) is int
+        and service["desiredCount"] >= 0
+    ):
+        return service["desiredCount"]
+    return None
+
+
+def _reconcile_scale_timeout(client, challenge, num_of_tasks, previous):
+    """Do not compensate an ambiguous write from an immediately stale read."""
+    service = _observed_service(client, challenge)
+    if (
+        challenge.workers is not None
+        and _confirmed_count(service, challenge) == num_of_tasks
+    ):
+        challenge.workers = num_of_tasks
+        challenge.save(update_fields=["workers"])
+        return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
+
+    from jobs.challenge_updates import defer_scale
+
+    defer_scale(
+        challenge.pk,
+        {
+            "requested": num_of_tasks,
+            "previous_ceiling": previous,
+            "snapshot": _scale_snapshot(challenge),
+        },
+    )
+    return {
+        "Error": "Worker count unconfirmed. Reconciliation is pending.",
+        "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE},
+    }
+
+
+def retry_scale(challenge, pending):
+    """Confirm the original scale or compensate its bounds, never replay a stale count."""
+    from django.utils import timezone
+    from jobs.challenge_updates import request_update
+
+    request = pending.scale_request
+    if _scale_snapshot(challenge) != request["snapshot"]:
+        # A later worker change owns the new state.
+        return True
+    if (
+        settings.DEBUG
+        or not challenge.queue
+        or challenge.remote_evaluation
+        or challenge.uses_ec2_worker
+    ):
+        return False
+    service = _observed_service(get_boto3_client("ecs", aws_keys), challenge)
+    if service is None:
+        return False
+    count = _confirmed_count(service, challenge)
+    if service and count is None:
+        return False
+    if count != request["requested"]:
+        # Give a timed-out write a full sweep interval to become visible.
+        if pending.requested_at > timezone.now() - timedelta(minutes=5):
+            return False
+        if challenge.max_ecs_workers != request["previous_ceiling"]:
+            challenge.max_ecs_workers = request["previous_ceiling"]
+            if service and not setup_auto_scaling_for_service(challenge):
+                return False
+    if challenge.workers is None and service:
+        # A timed-out create may still need scaling and cleanup setup.
+        request_update(challenge.pk, "end_date", replace=False)
+    challenge.workers = count
+    challenge.save(update_fields=["workers", "max_ecs_workers"])
+    return True
+
+
+def _scale_service(client, challenge, num_of_tasks):
+    # Set the ceiling on the locked, reloaded challenge. Recovery must use
+    # that same limit if ECS loses the service between the two operations.
+    previous = challenge.max_ecs_workers
+    changed = num_of_tasks > 0 and num_of_tasks != previous
+    if changed:
+        challenge.max_ecs_workers = num_of_tasks
+        if not setup_auto_scaling_for_service(challenge):
+            challenge.max_ecs_workers = previous
+            return {
+                "Error": "Failed to update auto-scaling configuration. Workers were not scaled.",
+                "ResponseMetadata": {
+                    "HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE
+                },
+            }
+    options = {"previous_ceiling": previous} if changed else {}
+    try:
+        response = _manage_service(
+            client, challenge=challenge, num_of_tasks=num_of_tasks, **options
+        )
+    except BotoCoreError:
+        # Keep the bounds already installed on the provider until the
+        # outcome of the update (including a replacement) is known.
+        if changed:
+            challenge.save(update_fields=["max_ecs_workers"])
+        return _reconcile_scale_timeout(
+            client, challenge, num_of_tasks, previous
+        )
+    if changed:
+        if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
+            challenge.save(update_fields=["max_ecs_workers"])
+        else:
+            challenge.max_ecs_workers = previous
+            if not setup_auto_scaling_for_service(challenge):
+                logger.error(
+                    "Failed to restore auto-scaling ceiling for "
+                    "challenge %s; AWS bounds may be inconsistent.",
+                    challenge.pk,
+                )
+    return response
+
+
 def scale_workers(queryset, num_of_tasks):
     """
     The function called by the admin action method to scale all the selected workers.
 
-    Calls the service_manager method. Before calling, checks if the target scaling number is different than current.
+    Checks whether the requested capacity differs before taking worker ownership.
 
     Scaling to a non-zero count also moves the Application Auto Scaling ceiling
     to match. The scale-up policy uses ExactCapacity, so leaving a stale ceiling
@@ -2227,46 +2818,22 @@ def scale_workers(queryset, num_of_tasks):
                 {"message": response, "challenge_pk": challenge.pk}
             )
             continue
-        # Move the auto-scaling ceiling before ECS. Scaling up past a stale
-        # ceiling gets clamped back down; scaling down below one gets pushed
-        # back up, since the scale-up policy restores ExactCapacity == ceiling.
-        # A target of 0 is an idle pause, not a request to change the ceiling.
-        ceiling_changed = False
-        previous_max_ecs_workers = challenge.max_ecs_workers
-        if num_of_tasks > 0 and num_of_tasks != challenge.max_ecs_workers:
-            challenge.max_ecs_workers = num_of_tasks
-            if not setup_auto_scaling_for_service(challenge):
-                challenge.max_ecs_workers = previous_max_ecs_workers
-                failures.append(
-                    {
-                        "message": "Failed to update auto-scaling configuration. Workers were not scaled.",
-                        "challenge_pk": challenge.pk,
-                    }
-                )
-                continue
-            ceiling_changed = True
         response = service_manager(
-            client, challenge=challenge, num_of_tasks=num_of_tasks
+            client,
+            challenge=challenge,
+            num_of_tasks=num_of_tasks,
+            adjust_ceiling=True,
         )
         if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
-            if ceiling_changed:
-                challenge.max_ecs_workers = previous_max_ecs_workers
-                if not setup_auto_scaling_for_service(challenge):
-                    logger.error(
-                        "Failed to restore auto-scaling ceiling for "
-                        "challenge %s; AWS bounds may be inconsistent.",
-                        challenge.pk,
-                    )
             failures.append(
                 {"message": response["Error"], "challenge_pk": challenge.pk}
             )
             continue
-        if ceiling_changed:
-            challenge.save(update_fields=["max_ecs_workers"])
         count += 1
     return {"count": count, "failures": failures}
 
 
+@_guard_worker_change
 def scale_resources(challenge, worker_cpu_cores, worker_memory):
     """
     The function called by scale_resources_by_challenge_pk to send the AWS ECS request to update the resources used by
@@ -2367,7 +2934,7 @@ def scale_resources(challenge, worker_cpu_cores, worker_memory):
         return e.response
 
 
-def delete_workers(queryset):
+def delete_workers(queryset, *, pending=None):
     """
     The function called by the admin action method to delete all the selected workers.
 
@@ -2396,6 +2963,18 @@ def delete_workers(queryset):
     for challenge in queryset:
         if challenge.workers is not None:
             response = delete_service_by_challenge_pk(challenge=challenge)
+            if challenge.workers is None:
+                revisions = list(response.get("detached", []))
+                if pending and pending.retiring_task_definitions:
+                    revisions = pending.retiring_task_definitions + revisions
+                    pending.retiring_task_definitions = []
+                    pending.save(update_fields=["retiring_task_definitions"])
+                remaining = _retire_detached(challenge, revisions)
+                if remaining:
+                    from jobs.challenge_updates import defer_retirement
+
+                    # Admin deletes and expiry share the independent retry.
+                    defer_retirement(challenge.pk, remaining)
             if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
                 failures.append(
                     {
@@ -2469,9 +3048,7 @@ def restart_workers(queryset):
                 )
                 continue
             # Clear any OOM or evaluation module error on successful restart
-            if challenge.evaluation_module_error:
-                challenge.evaluation_module_error = None
-                challenge.save()
+            clear_observed_worker_error(challenge)
             count += 1
         else:
             response = "Please select challenges with active workers only."
@@ -2504,49 +3081,27 @@ def _file_content_changed(old_field, new_field):
 
 
 def restart_workers_signal_callback(sender, instance, field_name, **kwargs):
-    """
-    Called when either evaluation_script or test_annotation_script for challenge
-    is updated, to restart the challenge workers.
-    """
+    """Record a single restart for a change in worker input content."""
     if settings.DEBUG:
         return
+    fields = kwargs.get("update_fields")
+    if fields is not None and field_name not in fields:
+        return
+    previous = getattr(instance, f"_original_{field_name}")
+    current = getattr(instance, field_name)
+    setattr(instance, f"_original_{field_name}", current)
+    # Unchanged fields can still refer to unavailable storage. Only read
+    # file contents when the model actually received a replacement.
+    if previous is current or not _file_content_changed(previous, current):
+        return
 
-    prev = getattr(instance, f"_original_{field_name}")
-    curr = getattr(instance, f"{field_name}")
+    from jobs.challenge_updates import request_update
 
-    if field_name == "evaluation_script":
-        instance._original_evaluation_script = curr
-    elif field_name == "test_annotation":
-        instance._original_test_annotation = curr
-
-    if _file_content_changed(prev, curr):
-        challenge = None
-        if field_name == "test_annotation":
-            challenge = instance.challenge
-        else:
-            challenge = instance
-
-        response = restart_workers([challenge])
-
-        count, failures = response["count"], response["failures"]
-
-        logger.info(
-            f"The worker service for challenge {challenge.pk} was restarted, "
-            f"as {field_name} was changed."
-        )
-
-        if count != 1:
-            logger.warning(
-                f"Worker(s) for challenge {challenge.id} couldn't restart! "
-                f"Error: {failures[0]['message']}"
-            )
-        else:
-            logger.info(
-                "Workers restarted successfully for challenge %s "
-                "after %s change.",
-                challenge.id,
-                field_name,
-            )
+    challenge = (
+        instance.challenge if field_name == "test_annotation" else instance
+    )
+    if challenge.workers not in (None, 0):
+        request_update(challenge.pk, "restart")
 
 
 def get_logs_from_cloudwatch(
@@ -2649,7 +3204,7 @@ def set_log_group_retention(log_group_name, region):
             retentionInDays=settings.CHALLENGE_WORKER_LOG_RETENTION_DAYS,
         )
     except (ClientError, BotoCoreError) as e:
-        logger.exception(e)
+        logger.warning("Worker log retention failed (%s)", type(e).__name__)
 
 
 def delete_log_group(log_group_name):
@@ -2659,8 +3214,8 @@ def delete_log_group(log_group_name):
         try:
             client = get_boto3_client("logs", aws_keys)
             client.delete_log_group(logGroupName=log_group_name)
-        except Exception as e:
-            logger.exception(e)
+        except Exception:
+            logger.warning("Could not delete the worker log group.")
 
 
 def get_nodegroup_name_for_challenge(challenge_obj):
@@ -3673,10 +4228,216 @@ def create_eks_nodegroup(challenge, cluster_name):
         )
 
     construct_and_send_eks_cluster_creation_mail(challenge_obj)
-    # starting the code-upload-worker
-    client = get_boto3_client("ecs", aws_keys)
-    client_token = client_token_generator(challenge_obj.pk)
-    create_service_by_challenge_pk(client, challenge_obj, client_token)
+    request_code_upload_start(challenge_obj.pk)
+
+
+def request_code_upload_start(challenge_id):
+    """Persist only the last provisioning step before attempting ECS."""
+    from .models import PendingWorkerStart
+
+    PendingWorkerStart.objects.get_or_create(challenge_id=challenge_id)
+    _start_code_upload_service(challenge_id)
+
+
+def retry_code_upload_starts(revision, *, timeout=None):
+    """Try each start once during deploy, or a small batch on a timer."""
+    from django.utils import timezone
+
+    from .models import PendingWorkerStart, WorkerDeployment
+
+    deployment = WorkerDeployment.latest()
+    # Outstanding holds can keep a deployment open. Each start still
+    # checks the current receipt and hold under its own worker lock.
+    if not deployment or deployment.commit_id != revision:
+        return set()
+    ids = (
+        PendingWorkerStart.objects.filter(
+            challenge__is_disabled=False,
+            challenge__end_date__gt=timezone.now(),
+        )
+        .order_by("last_attempt", "pk")
+        .values_list("challenge_id", flat=True)
+    )
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if deadline is None:
+        ids = ids[:10]
+    attempted = set()
+    for challenge_id in ids:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        attempted.add(challenge_id)
+        _start_code_upload_service(challenge_id)
+    return attempted
+
+
+def _start_code_upload_service(challenge_id):
+    from django.utils import timezone
+
+    from .models import Challenge, PendingWorkerRollout, PendingWorkerStart
+
+    # Rotate busy workers to the back of the batch as well.
+    PendingWorkerStart.objects.filter(challenge_id=challenge_id).update(
+        last_attempt=timezone.now()
+    )
+    with worker_change(challenge_id) as acquired:
+        if not acquired:
+            return
+        pending = (
+            PendingWorkerStart.objects.select_related("challenge")
+            .filter(challenge_id=challenge_id)
+            .first()
+        )
+        if not pending:
+            return
+        challenge = pending.challenge
+        if (
+            not challenge.is_docker_based
+            or challenge.uses_ec2_worker
+            or challenge.remote_evaluation
+            or not challenge.approved_by_admin
+        ):
+            pending.delete()
+            return
+        if (
+            challenge.is_disabled
+            or not challenge.end_date
+            or challenge.end_date <= timezone.now()
+            or PendingWorkerRollout.requires_verification(challenge_id)
+        ):
+            return
+        creating = challenge.workers is None
+        if not creating and not pending.create_fingerprint:
+            # Duplicate provisioning of a service this request never created.
+            pending.delete()
+            return
+        try:
+            if creating:
+                client = get_boto3_client("ecs", aws_keys)
+                if client is None:
+                    return
+                response = create_service_by_challenge_pk(
+                    client,
+                    challenge,
+                    pending.request_id.hex,
+                    pending_start=pending,
+                )
+                if (
+                    response["ResponseMetadata"]["HTTPStatusCode"]
+                    != HTTPStatus.OK
+                ):
+                    return
+                # Adoption already recorded the service's actual count.
+                # Persist a fresh creation before trying either setup call.
+                if Challenge.objects.filter(
+                    pk=challenge_id, workers__isnull=True
+                ).update(workers=1):
+                    clear_observed_worker_error(challenge)
+
+            current = Challenge.objects.filter(
+                pk=challenge_id,
+                workers__isnull=False,
+                is_disabled=False,
+                approved_by_admin=True,
+                end_date__gt=timezone.now(),
+            ).first()
+            if current is None or PendingWorkerRollout.requires_verification(
+                challenge_id
+            ):
+                return
+            if setup_auto_scaling_for_service(current) is False:
+                return
+            schedule = (
+                schedule_challenge_cleanup
+                if creating
+                else update_challenge_cleanup_schedule
+            )
+            if schedule(current) is False:
+                return
+        except (BotoCoreError, ClientError):
+            logger.warning(
+                "Worker start deferred for challenge %s.", challenge_id
+            )
+            return
+        # A disable or expiry during the call must keep the request for
+        # reactivation. Never clear a newer request after a retry.
+        PendingWorkerStart.objects.filter(
+            pk=challenge_id,
+            request_id=pending.request_id,
+            challenge__is_disabled=False,
+            challenge__end_date__gt=timezone.now(),
+            challenge__workers__isnull=False,
+        ).delete()
+
+
+def _prepare_code_upload_create(client, challenge, definition, pending):
+    """Bind retries to the final ECS request, after definition registration."""
+    from django.utils import timezone
+
+    from .models import Challenge, PendingWorkerRollout
+
+    eligible = Challenge.objects.filter(
+        pk=challenge.pk,
+        queue=challenge.queue,
+        task_def_arn=challenge.task_def_arn,
+        workers__isnull=True,
+        is_disabled=False,
+        approved_by_admin=True,
+        is_docker_based=True,
+        remote_evaluation=False,
+        uses_ec2_worker=False,
+        use_fargate_spot=challenge.use_fargate_spot,
+    )
+    # The initial value is the request ID. Derive the final clientToken
+    # only once the actual task definition and network settings are known.
+    identity = uuid.uuid5(
+        pending.request_id, json.dumps(definition, sort_keys=True)
+    ).hex
+    name = definition["serviceName"]
+    if pending.create_fingerprint and pending.create_fingerprint != identity:
+        # A previous response may have been lost before another deployment
+        # replaced the definition. Do not create over an existing service.
+        result = client.describe_services(
+            cluster=definition["cluster"],
+            services=[pending.service_name],
+            include=["TAGS"],
+        )
+        services = result.get("services", [])
+        failures = result.get("failures", [])
+        if services:
+            if failures or len(services) != 1 or pending.service_name != name:
+                return _worker_change_conflict()
+            service = services[0]
+            tags = {
+                item["key"]: item["value"] for item in service.get("tags", [])
+            }
+            if (
+                service.get("status") != "ACTIVE"
+                or service.get("taskDefinition") != challenge.task_def_arn
+                or tags.get("managed_by") != "evalai"
+                or tags.get("challenge_pk") != str(challenge.pk)
+                or not eligible.filter(end_date__gt=timezone.now()).exists()
+            ):
+                return _worker_change_conflict()
+            if not eligible.filter(end_date__gt=timezone.now()).update(
+                workers=service["desiredCount"]
+            ):
+                return _worker_change_conflict()
+            challenge.workers = service["desiredCount"]
+            clear_observed_worker_error(challenge)
+            return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
+        if len(failures) != 1 or failures[0].get("reason") != "MISSING":
+            return _worker_change_conflict()
+    if pending.create_fingerprint != identity:
+        pending.create_fingerprint = identity
+        pending.service_name = name
+        pending.save(update_fields=["create_fingerprint", "service_name"])
+    definition["clientToken"] = identity
+    if (
+        PendingWorkerRollout.requires_verification(challenge.pk)
+        or not eligible.filter(end_date__gt=timezone.now()).exists()
+    ):
+        return _worker_change_conflict()
+    return None
 
 
 def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):
