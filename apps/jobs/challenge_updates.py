@@ -35,32 +35,35 @@ def enqueue_update(pk):
         logger.warning("Challenge update %s queued for later delivery.", pk)
 
 
-def _error_digest(error):
-    return hashlib.sha256(error.encode()).hexdigest() if error else ""
+def _error_digest(error, reported_at):
+    if not error:
+        return ""
+    return hashlib.sha256(
+        f"{reported_at.isoformat()}:{error}".encode()
+    ).hexdigest()
 
 
+@transaction.atomic
 def request_update(challenge_id, operation):
     # Coalesce by operation, not storage key. An identical reupload
     # under a different key still needs the original pending restart.
-    # The diagnostic may itself contain private information. A retry only
-    # needs to know whether the diagnostic predates the attempted create.
-    previous = ""
-    if operation == "end_date":
-        previous = _error_digest(
-            Challenge.objects.filter(pk=challenge_id)
-            .values_list("evaluation_module_error", flat=True)
-            .first()
-        )
     update, created = PendingChallengeUpdate.objects.update_or_create(
         challenge_id=challenge_id,
         operation=operation,
-        defaults={
-            "requested_at": timezone.now(),
-            "request_id": uuid4(),
-            "previous_error_digest": previous,
-        },
+        defaults={"requested_at": timezone.now(), "request_id": uuid4()},
     )
     if created:
+        if operation == "end_date":
+            # A later deadline edit must not replace the first observation.
+            # The provider may already have created the service on a retry.
+            observed = (
+                Challenge.objects.filter(pk=challenge_id)
+                .values_list("evaluation_module_error", "modified_at")
+                .get()
+            )
+            if observed[0]:
+                update.previous_error_digest = _error_digest(*observed)
+                update.save(update_fields=["previous_error_digest"])
         transaction.on_commit(partial(enqueue_update, update.pk))
 
 
@@ -110,7 +113,9 @@ def apply_change(challenge, operation, *, expired, previous_error_digest=""):
         if (
             missing
             and previous_error_digest
-            and _error_digest(challenge.evaluation_module_error)
+            and _error_digest(
+                challenge.evaluation_module_error, challenge.modified_at
+            )
             == previous_error_digest
         ):
             clear_observed_worker_error(challenge)
@@ -127,7 +132,10 @@ def apply_change(challenge, operation, *, expired, previous_error_digest=""):
     if challenge.workers is not None:
         return aws.delete_workers([challenge])
     if challenge.task_def_arn:
-        return aws.retire_worker_definition(challenge) is None
+        if aws.retire_worker_definition(challenge) is not None:
+            return False
+        aws.delete_log_group(aws.get_log_group_name(challenge.pk))
+        return True
 
 
 def _refresh_script(challenge):
@@ -236,9 +244,16 @@ def _process_locked_update(pk, challenge_id):
                 - timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME),
             ),
             status=Submission.SUBMITTING,
+            multipart_completed_at__isnull=True,
         ).update(status=Submission.CANCELLED, modified_at=now)
+        # Completed uploads can be dispatched after renewal. They need
+        # neither a live service nor another upload until then.
         if submissions.filter(
-            status__in=(*PENDING_STATUSES, Submission.SUBMITTING)
+            Q(status__in=PENDING_STATUSES)
+            | Q(
+                status=Submission.SUBMITTING,
+                multipart_completed_at__isnull=True,
+            )
         ).exists():
             return
     result = apply_change(

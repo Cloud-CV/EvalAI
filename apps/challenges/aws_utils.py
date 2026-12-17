@@ -1177,7 +1177,7 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
         if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
             task_def_arn = response["taskDefinition"]["taskDefinitionArn"]
             challenge.task_def_arn = task_def_arn
-            challenge.save()
+            challenge.save(update_fields=["task_def_arn"])
         return response
     except ClientError as e:
         logger.exception(e)
@@ -1198,6 +1198,19 @@ def refresh_task_definition_for_challenge(
     Deregisters the previous task definition revision after registering a new one,
     and optionally forces the ECS service to redeploy.
     """
+    return _with_current_worker(
+        challenge,
+        _refresh_task_definition,
+        commit_id=commit_id,
+        force_redeploy=force_redeploy,
+        client=client,
+        update_stopped=update_stopped,
+    )
+
+
+def _refresh_task_definition(
+    challenge, *, commit_id, force_redeploy, client, update_stopped
+):
     if challenge.uses_ec2_worker or challenge.remote_evaluation:
         return {
             "skipped": True,
@@ -1826,28 +1839,44 @@ def service_manager(
     dict: The response returned by the respective functions
         update_service_by_challenge_pk or create_service_by_challenge_pk
     """
+    return _with_current_worker(
+        challenge,
+        _manage_service,
+        client=client,
+        num_of_tasks=num_of_tasks,
+        force_new_deployment=force_new_deployment,
+    )
+
+
+def _with_current_worker(challenge, change, **options):
+    """Own the worker from the first revision read through attachment."""
     from .models import Challenge
 
     if not isinstance(challenge, Challenge) or not challenge.pk:
-        return _manage_service(
-            client, challenge, num_of_tasks, force_new_deployment
-        )
-    # A queued restart holds this reservation from before registration to
-    # the final capacity update. Never report Stop as successful mid-restart.
+        return change(challenge=challenge, **options)
     with worker_change(challenge.pk) as acquired:
-        if (
-            not acquired
-            or not Challenge.objects.filter(
+        current = (
+            Challenge.objects.filter(
                 pk=challenge.pk, workers=challenge.workers
-            ).exists()
-        ):
+            ).first()
+            if acquired
+            else None
+        )
+        if current is None:
             return {
                 "Error": "Worker settings changed or are busy. Retry the operation.",
                 "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.CONFLICT},
             }
-        return _manage_service(
-            client, challenge, num_of_tasks, force_new_deployment
-        )
+        result = change(challenge=current, **options)
+        # Keep the caller's diagnostic snapshot for the conditional clear.
+        for field in (
+            "workers",
+            "task_def_arn",
+            "worker_image_url",
+            "worker_python_version",
+        ):
+            setattr(challenge, field, getattr(current, field))
+        return result
 
 
 def _manage_service(client, challenge, num_of_tasks, force_new_deployment):
@@ -2784,8 +2813,8 @@ def delete_log_group(log_group_name):
         try:
             client = get_boto3_client("logs", aws_keys)
             client.delete_log_group(logGroupName=log_group_name)
-        except Exception as e:
-            logger.exception(e)
+        except Exception:
+            logger.warning("Could not delete the worker log group.")
 
 
 def get_nodegroup_name_for_challenge(challenge_obj):

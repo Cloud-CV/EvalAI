@@ -3776,14 +3776,9 @@ class TestGetLogsFromCloudwatch(TestCase):
             logGroupName="test-log-group"
         )
 
-        # Retrieve the actual arguments passed to logger.exception
-        args, kwargs = mock_logger.exception.call_args
-
-        # Check if the first argument of logger.exception contains the correct
-        # message
-        self.assertTrue(
-            "Delete failed" in str(args[0]),
-            f"Expected 'Delete failed' in {args[0]}",
+        mock_logger.exception.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Could not delete the worker log group."
         )
 
     @patch("challenges.aws_utils.get_boto3_client")

@@ -763,7 +763,9 @@ class ChallengeCreationTests(TransactionTestCase):
         self.cleanup = self.mock_call(
             "challenges.aws_utils.cleanup_auto_scaling_for_service"
         )
-        self.mock_call("challenges.aws_utils.delete_log_group")
+        self.remove_logs = self.mock_call(
+            "challenges.aws_utils.delete_log_group"
+        )
         self.schedule = self.mock_call(
             "challenges.aws_utils.schedule_challenge_cleanup"
         )
@@ -813,12 +815,14 @@ class ChallengeCreationTests(TransactionTestCase):
         challenge.refresh_from_db()
         self.assertIsNone(challenge.workers)
         self.assertEqual(challenge.task_def_arn, "current")
+        self.remove_logs.assert_not_called()
         self.deliver(pending=False)
         challenge.refresh_from_db()
         self.assertEqual(challenge.task_def_arn, "")
         self.assertEqual(self.ecs.deregister_task_definition.call_count, 2)
         self.ecs.delete_service.assert_called_once()
         self.cleanup.assert_called_once()
+        self.remove_logs.assert_called_once()
 
     def test_disabled_challenge_still_finishes_cleanup(self):
         self.worker_update(disabled=True)
@@ -894,8 +898,13 @@ class ChallengeCreationTests(TransactionTestCase):
 
         challenge = self.worker_update(workers=None, expired=False)
         rows = Challenge.objects.filter(pk=challenge.pk)
+        self.pending.delete()
         rows.update(evaluation_module_error="previous")
-        request_update(challenge.pk, "end_date")
+        with patch.object(apply_pending_challenge_update, "delay"):
+            request_update(challenge.pk, "end_date")
+        self.pending = PendingChallengeUpdate.objects.get(
+            challenge=challenge, operation="end_date"
+        )
         self.ecs.describe_services.side_effect = [
             self.missing,
             self.active,
@@ -922,6 +931,17 @@ class ChallengeCreationTests(TransactionTestCase):
         self.deliver(pending=False)
         self.assertEqual(rows.get().workers, 1)
         self.assertEqual(rows.get().evaluation_module_error, "more recent")
+        self.ecs.create_service.assert_called_once()
+
+    def test_deadline_edit_preserves_the_original_renewal_diagnostic(self):
+        from jobs.challenge_updates import request_update
+
+        rows = self.rollback_renewal()
+        rows.update(evaluation_module_error="new report")
+        request_update(rows.get().pk, "end_date")
+        self.deliver(pending=False)
+        self.assertEqual(rows.get().workers, 1)
+        self.assertEqual(rows.get().evaluation_module_error, "new report")
         self.ecs.create_service.assert_called_once()
 
     def test_renewal_reuses_a_service_created_before_a_rollback(self):
@@ -1258,6 +1278,45 @@ class ChallengeCreationTests(TransactionTestCase):
         self.ecs.delete_service.assert_called_once()
         self.assertEqual(row.get().status, Submission.CANCELLED)
 
+    def test_completed_upload_can_wait_for_renewal_without_holding_teardown(
+        self,
+    ):
+        from jobs.admission import accept_multipart
+        from jobs.models import Submission
+        from participants.models import ParticipantTeam
+
+        now = timezone.now()
+        challenge = self.worker_update()
+        team = ParticipantTeam.objects.create(
+            team_name="Team", created_by=self.user
+        )
+        phase = ChallengePhase.objects.create(
+            challenge=challenge,
+            name="Run",
+            codename="run",
+            start_date=now - timedelta(days=1),
+            end_date=now + timedelta(days=1),
+        )
+        row = Submission.objects.create(
+            challenge_phase=phase, participant_team=team, created_by=self.user
+        )
+        rows = Submission.objects.filter(pk=row.pk)
+        rows.update(
+            status=Submission.SUBMITTING,
+            multipart_completed_at=now - timedelta(days=2),
+            multipart_expires_at=now - timedelta(minutes=1),
+        )
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+        self.assertEqual(rows.get().status, Submission.SUBMITTING)
+        Challenge.objects.filter(pk=challenge.pk).update(
+            start_date=now - timedelta(days=1),
+            end_date=now + timedelta(days=1),
+        )
+        accepted = accept_multipart(rows.get())
+        self.assertEqual(rows.get().scoring_publish_pending_since, accepted)
+        self.assertEqual(rows.get().status, Submission.SUBMITTED)
+
     def test_renewal_cannot_turn_into_teardown_after_skipping_the_drain_check(
         self,
     ):
@@ -1336,12 +1395,22 @@ class ChallengeCreationTests(TransactionTestCase):
         self.ecs.update_service.side_effect = change
         self.deliver(pending=True)
         self.deliver(pending=False)
+        self.assertEqual(
+            [
+                call.kwargs["desiredCount"]
+                for call in self.ecs.update_service.call_args_list
+            ],
+            [0, 0],
+        )
         update = self.ecs.update_service.call_args.kwargs
         self.assertEqual(update["taskDefinition"], "replacement")
         self.assertEqual(update["desiredCount"], 0)
         self.assertEqual(rows.get().workers, 0)
         self.ecs.create_service.assert_not_called()
         result = start_workers([rows.get()])
+        self.assertEqual(
+            self.ecs.update_service.call_args.kwargs["desiredCount"], 1
+        )
         self.assertEqual(result["count"], 1)
         self.assertEqual(rows.get().workers, 1)
         self.assertEqual(rows.get().task_def_arn, "replacement")
@@ -1357,6 +1426,69 @@ class ChallengeCreationTests(TransactionTestCase):
         self.ecs.update_service.side_effect = report
         self.deliver(pending=False)
         self.assertEqual(rows.get().evaluation_module_error, "new diagnostic")
+
+    def test_repeated_diagnostic_survives_an_inflight_restart(self):
+        rows = self.prepare_restart(1)
+        rows.update(evaluation_module_error="same diagnostic")
+        url = reverse(
+            "challenges:update_evaluation_module_error",
+            kwargs={"challenge_pk": rows.get().pk},
+        )
+        results = []
+
+        def report(**kwargs):
+            with patch(
+                "challenges.views._authenticate_lambda_request",
+                return_value=None,
+            ):
+                results.append(
+                    APIClient()
+                    .patch(
+                        url,
+                        {"evaluation_module_error": "same diagnostic"},
+                        format="json",
+                    )
+                    .status_code
+                )
+            return self.success
+
+        self.ecs.update_service.side_effect = report
+        self.deliver(pending=False)
+        self.assertEqual(results, [200])
+        self.assertEqual(rows.get().evaluation_module_error, "same diagnostic")
+
+    @skipUnless(connection.vendor == "postgresql", "PostgreSQL session locks")
+    def test_manual_refresh_cannot_register_while_restart_owns_the_worker(
+        self,
+    ):
+        from challenges.aws_utils import (
+            refresh_task_definition_for_challenge,
+            restart_workers,
+        )
+        from challenges.worker_changes import worker_change
+
+        rows = self.prepare_restart(1)
+
+        def manual():
+            try:
+                self.assertEqual(restart_workers([rows.get()])["count"], 0)
+                result = refresh_task_definition_for_challenge(
+                    rows.get(), force_redeploy=False
+                )
+                self.assertEqual(
+                    result["ResponseMetadata"]["HTTPStatusCode"], 409
+                )
+            finally:
+                connection.close()
+
+        with worker_change(rows.get().pk) as acquired:
+            self.assertTrue(acquired)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(manual).result(timeout=10)
+        self.assertEqual(rows.get().task_def_arn, "current")
+        self.ecs.register_task_definition.assert_not_called()
+        self.ecs.deregister_task_definition.assert_not_called()
+        self.ecs.update_service.assert_not_called()
 
     @skipUnless(connection.vendor == "postgresql", "PostgreSQL row locks")
     def test_admin_restart_releases_rows_during_ecs_and_keeps_new_edits(self):
