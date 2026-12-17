@@ -13,6 +13,7 @@ from .admin_filters import (
     TopActiveChallengesFilter,
 )
 from .models import Submission
+from .publication import submission_publication
 from .sender import publish_submission_message
 from .utils import handle_submission_rerun
 
@@ -78,14 +79,17 @@ class SubmissionAdmin(ImportExportTimeStampedAdmin):
         skipped = 0
         for submission in queryset:
             challenge = submission.challenge_phase.challenge
-            if PendingWorkerRollout.blocks(challenge.pk):
-                skipped += 1
-                continue
-            if challenge.pk not in challenges_checked:
-                ensure_workers_for_submission(challenge)
-                challenges_checked.add(challenge.pk)
-            message = handle_submission_rerun(submission, Submission.CANCELLED)
-            publish_submission_message(message)
+            with submission_publication():
+                if PendingWorkerRollout.blocks(challenge.pk):
+                    skipped += 1
+                    continue
+                if challenge.pk not in challenges_checked:
+                    ensure_workers_for_submission(challenge)
+                    challenges_checked.add(challenge.pk)
+                message = handle_submission_rerun(
+                    submission, Submission.CANCELLED
+                )
+                publish_submission_message(message)
             trigger_eks_node_autoscale(
                 challenge.pk,
                 trigger_source="submission_created",

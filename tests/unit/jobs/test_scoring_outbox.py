@@ -9,6 +9,7 @@ from django.core.files.storage import Storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from jobs.models import Submission
 from jobs.scoring_outbox import (
+    SCORABLE_STATUSES,
     SCORING_PUBLISH_GRACE,
     queue_for_scoring,
     queue_pending_scoring,
@@ -260,14 +261,19 @@ class ScoringOutboxTest(CodeUploadPendingTestCase):
             found = list(queryset)
             real_filter(pk=submission.pk).update(status=Submission.FINISHED)
             pending = mock.MagicMock()
-            pending.select_related.return_value = found
+            pending.exclude.return_value.select_related.return_value = found
             return pending
 
         with mock.patch.object(
             Submission.objects, "filter", side_effect=filter_then_finish
-        ):
+        ) as query:
             self.assertEqual(queue_pending_scoring(now=self.now), [])
 
+        query.assert_any_call(
+            pk=submission.pk,
+            status__in=SCORABLE_STATUSES,
+            scoring_publish_pending_since=submission.scoring_publish_pending_since,
+        )
         mock_publish.assert_not_called()
 
     @mock.patch(PUBLISH)

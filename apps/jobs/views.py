@@ -91,6 +91,7 @@ from .constants import submission_status_to_exclude
 from .downloads import is_url_valid
 from .filters import SubmissionFilter
 from .models import Submission
+from .publication import submission_publication
 from .s3_retention import (
     build_submission_artifact_s3_tags,
     enqueue_submission_artifact_retention_tagging,
@@ -438,15 +439,19 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 return Response(
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
-            download_file_and_publish_submission_message.apply_async(
-                args=(
-                    request.data,
-                    request.user.id,
-                    request.method,
-                    challenge_phase_id,
-                ),
-                argsrepr="(submission URL and metadata omitted)",
-            )
+            with submission_publication():
+                paused = response_if_workers_updating(challenge)
+                if paused is not None:
+                    return paused
+                download_file_and_publish_submission_message.apply_async(
+                    args=(
+                        request.data,
+                        request.user.id,
+                        request.method,
+                        challenge_phase_id,
+                    ),
+                    argsrepr="(submission URL and metadata omitted)",
+                )
             response_data = {
                 "message": "Please wait while your submission being evaluated!",
                 **deferred_visibility(challenge_phase),
@@ -505,38 +510,44 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 )
 
         if serializer.is_valid():
-            select_after_dispatch = (
-                challenge_phase.is_restricted_to_select_one_submission
-                and serializer.validated_data.get("is_public") is True
-            )
-            if select_after_dispatch:
-                # The worker needs a committed input, but a failed dispatch
-                # must leave the team's previous result selected.
-                upload_version = reserve_upload_selection(
-                    participant_team, challenge_phase
+            with submission_publication():
+                paused = response_if_workers_updating(challenge)
+                if paused is not None:
+                    return paused
+                select_after_dispatch = (
+                    challenge_phase.is_restricted_to_select_one_submission
+                    and serializer.validated_data.get("is_public") is True
                 )
-                submission = serializer.save(is_public=False)
-            else:
-                submission = save_submission_selection(
-                    serializer, participant_team, challenge_phase
-                )
-            enqueue_submission_artifact_retention_tagging(
-                submission, [submission.input_file.name]
-            )
-            message["submission_pk"] = submission.id
-            if select_after_dispatch:
-                pending = remember_upload_selection(submission, upload_version)
-                if not publish_submission_message(message, notify=False):
-                    pending.delete()
-                    return Response(
-                        {"error": "Could not queue submission."},
-                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                if select_after_dispatch:
+                    # The worker needs a committed input, but a failed dispatch
+                    # must leave the team's previous result selected.
+                    upload_version = reserve_upload_selection(
+                        participant_team, challenge_phase
                     )
-                submission = confirm_upload_selection(pending)
-                serializer.instance = submission
-                notify_submission(challenge, submission)
-            else:
-                publish_submission_message(message)
+                    submission = serializer.save(is_public=False)
+                else:
+                    submission = save_submission_selection(
+                        serializer, participant_team, challenge_phase
+                    )
+                enqueue_submission_artifact_retention_tagging(
+                    submission, [submission.input_file.name]
+                )
+                message["submission_pk"] = submission.id
+                if select_after_dispatch:
+                    pending = remember_upload_selection(
+                        submission, upload_version
+                    )
+                    if not publish_submission_message(message, notify=False):
+                        pending.delete()
+                        return Response(
+                            {"error": "Could not queue submission."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                    submission = confirm_upload_selection(pending)
+                    serializer.instance = submission
+                    notify_submission(challenge, submission)
+                else:
+                    publish_submission_message(message)
             response_data = serializer.data
             trigger_eks_node_autoscale(
                 challenge_id,
@@ -2504,12 +2515,13 @@ def re_run_submission(request, submission_pk):
         }
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
-    paused = response_if_workers_updating(challenge)
-    if paused is not None:
-        return paused
+    with submission_publication():
+        paused = response_if_workers_updating(challenge)
+        if paused is not None:
+            return paused
 
-    message = handle_submission_rerun(submission, Submission.CANCELLED)
-    publish_submission_message(message)
+        message = handle_submission_rerun(submission, Submission.CANCELLED)
+        publish_submission_message(message)
     trigger_eks_node_autoscale(
         challenge.pk,
         trigger_source="submission_created",
@@ -2586,13 +2598,14 @@ def resume_submission(request, submission_pk):
         }
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
-    paused = response_if_workers_updating(challenge)
-    if paused is not None:
-        return paused
+    with submission_publication():
+        paused = response_if_workers_updating(challenge)
+        if paused is not None:
+            return paused
 
-    previous_submission_status = submission.status
-    message = handle_submission_resume(submission, Submission.RESUMING)
-    publish_submission_message(message)
+        previous_submission_status = submission.status
+        message = handle_submission_resume(submission, Submission.RESUMING)
+        publish_submission_message(message)
     trigger_eks_node_autoscale(
         challenge.pk,
         trigger_source="submission_status_changed",
@@ -3680,7 +3693,11 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
         "challenge_pk": challenge.pk,
     }
 
-    publish_submission_message(submission_message)
+    with submission_publication():
+        paused = response_if_workers_updating(challenge)
+        if paused is not None:
+            return paused
+        publish_submission_message(submission_message)
     trigger_eks_node_autoscale(
         challenge.pk,
         trigger_source="submission_created",

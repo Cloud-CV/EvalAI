@@ -153,9 +153,11 @@ from .models import (
     ChallengeSponsor,
     ChallengeTemplate,
     LeaderboardData,
+    PendingWorkerRollout,
     PWCChallengeLeaderboard,
     StarChallenge,
     UserInvitation,
+    WorkerRecovery,
 )
 from .permissions import IsChallengeCreator
 from .queryset import get_submissions_queryset
@@ -5994,6 +5996,7 @@ def get_autoscale_eligible_challenges(request):
 @throttle_classes([])
 @permission_classes(())
 @authentication_classes(())
+@transaction.atomic
 def update_evaluation_module_error(request, challenge_pk):
     """
     Internal API endpoint for Lambda functions to update evaluation_module_error
@@ -6007,21 +6010,70 @@ def update_evaluation_module_error(request, challenge_pk):
     if auth_error:
         return auth_error
 
-    # Validate request body
     error_message = request.data.get("evaluation_module_error")
-    if error_message is None:
+    starting = "remaining_ms" in request.data
+    recovery_id = request.data.get("recovery_id")
+    if starting or recovery_id is not None:
+        try:
+            recovery_id = uuid.UUID(str(recovery_id))
+        except ValueError:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+    if not starting and error_message is None:
         return Response(
             {"error": "evaluation_module_error field is required."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
     try:
-        challenge = Challenge.objects.get(pk=challenge_pk)
+        challenge = Challenge.objects.select_for_update().get(pk=challenge_pk)
     except Challenge.DoesNotExist:
         return Response(
             {"error": f"Challenge with pk {challenge_pk} not found."},
             status=status.HTTP_404_NOT_FOUND,
         )
+
+    # The deployment command takes this same challenge lock before it
+    # establishes a hold. One writer can own the ECS change at a time.
+    if starting:
+        remaining = request.data["remaining_ms"]
+        if type(remaining) is not int or not 0 < remaining <= 7200000:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        if (
+            not challenge.task_def_arn
+            or challenge.task_def_arn
+            != request.data.get("source_task_def_arn")
+            or challenge.is_disabled
+            or PendingWorkerRollout.blocks(challenge.pk)
+            or WorkerRecovery.active().filter(challenge=challenge).exists()
+        ):
+            return Response(status=status.HTTP_409_CONFLICT)
+        WorkerRecovery.objects.update_or_create(
+            challenge=challenge,
+            defaults={
+                "recovery_id": recovery_id,
+                "source_task_def_arn": challenge.task_def_arn,
+                "expires_at": timezone.now()
+                + timedelta(milliseconds=remaining, minutes=1),
+            },
+        )
+        return Response({"reserved": True})
+
+    if recovery_id is not None:
+        completed, _ = (
+            WorkerRecovery.active()
+            .filter(
+                challenge=challenge,
+                recovery_id=recovery_id,
+                source_task_def_arn=challenge.task_def_arn,
+            )
+            .delete()
+        )
+        if not completed:
+            return Response(status=status.HTTP_409_CONFLICT)
+    elif request.data.get("task_def_arn") is not None:
+        # A delayed response from an older Lambda cannot overwrite a
+        # verified definition, even after its rollout hold has cleared.
+        return Response(status=status.HTTP_409_CONFLICT)
 
     redact = WorkerLogRedactor(
         (challenge.aws_access_key_id, challenge.aws_secret_access_key)

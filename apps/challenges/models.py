@@ -958,6 +958,21 @@ def handle_end_date_change_for_challenge(sender, instance, created, **kwargs):
                 aws.delete_workers([challenge])
 
 
+class WorkerRecovery(models.Model):
+    """One active memory recovery per service, bounded by the invocation lifetime."""
+
+    challenge = models.OneToOneField(
+        Challenge, on_delete=models.CASCADE, related_name="+", primary_key=True
+    )
+    recovery_id = models.UUIDField()
+    source_task_def_arn = models.CharField(max_length=2048)
+    expires_at = models.DateTimeField()
+
+    @classmethod
+    def active(cls):
+        return cls.objects.filter(expires_at__gt=timezone.now())
+
+
 class PendingWorkerRollout(models.Model):
     """Block new work independently of the host's challenge and phase settings."""
 

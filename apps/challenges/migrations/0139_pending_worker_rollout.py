@@ -14,6 +14,24 @@ class Migration(migrations.Migration):
 
     operations = [
         migrations.CreateModel(
+            name="WorkerRecovery",
+            fields=[
+                (
+                    "challenge",
+                    models.OneToOneField(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        primary_key=True,
+                        related_name="+",
+                        serialize=False,
+                        to="challenges.Challenge",
+                    ),
+                ),
+                ("recovery_id", models.UUIDField()),
+                ("source_task_def_arn", models.CharField(max_length=2048)),
+                ("expires_at", models.DateTimeField()),
+            ],
+        ),
+        migrations.CreateModel(
             name="PendingWorkerRollout",
             fields=[
                 (

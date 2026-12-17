@@ -1,10 +1,22 @@
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
 from io import StringIO
+from time import monotonic, sleep
+from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
-from challenges.models import Challenge, PendingWorkerRollout
+from challenges.models import Challenge, ChallengePhase, PendingWorkerRollout
+from django.contrib.auth.models import User
 from django.core.management import CommandError, call_command
+from django.db import connection
+from django.test import TransactionTestCase
 from django.urls import reverse
+from django.utils import timezone
+from hosts.models import ChallengeHostTeam
 from jobs.models import Submission
+from jobs.scoring_outbox import queue_for_scoring
+from participants.models import ParticipantTeam
 from rest_framework import status
 
 from tests.unit.jobs.test_views import SubmissionAPIFixtures
@@ -40,10 +52,10 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
     def test_prepare_stops_direct_and_url_submissions(self, publish, download):
         self.run_rollout("prepare")
         for payload in (
-            {"input_file": self.input_file},
+            {"status": "submitting", "input_file": self.input_file},
             {"file_url": "https://files.invalid/submission"},
         ):
-            response = self.client.post(self.url, payload)
+            response = self.client.post(self.url, payload, format="multipart")
             self.assertEqual(
                 response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE
             )
@@ -53,6 +65,32 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         publish.assert_not_called()
         self.challenge.refresh_from_db()
         self.assertFalse(self.challenge.is_submission_paused)
+        self.assertFalse(self.challenge_phase.submissions.exists())
+
+    @patch("jobs.views.is_url_valid", return_value=True)
+    @patch(
+        "jobs.views.download_file_and_publish_submission_message.apply_async"
+    )
+    @patch("jobs.views.publish_submission_message")
+    def test_hold_after_validation_prevents_new_work(
+        self, publish, download, validate
+    ):
+        for payload in (
+            {"status": "submitting", "input_file": self.input_file},
+            {"file_url": "https://files.invalid/submission"},
+        ):
+            with patch.object(
+                PendingWorkerRollout, "blocks", side_effect=(False, True)
+            ) as blocks:
+                response = self.client.post(
+                    self.url, payload, format="multipart"
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE
+                )
+                self.assertEqual(blocks.call_count, 2)
+        publish.assert_not_called()
+        download.assert_not_called()
         self.assertFalse(self.challenge_phase.submissions.exists())
 
     @patch("jobs.views.ensure_workers_for_submission")
@@ -288,3 +326,338 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         with self.assertRaises(CommandError):
             self.run_rollout("deploy")
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_expiry_during_deployment_does_not_strand_accepted_work(
+        self, workers
+    ):
+        self.run_rollout("prepare")
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            end_date=timezone.now()
+        )
+        workers.return_value.deploy.return_value.definition = "verified"
+        workers.return_value.ready.return_value = True
+        self.run_rollout("deploy")
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.task_def_arn, "verified")
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+
+    def test_retry_replaces_expired_external_hold_and_requires_confirmation(
+        self,
+    ):
+        self.run_rollout("prepare")
+        stale = PendingWorkerRollout.objects.get()
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            end_date=timezone.now(), remote_evaluation=True
+        )
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        replacement = PendingWorkerRollout.objects.get()
+        self.assertNotEqual(stale.pk, replacement.pk)
+        with self.assertRaises(CommandError):
+            self.run_rollout("confirm", hold_id=stale.pk)
+        self.run_rollout("confirm", hold_id=replacement.pk)
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+
+    def another_challenge(self):
+        return Challenge.objects.create(
+            title="Another challenge",
+            creator=self.challenge_host_team,
+            start_date=self.challenge.start_date,
+            end_date=self.challenge.end_date,
+            workers=1,
+        )
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_worker_drift_does_not_block_other_verified_challenges(
+        self, workers
+    ):
+        other = self.another_challenge()
+        self.run_rollout("prepare")
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+
+        def drift(target):
+            Challenge.objects.filter(pk=self.challenge.pk).update(
+                task_def_arn="restarted"
+            )
+            return True
+
+        manager.ready.side_effect = drift
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        self.assertEqual(
+            PendingWorkerRollout.objects.get().challenge_id, self.challenge.pk
+        )
+        other.refresh_from_db()
+        self.assertEqual(other.task_def_arn, "verified")
+        # A retry should leave already verified services alone.
+        manager.reset_mock()
+        manager.ready.side_effect = None
+        manager.ready.return_value = True
+        self.run_rollout("deploy")
+        manager.deploy.assert_called_once_with(self.challenge)
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_one_provider_failure_does_not_block_other_services(self, workers):
+        other = self.another_challenge()
+        self.run_rollout("prepare")
+        manager = workers.return_value
+        manager.deploy.side_effect = [
+            RuntimeError("private provider error"),
+            manager.deploy.return_value,
+        ]
+        manager.deploy.return_value.definition = "verified"
+        manager.ready.return_value = True
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        self.assertNotIn("private provider error", self.output.getvalue())
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertFalse(PendingWorkerRollout.blocks(other.pk))
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_disabling_a_challenge_does_not_restart_it_or_block_peers(
+        self, workers
+    ):
+        other = self.another_challenge()
+        self.run_rollout("prepare")
+        Challenge.objects.filter(pk=self.challenge.pk).update(is_disabled=True)
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+        manager.ready.return_value = True
+        self.run_rollout("deploy")
+        manager.deploy.assert_called_once_with(other)
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertFalse(PendingWorkerRollout.blocks(other.pk))
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            is_disabled=False
+        )
+        self.run_rollout("deploy")
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+
+    def test_rollback_guard_requires_both_holds_and_pending_scoring_to_clear(
+        self,
+    ):
+        self.run_rollout("prepare")
+        with self.assertRaisesRegex(CommandError, "hold"):
+            self.run_rollout("check-rollback")
+        PendingWorkerRollout.objects.all().delete()
+        submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.user1,
+            scoring_publish_pending_since=timezone.now(),
+        )
+        with self.assertRaisesRegex(CommandError, "scoring"):
+            self.run_rollout("check-rollback")
+        Submission.objects.filter(pk=submission.pk).update(
+            scoring_publish_pending_since=None
+        )
+        self.run_rollout("check-rollback")
+
+    def recovery_request(self, **data):
+        url = reverse(
+            "challenges:update_evaluation_module_error",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+        with patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            return self.client.patch(url, data, format="json").status_code
+
+    def begin_recovery(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            task_def_arn="original"
+        )
+        return {
+            "recovery_id": str(uuid4()),
+            "source_task_def_arn": "original",
+            "remaining_ms": 90000,
+        }
+
+    def test_recovery_cannot_replace_the_verified_definition_without_a_reservation(
+        self,
+    ):
+        self.assertEqual(
+            self.recovery_request(
+                task_def_arn="stale", evaluation_module_error="Old event"
+            ),
+            409,
+        )
+        self.assertEqual(
+            self.recovery_request(recovery_id="invalid", remaining_ms=60000),
+            400,
+        )
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_recovery_and_rollout_cannot_both_replace_a_service(self, workers):
+        recovery = self.begin_recovery()
+        self.assertEqual(self.recovery_request(**recovery), 200)
+        self.assertEqual(self.recovery_request(**recovery), 409)
+        self.run_rollout("prepare")
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        workers.assert_not_called()
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
+        completed = {
+            "recovery_id": recovery["recovery_id"],
+            "evaluation_module_error": "Memory adjusted",
+            "task_def_arn": "resized",
+            "worker_memory": 4096,
+        }
+        self.assertEqual(self.recovery_request(**completed), 200)
+        self.assertEqual(self.recovery_request(**completed), 409)
+        self.assertEqual(
+            self.recovery_request(
+                **{**recovery, "source_task_def_arn": "resized"}
+            ),
+            409,
+        )
+        workers.return_value.deploy.return_value.definition = "deployed"
+        workers.return_value.ready.return_value = True
+        self.run_rollout("deploy")
+        self.assertEqual(
+            workers.return_value.deploy.call_args.args[0].task_def_arn,
+            "resized",
+        )
+        self.assertEqual(self.recovery_request(**recovery), 409)
+        self.assertEqual(self.recovery_request(**completed), 409)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.task_def_arn, "deployed")
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_aborted_recovery_cannot_hold_up_a_later_deployment(self, workers):
+        from challenges.models import WorkerRecovery
+
+        recovery = self.begin_recovery()
+        for invalid in (0, -1, "not an interval", 1000000000):
+            recovery["remaining_ms"] = invalid
+            self.assertEqual(self.recovery_request(**recovery), 400)
+        recovery["remaining_ms"] = 12000
+        self.assertEqual(self.recovery_request(**recovery), 200)
+        with self.assertRaisesRegex(CommandError, "recovery"):
+            self.run_rollout("check-rollback")
+        WorkerRecovery.objects.update(expires_at=timezone.now())
+        self.run_rollout("prepare")
+        workers.return_value.deploy.return_value.definition = "deployed"
+        workers.return_value.ready.return_value = True
+        self.run_rollout("deploy")
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=recovery["recovery_id"],
+                task_def_arn="abandoned",
+                evaluation_module_error="Late callback",
+            ),
+            409,
+        )
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+
+
+@skipUnless(
+    connection.vendor == "postgresql", "Requires PostgreSQL lock inspection"
+)
+class PublicationDuringRolloutTest(TransactionTestCase):
+    revision = "b" * 40
+
+    def setUp(self):
+        user = User.objects.create_user("publisher")
+        team = ChallengeHostTeam.objects.create(
+            team_name="Host", created_by=user
+        )
+        participants = ParticipantTeam.objects.create(
+            team_name="Team", created_by=user
+        )
+        now = timezone.now()
+        self.challenge = Challenge.objects.create(
+            title="Scoring",
+            creator=team,
+            workers=1,
+            start_date=now - timedelta(days=1),
+            end_date=now + timedelta(days=1),
+        )
+        phase = ChallengePhase.objects.create(
+            name="Scoring",
+            codename="phase",
+            challenge=self.challenge,
+            start_date=self.challenge.start_date,
+            end_date=self.challenge.end_date,
+        )
+        self.submission = Submission.objects.create(
+            participant_team=participants,
+            challenge_phase=phase,
+            created_by=user,
+            scoring_publish_pending_since=now,
+        )
+        revision = patch.dict("os.environ", EVALAI_GIT_REVISION=self.revision)
+        revision.start()
+        self.addCleanup(revision.stop)
+
+    def test_prepare_waits_for_in_flight_publication(self):
+        backend = Future()
+
+        def prepare():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend.set_result(cursor.fetchone()[0])
+                call_command(
+                    "worker_rollout",
+                    "prepare",
+                    commit_id=self.revision,
+                    stdout=StringIO(),
+                )
+            finally:
+                connection.close()
+
+        def publish(message):
+            nonlocal preparing
+            preparing = pool.submit(prepare)
+            pid = backend.result(timeout=10)
+            deadline = monotonic() + 10
+            with connection.cursor() as cursor:
+                while not preparing.done():
+                    cursor.execute(
+                        "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",
+                        [pid],
+                    )
+                    if cursor.fetchone()[0]:
+                        return
+                    self.assertLess(monotonic(), deadline)
+                    sleep(0.01)
+            preparing.result()
+            self.fail(
+                "Preparation committed while a send was still in flight."
+            )
+
+        preparing = None
+        with ThreadPoolExecutor(max_workers=1) as pool, patch(
+            "jobs.scoring_outbox.publish_submission_message",
+            side_effect=publish,
+        ) as send:
+            when = self.submission.scoring_publish_pending_since
+            self.assertTrue(queue_for_scoring(self.submission, when))
+            preparing.result(timeout=10)
+            self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+            self.submission.refresh_from_db()
+            self.assertIsNone(self.submission.scoring_publish_pending_since)
+            self.assertFalse(queue_for_scoring(self.submission, when))
+            send.assert_called_once()
+
+    @patch(
+        "jobs.scoring_outbox.publish_submission_message",
+        side_effect=RuntimeError,
+    )
+    def test_failed_send_does_not_leak_a_session_lock(self, send):
+        with self.assertRaises(RuntimeError):
+            queue_for_scoring(
+                self.submission, self.submission.scoring_publish_pending_since
+            )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'"
+            )
+            self.assertEqual(cursor.fetchone()[0], 0)
+        self.submission.refresh_from_db()
+        self.assertIsNotNone(self.submission.scoring_publish_pending_since)

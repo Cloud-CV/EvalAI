@@ -18,6 +18,7 @@ from challenges.models import PendingWorkerRollout
 from django.utils import timezone
 
 from .models import Submission
+from .publication import submission_publication
 from .sender import publish_submission_message
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ def queue_downloaded_submission(submission, pending_since):
     return True
 
 
+@submission_publication()
 def queue_for_scoring(submission, pending_since):
     """Queue a scoring message for the saved file.
 
