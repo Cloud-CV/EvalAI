@@ -707,6 +707,162 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertTrue(PendingWorkerRollout.blocks(other.pk))
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
 
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_code_upload_start_survives_verification_and_service_failure(
+        self, workers, client, scaling, schedule
+    ):
+        from challenges import aws_utils as aws
+        from jobs.tasks import verify_new_worker_activations
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(is_disabled=True)
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        rows.update(
+            is_disabled=False,
+            is_docker_based=True,
+            workers=None,
+            queue="example",
+        )
+        create = client.return_value.create_service
+        create.side_effect = [
+            {"ResponseMetadata": {"HTTPStatusCode": 503}},
+            {"ResponseMetadata": {"HTTPStatusCode": 200}},
+        ]
+        with patch.object(
+            aws, "create_nodegroup_for_challenge"
+        ) as provision, patch.object(
+            aws, "construct_and_send_eks_cluster_creation_mail"
+        ) as notify, patch.object(
+            aws, "start_on_demand_fallback_sync", return_value=None
+        ), patch(
+            "challenges.utils.get_aws_credentials_for_challenge",
+            return_value={},
+        ), patch.object(
+            aws, "get_worker_instance_types", return_value=["type"]
+        ):
+            payload = aws.serializers.serialize("json", [rows.get()])
+            aws.create_eks_nodegroup(payload, "example")
+            create.assert_not_called()
+            manager = workers.return_value
+            manager.deploy.return_value.definition = "verified"
+            manager.deploy.return_value.dormant = True
+            manager.ready.return_value = True
+            verify_new_worker_activations()
+            self.assertEqual(create.call_count, 1)
+            self.assertEqual(
+                create.call_args.kwargs["taskDefinition"], "verified"
+            )
+            self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+            with self.assertRaises(CommandError):
+                self.run_rollout("check-rollback")
+            self.run_rollout("status")
+            self.assertIn("waiting for service start", self.output.getvalue())
+            with patch.dict("os.environ", EVALAI_GIT_REVISION="c" * 40):
+                verify_new_worker_activations()
+            self.assertEqual(create.call_count, 1)
+            verify_new_worker_activations()
+            verify_new_worker_activations()
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(create.call_args_list[0], create.call_args_list[1])
+        provision.assert_called_once()
+        notify.assert_called_once()
+        scaling.assert_called_once()
+        schedule.assert_called_once()
+        manager.deploy.assert_called_once()
+        self.assertEqual(rows.get().workers, 1)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_preparation_releases_only_current_code_upload_starts(
+        self, workers, client
+    ):
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+        from jobs.tasks import verify_new_worker_activations
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(is_docker_based=True, workers=0, queue="example")
+        self.run_rollout("prepare")
+        request_code_upload_start(self.challenge.pk)
+        request_code_upload_start(self.challenge.pk)
+        self.assertEqual(PendingWorkerStart.objects.count(), 1)
+        client.assert_not_called()
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+        manager.deploy.return_value.dormant = True
+        manager.ready.return_value = True
+        create = client.return_value.create_service
+        create.return_value = {"ResponseMetadata": {"HTTPStatusCode": 503}}
+        self.run_rollout("deploy")
+        create.assert_called_once()
+        self.assertIsNone(rows.get().workers)
+        rows.update(is_disabled=True)
+        verify_new_worker_activations()
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        rows.update(is_disabled=False, queue="changed")
+        verify_new_worker_activations()
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        rows.update(
+            queue="example", end_date=timezone.now() - timedelta(minutes=1)
+        )
+        verify_new_worker_activations()
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        create.assert_called_once()
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_duplicate_provisioning_does_not_recreate_an_existing_service(
+        self, client
+    ):
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(is_docker_based=True, workers=1)
+        request_code_upload_start(self.challenge.pk)
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        rows.update(workers=None, approved_by_admin=False)
+        request_code_upload_start(self.challenge.pk)
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        client.assert_not_called()
+
+    def test_independent_confirmation_covers_queue_routing(self):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            remote_evaluation=True,
+            use_host_sqs=True,
+            queue_aws_region="us-west-2",
+        )
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        original = PendingWorkerRollout.objects.get().pk
+        rows.update(queue_aws_region="us-east-1")
+        with self.assertRaises(CommandError):
+            self.run_rollout("confirm", hold_id=original)
+        self.run_rollout("deploy")
+        self.run_rollout(
+            "confirm", hold_id=PendingWorkerRollout.objects.get().pk
+        )
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        rows.update(queue_aws_region="us-west-2")
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        rows.update(queue_aws_region="us-east-1", use_host_sqs=False)
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        rows.update(use_host_sqs=True)
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        rows.update(use_host_sqs=False)
+        self.run_rollout("deploy")
+        self.run_rollout(
+            "confirm", hold_id=PendingWorkerRollout.objects.get().pk
+        )
+        # A host-only region is irrelevant when EvalAI owns the queue.
+        rows.update(queue_aws_region="us-west-2")
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+
     def test_confirmation_is_bound_to_the_inspected_worker(self):
         rows = Challenge.objects.filter(pk=self.challenge.pk)
         rows.update(worker_image_url="custom.invalid/worker:first")
@@ -869,6 +1025,18 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             )
         build.assert_not_called()
         client.return_value.register_task_definition.assert_not_called()
+
+    def test_recovery_rejects_non_object_json(self):
+        url = reverse(
+            "challenges:update_evaluation_module_error",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+        for payload in (42, False, "recovery_id", ["remaining_ms"]):
+            with self.subTest(kind=type(payload).__name__):
+                self.assertEqual(
+                    self.client.patch(url, payload, format="json").status_code,
+                    400,
+                )
 
     def test_recovery_requires_a_separate_callback_identity(self):
         url = reverse(

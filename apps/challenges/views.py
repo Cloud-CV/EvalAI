@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from os.path import basename, isfile, join
 
@@ -6023,6 +6024,8 @@ def update_evaluation_module_error(request, challenge_pk):
     Used by the OOM handler Lambda to notify challenge hosts when a worker
     is killed due to OutOfMemoryError.
     """
+    if not isinstance(request.data, Mapping):
+        return Response(status=status.HTTP_400_BAD_REQUEST)
     starting = "remaining_ms" in request.data
     proposing = "proposed_task_def_arn" in request.data
     recovery_request = starting or proposing or "recovery_id" in request.data
@@ -6178,9 +6181,10 @@ def clear_challenge_worker_state(request, challenge_pk):
 
     if not confirmed_teardown(challenge):
         return Response(status=status.HTTP_409_CONFLICT)
-    challenge.workers = None
-    challenge.task_def_arn = ""
-    challenge.save(update_fields=["workers", "task_def_arn"])
+    if challenge.workers is not None or challenge.task_def_arn:
+        challenge.workers = None
+        challenge.task_def_arn = ""
+        challenge.save(update_fields=["workers", "task_def_arn"])
 
     return Response(
         {

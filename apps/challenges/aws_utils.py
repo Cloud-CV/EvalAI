@@ -400,7 +400,7 @@ def _guard_worker_change(change):
             if (
                 current.workers != challenge.workers
                 or WorkerRecovery.active().filter(challenge=current).exists()
-                or PendingWorkerRollout.blocks(current.pk)
+                or PendingWorkerRollout.requires_verification(current.pk)
             ):
                 return _worker_change_conflict()
             # In particular, start must use the definition verified at
@@ -3776,10 +3776,89 @@ def create_eks_nodegroup(challenge, cluster_name):
         )
 
     construct_and_send_eks_cluster_creation_mail(challenge_obj)
-    # starting the code-upload-worker
-    client = get_boto3_client("ecs", aws_keys)
-    client_token = client_token_generator(challenge_obj.pk)
-    create_service_by_challenge_pk(client, challenge_obj, client_token)
+    request_code_upload_start(challenge_obj.pk)
+
+
+def request_code_upload_start(challenge_id):
+    """Persist only the last provisioning step before attempting ECS."""
+    from .models import PendingWorkerStart
+
+    PendingWorkerStart.objects.get_or_create(challenge_id=challenge_id)
+    _start_code_upload_service(challenge_id)
+
+
+def retry_code_upload_starts(revision):
+    """Retry a bounded batch after verification and on activation ticks."""
+    from .models import PendingWorkerStart, WorkerDeployment
+
+    deployment = WorkerDeployment.latest()
+    if (
+        not deployment
+        or deployment.checking
+        or deployment.commit_id != revision
+    ):
+        return
+    ids = PendingWorkerStart.objects.order_by(
+        "last_attempt", "pk"
+    ).values_list("challenge_id", flat=True)[:10]
+    for challenge_id in ids:
+        _start_code_upload_service(challenge_id)
+
+
+def _start_code_upload_service(challenge_id):
+    from django.utils import timezone
+
+    from .models import PendingWorkerRollout, PendingWorkerStart
+
+    with worker_change(challenge_id) as acquired:
+        if not acquired:
+            return
+        pending = (
+            PendingWorkerStart.objects.select_related("challenge")
+            .filter(challenge_id=challenge_id)
+            .first()
+        )
+        if not pending:
+            return
+        challenge = pending.challenge
+        if (
+            not challenge.is_docker_based
+            or challenge.uses_ec2_worker
+            or challenge.remote_evaluation
+            or not challenge.approved_by_admin
+            or (challenge.end_date and challenge.end_date <= timezone.now())
+        ):
+            pending.delete()
+            return
+        pending.last_attempt = timezone.now()
+        pending.save(update_fields=["last_attempt"])
+        if (
+            challenge.is_disabled
+            or not challenge.end_date
+            or PendingWorkerRollout.requires_verification(challenge_id)
+        ):
+            return
+        if challenge.workers is None:
+            try:
+                client = get_boto3_client("ecs", aws_keys)
+                # Redelivery of the same start must reuse the ECS token.
+                token = uuid.uuid5(
+                    pending.request_id, challenge.task_def_arn or ""
+                ).hex
+                response = create_service_by_challenge_pk(
+                    client, challenge, token
+                )
+                if (
+                    response["ResponseMetadata"]["HTTPStatusCode"]
+                    != HTTPStatus.OK
+                ):
+                    return
+            except (BotoCoreError, ClientError):
+                logger.warning(
+                    "Worker start deferred for challenge %s.", challenge_id
+                )
+                return
+        pending.delete()
 
 
 def validate_eks_nodegroup_config(challenge_obj, eks_client, cluster_name):

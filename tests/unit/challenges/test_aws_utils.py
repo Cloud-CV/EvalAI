@@ -3870,12 +3870,10 @@ class TestCreateEKSNodegroup(unittest.TestCase):
     @patch("challenges.aws_utils.settings")
     @patch("challenges.aws_utils.logger")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     def test_create_eks_nodegroup_success(
         self,
-        mock_client_token_generator,
-        mock_create_service_by_challenge_pk,
+        mock_request_code_upload_start,
         mock_construct_and_send_eks_cluster_creation_mail,
         mock_logger,
         mock_settings,
@@ -3932,7 +3930,12 @@ class TestCreateEKSNodegroup(unittest.TestCase):
         create_eks_nodegroup(mock_challenge, "test-cluster")
 
         # Assertions
-        mock_get_boto3_client.assert_called_with("ecs", mock_aws_credentials)
+        mock_get_boto3_client.assert_called_once_with(
+            "eks", mock_aws_credentials
+        )
+        mock_request_code_upload_start.assert_called_once_with(
+            mock_challenge.pk
+        )
 
         mock_client.create_nodegroup.assert_called_once_with(
             clusterName="test-cluster",
@@ -3970,12 +3973,10 @@ class TestCreateEKSNodegroup(unittest.TestCase):
     @patch("challenges.aws_utils.settings")
     @patch("challenges.aws_utils.logger")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     def test_create_eks_nodegroup_continues_when_name_not_recorded(
         self,
-        mock_client_token_generator,
-        mock_create_service_by_challenge_pk,
+        mock_request_code_upload_start,
         mock_construct_and_send_eks_cluster_creation_mail,
         mock_logger,
         mock_settings,
@@ -4016,7 +4017,7 @@ class TestCreateEKSNodegroup(unittest.TestCase):
         self.assertTrue(mock_logger.exception.called)
         # Provisioning still completes.
         self.assertTrue(mock_client.get_waiter.called)
-        self.assertTrue(mock_create_service_by_challenge_pk.called)
+        self.assertTrue(mock_request_code_upload_start.called)
 
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.get_code_upload_setup_meta_for_challenge")
@@ -8999,8 +9000,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     @patch("challenges.aws_utils.get_boto3_client")
@@ -9015,8 +9015,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         mock_get_boto3_client,
         mock_create,
         mock_mail,
-        mock_token,
-        mock_service,
+        mock_request_start,
     ):
         stale = MagicMock()
         stale.pk = 1
@@ -9037,8 +9036,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         mock_challenge_model.objects.get.assert_called_once_with(pk=1)
         self.assertIs(mock_create.call_args.args[1], current)
 
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     @patch("challenges.aws_utils.get_boto3_client")
@@ -9053,8 +9051,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         mock_get_boto3_client,
         mock_create,
         mock_mail,
-        mock_token,
-        mock_service,
+        mock_request_start,
     ):
         stale = MagicMock()
         stale.pk = 1
@@ -11064,8 +11061,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         )
 
     @patch("challenges.aws_utils.start_on_demand_fallback_sync")
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     @patch("challenges.aws_utils.get_boto3_client")
@@ -11080,8 +11076,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         mock_get_boto3_client,
         mock_create,
         mock_mail,
-        mock_token,
-        mock_service,
+        mock_request_start,
         mock_sync,
     ):
         self.challenge.title = "Test Challenge"
@@ -11100,4 +11095,4 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         self.assertEqual(kwargs["instance_types"], ["g4dn.xlarge"])
         self.assertEqual(kwargs["configured_instance_types"], ["g4dn.xlarge"])
         # Spot submissions still run without the fallback.
-        mock_service.assert_called_once()
+        mock_request_start.assert_called_once_with(self.challenge.pk)

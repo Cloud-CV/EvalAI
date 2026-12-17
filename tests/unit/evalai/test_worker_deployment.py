@@ -1,4 +1,4 @@
-"""Run only the Compose portion of the SSH script, with no external binaries."""
+"""Exercise the deployment and startup guards without starting services."""
 
 import subprocess
 import sys
@@ -51,9 +51,38 @@ def test_recovery_preflight_checks_the_django_environment_without_echo(case):
         value not in result.stdout + result.stderr
         for value in (shared, dedicated)
     )
-    assert (
-        "check_worker_recovery.py"
-        in path.with_name("container-start.sh").read_text()
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_django_startup_requires_separate_recovery_identity(valid, tmp_path):
+    path = DEPLOY.parents[2] / "docker/prod/django/container-start.sh"
+    script = path.read_text().replace(
+        "/code/docker/prod/django/", f"{path.parent}/"
+    )
+    stub = """
+python() { "$PYTHON" "$@"; }
+uwsgi() { echo started; }
+"""
+    shared = str(uuid4())
+    dedicated = str(uuid4()) if valid else shared
+    result = subprocess.run(
+        ["/bin/sh", "-c", stub + script],
+        cwd=tmp_path,
+        env={
+            "PATH": str(tmp_path),
+            "PYTHON": sys.executable,
+            "LAMBDA_AUTH_TOKEN": shared,
+            "WORKER_RECOVERY_AUTH_TOKEN": dedicated,
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert (result.returncode == 0) == valid
+    assert result.stdout.splitlines() == (["started"] if valid else [])
+    assert all(
+        value not in result.stdout + result.stderr
+        for value in (shared, dedicated)
     )
 
 
@@ -61,7 +90,8 @@ def test_recovery_preflight_checks_the_django_environment_without_echo(case):
     "fail", ["", "identity", "prepare", "up", "celery", "deploy"]
 )
 def test_rollout_order_and_exit_status(fail, tmp_path):
-    script = DEPLOY.read_text()
+    script = DEPLOY.read_text().split("<<ENDSSH\n", 1)[1]
+    options = script[: script.index("cd ~/Projects/EvalAI")]
     start = script.rindex(
         "docker compose",
         0,
@@ -71,7 +101,6 @@ def test_rollout_order_and_exit_status(fail, tmp_path):
         "\\$", "$"
     )
     stub = """
-set -euo pipefail
 docker() {
     case "$*" in
         *" django python /code/docker/prod/django/check_worker_recovery.py") step=identity ;;
@@ -87,7 +116,7 @@ docker() {
 }
 """
     result = subprocess.run(
-        ["/bin/bash", "-c", stub + commands],
+        ["/bin/bash", "-c", stub + options + commands],
         cwd=tmp_path,
         env={
             "PATH": str(tmp_path),

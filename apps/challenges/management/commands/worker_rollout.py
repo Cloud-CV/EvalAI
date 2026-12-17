@@ -5,10 +5,14 @@ import re
 import time
 from contextlib import contextmanager
 
-from challenges.aws_utils import get_worker_image_for_challenge
+from challenges.aws_utils import (
+    get_worker_image_for_challenge,
+    retry_code_upload_starts,
+)
 from challenges.models import (
     Challenge,
     PendingWorkerRollout,
+    PendingWorkerStart,
     VerifiedWorker,
     WorkerDeployment,
     WorkerRecovery,
@@ -78,6 +82,8 @@ def worker_config(challenge):
         challenge.workers,
         challenge.ec2_instance_id,
         challenge.queue,
+        challenge.use_host_sqs,
+        challenge.queue_aws_region if challenge.use_host_sqs else None,
         challenge.ephemeral_storage,
         challenge.worker_memory,
         challenge.worker_cpu_cores,
@@ -145,6 +151,7 @@ class Command(BaseCommand):
         elif action in {"deploy", "activate"}:
             try:
                 self.deploy(revision, activations_only=action == "activate")
+                retry_code_upload_starts(revision)
             except Exception:
                 # SDK errors and task definitions can include sensitive values.
                 raise CommandError(
@@ -154,6 +161,10 @@ class Command(BaseCommand):
             self.confirm(revision, hold_id)
 
     def status(self, revision):
+        for pk in PendingWorkerStart.objects.order_by("pk").values_list(
+            "pk", flat=True
+        ):
+            self.stdout.write(f"Challenge {pk}, waiting for service start")
         deployment = WorkerDeployment.latest()
         if deployment:
             activated = deployment.unverified().exclude(
@@ -190,6 +201,8 @@ class Command(BaseCommand):
         # A snapshot for a quiesced deployment. Old beat processes cannot
         # see holds and would replay deferred submissions as soon as they start.
         lock_publications_for_rollout()
+        if PendingWorkerStart.objects.exists():
+            raise CommandError("Reconcile pending worker starts first.")
         if PendingWorkerRollout.objects.exists():
             raise CommandError(
                 "Verify workers and clear all rollout holds first."
@@ -448,6 +461,9 @@ class Command(BaseCommand):
         if not workers.matches(challenge, target):
             raise RolloutError
         changes = {"task_def_arn": target.definition}
+        if target.dormant is True:
+            # A missing service with a previous zero count needs creation.
+            changes["workers"] = None
         if challenge.worker_image_url:
             changes["worker_image_url"] = get_worker_image_for_challenge(
                 challenge, hold.commit_id

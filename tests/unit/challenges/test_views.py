@@ -9935,12 +9935,87 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
     @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_expired_cleanup_preserves_an_active_dormant_definition(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example",
+            workers=0,
+            end_date=timezone.now() - timedelta(hours=1),
+        )
+        ecs = client.return_value
+        ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "ACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 409
+            )
+        current = rows.get()
+        self.assertEqual(current.workers, 0)
+        self.assertEqual(current.task_def_arn, self.challenge.task_def_arn)
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_renewal_accepts_exact_service_teardown_and_repeated_delivery(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(hours=1)
+        )
+        ecs = client.return_value
+        ecs.describe_services.side_effect = [
+            {
+                "services": [
+                    {
+                        "status": "INACTIVE",
+                        "taskDefinition": self.challenge.task_def_arn,
+                    }
+                ]
+            },
+            {"failures": [{"reason": "MISSING"}]},
+        ]
+        ecs.describe_task_definition.side_effect = RuntimeError(
+            "no remaining references"
+        )
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 200
+            )
+            with mock.patch.object(Challenge, "save") as save:
+                self.assertEqual(
+                    self.client.post(self.url, {}, format="json").status_code,
+                    200,
+                )
+                save.assert_not_called()
+        ecs.describe_task_definition.assert_not_called()
+        self.assertIsNone(rows.get().workers)
+        self.assertEqual(rows.get().task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
     def test_clears_workers_and_task_def_arn(self, client):
         Challenge.objects.filter(pk=self.challenge.pk).update(
             end_date=timezone.now() - timedelta(hours=1), queue="example"
         )
         client.return_value.describe_services.return_value = {
             "failures": [{"reason": "MISSING"}]
+        }
+        client.return_value.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "INACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
         }
         with mock.patch.dict(
             os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}

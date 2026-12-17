@@ -3,6 +3,8 @@
 import django.contrib.postgres.fields.jsonb
 from django.db import migrations, models
 import django.db.models.deletion
+import django.utils.timezone
+import uuid
 
 
 class Migration(migrations.Migration):
@@ -14,6 +16,29 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.CreateModel(
+            name="PendingWorkerStart",
+            fields=[
+                (
+                    "challenge",
+                    models.OneToOneField(
+                        on_delete=django.db.models.deletion.CASCADE,
+                        primary_key=True,
+                        related_name="+",
+                        serialize=False,
+                        to="challenges.Challenge",
+                    ),
+                ),
+                (
+                    "request_id",
+                    models.UUIDField(default=uuid.uuid4, editable=False),
+                ),
+                (
+                    "last_attempt",
+                    models.DateTimeField(default=django.utils.timezone.now),
+                ),
+            ],
+        ),
         migrations.CreateModel(
             name="WorkerDeployment",
             fields=[

@@ -1,5 +1,7 @@
 from __future__ import unicode_literals
 
+import uuid
+
 from base.models import TimeStampedModel, model_field_name
 from base.utils import RandomFileName, get_slug, is_model_field_changed
 from django.conf import settings
@@ -1035,6 +1037,7 @@ def worker_identity(prefix=""):
     """
     fields = (
         "queue",
+        "use_host_sqs",
         "remote_evaluation",
         "uses_ec2_worker",
         "ec2_instance_id",
@@ -1045,6 +1048,12 @@ def worker_identity(prefix=""):
     )
     return models.Func(
         *(prefix + field for field in fields),
+        models.Case(
+            models.When(
+                **{prefix + "use_host_sqs": True},
+                then=models.F(prefix + "queue_aws_region"),
+            )
+        ),
         template="encode(sha256(convert_to(jsonb_build_array(%(expressions)s)::text, 'UTF8')), 'hex')",
         output_field=models.CharField(max_length=64),
     )
@@ -1079,6 +1088,16 @@ def active_worker_challenges():
     )
 
 
+class PendingWorkerStart(models.Model):
+    """EKS is ready. Only the code-upload service still needs to start."""
+
+    challenge = models.OneToOneField(
+        Challenge, primary_key=True, on_delete=models.CASCADE, related_name="+"
+    )
+    request_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    last_attempt = models.DateTimeField(default=timezone.now)
+
+
 class PendingWorkerRollout(models.Model):
     """Block new work independently of the host's challenge and phase settings."""
 
@@ -1092,6 +1111,15 @@ class PendingWorkerRollout(models.Model):
 
     @classmethod
     def blocks(cls, challenge_id, *, accepted=False):
+        return (
+            cls.requires_verification(challenge_id, accepted=accepted)
+            or PendingWorkerStart.objects.filter(
+                challenge_id=challenge_id
+            ).exists()
+        )
+
+    @classmethod
+    def requires_verification(cls, challenge_id, *, accepted=False):
         if cls.objects.filter(challenge_id=challenge_id).exists():
             return True
         # A challenge can become eligible even after the final deployment
