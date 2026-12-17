@@ -958,6 +958,20 @@ def handle_end_date_change_for_challenge(sender, instance, created, **kwargs):
                 aws.delete_workers([challenge])
 
 
+class PendingWorkerRollout(models.Model):
+    """Block new work independently of the host's challenge and phase settings."""
+
+    challenge = models.OneToOneField(
+        Challenge, on_delete=models.CASCADE, related_name="+"
+    )
+    commit_id = models.CharField(max_length=40)
+    awaiting_confirmation = models.BooleanField(default=False)
+
+    @classmethod
+    def blocks(cls, challenge_id):
+        return cls.objects.filter(challenge_id=challenge_id).exists()
+
+
 class DatasetSplit(TimeStampedModel):
     name = models.CharField(max_length=100)
     codename = models.CharField(max_length=100)

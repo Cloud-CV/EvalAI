@@ -966,10 +966,10 @@ class TestGetBoto3Client(unittest.TestCase):
         }
 
         get_boto3_client("s3", aws_keys)
-        mock_logger.exception.assert_called_once()
-        args, kwargs = mock_logger.exception.call_args
-        self.assertIsInstance(args[0], Exception)
-        self.assertEqual(str(args[0]), "Boto3 error")
+        mock_logger.exception.assert_not_called()
+        mock_logger.error.assert_called_once_with(
+            "Could not initialize the AWS client (%s).", "Exception"
+        )
 
 
 class TestDataEncoding(unittest.TestCase):

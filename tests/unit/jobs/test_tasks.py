@@ -51,6 +51,7 @@ def test_download_file_and_publish_submission_message_success(
         mock_serializer_instance.instance
     )
     mock_serializer_instance.instance.pk = 123
+    mock_serializer_instance.instance.challenge_phase.challenge_id = 1
     mock_serializer_instance.instance.input_file.name = (
         "submission_files/foo/bar.txt"
     )

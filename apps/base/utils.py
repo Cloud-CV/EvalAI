@@ -362,7 +362,10 @@ def get_boto3_client(resource, aws_keys, config=None):
         )
         return client
     except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.exception(e)
+        # Provider errors can contain configuration values.
+        logger.error(
+            "Could not initialize the AWS client (%s).", type(e).__name__
+        )
     return None
 
 

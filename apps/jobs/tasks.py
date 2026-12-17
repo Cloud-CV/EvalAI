@@ -100,8 +100,8 @@ def download_file_and_publish_submission_message(
                     ]
                 )
 
-        queue_downloaded_submission(submission, pending_since)
-        logger.info("Message published to submission worker successfully!")
+        if queue_downloaded_submission(submission, pending_since):
+            logger.info("Message published to submission worker successfully!")
     except SoftTimeLimitExceeded:
         raise
     except Exception as exc:

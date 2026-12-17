@@ -125,6 +125,7 @@ from .utils import (
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
     response_if_submissions_paused,
+    response_if_workers_updating,
 )
 
 logger = logging.getLogger(__name__)
@@ -2503,6 +2504,10 @@ def re_run_submission(request, submission_pk):
         }
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
+    paused = response_if_workers_updating(challenge)
+    if paused is not None:
+        return paused
+
     message = handle_submission_rerun(submission, Submission.CANCELLED)
     publish_submission_message(message)
     trigger_eks_node_autoscale(
@@ -2580,6 +2585,10 @@ def resume_submission(request, submission_pk):
             )
         }
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+
+    paused = response_if_workers_updating(challenge)
+    if paused is not None:
+        return paused
 
     previous_submission_status = submission.status
     message = handle_submission_resume(submission, Submission.RESUMING)

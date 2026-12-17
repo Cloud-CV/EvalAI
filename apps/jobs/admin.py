@@ -5,7 +5,8 @@ from challenges.aws_utils import (
     ensure_workers_for_submission,
     trigger_eks_node_autoscale,
 )
-from django.contrib import admin
+from challenges.models import PendingWorkerRollout
+from django.contrib import admin, messages
 
 from .admin_filters import (
     ActiveChallengePhaseFilter,
@@ -74,8 +75,12 @@ class SubmissionAdmin(ImportExportTimeStampedAdmin):
 
     def submit_job_to_worker(self, request, queryset):
         challenges_checked = set()
+        skipped = 0
         for submission in queryset:
             challenge = submission.challenge_phase.challenge
+            if PendingWorkerRollout.blocks(challenge.pk):
+                skipped += 1
+                continue
             if challenge.pk not in challenges_checked:
                 ensure_workers_for_submission(challenge)
                 challenges_checked.add(challenge.pk)
@@ -86,6 +91,13 @@ class SubmissionAdmin(ImportExportTimeStampedAdmin):
                 trigger_source="submission_created",
                 submission_pk=message.get("submission_pk"),
                 submission_status=Submission.SUBMITTED,
+            )
+
+        if skipped:
+            self.message_user(
+                request,
+                f"Skipped {skipped} submissions while workers are being updated.",
+                level=messages.WARNING,
             )
 
     submit_job_to_worker.short_description = "Re-run selected submissions (will set the status to canceled for existing submissions)"

@@ -186,6 +186,13 @@ perform_auto_deploy() {
 set -euo pipefail
 
 cd ~/Projects/EvalAI
+# GitHub can cancel a job while the remote Bash process is still running.
+# Serialize checkout, startup and verification on this deployment host.
+exec 9<.
+if ! flock -n 9; then
+    echo "Could not acquire the deployment lock." >&2
+    exit 1
+fi
 export AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID}"
 export COMMIT_ID="${COMMIT_ID}"
 export AWS_DEFAULT_REGION="${aws_region}"
@@ -269,15 +276,22 @@ docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
   django python manage.py collectstatic --noinput \
   </dev/null
+# Keep intake closed independently of challenge hosts' own pause settings.
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
+  django python manage.py worker_rollout prepare --commit-id "\${COMMIT_ID}" \
+  </dev/null
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --force-recreate --remove-orphans django nodejs celery memcached
 
-# Refresh challenge workers only after the core application has been deployed.
-# A stale or missing ECS service is challenge-specific and must not prevent the
-# independently managed application containers from being rolled out.
-if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm \
-  django python manage.py refresh_worker_task_definitions --commit-id "\${COMMIT_ID}" \
+# Beat runs inside the Celery worker. Check the running containers, since
+# a one-off container alone does not establish which revision was started.
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T celery \
+  python -c 'import os, sys; sys.exit(os.getenv("EVALAI_GIT_REVISION") != sys.argv[1])' \
+  "\${COMMIT_ID}" </dev/null
+if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T \
+  django python manage.py worker_rollout deploy --commit-id "\${COMMIT_ID}" \
   </dev/null; then
-    echo "WARNING: Core services deployed, but one or more worker task definitions failed to refresh." >&2
+    echo "Worker verification failed. Check pending submission holds." >&2
+    exit 1
 fi
 ENDSSH
 }

@@ -3,6 +3,7 @@ from unittest import mock
 from urllib.parse import parse_qs
 
 from celery.exceptions import SoftTimeLimitExceeded
+from challenges.models import PendingWorkerRollout
 from django.conf import settings
 from django.core.files.storage import Storage
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -23,6 +24,33 @@ PUBLISH = "jobs.scoring_outbox.publish_submission_message"
 
 
 class ScoringOutboxTest(CodeUploadPendingTestCase):
+    @mock.patch(PUBLISH)
+    @mock.patch("jobs.scoring_outbox.trigger_eks_node_autoscale")
+    def test_hold_preserves_accepted_url_and_predictions_for_recovery(
+        self, scale, publish
+    ):
+        hold = PendingWorkerRollout.objects.create(
+            challenge=self.challenge, commit_id="a" * 40
+        )
+        self.submit_url()
+        url_submission = Submission.objects.get(challenge_phase=self.phase)
+        marked = self.pending_since(url_submission)
+        self.assertIsNotNone(marked)
+        saved = self.predictions_saved(ago=SCORING_PUBLISH_GRACE)
+        queue_for_scoring(saved, saved.scoring_publish_pending_since)
+        now = max(marked, self.now) + SCORING_PUBLISH_GRACE
+        self.assertEqual(queue_pending_scoring(now=now), [])
+        self.assertEqual(self.pending_since(url_submission), marked)
+        publish.assert_not_called()
+        scale.assert_not_called()
+        hold.delete()
+        self.assertCountEqual(
+            queue_pending_scoring(now=now), [url_submission.pk, saved.pk]
+        )
+        self.assertEqual(publish.call_count, 2)
+        self.assertIsNone(self.pending_since(saved))
+        self.assertIsNone(self.pending_since(url_submission))
+
     def submit_url(self):
         self.challenge.is_static_dataset_code_upload = False
         self.challenge.is_docker_based = False
