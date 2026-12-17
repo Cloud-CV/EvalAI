@@ -72,7 +72,15 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from apps.accounts.authentication import ExpiringTokenAuthentication
 from evalai.worker_logs import WorkerLogRedactor
 
-from .admission import accept_multipart, cancel_reservation, reserve_multipart
+from .admission import (
+    accept_multipart,
+    bind_multipart_parts,
+    cancel_reservation,
+    record_signed_parts,
+    release_invalid_parts,
+    reserve_multipart,
+    save_multipart_inputs,
+)
 from .artifacts import (
     LOG_FIELDS,
     ArtifactDownloads,
@@ -3346,8 +3354,8 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
     if serializer.is_valid():
         submission = reserve_multipart(serializer, challenge_phase)
         try:
-            submission.input_file = input_file
-            submission.save(update_fields=["input_file"])
+            save_multipart_inputs(submission, serializer)
+            marker = uuid.uuid4()
             file_key_on_s3 = "{}/{}".format(
                 settings.MEDIAFILES_LOCATION, submission.input_file.name
             )
@@ -3355,6 +3363,7 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
                 file_key_on_s3,
                 challenge.pk,
                 num_file_chunks,
+                upload_marker=marker,
                 s3_tags=(
                     build_submission_artifact_s3_tags(submission)
                     if not challenge.use_host_credentials
@@ -3374,6 +3383,11 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
                 response_data, status=status.HTTP_400_BAD_REQUEST
             )
         else:
+            if not record_signed_parts(submission, marker):
+                return Response(
+                    {"error": "Upload is no longer pending."},
+                    status=status.HTTP_406_NOT_ACCEPTABLE,
+                )
             response_data = {
                 "presigned_urls": response.get("presigned_urls"),
                 "upload_id": multipart_signer(submission).sign(
@@ -3491,7 +3505,15 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
         response_data = {"error": "Uploaded file UploadId is missing"}
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-    file_parts = json.loads(request.data["parts"])
+    try:
+        file_parts = json.loads(request.data["parts"])
+        if not isinstance(file_parts, list):
+            raise ValueError
+    except (TypeError, ValueError):
+        return Response(
+            {"error": "Invalid upload parts."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     upload_id = request.data["upload_id"]
     response = {}
     try:
@@ -3545,10 +3567,20 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
                 {"error": "Upload is no longer pending."},
                 status=status.HTTP_406_NOT_ACCEPTABLE,
             )
-        data = complete_s3_multipart_file_upload(
-            file_parts, original_id, file_key_on_s3, challenge.pk
-        )
+        if submission.multipart_upload_marker:
+            bind_multipart_parts(submission, original_id, file_parts)
+        data = {}
+        if submission.multipart_completed_at is None:
+            data = complete_s3_multipart_file_upload(
+                file_parts,
+                original_id,
+                file_key_on_s3,
+                challenge.pk,
+                upload_marker=submission.multipart_upload_marker,
+            )
         if data.get("error"):
+            if data.pop("invalid_parts", False):
+                release_invalid_parts(submission)
             response_data = data
             response = Response(
                 response_data, status=status.HTTP_400_BAD_REQUEST
@@ -3556,8 +3588,11 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
         else:
             if (
                 submission.status == Submission.SUBMITTING
+                and submission.multipart_completed_at is None
                 and not Submission.objects.filter(
-                    pk=submission.pk, status=Submission.SUBMITTING
+                    pk=submission.pk,
+                    status=Submission.SUBMITTING,
+                    multipart_manifest=submission.multipart_manifest,
                 ).update(multipart_completed_at=timezone.now())
             ):
                 return Response(
@@ -3693,7 +3728,13 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 
     if submission.status == Submission.SUBMITTING:
         since = accept_multipart(submission)
-        queued = queue_downloaded_submission(submission, since)
+        try:
+            queued = queue_downloaded_submission(submission, since)
+        except Exception:
+            logger.warning(
+                "Submission %s accepted for later publication.", submission.pk
+            )
+            queued = False
         # A rollout-aware publisher explicitly returns False for a deferred
         # delivery. Earlier publishers return None after a successful send.
         return Response(
@@ -3709,7 +3750,12 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
         )
     if submission.multipart_completed_at is not None:
         # A repeated request must not publish an already accepted upload.
-        return Response({}, status=status.HTTP_200_OK)
+        return Response(
+            {},
+            status=status.HTTP_202_ACCEPTED
+            if submission.scoring_publish_pending_since
+            else status.HTTP_200_OK,
+        )
 
     # Older reservations were stored directly as SUBMITTED.
     submission_message = {

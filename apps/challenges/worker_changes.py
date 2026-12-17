@@ -41,3 +41,22 @@ def worker_change(challenge_id):
         finally:
             if acquired:
                 cursor.execute("SELECT pg_advisory_unlock(%s, %s)", key)
+
+
+def clear_observed_worker_error(challenge):
+    """Do not erase a new diagnostic reported during a provider call."""
+    from .models import Challenge
+
+    previous = challenge.evaluation_module_error
+    if not isinstance(previous, str) or not previous:
+        return
+    if Challenge.objects.filter(
+        pk=challenge.pk, evaluation_module_error=previous
+    ).update(evaluation_module_error=None):
+        challenge.evaluation_module_error = None
+    else:
+        challenge.evaluation_module_error = (
+            Challenge.objects.filter(pk=challenge.pk)
+            .values_list("evaluation_module_error", flat=True)
+            .first()
+        )

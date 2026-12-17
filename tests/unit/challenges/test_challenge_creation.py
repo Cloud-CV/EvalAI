@@ -889,6 +889,41 @@ class ChallengeCreationTests(TransactionTestCase):
         self.ecs.create_service.assert_not_called()
         self.ecs.deregister_task_definition.assert_not_called()
 
+    def rollback_renewal(self):
+        from jobs.challenge_updates import request_update
+
+        challenge = self.worker_update(workers=None, expired=False)
+        rows = Challenge.objects.filter(pk=challenge.pk)
+        rows.update(evaluation_module_error="previous")
+        request_update(challenge.pk, "end_date")
+        self.ecs.describe_services.side_effect = [
+            self.missing,
+            self.active,
+            self.active,
+        ]
+        with transaction.atomic():
+            self.deliver(pending=False)
+            self.ecs.create_service.assert_called_once()
+            self.assertIsNone(rows.get().evaluation_module_error)
+            transaction.set_rollback(True)
+        self.assertEqual(rows.get().evaluation_module_error, "previous")
+        return rows
+
+    def test_adopted_create_clears_only_the_original_error(self):
+        rows = self.rollback_renewal()
+        self.deliver(pending=False)
+        self.assertEqual(rows.get().workers, 1)
+        self.assertIsNone(rows.get().evaluation_module_error)
+        self.ecs.create_service.assert_called_once()
+
+    def test_adopted_create_preserves_a_new_error(self):
+        rows = self.rollback_renewal()
+        rows.update(evaluation_module_error="more recent")
+        self.deliver(pending=False)
+        self.assertEqual(rows.get().workers, 1)
+        self.assertEqual(rows.get().evaluation_module_error, "more recent")
+        self.ecs.create_service.assert_called_once()
+
     def test_renewal_reuses_a_service_created_before_a_rollback(self):
         challenge = self.worker_update(workers=None, expired=False)
         self.scaling.side_effect = [False, True]
@@ -1211,6 +1246,12 @@ class ChallengeCreationTests(TransactionTestCase):
             submitted_at=timezone.now()
             - timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME + 1),
         )
+        # A slow signing request can finish long after the row was created.
+        row.update(multipart_expires_at=timezone.now() + timedelta(minutes=1))
+        self.deliver(pending=True)
+        self.assertEqual(row.get().status, Submission.SUBMITTING)
+        self.ecs.delete_service.assert_not_called()
+        row.update(multipart_expires_at=timezone.now() - timedelta(seconds=1))
         with self.assertRaisesRegex(CommandError, "multipart"):
             call_command("check_challenge_updates")
         self.deliver(pending=False)
@@ -1222,21 +1263,100 @@ class ChallengeCreationTests(TransactionTestCase):
     ):
         challenge = self.worker_update(workers=0, expired=False)
         from jobs import challenge_updates
+        from jobs.models import Submission
+        from participants.models import ParticipantTeam
 
+        phase = ChallengePhase.objects.create(
+            challenge=challenge, name="Run", codename="run"
+        )
+        team = ParticipantTeam.objects.create(
+            team_name="Scoring", created_by=self.user
+        )
+        entry = Submission.objects.create(
+            challenge_phase=phase, participant_team=team, created_by=self.user
+        )
+        rows = Submission.objects.filter(pk=entry.pk)
+        rows.update(status=Submission.RUNNING)
+        self.ecs.update_service.return_value = self.success
         apply = challenge_updates.apply_change
 
         def after_deadline(*args, **kwargs):
-            with patch(
-                "jobs.challenge_updates.timezone.now",
-                return_value=challenge.end_date + timedelta(seconds=1),
-            ):
-                return apply(*args, **kwargs)
+            clock.return_value = challenge.end_date + timedelta(seconds=1)
+            return apply(*args, **kwargs)
 
-        with patch.object(
-            challenge_updates, "apply_change", side_effect=after_deadline
-        ):
-            apply_pending_challenge_update(self.pending.pk)
-        self.ecs.delete_service.assert_not_called()
+        with patch(
+            "jobs.challenge_updates.timezone.now", return_value=timezone.now()
+        ) as clock:
+            with patch.object(
+                challenge_updates, "apply_change", side_effect=after_deadline
+            ):
+                self.deliver(pending=True)
+            self.reschedule.assert_called_once()
+            self.deliver(pending=True)
+            self.ecs.delete_service.assert_not_called()
+            rows.update(status=Submission.FINISHED)
+            self.deliver(pending=False)
+            self.ecs.delete_service.assert_called_once()
+
+    def prepare_restart(self, workers):
+        challenge = self.worker_update(workers=workers, expired=False)
+        self.pending.operation = "restart"
+        self.pending.save(update_fields=["operation"])
+        self.ecs.register_task_definition.return_value = {
+            **self.success,
+            "taskDefinition": {"taskDefinitionArn": "replacement"},
+        }
+        self.mock_call(
+            "challenges.aws_utils.build_task_definition_dict",
+            return_value=({}, None),
+        )
+        return Challenge.objects.filter(pk=challenge.pk)
+
+    def test_restart_updates_a_stopped_service_without_starting_it(self):
+        from challenges.aws_utils import start_workers
+
+        rows = self.prepare_restart(0)
+        self.ecs.register_task_definition.side_effect = [
+            {**self.success, "taskDefinition": {"taskDefinitionArn": "first"}},
+            {
+                **self.success,
+                "taskDefinition": {"taskDefinitionArn": "replacement"},
+            },
+        ]
+
+        def change(**kwargs):
+            if kwargs.get("taskDefinition") == "first":
+                return {"ResponseMetadata": {"HTTPStatusCode": 503}}
+            if "taskDefinition" in kwargs:
+                self.active["services"][0]["taskDefinition"] = kwargs[
+                    "taskDefinition"
+                ]
+            return self.success
+
+        self.ecs.update_service.side_effect = change
+        self.deliver(pending=True)
+        self.deliver(pending=False)
+        update = self.ecs.update_service.call_args.kwargs
+        self.assertEqual(update["taskDefinition"], "replacement")
+        self.assertEqual(update["desiredCount"], 0)
+        self.assertEqual(rows.get().workers, 0)
+        self.ecs.create_service.assert_not_called()
+        result = start_workers([rows.get()])
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(rows.get().workers, 1)
+        self.assertEqual(rows.get().task_def_arn, "replacement")
+
+    def test_restart_keeps_a_worker_error_reported_by_the_new_task(self):
+        rows = self.prepare_restart(1)
+        rows.update(evaluation_module_error="previous")
+
+        def report(**kwargs):
+            rows.update(evaluation_module_error="new diagnostic")
+            return self.success
+
+        self.ecs.update_service.side_effect = report
+        self.deliver(pending=False)
+        self.assertEqual(rows.get().evaluation_module_error, "new diagnostic")
 
     @skipUnless(connection.vendor == "postgresql", "PostgreSQL row locks")
     def test_admin_restart_releases_rows_during_ecs_and_keeps_new_edits(self):
@@ -1263,6 +1383,11 @@ class ChallengeCreationTests(TransactionTestCase):
                     request_update(current.pk, "restart")
                 # A duplicate delivery cannot issue a second ECS change.
                 apply_pending_challenge_update(self.pending.pk)
+                from challenges.aws_utils import stop_workers
+
+                stopped = stop_workers([current])
+                self.assertEqual(stopped["count"], 0)
+                self.assertEqual(len(stopped["failures"]), 1)
             finally:
                 connection.close()
 

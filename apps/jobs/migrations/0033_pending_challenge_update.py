@@ -38,6 +38,21 @@ class Migration(migrations.Migration):
             name="multipart_completed_at",
             field=models.DateTimeField(blank=True, null=True),
         ),
+        migrations.AddField(
+            model_name="submission",
+            name="multipart_expires_at",
+            field=models.DateTimeField(blank=True, null=True),
+        ),
+        migrations.AddField(
+            model_name="submission",
+            name="multipart_upload_marker",
+            field=models.UUIDField(null=True, editable=False),
+        ),
+        migrations.AddField(
+            model_name="submission",
+            name="multipart_manifest",
+            field=models.CharField(max_length=64, null=True, editable=False),
+        ),
         migrations.CreateModel(
             name="PendingChallengeUpdate",
             fields=[
@@ -51,6 +66,12 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 ("operation", models.CharField(max_length=32)),
+                (
+                    "previous_error_digest",
+                    models.CharField(
+                        max_length=64, default="", editable=False
+                    ),
+                ),
                 (
                     "request_id",
                     models.UUIDField(default=uuid.uuid4, editable=False),

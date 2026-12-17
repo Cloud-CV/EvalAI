@@ -108,6 +108,11 @@ class Submission(TimeStampedModel):
     scoring_publish_pending_since = models.DateTimeField(null=True, blank=True)
     # New multipart reservations stay SUBMITTING until explicit dispatch.
     multipart_completed_at = models.DateTimeField(null=True, blank=True)
+    multipart_expires_at = models.DateTimeField(null=True, blank=True)
+    multipart_upload_marker = models.UUIDField(null=True, editable=False)
+    multipart_manifest = models.CharField(
+        max_length=64, null=True, editable=False
+    )
     # Model to store large submission file (> 400 MB's) URLs submitted by the
     # user
     input_file_url = models.URLField(max_length=1000, null=True, blank=True)
@@ -326,6 +331,9 @@ class PendingChallengeUpdate(models.Model):
     )
     operation = models.CharField(max_length=32)
     request_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    previous_error_digest = models.CharField(
+        max_length=64, default="", editable=False
+    )
     requested_at = models.DateTimeField(default=timezone.now)
 
     class Meta:

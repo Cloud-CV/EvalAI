@@ -1,5 +1,6 @@
 """Retry worker changes without serializing challenge data into the broker."""
 
+import hashlib
 import logging
 from datetime import timedelta
 from functools import partial
@@ -7,7 +8,11 @@ from uuid import uuid4
 
 from challenges import aws_utils as aws
 from challenges.models import Challenge
-from challenges.worker_changes import reserve_worker_changes, worker_change
+from challenges.worker_changes import (
+    clear_observed_worker_error,
+    reserve_worker_changes,
+    worker_change,
+)
 from django.conf import settings
 from django.db import connection, transaction
 from django.db.models import Q
@@ -30,13 +35,30 @@ def enqueue_update(pk):
         logger.warning("Challenge update %s queued for later delivery.", pk)
 
 
+def _error_digest(error):
+    return hashlib.sha256(error.encode()).hexdigest() if error else ""
+
+
 def request_update(challenge_id, operation):
     # Coalesce by operation, not storage key. An identical reupload
     # under a different key still needs the original pending restart.
+    # The diagnostic may itself contain private information. A retry only
+    # needs to know whether the diagnostic predates the attempted create.
+    previous = ""
+    if operation == "end_date":
+        previous = _error_digest(
+            Challenge.objects.filter(pk=challenge_id)
+            .values_list("evaluation_module_error", flat=True)
+            .first()
+        )
     update, created = PendingChallengeUpdate.objects.update_or_create(
         challenge_id=challenge_id,
         operation=operation,
-        defaults={"requested_at": timezone.now(), "request_id": uuid4()},
+        defaults={
+            "requested_at": timezone.now(),
+            "request_id": uuid4(),
+            "previous_error_digest": previous,
+        },
     )
     if created:
         transaction.on_commit(partial(enqueue_update, update.pk))
@@ -59,7 +81,7 @@ def retry_updates():
         enqueue_update(pk)
 
 
-def apply_change(challenge, operation, *, expired):
+def apply_change(challenge, operation, *, expired, previous_error_digest=""):
     if operation == "sqs_retention_period":
         return aws.update_sqs_retention_period(challenge)
     if challenge.uses_ec2_worker or challenge.remote_evaluation:
@@ -78,12 +100,20 @@ def apply_change(challenge, operation, *, expired):
             return None
         # ECS may have committed a create or delete just before the caller's
         # transaction rolled back. A renewal must check the actual service.
+        missing = challenge.workers is None
         if not aws.reconcile_worker_service(challenge):
             return False
         if challenge.workers is None:
             if challenge.approved_by_admin:
                 return aws.start_workers([challenge])
             return None
+        if (
+            missing
+            and previous_error_digest
+            and _error_digest(challenge.evaluation_module_error)
+            == previous_error_digest
+        ):
+            clear_observed_worker_error(challenge)
         return aws.update_challenge_cleanup_schedule(challenge)
     if (
         challenge.workers is None
@@ -100,6 +130,34 @@ def apply_change(challenge, operation, *, expired):
         return aws.retire_worker_definition(challenge) is None
 
 
+def _refresh_script(challenge):
+    if (
+        challenge.workers is None
+        or challenge.remote_evaluation
+        or challenge.uses_ec2_worker
+    ):
+        return True
+    if challenge.workers == 0:
+        # A Stop committed after upload. Update the revision at zero capacity
+        # so a later Start cannot scale the old script back up.
+        if settings.DEBUG:
+            return False
+        result = aws.refresh_task_definition_for_challenge(
+            challenge, update_stopped=True
+        )
+        return (
+            isinstance(result, dict)
+            and not result.get("skipped")
+            and result.get("ResponseMetadata", {}).get("HTTPStatusCode") == 200
+        )
+    result = aws.restart_workers([challenge])
+    return (
+        isinstance(result, dict)
+        and result.get("count") == 1
+        and not result.get("failures")
+    )
+
+
 def _process_restart(pk, challenge_id):
     # Hold only per-worker ownership during provider calls. Host edits can
     # still commit, and a second delivery can yield without waiting.
@@ -113,20 +171,9 @@ def _process_restart(pk, challenge_id):
         )
         if not pending or pending.challenge.is_disabled:
             return
-        challenge = pending.challenge
-        if challenge.workers not in (None, 0) and not (
-            challenge.remote_evaluation or challenge.uses_ec2_worker
-        ):
-            result = aws.restart_workers([challenge])
-            if (
-                not isinstance(result, dict)
-                or result.get("count") != 1
-                or result.get("failures")
-            ):
-                logger.warning(
-                    "Challenge update %s needs another attempt.", pk
-                )
-                return
+        if not _refresh_script(pending.challenge):
+            logger.warning("Challenge update %s needs another attempt.", pk)
+            return
         # The writer replaces the request ID on every edit. Never consume
         # a newer restart that arrived while ECS was responding.
         PendingChallengeUpdate.objects.filter(
@@ -182,15 +229,24 @@ def _process_locked_update(pk, challenge_id):
         # Only abandon unsubmitted reservations once their part URLs have
         # expired. The admission lock prevents a concurrent handoff.
         submissions.filter(
+            Q(multipart_expires_at__lte=now)
+            | Q(
+                multipart_expires_at__isnull=True,
+                submitted_at__lte=now
+                - timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME),
+            ),
             status=Submission.SUBMITTING,
-            submitted_at__lte=now
-            - timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME),
         ).update(status=Submission.CANCELLED, modified_at=now)
         if submissions.filter(
             status__in=(*PENDING_STATUSES, Submission.SUBMITTING)
         ).exists():
             return
-    result = apply_change(challenge, pending.operation, expired=expired)
+    result = apply_change(
+        challenge,
+        pending.operation,
+        expired=expired,
+        previous_error_digest=pending.previous_error_digest,
+    )
     if (
         pending.operation == "end_date"
         and not expired

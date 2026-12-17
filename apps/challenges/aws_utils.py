@@ -48,6 +48,7 @@ from .task_definitions import (
     task_definition_static_code_upload_worker,
     update_service_args,
 )
+from .worker_changes import clear_observed_worker_error, worker_change
 from .worker_utils import (
     ensure_challenge_worker_python_version,
     normalize_worker_python_version,
@@ -1184,7 +1185,12 @@ def register_task_def_by_challenge_pk(client, queue_name, challenge):
 
 
 def refresh_task_definition_for_challenge(
-    challenge, commit_id=None, force_redeploy=True, client=None
+    challenge,
+    commit_id=None,
+    force_redeploy=True,
+    client=None,
+    *,
+    update_stopped=False,
 ):
     """
     Re-register the ECS task definition for a challenge with updated images.
@@ -1260,7 +1266,11 @@ def refresh_task_definition_for_challenge(
                 e,
             )
 
-        if force_redeploy and challenge.workers and challenge.workers > 0:
+        if (
+            force_redeploy
+            and challenge.workers is not None
+            and (challenge.workers > 0 or update_stopped)
+        ):
             return service_manager(
                 client,
                 challenge,
@@ -1414,10 +1424,8 @@ def create_service_by_challenge_pk(client, challenge, client_token):
             response = client.create_service(**definition)
             if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
                 challenge.workers = 1
-                challenge.evaluation_module_error = None
-                challenge.save(
-                    update_fields=["workers", "evaluation_module_error"]
-                )
+                challenge.save(update_fields=["workers"])
+                clear_observed_worker_error(challenge)
                 # Set up auto-scaling and schedule cleanup
                 scaling = setup_auto_scaling_for_service(challenge)
                 scheduled = schedule_challenge_cleanup(challenge)
@@ -1818,6 +1826,31 @@ def service_manager(
     dict: The response returned by the respective functions
         update_service_by_challenge_pk or create_service_by_challenge_pk
     """
+    from .models import Challenge
+
+    if not isinstance(challenge, Challenge) or not challenge.pk:
+        return _manage_service(
+            client, challenge, num_of_tasks, force_new_deployment
+        )
+    # A queued restart holds this reservation from before registration to
+    # the final capacity update. Never report Stop as successful mid-restart.
+    with worker_change(challenge.pk) as acquired:
+        if (
+            not acquired
+            or not Challenge.objects.filter(
+                pk=challenge.pk, workers=challenge.workers
+            ).exists()
+        ):
+            return {
+                "Error": "Worker settings changed or are busy. Retry the operation.",
+                "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.CONFLICT},
+            }
+        return _manage_service(
+            client, challenge, num_of_tasks, force_new_deployment
+        )
+
+
+def _manage_service(client, challenge, num_of_tasks, force_new_deployment):
     if challenge.workers is not None:
         response = update_service_by_challenge_pk(
             client, challenge, num_of_tasks, force_new_deployment
@@ -2225,6 +2258,7 @@ def start_workers(queryset):
     failures = []
     for challenge in queryset:
         if (challenge.workers == 0) or (challenge.workers is None):
+            previous_error = challenge.evaluation_module_error
             response = service_manager(
                 client, challenge=challenge, num_of_tasks=1
             )
@@ -2237,9 +2271,8 @@ def start_workers(queryset):
                 )
                 continue
             # Clear any OOM or evaluation module error on successful start
-            if challenge.evaluation_module_error:
-                challenge.evaluation_module_error = None
-                challenge.save(update_fields=["evaluation_module_error"])
+            if challenge.evaluation_module_error == previous_error:
+                clear_observed_worker_error(challenge)
             count += 1
         else:
             response = "Please select challenge with inactive workers only."
@@ -2585,9 +2618,7 @@ def restart_workers(queryset):
                 )
                 continue
             # Clear any OOM or evaluation module error on successful restart
-            if challenge.evaluation_module_error:
-                challenge.evaluation_module_error = None
-                challenge.save(update_fields=["evaluation_module_error"])
+            clear_observed_worker_error(challenge)
             count += 1
         else:
             response = "Please select challenges with active workers only."
