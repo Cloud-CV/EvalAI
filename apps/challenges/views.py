@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -61,14 +62,15 @@ from challenges.utils import (
     parse_submission_meta_attributes,
 )
 from django.conf import settings
-from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.signing import BadSignature, Signer
 from django.db import transaction
 from django.db.models import Count, Prefetch
 from django.http import HttpResponse
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from drf_spectacular.utils import (
     OpenApiParameter,
     OpenApiResponse,
@@ -81,9 +83,12 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
+from jobs.annotations import worker_annotation_url
+from jobs.artifacts import ArtifactDownloads, supports_private_files
 from jobs.code_upload_pending import get_code_upload_pending_breakdown
 from jobs.filters import SubmissionFilter
 from jobs.models import Submission
+from jobs.s3_retention import SUBMISSION_ARTIFACT_FIELDS
 from jobs.serializers import (
     ChallengeSubmissionManagementSerializer,
     SubmissionSerializer,
@@ -113,7 +118,10 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from yaml.scanner import ScannerError
 
-from apps.accounts.authentication import ExpiringTokenAuthentication
+from apps.accounts.authentication import (
+    ExpiringTokenAuthentication,
+    lock_token_owner,
+)
 from evalai.worker_logs import WorkerLogRedactor
 
 from .aws_utils import (
@@ -2574,6 +2582,7 @@ def download_all_submissions(
         }
         return Response(response_data, status=status.HTTP_404_NOT_FOUND)
 
+    downloads = ArtifactDownloads(request.user)
     if request.method == "GET":
         if file_type == "csv":
             if is_user_a_host_of_challenge(
@@ -2661,36 +2670,18 @@ def download_all_submissions(
                             submission.created_by.username,
                             submission.execution_time,
                             submission.submission_number,
-                            (
-                                submission.input_file.url
-                                if submission.input_file
-                                else ""
-                            ),
-                            (
-                                submission.stdout_file.url
-                                if submission.stdout_file
-                                else ""
-                            ),
-                            (
-                                submission.stderr_file.url
-                                if submission.stderr_file
-                                else ""
-                            ),
-                            (
-                                submission.environment_log_file.url
-                                if submission.environment_log_file
-                                else ""
+                            downloads.export_link(submission, "input_file"),
+                            downloads.export_link(submission, "stdout_file"),
+                            downloads.export_link(submission, "stderr_file"),
+                            downloads.export_link(
+                                submission, "environment_log_file"
                             ),
                             submission.created_at,
-                            (
-                                submission.submission_result_file.url
-                                if submission.submission_result_file
-                                else ""
+                            downloads.export_link(
+                                submission, "submission_result_file"
                             ),
-                            (
-                                submission.submission_metadata_file.url
-                                if submission.submission_metadata_file
-                                else ""
+                            downloads.export_link(
+                                submission, "submission_metadata_file"
                             ),
                             submission.method_name or "",
                             submission.method_description or "",
@@ -2724,12 +2715,15 @@ def download_all_submissions(
 
                 # Filter submissions on the basis of challenge phase for a
                 # participant.
-                submissions = Submission.objects.filter(
-                    participant_team=participant_team_pk,
-                    challenge_phase=challenge_phase,
-                ).order_by("-submitted_at")
-                submissions = ChallengeSubmissionManagementSerializer(
-                    submissions, many=True, context={"request": request}
+                submissions = (
+                    Submission.objects.filter(
+                        participant_team=participant_team_pk,
+                        challenge_phase=challenge_phase,
+                    )
+                    .select_related(
+                        "participant_team", "challenge_phase__challenge"
+                    )
+                    .order_by("-submitted_at")
                 )
 
                 # Use helper function to generate filename
@@ -2755,18 +2749,20 @@ def download_all_submissions(
                         "Submitted At",
                     ]
                 )
-                for submission in submissions.data:
+                for submission in submissions:
                     writer.writerow(
                         [
-                            submission["participant_team"],
-                            submission["method_name"],
-                            submission["status"],
-                            submission["execution_time"],
-                            submission["input_file"],
-                            submission["submission_result_file"],
-                            submission["stdout_file"],
-                            submission["stderr_file"],
-                            submission["created_at"],
+                            submission.participant_team.team_name,
+                            submission.method_name,
+                            submission.status,
+                            submission.execution_time,
+                            downloads.export_link(submission, "input_file"),
+                            downloads.export_link(
+                                submission, "submission_result_file"
+                            ),
+                            downloads.export_link(submission, "stdout_file"),
+                            downloads.export_link(submission, "stderr_file"),
+                            submission.created_at,
                         ]
                     )
                 return response
@@ -2872,47 +2868,15 @@ def download_all_submissions(
                             row.append(submission.execution_time)
                         elif field == "submission_number":
                             row.append(submission.submission_number)
-                        elif field == "input_file":
+                        elif field in SUBMISSION_ARTIFACT_FIELDS:
                             row.append(
-                                submission.input_file.url
-                                if submission.input_file
-                                else ""
-                            )
-                        elif field == "stdout_file":
-                            row.append(
-                                submission.stdout_file.url
-                                if submission.stdout_file
-                                else ""
-                            )
-                        elif field == "stderr_file":
-                            row.append(
-                                submission.stderr_file.url
-                                if submission.stderr_file
-                                else ""
-                            )
-                        elif field == "environment_log_file":
-                            row.append(
-                                submission.environment_log_file.url
-                                if submission.environment_log_file
-                                else ""
+                                downloads.export_link(submission, field)
                             )
                         elif field == "created_at":
                             row.append(
                                 submission.created_at.strftime(
                                     "%m/%d/%Y %H:%M:%S"
                                 )
-                            )
-                        elif field == "submission_result_file":
-                            row.append(
-                                submission.submission_result_file.url
-                                if submission.submission_result_file
-                                else ""
-                            )
-                        elif field == "submission_metadata_file":
-                            row.append(
-                                submission.submission_metadata_file.url
-                                if submission.submission_metadata_file
-                                else ""
                             )
                         elif field == "method_name":
                             row.append(submission.method_name or "")
@@ -3468,77 +3432,98 @@ def invite_users_to_challenge(request, challenge_pk):
     return Response(response_data, status=status.HTTP_200_OK)
 
 
+def _invitation_can_register(invitation, address):
+    """Only initialize an untouched placeholder created by the invitation flow."""
+    user = invitation.user
+    return (
+        invitation.status == UserInvitation.PENDING
+        and address is not None
+        and not address.verified
+        and user.is_active
+        and not user.is_staff
+        and not user.is_superuser
+        and user.password == ""
+        and user.last_login is None
+        and user.username == user.email == invitation.email
+    )
+
+
+@never_cache
 @api_view(["GET", "PATCH"])
-@throttle_classes([AnonRateThrottle])
+@throttle_classes([AnonRateThrottle, UserRateThrottle])
 @permission_classes(())
+@authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def accept_challenge_invitation(request, invitation_key):
+    invitations = UserInvitation.objects.select_related("user")
+    addresses = EmailAddress.objects.all()
+    if request.method == "PATCH":
+        invitations = invitations.select_for_update()
+        addresses = addresses.select_for_update()
     try:
-        invitation = UserInvitation.objects.get(invitation_key=invitation_key)
-    except UserInvitation.DoesNotExist:
-        response_data = {
-            "error": "The invitation with key {} doesn't exist".format(
-                invitation_key
-            )
-        }
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    if request.method == "GET":
-        serializer = ChallengeInvitationAcceptSerializer(invitation)
-        return Response(serializer.data, status=status.HTTP_200_OK)
-
-    elif request.method == "PATCH":
-        serializer = ChallengeInvitationRegisterSerializer(
-            data=request.data,
-            context={"user": invitation.user},
+        invitation = invitations.get(invitation_key=invitation_key)
+    except (
+        UserInvitation.DoesNotExist,
+        UserInvitation.MultipleObjectsReturned,
+    ):
+        return Response(
+            {"error": "Invalid invitation."},
+            status=status.HTTP_400_BAD_REQUEST,
         )
-        if not serializer.is_valid():
+
+    if invitation.status != UserInvitation.PENDING:
+        return Response(
+            {"error": "This invitation has already been accepted."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    user = invitation.user
+    address = addresses.filter(
+        user=user, email__iexact=invitation.email, primary=True
+    ).first()
+    register = _invitation_can_register(invitation, address)
+    if request.method == "GET":
+        data = ChallengeInvitationAcceptSerializer(invitation).data
+        data["requires_login"] = not register
+        if not register:
+            data.pop("email", None)
+            data.pop("user_details", None)
+        return Response(data)
+
+    if register:
+        serializer = ChallengeInvitationRegisterSerializer(
+            data=request.data, context={"user": user}
+        )
+        serializer.is_valid(raise_exception=True)
+        user.first_name = serializer.validated_data.get(
+            "first_name", user.first_name
+        )
+        user.last_name = serializer.validated_data.get(
+            "last_name", user.last_name
+        )
+        user.set_password(serializer.validated_data["password"])
+        user.save(update_fields=["first_name", "last_name", "password"])
+        address.verified = True
+        address.save(update_fields=["verified"])
+    else:
+        if (
+            request.user.pk != user.pk
+            or not user.is_active
+            or user.email.casefold() != invitation.email.casefold()
+            or not address
+            or not address.verified
+        ):
             return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
+                {
+                    "error": "Sign in with the verified account that received this invitation."
+                },
+                status=status.HTTP_403_FORBIDDEN,
             )
+        lock_token_owner(request.user, request.auth)
 
-        with transaction.atomic():
-            locked_invitation = (
-                UserInvitation.objects.select_for_update()
-                .select_related("user")
-                .get(pk=invitation.pk)
-            )
-            if locked_invitation.status != UserInvitation.PENDING:
-                response_data = {
-                    "error": "This invitation has already been accepted."
-                }
-                return Response(
-                    response_data, status=status.HTTP_400_BAD_REQUEST
-                )
-
-            user = locked_invitation.user
-            user.first_name = serializer.validated_data.get(
-                "first_name", user.first_name
-            )
-            user.last_name = serializer.validated_data.get(
-                "last_name", user.last_name
-            )
-            user.password = make_password(
-                serializer.validated_data["password"]
-            )
-            user.save()
-
-            updated_count = EmailAddress.objects.filter(
-                user=user, email=locked_invitation.email
-            ).update(verified=True)
-            if updated_count == 0:
-                EmailAddress.objects.create(
-                    user=user,
-                    email=locked_invitation.email,
-                    primary=True,
-                    verified=True,
-                )
-
-            locked_invitation.status = UserInvitation.ACCEPTED
-            locked_invitation.save()
-            invitation = locked_invitation
-
-        response_serializer = ChallengeInvitationAcceptSerializer(invitation)
-        return Response(response_serializer.data, status=status.HTTP_200_OK)
+    invitation.status = UserInvitation.ACCEPTED
+    invitation.save(update_fields=["status", "modified_at"])
+    return Response(ChallengeInvitationAcceptSerializer(invitation).data)
 
 
 @api_view(["GET"])
@@ -3613,11 +3598,35 @@ def get_challenge_phases_by_challenge_pk(request, challenge_pk):
         return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
 
     challenge_phases = ChallengePhase.objects.filter(challenge=challenge_pk)
+    annotation_for = request.query_params.get("annotation_for")
+    if annotation_for is not None:
+        if not supports_private_files(request):
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        if not re.fullmatch(r"[0-9]{1,10}", annotation_for):
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        phase = challenge_phases.filter(pk=annotation_for).first()
+        if phase is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        return Response(
+            {"test_annotation": worker_annotation_url(phase)},
+            headers={"Cache-Control": "private, no-store"},
+        )
     serializer = ChallengePhaseCreateSerializer(
         challenge_phases, context={"request": request}, many=True
     )
     response_data = serializer.data
-    return Response(response_data, status=status.HTTP_200_OK)
+    # CLI multipart uploads share the private storage policy. The ordinary
+    # media URL cannot be used to fetch them. Even legacy host clients must
+    # request a single phase explicitly before receiving a download grant.
+    if supports_private_files(request) or getattr(
+        settings, "SUBMISSION_FILE_STORAGE", None
+    ):
+        for row in response_data:
+            row["test_annotation"] = None
+            row["request_annotation"] = True
+    return Response(
+        response_data, headers={"Cache-Control": "private, no-store"}
+    )
 
 
 @api_view(["GET"])
@@ -4261,6 +4270,13 @@ def manage_ec2_instance(request, challenge_pk, action):
     return Response(response_data, status=status_code)
 
 
+def _annotation_upload_signer(phase, file_key):
+    """Only complete uploads initiated under the private annotation policy."""
+    return Signer(
+        salt=f"challenges.annotation.private.v1:{phase.pk}:{file_key}"
+    )
+
+
 @api_view(["POST"])
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
@@ -4343,7 +4359,9 @@ def get_annotation_file_presigned_url(request, challenge_phase_pk):
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
     response_data = {
         "presigned_urls": response.get("presigned_urls"),
-        "upload_id": response.get("upload_id"),
+        "upload_id": _annotation_upload_signer(
+            challenge_phase, file_key_on_s3
+        ).sign(response["upload_id"]),
     }
     return Response(response_data, status=status.HTTP_200_OK)
 
@@ -4386,18 +4404,34 @@ def finish_annotation_file_upload(request, challenge_phase_pk):
         response_data = {"error": "Uploaded file upload Id is missing!"}
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-    file_parts = json.loads(request.data["parts"])
     upload_id = request.data["upload_id"]
     file_key_on_s3 = "{}/{}".format(
         settings.MEDIAFILES_LOCATION, challenge_phase.test_annotation.name
     )
+    try:
+        if not isinstance(upload_id, str):
+            raise BadSignature
+        original_id = _annotation_upload_signer(
+            challenge_phase, file_key_on_s3
+        ).unsign(upload_id)
+    except BadSignature:
+        return Response(
+            {
+                "error": "Invalid or outdated upload. Restart the annotation upload."
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     annotations_uploaded_using_cli = request.data.get(
         "annotations_uploaded_using_cli"
     )
     response = {}
     try:
+        file_parts = json.loads(request.data["parts"])
         data = complete_s3_multipart_file_upload(
-            file_parts, upload_id, file_key_on_s3, challenge_phase.challenge.pk
+            file_parts,
+            original_id,
+            file_key_on_s3,
+            challenge_phase.challenge.pk,
         )
         if data.get("error"):
             response_data = data

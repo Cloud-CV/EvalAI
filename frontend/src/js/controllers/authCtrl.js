@@ -11,6 +11,24 @@
 
     function AuthCtrl(utilities, $state, $rootScope) {
         var vm = this;
+
+        function resumeAfterLogin() {
+            var destination = $rootScope.previousState;
+            var params = $rootScope.previousStateParams;
+            delete $rootScope.previousState;
+            delete $rootScope.previousStateParams;
+            if (destination) {
+                if (params) {
+                    $state.go(destination, params);
+                } else {
+                    $state.go(destination);
+                }
+                vm.stopLoader();
+            } else {
+                $state.go('web.dashboard');
+            }
+        }
+
         // condition for showing password strength
         vm.showPasswordStrength = false;
         vm.isRem = false;
@@ -118,12 +136,7 @@
                                 onSuccess: function(response) {
                                     if (response.status == 200) {
                                         utilities.storeData('userKey', response.data.token);
-                                        if ($rootScope.previousState) {
-                                            $state.go($rootScope.previousState);
-                                            vm.stopLoader();
-                                        } else {
-                                            $state.go('web.dashboard');
-                                        }
+                                        resumeAfterLogin();
                                     } else {
                                         alert("Something went wrong");
                                     }
@@ -235,12 +248,7 @@
                         if (response.status == 200) {
                             utilities.storeData('userKey', response.data.token);
                             vm.setRefreshJWT();
-                            if ($rootScope.previousState) {
-                                $state.go($rootScope.previousState);
-                                vm.stopLoader();
-                            } else {
-                                $state.go('web.dashboard');
-                            }
+                            resumeAfterLogin();
                         } else {
                             alert("Something went wrong");
                         }
@@ -350,6 +358,8 @@
                     onSuccess: function(response) {
                         var details = response.data;
                         vm.isResetPassword = true;
+                        utilities.resetStorage();
+                        $rootScope.isAuth = false;
                         vm.deliveredMsg = details.detail;
                         vm.stopLoader();
                     },

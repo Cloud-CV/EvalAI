@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from array import array
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from evalai.worker_logs import MAX_LOG_BYTES, WorkerLogRedactor
@@ -87,9 +87,16 @@ class ChallengeEvaluator:
     """
 
     def __init__(
-        self, worker_dir, module_name, requirements=None, constraints=None
+        self,
+        worker_dir,
+        module_name,
+        requirements=None,
+        constraints=None,
+        *,
+        is_current=None,
     ):
         self._module = module_name
+        self._is_current = is_current
         self._compute = os.path.join(worker_dir, "compute")
         with ExitStack() as stack:
             home = stack.enter_context(
@@ -167,6 +174,8 @@ class ChallengeEvaluator:
             self._runner.enter_context(stack.pop_all())
 
     def _stop(self):
+        if self._channel is None:
+            return
         self._channel = None
         try:
             os.killpg(self._process.pid, signal.SIGKILL)
@@ -188,6 +197,10 @@ class ChallengeEvaluator:
         except OSError:
             return False
 
+    def _check_ownership(self):
+        if self._is_current is not None and not self._is_current():
+            raise ConnectionError("Evaluation ownership expired")
+
     def _send_request(self, request, handles):
         # A descendant can retain the other socket after the runner dies.
         # Poll while sending the descriptor marker AND the potentially large
@@ -200,6 +213,7 @@ class ChallengeEvaluator:
         with selectors.DefaultSelector() as selector:
             selector.register(self._channel, selectors.EVENT_WRITE)
             while pending:
+                self._check_ownership()
                 if self._process.poll() is not None:
                     raise ConnectionError("Evaluator exited")
                 if not selector.select(0.5):
@@ -219,6 +233,7 @@ class ChallengeEvaluator:
     def _read_reply(self, selector):
         reply = bytearray()
         while True:
+            self._check_ownership()
             # A forked descendant can hold the control socket open after
             # the evaluator dies. Consume any pending reply before failing.
             exited = self._process.poll() is not None
@@ -263,9 +278,8 @@ class ChallengeEvaluator:
                     logs.append((reader, data, target))
                     selector.register(reader, selectors.EVENT_READ, data)
                 self._send_request(request, handles)
-            try:
-                line = self._read_reply(selector)
-            finally:
+
+            def drain_logs():
                 # Drain buffered bytes without waiting for descendants to
                 # close their descriptors. Never store unbounded raw output.
                 for reader, data, target in logs:
@@ -275,6 +289,17 @@ class ChallengeEvaluator:
                         pass
                     if data:
                         target.write(_filtered_log(data, self._redact))
+
+            try:
+                line = self._read_reply(selector)
+            except BaseException:
+                # A diagnostic destination can block. Reap the scorer before
+                # touching it, including during the initial import handshake.
+                with suppress(Exception):
+                    self._stop()
+                    drain_logs()
+                raise
+            drain_logs()
 
         # The child is untrusted. Never deserialize Python objects or execute
         # any part of its response in the coordinator.

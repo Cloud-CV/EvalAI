@@ -499,12 +499,12 @@ def send_slack_notification(webhook=settings.SLACK_WEB_HOOK_URL, message=""):
             webhook,
             data=json.dumps(data),
             headers={"Content-Type": "application/json"},
+            timeout=(3, 5),
         )
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.exception(
-            "Exception raised while sending slack notification. "
-            "Exception message: %s",
-            e,
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        # Request errors may include the webhook URL or payload.
+        logger.error(
+            "Could not send Slack notification (%s).", type(exc).__name__
         )
     return None
 

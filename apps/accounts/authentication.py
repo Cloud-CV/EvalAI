@@ -13,11 +13,15 @@ is logged out so any server-side session is cleared.
 """
 
 from django.contrib.auth import logout
+from django.contrib.auth.models import User
+from django.utils import timezone
 from rest_framework import exceptions
 from rest_framework_expiring_authtoken.authentication import (
     ExpiringTokenAuthentication as BaseExpiringTokenAuthentication,
 )
 from rest_framework_expiring_authtoken.models import ExpiringToken
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
 
 
 class ExpiringTokenAuthentication(BaseExpiringTokenAuthentication):
@@ -46,3 +50,32 @@ class ExpiringTokenAuthentication(BaseExpiringTokenAuthentication):
         if token.expired():
             raise exceptions.AuthenticationFailed("Token has expired")
         return (token.user, token)
+
+
+def lock_token_owner(user, credential=None):
+    """Recheck the current user and credential while holding the user row lock."""
+    current = (
+        User.objects.select_for_update()
+        .filter(pk=user.pk, is_active=True)
+        .first()
+    )
+    if current is None or current.password != user.password:
+        raise exceptions.AuthenticationFailed("Please sign in again.")
+    if isinstance(credential, ExpiringToken):
+        if (
+            credential.expired()
+            or not ExpiringToken.objects.filter(
+                user=current, pk=credential.pk
+            ).exists()
+        ):
+            raise exceptions.AuthenticationFailed("Please sign in again.")
+    elif isinstance(credential, RefreshToken):
+        try:
+            # Simple JWT defaults to the time captured before the lock wait.
+            credential.check_exp(current_time=timezone.now())
+            credential.check_blacklist()
+        except TokenError as exc:
+            raise exceptions.AuthenticationFailed(
+                "Please sign in again."
+            ) from exc
+    return current
