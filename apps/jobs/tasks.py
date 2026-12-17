@@ -1,5 +1,4 @@
 import logging
-import os
 
 from base.utils import send_slack_notification
 from celery.exceptions import SoftTimeLimitExceeded
@@ -109,6 +108,22 @@ def download_file_and_publish_submission_message(
     except Exception as exc:
         # HTTP exceptions and tracebacks can include a signed URL.
         logger.error("URL submission failed (%s)", type(exc).__name__)
+
+
+@app.task
+def verify_new_worker_activations():
+    """Verify workers first activated between releases, using this build."""
+    import os
+
+    revision = os.environ.get("EVALAI_GIT_REVISION")
+    if not revision or revision == "unknown":
+        return
+    try:
+        call_command("worker_rollout", "activate", commit_id=revision)
+    except CommandError:
+        logger.warning(
+            "Worker activation deferred. Check worker_rollout status."
+        )
 
 
 @app.task
@@ -353,17 +368,3 @@ def fail_stale_code_upload_submissions():
                 challenge.pk,
             )
     return total_failed
-
-
-@app.task
-def verify_new_worker_activations():
-    """Verify workers first activated between releases, using this build."""
-    revision = os.environ.get("EVALAI_GIT_REVISION")
-    if not revision or revision == "unknown":
-        return
-    try:
-        call_command("worker_rollout", "activate", commit_id=revision)
-    except CommandError:
-        logger.warning(
-            "Worker activation deferred. Check worker_rollout status."
-        )
