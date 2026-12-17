@@ -5901,8 +5901,7 @@ class TestScheduleChallengeCleanup(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2026, 12, 31, 23, 59, 59)
 
-        # Should not raise, just log
-        schedule_challenge_cleanup(challenge)
+        self.assertIs(schedule_challenge_cleanup(challenge), False)
 
     @patch("challenges.aws_utils.settings", DEBUG=True)
     def test_schedule_cleanup_skipped_in_debug(self, mock_settings):
@@ -6030,8 +6029,7 @@ class TestUpdateChallengeCleanupSchedule(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2027, 6, 15, 12, 0, 0)
 
-        # Should not raise, just log the exception
-        update_challenge_cleanup_schedule(challenge)
+        self.assertIs(update_challenge_cleanup_schedule(challenge), False)
 
         mock_scheduler.update_schedule.assert_called_once()
 

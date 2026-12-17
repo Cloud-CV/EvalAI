@@ -142,6 +142,54 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         ensure.assert_not_called()
         publish.assert_not_called()
 
+    @patch("jobs.views.trigger_eks_node_autoscale")
+    @patch("jobs.sender.get_or_create_sqs_queue")
+    @patch("base.utils.get_sqs_queue")
+    def test_resume_uses_the_verified_queue_before_changing_the_attempt(
+        self, lookup, resolve, scale
+    ):
+        from unittest.mock import Mock
+
+        self.client.force_authenticate(user=self.user)
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            queue="route",
+            use_host_sqs=True,
+            remote_evaluation=True,
+            allow_resuming_submissions=True,
+            allow_participants_resubmissions=True,
+        )
+        queue = Mock()
+        queue.attributes = {"QueueArn": "verified-route"}
+        lookup.return_value = queue
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        self.run_rollout(
+            "confirm", hold_id=PendingWorkerRollout.objects.get().pk
+        )
+        submission = Submission.objects.create(
+            participant_team=self.participant_team,
+            challenge_phase=self.challenge_phase,
+            created_by=self.user1,
+        )
+        row = Submission.objects.filter(pk=submission.pk)
+        row.update(status=Submission.FAILED)
+        url = reverse(
+            "jobs:resume_submission", kwargs={"submission_pk": submission.pk}
+        )
+        lookup.side_effect = RuntimeError("Queue unavailable")
+        self.assertEqual(self.client.post(url).status_code, 503)
+        self.assertEqual(row.get().status, Submission.FAILED)
+        queue.send_message.assert_not_called()
+        lookup.side_effect = [
+            queue,
+            RuntimeError("Do not look up another route"),
+        ]
+        resolve.return_value.attributes = {}
+        self.assertEqual(self.client.post(url).status_code, 200)
+        self.assertEqual(row.get().status, Submission.RESUMING)
+        queue.send_message.assert_called_once()
+        resolve.assert_not_called()
+
     def test_rollback_preflight_defaults_to_running_django_revision_only(self):
         call_command("worker_rollout", "check-rollback", stdout=self.output)
         for action in ("prepare", "deploy", "confirm"):
@@ -852,7 +900,8 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         manager.ready.return_value = True
         create = client.return_value.create_service
         create.return_value = {"ResponseMetadata": {"HTTPStatusCode": 503}}
-        self.run_rollout("deploy")
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
         create.assert_called_once()
         self.assertIsNone(rows.get().workers)
         rows.update(is_disabled=True)
@@ -902,6 +951,33 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         )
         return rows
 
+    @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_start_retries_partial_service_setup_without_recreating(
+        self, client, scale, schedule, update
+    ):
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker()
+        client.return_value.create_service.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 200}
+        }
+        scale.side_effect = [False, True, True]
+        update.side_effect = [False, True]
+        request_code_upload_start(self.challenge.pk)
+        self.assertEqual(rows.get().workers, 1)
+        self.assertTrue(PendingWorkerStart.objects.exists())
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.run_rollout("activate")
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.run_rollout("activate")
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertEqual(update.call_count, 2)
+        client.return_value.create_service.assert_called_once()
+
     @patch("challenges.aws_utils.schedule_challenge_cleanup")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
     @patch("challenges.aws_utils.get_boto3_client")
@@ -942,6 +1018,49 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertEqual(ecs.create_service.call_count, 2)
         self.assertFalse(PendingWorkerStart.objects.exists())
         self.assertEqual(rows.get().workers, 1)
+
+    @patch("challenges.aws_utils.schedule_challenge_cleanup")
+    @patch("challenges.aws_utils.setup_auto_scaling_for_service")
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_staff_edit_cannot_erase_a_start_completed_after_its_read(
+        self, client, scaling, schedule
+    ):
+        from challenges.aws_utils import request_code_upload_start
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker()
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_authenticate(user=self.user)
+        client.return_value.create_service.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 200}
+        }
+        save = Challenge.save
+        observed = []
+
+        def after_read(instance, *args, **kwargs):
+            if (
+                instance.pk == self.challenge.pk
+                and instance.is_disabled
+                and not observed
+            ):
+                observed.append(instance.workers)
+                request_code_upload_start(instance.pk)
+                observed.append(rows.get().workers)
+            return save(instance, *args, **kwargs)
+
+        with patch.object(Challenge, "save", after_read):
+            response = self.client.post(
+                reverse("challenges:update_challenge_attributes"),
+                {"challenge_pk": self.challenge.pk, "is_disabled": True},
+                format="json",
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(observed, [None, 1])
+        self.assertTrue(rows.get().is_disabled)
+        self.assertEqual(rows.get().workers, 1)
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        client.return_value.create_service.assert_called_once()
 
     @patch("challenges.aws_utils.get_boto3_client")
     def test_start_rechecks_a_staff_disable_before_creation(self, client):
@@ -1511,6 +1630,104 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
                 ).status_code,
                 200,
             )
+
+    def expired_replacement(self, ecs):
+        from challenges.models import WorkerRecovery
+
+        event = self.begin_recovery()
+        self.assertEqual(self.recovery_request(**event), 200)
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=event["recovery_id"],
+                proposed_task_def_arn="resized",
+            ),
+            200,
+        )
+        WorkerRecovery.objects.update(expires_at=timezone.now())
+        ecs.describe_services.return_value = {
+            "services": [{"status": "ACTIVE", "taskDefinition": "resized"}]
+        }
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "taskDefinitionArn": "resized",
+                "memory": "4096",
+                "cpu": "1024",
+            }
+        }
+        return WorkerRecovery.objects, {**event, "recovery_id": str(uuid4())}
+
+    @patch("challenges.worker_rollout.get_boto3_client")
+    def test_stale_event_cannot_replace_an_expired_recovery_result(
+        self, client
+    ):
+        records, event = self.expired_replacement(client.return_value)
+        self.assertEqual(self.recovery_request(**event), 409)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.task_def_arn, "resized")
+        self.assertEqual(self.challenge.worker_memory, 4096)
+        self.assertFalse(records.exists())
+        event["source_task_def_arn"] = "resized"
+        self.assertEqual(self.recovery_request(**event), 200)
+
+    @patch("challenges.worker_rollout.get_boto3_client")
+    def test_stale_event_preserves_a_proposal_while_provider_is_unavailable(
+        self, client
+    ):
+        records, event = self.expired_replacement(client.return_value)
+        client.return_value.describe_services.side_effect = RuntimeError(
+            "Unavailable"
+        )
+        self.assertEqual(self.recovery_request(**event), 409)
+        self.assertEqual(records.get().proposed_task_def_arn, "resized")
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.task_def_arn, "original")
+
+    @patch(
+        "challenges.aws_utils.build_task_definition_dict",
+        return_value=({}, None),
+    )
+    @patch("challenges.worker_rollout.get_boto3_client")
+    def test_refresh_recovers_an_expired_replacement_before_registration(
+        self, client, build
+    ):
+        from challenges.aws_utils import refresh_task_definition_for_challenge
+
+        ecs = client.return_value
+        records, event = self.expired_replacement(ecs)
+        ecs.register_task_definition.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 200},
+            "taskDefinition": {"taskDefinitionArn": "next"},
+        }
+        ecs.deregister_task_definition.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 200}
+        }
+        self.challenge.refresh_from_db()
+        ecs.describe_services.return_value["services"][0]["taskDefinition"] = (
+            "unexpected"
+        )
+        self.assertEqual(
+            refresh_task_definition_for_challenge(
+                self.challenge, client=ecs, force_redeploy=False
+            )["ResponseMetadata"]["HTTPStatusCode"],
+            409,
+        )
+        ecs.register_task_definition.assert_not_called()
+        self.assertTrue(records.exists())
+        ecs.describe_services.return_value["services"][0]["taskDefinition"] = (
+            "resized"
+        )
+        self.assertEqual(
+            refresh_task_definition_for_challenge(
+                self.challenge, client=ecs, force_redeploy=False
+            )["ResponseMetadata"]["HTTPStatusCode"],
+            200,
+        )
+        self.assertFalse(records.exists())
+        self.assertEqual(build.call_args.args[0].worker_memory, 4096)
+        ecs.deregister_task_definition.assert_called_once_with(
+            taskDefinition="resized"
+        )
+        self.assertEqual(self.challenge.task_def_arn, "next")
 
     @patch("challenges.worker_rollout.get_boto3_client")
     def test_lost_completion_recovers_only_the_proposed_ecs_definition(

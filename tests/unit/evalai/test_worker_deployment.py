@@ -141,7 +141,7 @@ docker() {
 
 
 @pytest.mark.parametrize("revision", ["b" * 40, ""])
-@pytest.mark.parametrize("fail", ["", "preflight", "image"])
+@pytest.mark.parametrize("fail", ["", "preflight", "image", "mismatch"])
 def test_standalone_celery_requires_current_checks(fail, revision, tmp_path):
     stub = """
 docker() {
@@ -152,8 +152,8 @@ docker() {
         *" up -d --no-deps celery"*) step=start ;;
         *) return 2 ;;
     esac
-    if [[ "$step" != preflight && "$COMMIT_ID" != "$CURRENT" ]]; then return 3; fi
     echo "called-$step"
+    if [[ "$step" != preflight && "$COMMIT_ID" != "$CURRENT" ]]; then return 3; fi
     [[ "$step" != "$FAIL" ]]
 }
 """
@@ -170,15 +170,22 @@ docker() {
         env={
             "PATH": str(tmp_path),
             "COMMIT_ID": revision,
-            "CURRENT": revision or "c" * 40,
+            "CURRENT": "a" * 40
+            if fail == "mismatch"
+            else (revision or "c" * 40),
             "FAIL": fail,
         },
         capture_output=True,
         text=True,
         timeout=5,
     )
+    if fail == "mismatch" and not revision:
+        # An omitted revision follows Django regardless of the registry tag.
+        fail = ""
     expected = ["called-preflight", "called-image", "called-start"]
-    if fail:
+    if fail == "mismatch":
+        expected = ["called-preflight"]
+    elif fail:
         expected = expected[: expected.index("called-" + fail) + 1]
     assert [
         line

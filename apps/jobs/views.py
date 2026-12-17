@@ -104,7 +104,11 @@ from .selection import (
     reserve_upload_selection,
     save_submission_selection,
 )
-from .sender import notify_submission, publish_submission_message
+from .sender import (
+    notify_submission,
+    prepare_submission_dispatch,
+    publish_submission_message,
+)
 from .serializers import (
     CreateLeaderboardDataSerializer,
     LeaderboardDataSerializer,
@@ -127,6 +131,7 @@ from .utils import (
     reorder_submissions_comparator_to_key,
     response_if_submissions_paused,
     response_if_workers_updating,
+    workers_updating_response,
 )
 
 logger = logging.getLogger(__name__)
@@ -511,9 +516,9 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
 
         if serializer.is_valid():
             with submission_publication():
-                paused = response_if_workers_updating(challenge)
-                if paused is not None:
-                    return paused
+                dispatch = prepare_submission_dispatch(challenge)
+                if dispatch is None:
+                    return workers_updating_response()
                 select_after_dispatch = (
                     challenge_phase.is_restricted_to_select_one_submission
                     and serializer.validated_data.get("is_public") is True
@@ -537,7 +542,9 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     pending = remember_upload_selection(
                         submission, upload_version
                     )
-                    if not publish_submission_message(message, notify=False):
+                    if not publish_submission_message(
+                        message, notify=False, **dispatch
+                    ):
                         pending.delete()
                         return Response(
                             {"error": "Could not queue submission."},
@@ -547,7 +554,7 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     serializer.instance = submission
                     notify_submission(challenge, submission)
                 else:
-                    publish_submission_message(message)
+                    publish_submission_message(message, **dispatch)
             response_data = serializer.data
             trigger_eks_node_autoscale(
                 challenge_id,
@@ -2516,12 +2523,12 @@ def re_run_submission(request, submission_pk):
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     with submission_publication():
-        paused = response_if_workers_updating(challenge)
-        if paused is not None:
-            return paused
+        dispatch = prepare_submission_dispatch(challenge)
+        if dispatch is None:
+            return workers_updating_response()
 
         message = handle_submission_rerun(submission, Submission.CANCELLED)
-        publish_submission_message(message)
+        publish_submission_message(message, **dispatch)
     trigger_eks_node_autoscale(
         challenge.pk,
         trigger_source="submission_created",
@@ -2599,13 +2606,13 @@ def resume_submission(request, submission_pk):
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     with submission_publication():
-        paused = response_if_workers_updating(challenge)
-        if paused is not None:
-            return paused
+        dispatch = prepare_submission_dispatch(challenge)
+        if dispatch is None:
+            return workers_updating_response()
 
         previous_submission_status = submission.status
         message = handle_submission_resume(submission, Submission.RESUMING)
-        publish_submission_message(message)
+        publish_submission_message(message, **dispatch)
     trigger_eks_node_autoscale(
         challenge.pk,
         trigger_source="submission_status_changed",
@@ -3694,10 +3701,10 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
     }
 
     with submission_publication():
-        paused = response_if_workers_updating(challenge)
-        if paused is not None:
-            return paused
-        publish_submission_message(submission_message)
+        dispatch = prepare_submission_dispatch(challenge)
+        if dispatch is None:
+            return workers_updating_response()
+        publish_submission_message(submission_message, **dispatch)
     trigger_eks_node_autoscale(
         challenge.pk,
         trigger_source="submission_created",

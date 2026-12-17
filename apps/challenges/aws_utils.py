@@ -401,6 +401,7 @@ def _guard_worker_change(change):
                 current.workers != challenge.workers
                 or WorkerRecovery.active().filter(challenge=current).exists()
                 or PendingWorkerRollout.requires_verification(current.pk)
+                or not WorkerRecovery.reconcile(current)
             ):
                 return _worker_change_conflict()
             # In particular, start must use the definition verified at
@@ -969,12 +970,11 @@ def schedule_challenge_cleanup(challenge):
             challenge.pk,
             challenge.end_date,
         )
-    except ClientError as e:
-        logger.exception(
-            "Failed to schedule cleanup for challenge %s: %s",
-            challenge.pk,
-            e,
+    except (ClientError, BotoCoreError):
+        logger.warning(
+            "Could not schedule cleanup for challenge %s.", challenge.pk
         )
+        return False
 
 
 def update_challenge_cleanup_schedule(challenge):
@@ -1035,13 +1035,11 @@ def update_challenge_cleanup_schedule(challenge):
         error_code = e.response.get("Error", {}).get("Code")
         if error_code == "ResourceNotFoundException":
             # Schedule was already fired and auto-deleted; create a new one
-            schedule_challenge_cleanup(challenge)
-        else:
-            logger.exception(
-                "Failed to update cleanup schedule for challenge %s: %s",
-                challenge.pk,
-                e,
-            )
+            return schedule_challenge_cleanup(challenge)
+        logger.warning(
+            "Could not update cleanup for challenge %s.", challenge.pk
+        )
+        return False
 
 
 def delete_challenge_cleanup_schedule(challenge):
@@ -1530,6 +1528,8 @@ def create_service_by_challenge_pk(
                 )
                 if previous is not None:
                     return previous
+                # The pending-start owner records creation and retries setup.
+                return client.create_service(**definition)
             response = client.create_service(**definition)
             if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
                 challenge.workers = 1
@@ -1540,7 +1540,9 @@ def create_service_by_challenge_pk(
                 schedule_challenge_cleanup(challenge)
             return response
         except ClientError as e:
-            logger.exception(e)
+            logger.warning(
+                "Could not create service for challenge %s.", challenge.pk
+            )
             return e.response
     else:
         message = (
@@ -3820,7 +3822,7 @@ def retry_code_upload_starts(revision):
 def _start_code_upload_service(challenge_id):
     from django.utils import timezone
 
-    from .models import PendingWorkerRollout, PendingWorkerStart
+    from .models import Challenge, PendingWorkerRollout, PendingWorkerStart
 
     # Rotate busy workers to the back of the batch as well.
     PendingWorkerStart.objects.filter(challenge_id=challenge_id).update(
@@ -3852,8 +3854,13 @@ def _start_code_upload_service(challenge_id):
             or PendingWorkerRollout.requires_verification(challenge_id)
         ):
             return
-        if challenge.workers is None:
-            try:
+        creating = challenge.workers is None
+        if not creating and not pending.create_fingerprint:
+            # Duplicate provisioning of a service this request never created.
+            pending.delete()
+            return
+        try:
+            if creating:
                 client = get_boto3_client("ecs", aws_keys)
                 if client is None:
                     return
@@ -3868,11 +3875,38 @@ def _start_code_upload_service(challenge_id):
                     != HTTPStatus.OK
                 ):
                     return
-            except (BotoCoreError, ClientError):
-                logger.warning(
-                    "Worker start deferred for challenge %s.", challenge_id
-                )
+                # Adoption already recorded the service's actual count.
+                # Persist a fresh creation before trying either setup call.
+                if Challenge.objects.filter(
+                    pk=challenge_id, workers__isnull=True
+                ).update(workers=1):
+                    clear_observed_worker_error(challenge)
+
+            current = Challenge.objects.filter(
+                pk=challenge_id,
+                workers__isnull=False,
+                is_disabled=False,
+                approved_by_admin=True,
+                end_date__gt=timezone.now(),
+            ).first()
+            if current is None or PendingWorkerRollout.requires_verification(
+                challenge_id
+            ):
                 return
+            if setup_auto_scaling_for_service(current) is False:
+                return
+            schedule = (
+                schedule_challenge_cleanup
+                if creating
+                else update_challenge_cleanup_schedule
+            )
+            if schedule(current) is False:
+                return
+        except (BotoCoreError, ClientError):
+            logger.warning(
+                "Worker start deferred for challenge %s.", challenge_id
+            )
+            return
         # A disable or expiry during the call must keep the request for
         # reactivation. Never clear a newer request after a retry.
         PendingWorkerStart.objects.filter(
@@ -3931,11 +3965,6 @@ def _prepare_code_upload_create(client, challenge, definition, pending):
                 or tags.get("managed_by") != "evalai"
                 or tags.get("challenge_pk") != str(challenge.pk)
                 or not eligible.filter(end_date__gt=timezone.now()).exists()
-            ):
-                return _worker_change_conflict()
-            if (
-                setup_auto_scaling_for_service(challenge) is False
-                or schedule_challenge_cleanup(challenge) is False
             ):
                 return _worker_change_conflict()
             if not eligible.filter(end_date__gt=timezone.now()).update(

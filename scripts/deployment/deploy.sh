@@ -349,12 +349,14 @@ case "${operation_name}" in
         # can replay deferred work before the receiving workers are ready.
         docker compose -f "docker-compose-${target_environment}.yml" exec -T \
             django python manage.py worker_rollout check-rollback </dev/null
+        # The scheduler verifies new activations only for its own revision.
+        running_revision="$(docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python -c 'import os; print(os.environ["EVALAI_GIT_REVISION"])' </dev/null)"
         if [[ "${COMMIT_ID}" == "latest" ]]; then
-            # The default follows the checked application, even if a newer
-            # build has moved the registry's latest tag since deployment.
-            COMMIT_ID="$(docker compose -f "docker-compose-${target_environment}.yml" exec -T \
-                django python -c 'import os; print(os.environ["EVALAI_GIT_REVISION"])' </dev/null)"
-            export COMMIT_ID
+            export COMMIT_ID="${running_revision}"
+        elif [[ "${COMMIT_ID}" != "${running_revision}" ]]; then
+            echo "Deploy Celery and Django at the same revision." >&2
+            exit 1
         fi
         if [[ ! "${COMMIT_ID}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "A full revision is required to deploy Celery." >&2

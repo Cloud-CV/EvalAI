@@ -32,11 +32,15 @@ logger = logging.getLogger(__name__)
 
 def response_if_workers_updating(challenge):
     if PendingWorkerRollout.blocks(challenge.pk):
-        return Response(
-            {"error": "Workers are being updated. Please try again later."},
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            headers={"Retry-After": "60"},
-        )
+        return workers_updating_response()
+
+
+def workers_updating_response():
+    return Response(
+        {"error": "Workers are being updated. Please try again later."},
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        headers={"Retry-After": "60"},
+    )
 
 
 def response_if_submissions_paused(challenge, challenge_phase):

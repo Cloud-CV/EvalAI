@@ -69,6 +69,28 @@ def _digest(image):
     return digest
 
 
+def worker_config(challenge, destination):
+    return (
+        challenge.is_disabled,
+        challenge.workers,
+        challenge.ec2_instance_id,
+        challenge.queue,
+        challenge.use_host_sqs,
+        challenge.queue_aws_region if challenge.use_host_sqs else None,
+        destination,
+        challenge.ephemeral_storage,
+        challenge.worker_memory,
+        challenge.worker_cpu_cores,
+        challenge.task_def_arn,
+        challenge.uses_ec2_worker,
+        challenge.remote_evaluation,
+        challenge.worker_image_url,
+        challenge.worker_python_version,
+        challenge.is_docker_based,
+        challenge.is_static_dataset_code_upload,
+    )
+
+
 def confirmed_replacement(challenge, proposed, *, allow_original=False):
     """Read back a previously reserved replacement after a lost callback."""
     ecs = get_boto3_client(

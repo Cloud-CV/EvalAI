@@ -5750,6 +5750,7 @@ def update_challenge_attributes(request):
         "sqs_retention_period",
     }
 
+    fields = set()
     for key, value in request.data.items():
         if key == "challenge_pk":
             continue
@@ -5759,11 +5760,20 @@ def update_challenge_attributes(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         setattr(challenge, key, value)
+        fields.add(key)
 
+    # An unrelated edit must not restore old capacity, task settings or
+    # diagnostics loaded before an in-flight worker operation completed.
+    if "title" in fields:
+        fields.add("slug")
     try:
-        challenge.save()
-    except Exception as e:
-        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        if fields:
+            challenge.save(update_fields=fields | {"modified_at"})
+    except Exception:
+        return Response(
+            {"error": "Unable to update challenge attributes."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     response_data = {
         "message": f"Challenge attributes updated successfully for challenge with primary key {challenge_pk}!"
@@ -6073,9 +6083,13 @@ def update_evaluation_module_error(request, challenge_pk):
         ):
             return Response(status=status.HTTP_409_CONFLICT)
         source = request.data.get("source_task_def_arn")
-        if source != challenge.task_def_arn:
-            if not WorkerRecovery.reconcile(challenge, source):
-                return Response(status=status.HTTP_409_CONFLICT)
+        # Even an event for the stored source can predate a replacement
+        # applied by an invocation whose callback never arrived.
+        if (
+            not WorkerRecovery.reconcile(challenge)
+            or source != challenge.task_def_arn
+        ):
+            return Response(status=status.HTTP_409_CONFLICT)
         WorkerRecovery.objects.update_or_create(
             challenge=challenge,
             defaults={

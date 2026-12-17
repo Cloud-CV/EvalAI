@@ -5,7 +5,6 @@ from challenges.aws_utils import (
     ensure_workers_for_submission,
     trigger_eks_node_autoscale,
 )
-from challenges.models import PendingWorkerRollout
 from django.contrib import admin, messages
 
 from .admin_filters import (
@@ -14,7 +13,7 @@ from .admin_filters import (
 )
 from .models import Submission
 from .publication import submission_publication
-from .sender import publish_submission_message
+from .sender import prepare_submission_dispatch, publish_submission_message
 from .utils import handle_submission_rerun
 
 logger = logging.getLogger(__name__)
@@ -80,7 +79,8 @@ class SubmissionAdmin(ImportExportTimeStampedAdmin):
         for submission in queryset:
             challenge = submission.challenge_phase.challenge
             with submission_publication():
-                if PendingWorkerRollout.blocks(challenge.pk):
+                dispatch = prepare_submission_dispatch(challenge)
+                if dispatch is None:
                     skipped += 1
                     continue
                 if challenge.pk not in challenges_checked:
@@ -89,7 +89,7 @@ class SubmissionAdmin(ImportExportTimeStampedAdmin):
                 message = handle_submission_rerun(
                     submission, Submission.CANCELLED
                 )
-                publish_submission_message(message)
+                publish_submission_message(message, **dispatch)
             trigger_eks_node_autoscale(
                 challenge.pk,
                 trigger_source="submission_created",

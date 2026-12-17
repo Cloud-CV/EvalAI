@@ -50,8 +50,12 @@ def clear_observed_worker_error(challenge):
     previous = challenge.evaluation_module_error
     if not isinstance(previous, str) or not previous:
         return
+    # Both diagnostic writers save the report with modified_at, even for
+    # identical messages. A later full save also conservatively wins.
     if Challenge.objects.filter(
-        pk=challenge.pk, evaluation_module_error=previous
+        pk=challenge.pk,
+        evaluation_module_error=previous,
+        modified_at=challenge.modified_at,
     ).update(evaluation_module_error=None):
         challenge.evaluation_module_error = None
     else:

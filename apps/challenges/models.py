@@ -978,31 +978,69 @@ class WorkerRecovery(models.Model):
         return cls.objects.filter(expires_at__gt=timezone.now())
 
     @classmethod
-    def reconcile(cls, challenge, source):
-        """Repair a lost completion under the caller's challenge lock."""
-        from .worker_rollout import confirmed_replacement
+    def reconcile(cls, challenge, *, hold_id=None):
+        """Resolve a lost completion before replacing a worker or reservation.
 
-        if (
-            not source
-            or not cls.objects.filter(
-                challenge=challenge,
-                expires_at__lte=timezone.now(),
-                source_task_def_arn=challenge.task_def_arn,
-                proposed_task_def_arn=source,
-            ).exists()
-        ):
+        The caller owns a rollout hold or the worker lock. Only retire the
+        proposal after verifying the service and checking the snapshot again.
+        """
+        from django.db import transaction
+
+        from .worker_queue import same_queue_source
+        from .worker_rollout import confirmed_replacement, worker_config
+
+        recovery = (
+            cls.objects.filter(
+                challenge=challenge, expires_at__lte=timezone.now()
+            )
+            .exclude(proposed_task_def_arn="")
+            .first()
+        )
+        if not recovery:
+            return True
+        if recovery.source_task_def_arn != challenge.task_def_arn:
             return False
         try:
-            memory, cpu = confirmed_replacement(challenge, source)
+            sizing = confirmed_replacement(
+                challenge, recovery.proposed_task_def_arn, allow_original=True
+            )
         except Exception:
-            # Do not return provider diagnostics or task settings.
+            # Keep the proposal and never propagate provider diagnostics.
             return False
-        challenge.task_def_arn = source
-        challenge.worker_memory = memory
-        challenge.worker_cpu_cores = cpu
-        challenge.save(
-            update_fields=["task_def_arn", "worker_memory", "worker_cpu_cores"]
-        )
+        with transaction.atomic():
+            current = Challenge.objects.select_for_update().get(
+                pk=challenge.pk
+            )
+            if (
+                current.is_disabled
+                or not same_queue_source(challenge, current)
+                or worker_config(current, "") != worker_config(challenge, "")
+            ):
+                return False
+            if (
+                hold_id is not None
+                and not PendingWorkerRollout.objects.filter(
+                    pk=hold_id, challenge=current
+                ).exists()
+            ):
+                return False
+            removed, _ = cls.objects.filter(
+                pk=recovery.pk,
+                recovery_id=recovery.recovery_id,
+                source_task_def_arn=current.task_def_arn,
+                proposed_task_def_arn=recovery.proposed_task_def_arn,
+                expires_at__lte=timezone.now(),
+            ).delete()
+            if not removed:
+                return False
+            if sizing is not None:
+                challenge.task_def_arn = recovery.proposed_task_def_arn
+                challenge.worker_memory, challenge.worker_cpu_cores = sizing
+                Challenge.objects.filter(pk=current.pk).update(
+                    task_def_arn=challenge.task_def_arn,
+                    worker_memory=challenge.worker_memory,
+                    worker_cpu_cores=challenge.worker_cpu_cores,
+                )
         return True
 
 

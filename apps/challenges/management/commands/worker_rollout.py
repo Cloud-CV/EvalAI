@@ -28,8 +28,8 @@ from challenges.worker_queue import (
 from challenges.worker_rollout import (
     ManagedWorkers,
     RolloutError,
-    confirmed_replacement,
     independently_managed,
+    worker_config,
 )
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError, connection, transaction
@@ -81,28 +81,6 @@ def reserve_candidates(query):
     raise CommandError(
         "A challenge is being updated. Retry the worker rollout."
     ) from None
-
-
-def worker_config(challenge, destination):
-    return (
-        challenge.is_disabled,
-        challenge.workers,
-        challenge.ec2_instance_id,
-        challenge.queue,
-        challenge.use_host_sqs,
-        challenge.queue_aws_region if challenge.use_host_sqs else None,
-        destination,
-        challenge.ephemeral_storage,
-        challenge.worker_memory,
-        challenge.worker_cpu_cores,
-        challenge.task_def_arn,
-        challenge.uses_ec2_worker,
-        challenge.remote_evaluation,
-        challenge.worker_image_url,
-        challenge.worker_python_version,
-        challenge.is_docker_based,
-        challenge.is_static_dataset_code_upload,
-    )
 
 
 def confirmation_fingerprint(challenge, destination):
@@ -207,6 +185,8 @@ class Command(BaseCommand):
                     # Preparation and the closing query can fail on an
                     # unrelated lock after individual releases committed.
                     retry_code_upload_starts(revision)
+                if action == "deploy" and self.pending_managed_start():
+                    raise RolloutError
             except Exception:
                 # SDK errors and task definitions can include sensitive values.
                 raise CommandError(
@@ -214,6 +194,18 @@ class Command(BaseCommand):
                 ) from None
         elif action == "confirm":
             self.confirm(revision, hold_id)
+
+    @staticmethod
+    def pending_managed_start():
+        pending = PendingWorkerStart.objects.filter(
+            challenge__is_disabled=False,
+            challenge__approved_by_admin=True,
+            challenge__is_docker_based=True,
+            challenge__end_date__gt=timezone.now(),
+        ).select_related("challenge")
+        return any(
+            not independently_managed(start.challenge) for start in pending
+        )
 
     def status(self, revision):
         for pk in PendingWorkerStart.objects.order_by("pk").values_list(
@@ -470,7 +462,10 @@ class Command(BaseCommand):
                     self.release(hold, None, deployment)
                     external += 1
                 else:
-                    self.reconcile_recovery(hold)
+                    if not WorkerRecovery.reconcile(
+                        hold.challenge, hold_id=hold.pk
+                    ):
+                        raise RolloutError
                     if workers is None:
                         workers = ManagedWorkers(revision)
                     targets[hold] = workers.deploy(hold.challenge)
@@ -519,57 +514,6 @@ class Command(BaseCommand):
                 self.stderr.write(
                     "Could not retire a previous worker definition."
                 )
-
-    def reconcile_recovery(self, hold):
-        """Resolve a lost recovery result before rebuilding the definition."""
-        challenge = hold.challenge
-        recovery = (
-            WorkerRecovery.objects.filter(
-                challenge=challenge,
-                expires_at__lte=timezone.now(),
-            )
-            .exclude(proposed_task_def_arn="")
-            .first()
-        )
-        if not recovery:
-            return
-        if recovery.source_task_def_arn != challenge.task_def_arn:
-            raise RolloutError
-        # Inspect ECS with the rollout hold in place and no row lock.
-        sizing = confirmed_replacement(
-            challenge, recovery.proposed_task_def_arn, allow_original=True
-        )
-        with transaction.atomic():
-            current = Challenge.objects.select_for_update().get(
-                pk=challenge.pk
-            )
-            if (
-                current.is_disabled
-                or current.task_def_arn != recovery.source_task_def_arn
-                or not same_queue_source(challenge, current)
-                or worker_config(current, "") != worker_config(challenge, "")
-                or not PendingWorkerRollout.objects.filter(
-                    pk=hold.pk, challenge=current
-                ).exists()
-            ):
-                raise RolloutError
-            removed, _ = WorkerRecovery.objects.filter(
-                pk=recovery.pk,
-                recovery_id=recovery.recovery_id,
-                proposed_task_def_arn=recovery.proposed_task_def_arn,
-                expires_at__lte=timezone.now(),
-            ).delete()
-            if not removed:
-                raise RolloutError
-            if sizing is not None:
-                current.task_def_arn = recovery.proposed_task_def_arn
-                current.worker_memory, current.worker_cpu_cores = sizing
-                Challenge.objects.filter(pk=current.pk).update(
-                    task_def_arn=current.task_def_arn,
-                    worker_memory=current.worker_memory,
-                    worker_cpu_cores=current.worker_cpu_cores,
-                )
-        hold.challenge = current
 
     def release(self, hold, target, deployment, workers=None):
         destination = queue_fingerprint(hold.challenge)
