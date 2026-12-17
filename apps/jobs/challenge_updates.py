@@ -120,13 +120,13 @@ def apply_change(challenge, operation, *, expired, previous_error_digest=""):
         ):
             clear_observed_worker_error(challenge)
         return aws.update_challenge_cleanup_schedule(challenge)
-    if (
+    if (challenge.workers is not None and challenge.task_def_arn) or (
         challenge.workers is None
         and challenge.approved_by_admin
         and challenge.queue
     ):
-        # A create can also outlive its transaction. Only reclaim a service
-        # with matching ownership tags, without starting or scaling it.
+        # Check ownership and the attached revision before teardown. A
+        # create can also outlive its transaction and need adoption.
         if not aws.reconcile_worker_service(challenge, renewing=False):
             return False
     if challenge.workers is not None:
@@ -234,26 +234,27 @@ def _process_locked_update(pk, challenge_id):
         submissions = Submission.objects.filter(
             challenge_phase__challenge=challenge
         )
-        # Only abandon unsubmitted reservations once their part URLs have
-        # expired. The admission lock prevents a concurrent handoff.
+        # A bound manifest means completion reached the storage boundary.
+        # An interrupted acknowledgement must remain retryable after renewal.
+        # Only cancel reservations that never started completion.
+        unfinished = Q(
+            status=Submission.SUBMITTING,
+            multipart_completed_at__isnull=True,
+            multipart_manifest__isnull=True,
+        )
         submissions.filter(
+            unfinished,
             Q(multipart_expires_at__lte=now)
             | Q(
                 multipart_expires_at__isnull=True,
                 submitted_at__lte=now
                 - timedelta(seconds=settings.PRESIGNED_URL_EXPIRY_TIME),
             ),
-            status=Submission.SUBMITTING,
-            multipart_completed_at__isnull=True,
         ).update(status=Submission.CANCELLED, modified_at=now)
-        # Completed uploads can be dispatched after renewal. They need
-        # neither a live service nor another upload until then.
+        # A completion attempt still needs confirmation before dispatch.
+        # Neither a confirmed nor an ambiguous upload needs live workers.
         if submissions.filter(
-            Q(status__in=PENDING_STATUSES)
-            | Q(
-                status=Submission.SUBMITTING,
-                multipart_completed_at__isnull=True,
-            )
+            Q(status__in=PENDING_STATUSES) | unfinished
         ).exists():
             return
     result = apply_change(

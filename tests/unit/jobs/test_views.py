@@ -5184,6 +5184,27 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
         self.assertEqual(self.client.post(url, data).status_code, 400)
         self.assertIsNone(rows.get().multipart_completed_at)
         self.assertTrue(rows.get().multipart_manifest)
+        # A timeout can mean S3 committed but the acknowledgement was lost.
+        # Expiry can release the workers while the owner retains the retry.
+        from jobs.challenge_updates import process_update
+        from jobs.models import PendingChallengeUpdate
+
+        challenges = Challenge.objects.filter(pk=self.challenge.pk)
+        past = timezone.now() - timedelta(days=1)
+        challenges.update(end_date=past, workers=0)
+        rows.update(multipart_expires_at=past)
+        pending = PendingChallengeUpdate.objects.create(
+            challenge=self.challenge, operation="end_date"
+        )
+        with mock.patch(
+            "challenges.aws_utils.delete_workers",
+            return_value={"count": 1, "failures": []},
+        ) as cleanup:
+            process_update(pending.pk)
+        cleanup.assert_called_once()
+        self.assertEqual(rows.get().status, Submission.SUBMITTING)
+        self.assertIsNone(rows.get().multipart_completed_at)
+        challenges.update(end_date=self.challenge.end_date)
         provider.head_object.return_value = {
             "ContentLength": 12,
             "Metadata": {},

@@ -441,6 +441,29 @@ class ChallengeCreationTests(TransactionTestCase):
                     self.rejected_github_upload(challenge, 400)
                     self.assertEqual(len(saved), 1)
 
+    @patch("jobs.tasks.apply_pending_challenge_update.delay")
+    def test_retention_edit_only_saves_the_requested_fields(self, dispatch):
+        challenge = self.existing_challenge()
+        rows = Challenge.objects.filter(pk=challenge.pk)
+        rows.update(workers=2)
+        original_deadline = challenge.end_date
+        challenge.end_date += timedelta(days=1)
+        challenge.sqs_retention_period += 60
+        challenge.save(update_fields=["sqs_retention_period"])
+        pending = PendingChallengeUpdate.objects.get(challenge=challenge)
+        self.assertEqual(pending.operation, "sqs_retention_period")
+        challenge.save(update_fields=["sqs_retention_period"])
+        self.assertEqual(
+            PendingChallengeUpdate.objects.get().request_id, pending.request_id
+        )
+        dispatch.assert_called_once_with(pending.pk)
+        saved = rows.get()
+        self.assertEqual(saved.workers, 2)
+        self.assertEqual(saved.end_date, original_deadline)
+        self.assertEqual(
+            saved.sqs_retention_period, challenge.sqs_retention_period
+        )
+
     @patch(
         "challenges.aws_utils.update_sqs_retention_period",
         return_value={"message": "OK"},
@@ -823,6 +846,23 @@ class ChallengeCreationTests(TransactionTestCase):
         self.ecs.delete_service.assert_called_once()
         self.cleanup.assert_called_once()
         self.remove_logs.assert_called_once()
+
+    def test_cleanup_waits_if_the_attached_revision_differs(self):
+        challenge = self.worker_update(workers=0)
+        service = self.active["services"][0]
+        service.update(desiredCount=0, taskDefinition="previous")
+        self.deliver(pending=True)
+        self.cleanup.assert_not_called()
+        self.ecs.delete_service.assert_not_called()
+        self.ecs.deregister_task_definition.assert_not_called()
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.task_def_arn, "current")
+        service["taskDefinition"] = "current"
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+        self.ecs.deregister_task_definition.assert_called_once_with(
+            taskDefinition="current"
+        )
 
     def test_disabled_challenge_still_finishes_cleanup(self):
         self.worker_update(disabled=True)
@@ -1457,6 +1497,64 @@ class ChallengeCreationTests(TransactionTestCase):
         self.assertEqual(results, [200])
         self.assertEqual(rows.get().evaluation_module_error, "same diagnostic")
 
+    def test_recreated_service_keeps_the_requested_scaling_limit(self):
+        from challenges.aws_utils import scale_workers
+
+        challenge = self.worker_update(workers=1, expired=False)
+        rows = Challenge.objects.filter(pk=challenge.pk)
+        rows.update(max_ecs_workers=1)
+        ceilings = []
+
+        def record_ceiling(current):
+            ceilings.append(current.max_ecs_workers)
+            return True
+
+        self.scaling.side_effect = record_ceiling
+        self.ecs.update_service.side_effect = [
+            ClientError(
+                {
+                    "Error": {"Code": "ServiceNotFoundException"},
+                    "ResponseMetadata": {"HTTPStatusCode": 400},
+                },
+                "UpdateService",
+            ),
+            self.success,
+        ]
+        result = scale_workers([rows.get()], num_of_tasks=2)
+        self.assertEqual(result, {"count": 1, "failures": []})
+        self.ecs.create_service.assert_called_once()
+        self.assertEqual(ceilings, [2, 2])
+        self.assertEqual(rows.get().max_ecs_workers, 2)
+        self.assertEqual(rows.get().workers, 2)
+
+    def test_failed_recreation_restores_a_nullable_scaling_limit(self):
+        from challenges.aws_utils import scale_workers
+
+        challenge = self.worker_update(workers=1, expired=False)
+        rows = Challenge.objects.filter(pk=challenge.pk)
+        rows.update(max_ecs_workers=None)
+        self.ecs.update_service.side_effect = ClientError(
+            {
+                "Error": {"Code": "ServiceNotFoundException"},
+                "ResponseMetadata": {"HTTPStatusCode": 400},
+            },
+            "UpdateService",
+        )
+        observed = []
+
+        def fail_create(**kwargs):
+            observed.append(rows.get().max_ecs_workers)
+            return {
+                "ResponseMetadata": {"HTTPStatusCode": 503},
+                "Error": "Unavailable",
+            }
+
+        self.ecs.create_service.side_effect = fail_create
+        self.assertEqual(scale_workers([rows.get()], 2)["count"], 0)
+        self.assertEqual(observed, [2])
+        self.assertIsNone(rows.get().max_ecs_workers)
+        self.assertIsNone(rows.get().workers)
+
     @skipUnless(connection.vendor == "postgresql", "PostgreSQL session locks")
     def test_manual_refresh_cannot_register_while_restart_owns_the_worker(
         self,
@@ -1464,6 +1562,7 @@ class ChallengeCreationTests(TransactionTestCase):
         from challenges.aws_utils import (
             refresh_task_definition_for_challenge,
             restart_workers,
+            scale_workers,
         )
         from challenges.worker_changes import worker_change
 
@@ -1472,6 +1571,7 @@ class ChallengeCreationTests(TransactionTestCase):
         def manual():
             try:
                 self.assertEqual(restart_workers([rows.get()])["count"], 0)
+                self.assertEqual(scale_workers([rows.get()], 2)["count"], 0)
                 result = refresh_task_definition_for_challenge(
                     rows.get(), force_redeploy=False
                 )
@@ -1486,6 +1586,7 @@ class ChallengeCreationTests(TransactionTestCase):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pool.submit(manual).result(timeout=10)
         self.assertEqual(rows.get().task_def_arn, "current")
+        self.scaling.assert_not_called()
         self.ecs.register_task_definition.assert_not_called()
         self.ecs.deregister_task_definition.assert_not_called()
         self.ecs.update_service.assert_not_called()

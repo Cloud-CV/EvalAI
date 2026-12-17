@@ -886,22 +886,38 @@ def sync_eks_nodegroup_config_for_challenge(
 
 
 @receiver(signals.post_save, sender="challenges.Challenge")
-def record_challenge_changes(
+def update_sqs_retention_period_for_challenge(
     sender, instance, created, update_fields=None, **kwargs
 ):
-    if created:
+    field_name = "sqs_retention_period"
+    if created or (
+        update_fields is not None and field_name not in update_fields
+    ):
         return
-    from jobs.challenge_updates import request_update
+    if is_model_field_changed(instance, field_name):
+        from jobs.challenge_updates import request_update
 
-    for field in ("sqs_retention_period", "end_date"):
-        if update_fields is not None and field not in update_fields:
-            continue
-        if is_model_field_changed(instance, field):
-            request_update(instance.pk, field)
-            if field == "end_date" and instance.is_docker_based:
-                # Node scaling and ECS worker cleanup can fail independently.
-                request_update(instance.pk, "eks")
-            setattr(instance, f"_original_{field}", getattr(instance, field))
+        request_update(instance.pk, field_name)
+        # Update challenge
+        instance._original_sqs_retention_period = instance.sqs_retention_period
+
+
+@receiver(signals.post_save, sender="challenges.Challenge")
+def handle_end_date_change_for_challenge(
+    sender, instance, created, update_fields=None, **kwargs
+):
+    if created or (
+        update_fields is not None and "end_date" not in update_fields
+    ):
+        return
+    if is_model_field_changed(instance, "end_date"):
+        from jobs.challenge_updates import request_update
+
+        request_update(instance.pk, "end_date")
+        if instance.is_docker_based:
+            # Node scaling and ECS worker cleanup can fail independently.
+            request_update(instance.pk, "eks")
+        instance._original_end_date = instance.end_date
 
 
 class DatasetSplit(TimeStampedModel):

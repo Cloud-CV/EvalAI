@@ -1742,6 +1742,14 @@ def reconcile_worker_service(challenge, *, renewing=True):
         if service.get("status") == "ACTIVE":
             if not _owns_worker_service(challenge, service):
                 return False
+            if not renewing and challenge.task_def_arn:
+                # A failed replacement can leave a different revision on
+                # the service, even at zero capacity. Keep the cleanup
+                # pending until recovery reconciles both records.
+                if service.get("taskDefinition") != challenge.task_def_arn:
+                    return False
+                if challenge.workers is not None:
+                    return True
             # An interrupted teardown may have removed scaling before the
             # service was deleted. Reapply the current policy on renewal.
             if renewing:
@@ -1785,6 +1793,9 @@ def reconcile_worker_service(challenge, *, renewing=True):
         return False
 
     if challenge.workers is not None:
+        if not renewing:
+            # Finish the existing deletion path, including log cleanup.
+            return True
         # The old definition may already be inactive after an interrupted
         # teardown. Finish retirement before recreating with a fresh revision.
         if retire_worker_definition(challenge, client):
@@ -1820,7 +1831,12 @@ def reconcile_worker_service(challenge, *, renewing=True):
 
 
 def service_manager(
-    client, challenge, num_of_tasks=None, force_new_deployment=False
+    client,
+    challenge,
+    num_of_tasks=None,
+    force_new_deployment=False,
+    *,
+    adjust_ceiling=False,
 ):
     """
     This method determines if the challenge is new or not,
@@ -1839,6 +1855,10 @@ def service_manager(
     dict: The response returned by the respective functions
         update_service_by_challenge_pk or create_service_by_challenge_pk
     """
+    if adjust_ceiling:
+        return _with_current_worker(
+            challenge, _scale_service, client=client, num_of_tasks=num_of_tasks
+        )
     return _with_current_worker(
         challenge,
         _manage_service,
@@ -1871,6 +1891,7 @@ def _with_current_worker(challenge, change, **options):
         # Keep the caller's diagnostic snapshot for the conditional clear.
         for field in (
             "workers",
+            "max_ecs_workers",
             "task_def_arn",
             "worker_image_url",
             "worker_python_version",
@@ -1879,7 +1900,17 @@ def _with_current_worker(challenge, change, **options):
         return result
 
 
-def _manage_service(client, challenge, num_of_tasks, force_new_deployment):
+_UNCHANGED_CEILING = object()  # Older challenges can have a null ceiling.
+
+
+def _manage_service(
+    client,
+    challenge,
+    num_of_tasks,
+    force_new_deployment=False,
+    *,
+    previous_ceiling=_UNCHANGED_CEILING,
+):
     if challenge.workers is not None:
         response = update_service_by_challenge_pk(
             client, challenge, num_of_tasks, force_new_deployment
@@ -1895,11 +1926,33 @@ def _manage_service(client, challenge, num_of_tasks, force_new_deployment):
                 return {"ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}}
             # num_of_tasks > 0: create the service
             challenge.workers = None
-            challenge.save(update_fields=["workers"])
+            # A guarded create rereads the challenge. Persist the limit
+            # already applied to the provider with the missing-service state.
+            fields = ["workers"]
+            if previous_ceiling is not _UNCHANGED_CEILING:
+                fields.append("max_ecs_workers")
+            challenge.save(update_fields=fields)
             client_token = client_token_generator(challenge.pk)
-            return create_service_by_challenge_pk(
+            response = create_service_by_challenge_pk(
                 client, challenge, client_token
             )
+            if (
+                num_of_tasks is not None
+                and num_of_tasks > 1
+                and response["ResponseMetadata"]["HTTPStatusCode"]
+                == HTTPStatus.OK
+            ):
+                # A new service starts at one. Restore the requested count.
+                response = update_service_by_challenge_pk(
+                    client, challenge, num_of_tasks
+                )
+            if (
+                previous_ceiling is not _UNCHANGED_CEILING
+                and response["ResponseMetadata"]["HTTPStatusCode"]
+                != HTTPStatus.OK
+            ):
+                challenge.max_ecs_workers = previous_ceiling
+                challenge.save(update_fields=["max_ecs_workers"])
         return response
     else:
         client_token = client_token_generator(challenge.pk)
@@ -2360,11 +2413,44 @@ def stop_workers(queryset):
     return {"count": count, "failures": failures}
 
 
+def _scale_service(client, challenge, num_of_tasks):
+    # Set the ceiling on the locked, reloaded challenge. Recovery must use
+    # that same limit if ECS loses the service between the two operations.
+    previous = challenge.max_ecs_workers
+    changed = num_of_tasks > 0 and num_of_tasks != previous
+    if changed:
+        challenge.max_ecs_workers = num_of_tasks
+        if not setup_auto_scaling_for_service(challenge):
+            challenge.max_ecs_workers = previous
+            return {
+                "Error": "Failed to update auto-scaling configuration. Workers were not scaled.",
+                "ResponseMetadata": {
+                    "HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE
+                },
+            }
+    options = {"previous_ceiling": previous} if changed else {}
+    response = _manage_service(
+        client, challenge=challenge, num_of_tasks=num_of_tasks, **options
+    )
+    if changed:
+        if response["ResponseMetadata"]["HTTPStatusCode"] == HTTPStatus.OK:
+            challenge.save(update_fields=["max_ecs_workers"])
+        else:
+            challenge.max_ecs_workers = previous
+            if not setup_auto_scaling_for_service(challenge):
+                logger.error(
+                    "Failed to restore auto-scaling ceiling for "
+                    "challenge %s; AWS bounds may be inconsistent.",
+                    challenge.pk,
+                )
+    return response
+
+
 def scale_workers(queryset, num_of_tasks):
     """
     The function called by the admin action method to scale all the selected workers.
 
-    Calls the service_manager method. Before calling, checks if the target scaling number is different than current.
+    Checks whether the requested capacity differs before taking worker ownership.
 
     Scaling to a non-zero count also moves the Application Auto Scaling ceiling
     to match. The scale-up policy uses ExactCapacity, so leaving a stale ceiling
@@ -2405,42 +2491,17 @@ def scale_workers(queryset, num_of_tasks):
                 {"message": response, "challenge_pk": challenge.pk}
             )
             continue
-        # Move the auto-scaling ceiling before ECS. Scaling up past a stale
-        # ceiling gets clamped back down; scaling down below one gets pushed
-        # back up, since the scale-up policy restores ExactCapacity == ceiling.
-        # A target of 0 is an idle pause, not a request to change the ceiling.
-        ceiling_changed = False
-        previous_max_ecs_workers = challenge.max_ecs_workers
-        if num_of_tasks > 0 and num_of_tasks != challenge.max_ecs_workers:
-            challenge.max_ecs_workers = num_of_tasks
-            if not setup_auto_scaling_for_service(challenge):
-                challenge.max_ecs_workers = previous_max_ecs_workers
-                failures.append(
-                    {
-                        "message": "Failed to update auto-scaling configuration. Workers were not scaled.",
-                        "challenge_pk": challenge.pk,
-                    }
-                )
-                continue
-            ceiling_changed = True
         response = service_manager(
-            client, challenge=challenge, num_of_tasks=num_of_tasks
+            client,
+            challenge=challenge,
+            num_of_tasks=num_of_tasks,
+            adjust_ceiling=True,
         )
         if response["ResponseMetadata"]["HTTPStatusCode"] != HTTPStatus.OK:
-            if ceiling_changed:
-                challenge.max_ecs_workers = previous_max_ecs_workers
-                if not setup_auto_scaling_for_service(challenge):
-                    logger.error(
-                        "Failed to restore auto-scaling ceiling for "
-                        "challenge %s; AWS bounds may be inconsistent.",
-                        challenge.pk,
-                    )
             failures.append(
                 {"message": response["Error"], "challenge_pk": challenge.pk}
             )
             continue
-        if ceiling_changed:
-            challenge.save(update_fields=["max_ecs_workers"])
         count += 1
     return {"count": count, "failures": failures}
 

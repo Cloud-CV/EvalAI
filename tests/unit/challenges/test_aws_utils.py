@@ -2325,7 +2325,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_no_current_workers(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2363,7 +2363,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_same_num_of_tasks(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2401,7 +2401,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_success(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2438,7 +2438,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_failure(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2483,7 +2483,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_raises_auto_scaling_ceiling(
         self,
         mock_service_manager,
@@ -2517,7 +2517,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_aborts_when_auto_scaling_update_fails(
         self,
         mock_service_manager,
@@ -2546,7 +2546,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_rolls_back_ceiling_on_ecs_failure(
         self,
         mock_service_manager,
@@ -2580,7 +2580,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_logs_warning_when_rollback_fails(
         self,
         mock_service_manager,
@@ -2615,7 +2615,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_to_zero_preserves_ceiling(
         self,
         mock_service_manager,
@@ -2643,7 +2643,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_lowers_auto_scaling_ceiling(
         self,
         mock_service_manager,
@@ -2676,7 +2676,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_skips_auto_scaling_when_ceiling_unchanged(
         self,
         mock_service_manager,
@@ -6140,8 +6140,11 @@ class TestHandleEndDateChange(TestCase):
 
         mock_delete_workers.return_value = {"count": 1, "failures": []}
 
-        apply_change(challenge, "end_date", expired=True)
-
+        with patch(
+            "challenges.aws_utils.reconcile_worker_service", return_value=True
+        ) as reconcile:
+            apply_change(challenge, "end_date", expired=True)
+        reconcile.assert_called_once_with(challenge, renewing=False)
         mock_delete_workers.assert_called_once_with([challenge])
 
     def test_docker_deadline_reschedules_ecs_separately_from_eks(self):
@@ -6228,7 +6231,7 @@ class TestHandleEndDateChange(TestCase):
         """New challenge creation should not trigger end_date handler."""
         from datetime import timedelta
 
-        from challenges.models import record_challenge_changes
+        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
 
         challenge = MagicMock()
@@ -6236,7 +6239,7 @@ class TestHandleEndDateChange(TestCase):
         challenge.end_date = timezone.now() + timedelta(days=60)
 
         with patch("jobs.challenge_updates.request_update") as mock_start:
-            record_challenge_changes(
+            handle_end_date_change_for_challenge(
                 sender=None, instance=challenge, created=True
             )
             mock_start.assert_not_called()
