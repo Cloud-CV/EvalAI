@@ -26,6 +26,13 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
     revision = "a" * 40
 
     def setUp(self):
+        provider = patch(
+            "botocore.httpsession.URLLib3Session.send",
+            side_effect=AssertionError("Unexpected provider request"),
+        )
+        transport = provider.start()
+        self.addCleanup(provider.stop)
+        self.addCleanup(lambda: self.assertFalse(transport.called))
         super().setUp()
         Challenge.objects.filter(pk=self.challenge.pk).update(
             approved_by_admin=True
@@ -296,6 +303,16 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         (container,) = ecs.register_task_definition.call_args.kwargs[
             "containerDefinitions"
         ]
+        from challenges.aws_utils import get_image_settings_for_challenge
+
+        settings = get_image_settings_for_challenge(self.challenge)
+        self.assertEqual(settings["WORKER_IMAGE"], container["image"])
+        # Clearing an optional tag keeps the same managed image on restart.
+        self.challenge.worker_image_url = ""
+        self.assertEqual(
+            get_image_settings_for_challenge(self.challenge)["WORKER_IMAGE"],
+            container["image"],
+        )
         self.assertEqual(container["name"], "worker_testing")
         self.assertTrue(container["image"].endswith("@sha256:" + "a" * 64))
         self.assertEqual(
@@ -303,6 +320,30 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             "old",
         )
         self.assertNotIn(self.revision, self.output.getvalue())
+
+        # A later restart registers the digest but keeps the host's tag
+        # representation available to other image resolvers.
+        from challenges.aws_utils import refresh_task_definition_for_challenge
+
+        self.challenge = Challenge.objects.get(pk=self.challenge.pk)
+        configured = self.challenge.worker_image_url
+        ecs.register_task_definition.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 200},
+            "taskDefinition": {"taskDefinitionArn": "restarted"},
+        }
+        ecs.deregister_task_definition.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 200}
+        }
+        refresh_task_definition_for_challenge(self.challenge, client=ecs)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.task_def_arn, "restarted")
+        self.assertEqual(self.challenge.worker_image_url, configured)
+        self.assertEqual(
+            ecs.register_task_definition.call_args.kwargs[
+                "containerDefinitions"
+            ][0]["image"],
+            container["image"],
+        )
 
     @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
     def test_rollout_needs_preparation_and_unchanged_worker_configuration(
@@ -456,6 +497,71 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         )
         self.run_rollout("check-rollback")
 
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_activation_after_preparation_cannot_skip_verification(
+        self, workers
+    ):
+        other = self.another_challenge()
+        rows = Challenge.objects.filter(pk=other.pk)
+        rows.update(end_date=timezone.now() - timedelta(days=1))
+        self.run_rollout("prepare")
+        self.assertFalse(
+            PendingWorkerRollout.objects.filter(challenge=other).exists()
+        )
+        rows.update(end_date=timezone.now() + timedelta(days=1))
+        self.assertTrue(PendingWorkerRollout.blocks(other.pk))
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+        manager.ready.return_value = True
+        self.run_rollout("deploy")
+        self.assertEqual(manager.deploy.call_count, 2)
+        self.assertFalse(PendingWorkerRollout.blocks(other.pk))
+        other.refresh_from_db()
+        self.assertEqual(other.task_def_arn, "verified")
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_activation_during_poll_requires_retry_only_for_new_service(
+        self, workers
+    ):
+        other = self.another_challenge()
+        rows = Challenge.objects.filter(pk=other.pk)
+        rows.update(is_disabled=True)
+        self.run_rollout("prepare")
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+
+        def activate(target):
+            rows.update(is_disabled=False)
+            return True
+
+        manager.ready.side_effect = activate
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        self.assertEqual(
+            PendingWorkerRollout.objects.get().challenge_id, other.pk
+        )
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        manager.reset_mock()
+        self.run_rollout("deploy")
+        manager.deploy.assert_called_once_with(other)
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_storage_change_after_registration_preserves_hold(self, workers):
+        self.run_rollout("prepare")
+
+        def resize(target):
+            Challenge.objects.filter(pk=self.challenge.pk).update(
+                ephemeral_storage=30
+            )
+            return True
+
+        workers.return_value.deploy.return_value.definition = "wrong-size"
+        workers.return_value.ready.side_effect = resize
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
     def recovery_request(self, **data):
         url = reverse(
             "challenges:update_evaluation_module_error",
@@ -475,6 +581,85 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             "source_task_def_arn": "original",
             "remaining_ms": 90000,
         }
+
+    def test_recovery_requires_a_separate_callback_identity(self):
+        url = reverse(
+            "challenges:update_evaluation_module_error",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+        recovery = self.begin_recovery()
+        shared, dedicated = str(uuid4()), str(uuid4())
+        with patch.dict(
+            "os.environ",
+            LAMBDA_AUTH_TOKEN=shared,
+            WORKER_RECOVERY_AUTH_TOKEN=dedicated,
+        ):
+            header = f"Bearer {shared}"
+            self.assertEqual(
+                self.client.patch(
+                    url, recovery, format="json", HTTP_AUTHORIZATION=header
+                ).status_code,
+                403,
+            )
+            header = f"Bearer {dedicated}"
+            self.assertEqual(
+                self.client.patch(
+                    url, recovery, format="json", HTTP_AUTHORIZATION=header
+                ).status_code,
+                200,
+            )
+
+    @patch("challenges.worker_rollout.get_boto3_client")
+    def test_lost_completion_recovers_only_the_proposed_ecs_definition(
+        self, client
+    ):
+        from challenges.models import WorkerRecovery
+
+        recovery = self.begin_recovery()
+        self.assertEqual(self.recovery_request(**recovery), 200)
+        record = {
+            "recovery_id": recovery["recovery_id"],
+            "proposed_task_def_arn": "resized",
+        }
+        self.assertEqual(self.recovery_request(**record), 200)
+        self.assertEqual(
+            self.recovery_request(
+                **{**record, "proposed_task_def_arn": "different"}
+            ),
+            409,
+        )
+        next_event = {
+            **recovery,
+            "recovery_id": str(uuid4()),
+            "source_task_def_arn": "resized",
+        }
+        self.assertEqual(self.recovery_request(**next_event), 409)
+        WorkerRecovery.objects.update(expires_at=timezone.now())
+        ecs = client.return_value
+        service = {"status": "ACTIVE", "taskDefinition": "other"}
+        ecs.describe_services.return_value = {"services": [service]}
+        self.assertEqual(self.recovery_request(**next_event), 409)
+        service["taskDefinition"] = "resized"
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "taskDefinitionArn": "resized",
+                "memory": "4096",
+                "cpu": "1024",
+            }
+        }
+        self.assertEqual(self.recovery_request(**next_event), 200)
+        self.challenge.refresh_from_db()
+        self.assertEqual(self.challenge.task_def_arn, "resized")
+        self.assertEqual(self.challenge.worker_memory, 4096)
+        self.assertEqual(self.challenge.worker_cpu_cores, 1024)
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=recovery["recovery_id"],
+                evaluation_module_error="Old callback",
+                task_def_arn="resized",
+            ),
+            409,
+        )
 
     def test_recovery_cannot_replace_the_verified_definition_without_a_reservation(
         self,
@@ -501,6 +686,13 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         workers.assert_not_called()
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
 
+        self.assertEqual(
+            self.recovery_request(
+                recovery_id=recovery["recovery_id"],
+                proposed_task_def_arn="resized",
+            ),
+            200,
+        )
         completed = {
             "recovery_id": recovery["recovery_id"],
             "evaluation_module_error": "Memory adjusted",
@@ -600,6 +792,7 @@ class PublicationDuringRolloutTest(TransactionTestCase):
         def prepare():
             try:
                 with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout TO '5s'")
                     cursor.execute("SELECT pg_backend_pid()")
                     backend.set_result(cursor.fetchone()[0])
                 call_command(

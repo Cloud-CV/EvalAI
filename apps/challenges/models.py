@@ -966,11 +966,69 @@ class WorkerRecovery(models.Model):
     )
     recovery_id = models.UUIDField()
     source_task_def_arn = models.CharField(max_length=2048)
+    proposed_task_def_arn = models.CharField(
+        max_length=2048, blank=True, default=""
+    )
     expires_at = models.DateTimeField()
 
     @classmethod
     def active(cls):
         return cls.objects.filter(expires_at__gt=timezone.now())
+
+    @classmethod
+    def reconcile(cls, challenge, source):
+        """Repair a lost completion under the caller's challenge lock."""
+        from .worker_rollout import confirmed_replacement
+
+        if (
+            not source
+            or not cls.objects.filter(
+                challenge=challenge,
+                expires_at__lte=timezone.now(),
+                source_task_def_arn=challenge.task_def_arn,
+                proposed_task_def_arn=source,
+            ).exists()
+        ):
+            return False
+        try:
+            memory, cpu = confirmed_replacement(challenge, source)
+        except Exception:
+            # Do not return provider diagnostics or task settings.
+            return False
+        challenge.task_def_arn = source
+        challenge.worker_memory = memory
+        challenge.worker_cpu_cores = cpu
+        challenge.save(
+            update_fields=["task_def_arn", "worker_memory", "worker_cpu_cores"]
+        )
+        return True
+
+
+class WorkerDeployment(models.Model):
+    """A preparation has its own identity even when the revision is retried."""
+
+    commit_id = models.CharField(max_length=40)
+    checking = models.BooleanField(default=True)
+
+
+class VerifiedWorker(models.Model):
+    """Latest verified deployment and managed image digests per challenge."""
+
+    challenge = models.OneToOneField(
+        Challenge, primary_key=True, on_delete=models.CASCADE, related_name="+"
+    )
+    deployment = models.ForeignKey(WorkerDeployment, on_delete=models.CASCADE)
+    images = JSONField(default=dict)
+
+
+def active_worker_challenges():
+    return Challenge.objects.filter(
+        models.Q(approved_by_admin=True)
+        | models.Q(workers__isnull=False)
+        | models.Q(task_def_arn__gt=""),
+        is_disabled=False,
+        end_date__gt=timezone.now(),
+    )
 
 
 class PendingWorkerRollout(models.Model):
@@ -984,7 +1042,23 @@ class PendingWorkerRollout(models.Model):
 
     @classmethod
     def blocks(cls, challenge_id):
-        return cls.objects.filter(challenge_id=challenge_id).exists()
+        if cls.objects.filter(challenge_id=challenge_id).exists():
+            return True
+        # Activation can race deployment. Until the closing reconciliation,
+        # newly eligible services without a receipt must not accept work.
+        checking = WorkerDeployment.objects.filter(checking=True).first()
+        if not checking:
+            return False
+        return (
+            active_worker_challenges()
+            .filter(pk=challenge_id)
+            .exclude(
+                pk__in=VerifiedWorker.objects.filter(
+                    deployment=checking
+                ).values("challenge_id")
+            )
+            .exists()
+        )
 
 
 class DatasetSplit(TimeStampedModel):

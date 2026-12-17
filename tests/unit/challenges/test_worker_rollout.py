@@ -86,6 +86,17 @@ class ManagedWorkersTest(TestCase):
             ]
         }, None
 
+    def test_the_full_registered_input_must_still_match(self):
+        target = self.manager.deploy(self.challenge)
+        self.assertTrue(self.manager.matches(self.challenge, target))
+        changed, _ = self.definition(self.challenge, self.challenge.queue, {})
+        changed["ephemeralStorage"] = {"sizeInGiB": 30}
+        with patch(
+            "challenges.worker_rollout.build_task_definition_dict",
+            return_value=(changed, None),
+        ):
+            self.assertFalse(self.manager.matches(self.challenge, target))
+
     def test_refresh_requires_observed_worker_and_preserves_autoscaling(self):
         target = self.manager.deploy(self.challenge)
         self.assertTrue(self.manager.ready(target))

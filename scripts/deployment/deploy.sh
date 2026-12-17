@@ -341,6 +341,13 @@ case "${operation_name}" in
         ;;
     deploy-celery)
         validate_target_environment
+        # A standalone replacement must not start an older scheduler that
+        # can replay deferred work before the receiving workers are ready.
+        docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python manage.py worker_rollout check-rollback --commit-id "${COMMIT_ID}" </dev/null
+        docker compose -f "docker-compose-${target_environment}.yml" run --rm --no-deps celery \
+            python -c 'import os, sys; sys.exit(os.getenv("EVALAI_GIT_REVISION") != sys.argv[1])' \
+            "${COMMIT_ID}" </dev/null
         echo "Deploying celery docker container..."
         docker compose -f "docker-compose-${target_environment}.yml" up -d celery
         echo "Completed deploy operation."

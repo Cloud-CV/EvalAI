@@ -320,11 +320,30 @@ def get_image_settings_for_challenge(challenge, commit_id=None):
     """
     Build WORKER_IMAGE and CODE_UPLOAD_WORKER_IMAGE settings for task defs.
     """
+    from .models import Challenge, VerifiedWorker
+
+    verified = None
+    if commit_id is None and isinstance(challenge, Challenge) and challenge.pk:
+        verified = (
+            VerifiedWorker.objects.select_related("deployment")
+            .filter(challenge_id=challenge.pk)
+            .first()
+        )
+        if verified and verified.images:
+            commit_id = verified.deployment.commit_id
+
+    def pinned(image):
+        if not verified or not verified.images:
+            return image
+        return verified.images.get(image.rsplit(":", 1)[0], image)
+
     return {
         **COMMON_SETTINGS_DICT,
-        "WORKER_IMAGE": get_worker_image_for_challenge(challenge, commit_id),
-        "CODE_UPLOAD_WORKER_IMAGE": get_evalai_code_upload_worker_ecr_image(
-            commit_id
+        "WORKER_IMAGE": pinned(
+            get_worker_image_for_challenge(challenge, commit_id)
+        ),
+        "CODE_UPLOAD_WORKER_IMAGE": pinned(
+            get_evalai_code_upload_worker_ecr_image(commit_id)
         ),
     }
 
@@ -1241,6 +1260,7 @@ def refresh_task_definition_for_challenge(
         resolved_worker_image = image_settings["WORKER_IMAGE"]
         if (
             challenge.worker_image_url
+            and "@sha256:" not in resolved_worker_image
             and is_evalai_managed_submission_worker_image(
                 challenge.worker_image_url
             )

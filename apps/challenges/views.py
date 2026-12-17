@@ -70,6 +70,7 @@ from django.db import transaction
 from django.db.models import Count, Prefetch
 from django.http import HttpResponse
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.views.decorators.cache import never_cache
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -5822,11 +5823,21 @@ def modify_leaderboard_data(request):
         return Response(response_data, status=status.HTTP_200_OK)
 
 
-def _authenticate_lambda_request(request):
+def _authenticate_lambda_request(request, *, worker_recovery=False):
     """
     Authenticate internal Lambda requests via shared bearer token.
     """
     expected_token = os.environ.get("LAMBDA_AUTH_TOKEN")
+    if worker_recovery:
+        dedicated = os.environ.get("WORKER_RECOVERY_AUTH_TOKEN")
+        if not dedicated or constant_time_compare(
+            dedicated, expected_token or ""
+        ):
+            return Response(
+                {"error": "Worker recovery is not configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        expected_token = dedicated
     if not expected_token:
         return Response(
             {"error": "Server misconfiguration: LAMBDA_AUTH_TOKEN not set."},
@@ -5841,7 +5852,7 @@ def _authenticate_lambda_request(request):
         )
 
     token = auth_header[len("Bearer ") :]
-    if token != expected_token:
+    if not constant_time_compare(token, expected_token):
         return Response(
             {"error": "Invalid auth token."},
             status=status.HTTP_403_FORBIDDEN,
@@ -6006,19 +6017,23 @@ def update_evaluation_module_error(request, challenge_pk):
     Used by the OOM handler Lambda to notify challenge hosts when a worker
     is killed due to OutOfMemoryError.
     """
-    auth_error = _authenticate_lambda_request(request)
+    starting = "remaining_ms" in request.data
+    proposing = "proposed_task_def_arn" in request.data
+    recovery_request = starting or proposing or "recovery_id" in request.data
+    auth_error = _authenticate_lambda_request(
+        request, worker_recovery=recovery_request
+    )
     if auth_error:
         return auth_error
 
     error_message = request.data.get("evaluation_module_error")
-    starting = "remaining_ms" in request.data
     recovery_id = request.data.get("recovery_id")
-    if starting or recovery_id is not None:
+    if recovery_request:
         try:
             recovery_id = uuid.UUID(str(recovery_id))
         except ValueError:
             return Response(status=status.HTTP_400_BAD_REQUEST)
-    if not starting and error_message is None:
+    if not starting and not proposing and error_message is None:
         return Response(
             {"error": "evaluation_module_error field is required."},
             status=status.HTTP_400_BAD_REQUEST,
@@ -6040,18 +6055,21 @@ def update_evaluation_module_error(request, challenge_pk):
             return Response(status=status.HTTP_400_BAD_REQUEST)
         if (
             not challenge.task_def_arn
-            or challenge.task_def_arn
-            != request.data.get("source_task_def_arn")
             or challenge.is_disabled
             or PendingWorkerRollout.blocks(challenge.pk)
             or WorkerRecovery.active().filter(challenge=challenge).exists()
         ):
             return Response(status=status.HTTP_409_CONFLICT)
+        source = request.data.get("source_task_def_arn")
+        if source != challenge.task_def_arn:
+            if not WorkerRecovery.reconcile(challenge, source):
+                return Response(status=status.HTTP_409_CONFLICT)
         WorkerRecovery.objects.update_or_create(
             challenge=challenge,
             defaults={
                 "recovery_id": recovery_id,
                 "source_task_def_arn": challenge.task_def_arn,
+                "proposed_task_def_arn": "",
                 "expires_at": timezone.now()
                 + timedelta(milliseconds=remaining, minutes=1),
             },
@@ -6059,15 +6077,30 @@ def update_evaluation_module_error(request, challenge_pk):
         return Response({"reserved": True})
 
     if recovery_id is not None:
-        completed, _ = (
-            WorkerRecovery.active()
-            .filter(
-                challenge=challenge,
-                recovery_id=recovery_id,
-                source_task_def_arn=challenge.task_def_arn,
-            )
-            .delete()
+        current = WorkerRecovery.active().filter(
+            challenge=challenge,
+            recovery_id=recovery_id,
+            source_task_def_arn=challenge.task_def_arn,
         )
+        if proposing:
+            target = request.data["proposed_task_def_arn"]
+            if (
+                not isinstance(target, str)
+                or not target
+                or len(target) > 2048
+                or target == challenge.task_def_arn
+            ):
+                return Response(status=status.HTTP_400_BAD_REQUEST)
+            if not current.filter(
+                proposed_task_def_arn__in=("", target)
+            ).update(proposed_task_def_arn=target):
+                return Response(status=status.HTTP_409_CONFLICT)
+            return Response({"recorded": True})
+        if request.data.get("task_def_arn") is not None:
+            current = current.exclude(proposed_task_def_arn="").filter(
+                proposed_task_def_arn=request.data["task_def_arn"]
+            )
+        completed, _ = current.delete()
         if not completed:
             return Response(status=status.HTTP_409_CONFLICT)
     elif request.data.get("task_def_arn") is not None:

@@ -1,8 +1,9 @@
 """Verify the images actually selected by a managed challenge's ECS service."""
 
+import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from base.utils import get_boto3_client
 from botocore.config import Config
@@ -42,6 +43,7 @@ class Target:
     definition: str
     images: dict
     dormant: bool
+    inputs: bytes = field(repr=False)
 
 
 def _digest(image):
@@ -63,6 +65,33 @@ def _digest(image):
     if not re.fullmatch("sha256:[0-9a-f]{64}", digest):
         raise RolloutError
     return digest
+
+
+def confirmed_replacement(challenge, proposed):
+    """Read back a previously reserved replacement after a lost callback."""
+    ecs = get_boto3_client(
+        "ecs",
+        aws_keys,
+        config=Config(
+            connect_timeout=3, read_timeout=5, retries={"max_attempts": 1}
+        ),
+    )
+    response = ecs.describe_services(
+        cluster=COMMON_SETTINGS_DICT["CLUSTER"],
+        services=[get_ecs_service_name(challenge.queue)],
+    )
+    services = response.get("services", [])
+    if response.get("failures") or len(services) != 1:
+        raise RolloutError
+    service = services[0]
+    if service["status"] != "ACTIVE" or service["taskDefinition"] != proposed:
+        raise RolloutError
+    definition = ecs.describe_task_definition(taskDefinition=proposed)[
+        "taskDefinition"
+    ]
+    if definition["taskDefinitionArn"] != proposed:
+        raise RolloutError
+    return int(definition["memory"]), int(definition["cpu"])
 
 
 class ManagedWorkers:
@@ -106,6 +135,22 @@ class ManagedWorkers:
             raise RolloutError
         return services[0]
 
+    def _definition(self, challenge):
+        settings = get_image_settings_for_challenge(challenge, self.revision)
+        definition, error = build_task_definition_dict(
+            challenge, challenge.queue, image_settings=settings
+        )
+        if error:
+            raise RolloutError
+        # Rebuild the same effective inputs before release, including
+        # related cluster settings. The digest is only compared in memory.
+        encoded = json.dumps(definition, sort_keys=True).encode()
+        return definition, hashlib.sha256(encoded).digest()
+
+    def matches(self, challenge, target):
+        _, inputs = self._definition(challenge)
+        return inputs == target.inputs
+
     def deploy(self, challenge):
         if not challenge.queue or independently_managed(challenge):
             raise RolloutError
@@ -114,12 +159,7 @@ class ManagedWorkers:
         if dormant and challenge.workers not in (None, 0):
             raise RolloutError
 
-        settings = get_image_settings_for_challenge(challenge, self.revision)
-        definition, error = build_task_definition_dict(
-            challenge, challenge.queue, image_settings=settings
-        )
-        if error:
-            raise RolloutError
+        definition, inputs = self._definition(challenge)
         queue = sanitize_ecs_resource_name(challenge.queue)
         expected = set()
         if challenge.is_docker_based:
@@ -149,7 +189,7 @@ class ManagedWorkers:
                 taskDefinition=arn,
                 forceNewDeployment=True,
             )
-        return Target(name, queue, arn, images, dormant)
+        return Target(name, queue, arn, images, dormant, inputs)
 
     def _task_arns(self, **selector):
         pages = self.ecs.get_paginator("list_tasks").paginate(

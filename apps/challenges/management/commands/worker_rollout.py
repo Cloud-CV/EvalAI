@@ -3,7 +3,14 @@ import re
 import time
 
 from challenges.aws_utils import get_worker_image_for_challenge
-from challenges.models import Challenge, PendingWorkerRollout, WorkerRecovery
+from challenges.models import (
+    Challenge,
+    PendingWorkerRollout,
+    VerifiedWorker,
+    WorkerDeployment,
+    WorkerRecovery,
+    active_worker_challenges,
+)
 from challenges.worker_rollout import (
     ManagedWorkers,
     RolloutError,
@@ -12,7 +19,6 @@ from challenges.worker_rollout import (
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import Q
-from django.utils import timezone
 from jobs.models import Submission
 from jobs.publication import lock_publications_for_rollout
 from jobs.scoring_outbox import SCORABLE_STATUSES
@@ -21,14 +27,8 @@ ROLLOUT_TIMEOUT = 900
 
 
 def candidates():
-    # Include host testing with an existing worker stack, and approved
-    # challenges which may scale from zero when the next submission arrives.
-    active = Q(is_disabled=False, end_date__gt=timezone.now()) & (
-        Q(approved_by_admin=True)
-        | Q(workers__isnull=False)
-        | Q(task_def_arn__gt="")
-    )
     # Expiry cannot strand an existing hold or accepted scoring work.
+    active = Q(pk__in=active_worker_challenges().values("pk"))
     held = Q(pk__in=PendingWorkerRollout.objects.values("challenge_id"))
     return Challenge.objects.filter(active | held).order_by("pk")
 
@@ -37,6 +37,7 @@ def worker_config(challenge):
     return (
         challenge.is_disabled,
         challenge.queue,
+        challenge.ephemeral_storage,
         challenge.worker_memory,
         challenge.worker_cpu_cores,
         challenge.task_def_arn,
@@ -139,6 +140,8 @@ class Command(BaseCommand):
     @transaction.atomic
     def prepare(self, revision):
         lock_publications_for_rollout()
+        WorkerDeployment.objects.filter(checking=True).update(checking=False)
+        WorkerDeployment.objects.create(commit_id=revision)
         ids = list(
             candidates().select_for_update().values_list("pk", flat=True)
         )
@@ -161,14 +164,66 @@ class Command(BaseCommand):
             .filter(pk=hold_id, commit_id=revision, awaiting_confirmation=True)
             .first()
         )
-        if not hold or not independently_managed(hold.challenge):
+        if (
+            not hold
+            or hold.challenge.is_disabled
+            or not independently_managed(hold.challenge)
+        ):
             raise CommandError(
                 "No matching hold awaiting independent verification."
             )
+        deployment = WorkerDeployment.objects.order_by("-pk").first()
+        if not deployment or deployment.commit_id != revision:
+            raise CommandError("The deployment was superseded.")
+        VerifiedWorker.objects.update_or_create(
+            challenge_id=hold.challenge_id,
+            defaults={"deployment": deployment, "images": {}},
+        )
         hold.delete()
         self.stdout.write("Independent worker confirmation recorded.")
 
+    @transaction.atomic
+    def reconcile(self, revision, *, finishing=None, failed=False):
+        # The closing pass creates holds for activations during polling.
+        # Only services without a receipt for this preparation need a retry.
+        lock_publications_for_rollout()
+        deployment = (
+            WorkerDeployment.objects.select_for_update()
+            .order_by("-pk")
+            .first()
+        )
+        if (
+            not deployment
+            or deployment.commit_id != revision
+            or (finishing and deployment.pk != finishing.pk)
+        ):
+            raise RolloutError
+        missing = list(
+            active_worker_challenges()
+            .exclude(
+                pk__in=PendingWorkerRollout.objects.values("challenge_id")
+            )
+            .exclude(
+                pk__in=VerifiedWorker.objects.filter(
+                    deployment=deployment
+                ).values("challenge_id")
+            )
+            .order_by("pk")
+            .select_for_update()
+            .values_list("pk", flat=True)
+        )
+        PendingWorkerRollout.objects.bulk_create(
+            [
+                PendingWorkerRollout(challenge_id=pk, commit_id=revision)
+                for pk in missing
+            ]
+        )
+        deployment.checking = not finishing or failed or bool(missing)
+        deployment.save(update_fields=["checking"])
+        return deployment, len(missing)
+
     def deploy(self, revision):
+        deployment, _ = self.reconcile(revision)
         # Prepared holds prevent new recovery reservations. Check earlier
         # reservations before loading service configuration so a completed
         # recovery cannot leave us using its previous definition.
@@ -180,8 +235,6 @@ class Command(BaseCommand):
             .filter(commit_id=revision)
             .order_by("challenge_id")
         )
-        if not holds and candidates().exists():
-            raise RolloutError
 
         workers = None
         targets = {}
@@ -197,7 +250,7 @@ class Command(BaseCommand):
                 continue
             try:
                 if independently_managed(hold.challenge):
-                    self.release(hold, None)
+                    self.release(hold, None, deployment)
                     external += 1
                 else:
                     if workers is None:
@@ -213,7 +266,7 @@ class Command(BaseCommand):
                 try:
                     if not workers.ready(target):
                         continue
-                    self.release(hold, target)
+                    self.release(hold, target, deployment, workers)
                 except Exception:
                     failed += 1
                 else:
@@ -226,6 +279,10 @@ class Command(BaseCommand):
                     break
                 time.sleep(10)
 
+        _, activated = self.reconcile(
+            revision, finishing=deployment, failed=bool(failed)
+        )
+        failed += activated
         self.stdout.write(
             f"Verified {verified} managed workers. Remaining holds by reason — "
             f"independent confirmation {external}, disabled {disabled}, failed {failed}."
@@ -245,7 +302,7 @@ class Command(BaseCommand):
                 )
 
     @transaction.atomic
-    def release(self, hold, target):
+    def release(self, hold, target, deployment, workers=None):
         # Lock in the same order as prepare. A newer deployment or a host
         # changing this service cannot invalidate unrelated verified workers.
         challenge = Challenge.objects.select_for_update().get(
@@ -262,10 +319,19 @@ class Command(BaseCommand):
             current.awaiting_confirmation = True
             current.save(update_fields=["awaiting_confirmation"])
             return
+        if not workers.matches(challenge, target):
+            raise RolloutError
         changes = {"task_def_arn": target.definition}
         if challenge.worker_image_url:
             changes["worker_image_url"] = get_worker_image_for_challenge(
                 challenge, hold.commit_id
             )
         Challenge.objects.filter(pk=challenge.pk).update(**changes)
+        images = {
+            value.split("@")[0]: value for value in target.images.values()
+        }
+        VerifiedWorker.objects.update_or_create(
+            challenge_id=hold.challenge_id,
+            defaults={"deployment": deployment, "images": images},
+        )
         current.delete()

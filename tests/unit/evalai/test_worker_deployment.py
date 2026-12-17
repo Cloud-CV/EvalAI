@@ -52,3 +52,43 @@ docker() {
         expected = expected[: expected.index(fail) + 1]
     assert result.stdout.splitlines() == expected
     assert bool(result.returncode) == bool(fail)
+
+
+@pytest.mark.parametrize("fail", ["", "preflight", "image"])
+def test_standalone_celery_requires_current_checks(fail, tmp_path):
+    stub = """
+docker() {
+    case "$*" in
+        *" exec -T django "*" worker_rollout check-rollback --commit-id $COMMIT_ID"*) step=preflight ;;
+        *" run --rm --no-deps celery python -c "*" $COMMIT_ID"*) step=image ;;
+        *" up -d celery"*) step=start ;;
+        *) return 2 ;;
+    esac
+    echo "called-$step"
+    [[ "$step" != "$FAIL" ]]
+}
+"""
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            stub + DEPLOY.read_text(),
+            "deploy.sh",
+            "deploy-celery",
+            "staging",
+        ],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "COMMIT_ID": "b" * 40, "FAIL": fail},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    expected = ["called-preflight", "called-image", "called-start"]
+    if fail:
+        expected = expected[: expected.index("called-" + fail) + 1]
+    assert [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith("called-")
+    ] == expected
+    assert bool(result.returncode) == bool(fail)

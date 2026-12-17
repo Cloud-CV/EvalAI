@@ -763,10 +763,27 @@ class TestHandler(unittest.TestCase):
         )
 
     @patch("boto3.client")
-    def test_recovery_requires_confirmation_after_ecs_update(self, client):
+    def test_recovery_only_updates_ecs_after_recording_the_replacement(
+        self, client
+    ):
         ecs = client.return_value
         _mock_ecs_for_handler(ecs)
         self.module.notify_evalai_api = MagicMock(side_effect=[True, False])
+        result = self.module.handler(_make_oom_event(), self.context)
+        self.assertIn(
+            "proposed_task_def_arn",
+            self.module.notify_evalai_api.call_args.args[1],
+        )
+        ecs.update_service.assert_not_called()
+        self.assertEqual(result["statusCode"], 409)
+
+    @patch("boto3.client")
+    def test_recovery_requires_confirmation_after_ecs_update(self, client):
+        ecs = client.return_value
+        _mock_ecs_for_handler(ecs)
+        self.module.notify_evalai_api = MagicMock(
+            side_effect=[True, True, False]
+        )
         result = self.module.handler(_make_oom_event(), self.context)
         ecs.update_service.assert_called_once()
         self.assertEqual(result["statusCode"], 500)

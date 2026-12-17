@@ -311,6 +311,8 @@ def notify_evalai_api(challenge_pk, payload):
 
     try:
         with urlopen(req, timeout=10) as response:
+            if "proposed_task_def_arn" in payload:
+                return json.load(response).get("recorded") is True
             if "remaining_ms" in payload:
                 # An older API or a generic successful response cannot
                 # authorize an ECS update.
@@ -496,6 +498,20 @@ def handler(event, context):
         return {
             "statusCode": 500,
             "body": "Failed to register new task definition.",
+        }
+
+    # Save the intended replacement first. If the completion callback is
+    # lost, a later invocation can reconcile this exact definition with ECS.
+    if not notify_evalai_api(
+        challenge_pk,
+        {
+            "recovery_id": recovery_id,
+            "proposed_task_def_arn": new_task_def_arn,
+        },
+    ):
+        return {
+            "statusCode": 409,
+            "body": "Worker replacement was not recorded.",
         }
 
     # Update service with new task definition
