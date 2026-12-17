@@ -1,6 +1,15 @@
 from django.db import migrations, models
+from django.db.migrations.exceptions import IrreversibleError
 import django.db.models.deletion
 import django.utils.timezone
+
+
+def require_drained_updates(apps, schema_editor):
+    pending = apps.get_model("jobs", "PendingChallengeUpdate")
+    if pending.objects.using(schema_editor.connection.alias).exists():
+        raise IrreversibleError(
+            "Reconcile pending challenge updates before removing the queue."
+        )
 
 
 class Migration(migrations.Migration):
@@ -40,5 +49,8 @@ class Migration(migrations.Migration):
                 ),
             ],
             options={"unique_together": {("challenge", "operation")}},
-        )
+        ),
+        migrations.RunPython(
+            migrations.RunPython.noop, require_drained_updates
+        ),
     ]

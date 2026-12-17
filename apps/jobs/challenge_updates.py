@@ -7,9 +7,11 @@ from functools import partial
 from challenges import aws_utils as aws
 from challenges.models import Challenge
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from .models import PendingChallengeUpdate
+from .code_upload_pending import PENDING_STATUSES
+from .models import PendingChallengeUpdate, Submission
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +40,11 @@ def request_update(challenge_id, operation):
 
 
 def retry_updates():
+    now = timezone.now()
     due = PendingChallengeUpdate.objects.filter(
-        requested_at__lte=timezone.now() - timedelta(minutes=5)
+        Q(challenge__is_disabled=False)
+        | Q(operation="end_date", challenge__end_date__lte=now),
+        requested_at__lte=now - timedelta(minutes=5),
     ).values_list("pk", flat=True)
     for pk in due.iterator():
         enqueue_update(pk)
@@ -114,12 +119,28 @@ def process_update(pk):
     teardown = pending.operation == "end_date" and (
         not challenge.end_date or challenge.end_date <= timezone.now()
     )
-    if not challenge.is_disabled or teardown:
-        result = apply_change(challenge, pending.operation)
-        if result is False or (
-            isinstance(result, dict)
-            and ("error" in result or result.get("failures"))
-        ):
-            logger.warning("Challenge update %s needs another attempt.", pk)
-            return
+    if challenge.is_disabled and not teardown:
+        # Retry the stored settings if staff re-enable this challenge.
+        return
+    if (
+        teardown
+        and not (
+            challenge.is_docker_based
+            or challenge.remote_evaluation
+            or challenge.uses_ec2_worker
+        )
+        and Submission.objects.filter(
+            challenge_phase__challenge=challenge,
+            status__in=(*PENDING_STATUSES, Submission.SUBMITTING),
+        ).exists()
+    ):
+        # Deadline changes and scheduled callbacks share this drain check.
+        return
+    result = apply_change(challenge, pending.operation)
+    if result is False or (
+        isinstance(result, dict)
+        and ("error" in result or result.get("failures"))
+    ):
+        logger.warning("Challenge update %s needs another attempt.", pk)
+        return
     pending.delete()

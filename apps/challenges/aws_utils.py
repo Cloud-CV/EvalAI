@@ -614,9 +614,10 @@ def setup_auto_scaling_for_service(challenge):
         max_ecs_workers,
     )
 
-    autoscaling_client = get_boto3_client("application-autoscaling", aws_keys)
-
     try:
+        autoscaling_client = get_boto3_client(
+            "application-autoscaling", aws_keys
+        )
         # Register the ECS service as a scalable target
         autoscaling_client.register_scalable_target(
             ServiceNamespace="ecs",
@@ -748,11 +749,9 @@ def setup_auto_scaling_for_service(challenge):
             max_ecs_workers,
         )
         return True
-    except ClientError as e:
-        logger.exception(
-            "Failed to setup auto-scaling for challenge %s: %s",
-            challenge.pk,
-            e,
+    except (ClientError, BotoCoreError):
+        logger.warning(
+            "Could not set up auto-scaling for challenge %s.", challenge.pk
         )
         return False
 
@@ -871,7 +870,7 @@ def schedule_challenge_cleanup(challenge):
             challenge.pk,
             challenge.end_date,
         )
-    except ClientError:
+    except (ClientError, BotoCoreError):
         logger.warning(
             "Could not schedule cleanup for challenge %s.", challenge.pk
         )
@@ -1422,10 +1421,16 @@ def create_service_by_challenge_pk(client, challenge, client_token):
                 challenge.workers = 1
                 challenge.save(update_fields=["workers"])
                 # Set up auto-scaling and schedule cleanup
-                setup_auto_scaling_for_service(challenge)
-                if schedule_challenge_cleanup(challenge) is False:
+                scaling = setup_auto_scaling_for_service(challenge)
+                scheduled = schedule_challenge_cleanup(challenge)
+                if scaling is False or scheduled is False:
+                    # Submissions and admin starts can also create a service
+                    # outside a renewal job. Persist their remaining work.
+                    from jobs.challenge_updates import request_update
+
+                    request_update(challenge.pk, "end_date")
                     return {
-                        "Error": "Service created but cleanup scheduling failed.",
+                        "Error": "Service created. Worker setup is pending.",
                         "ResponseMetadata": {
                             "HTTPStatusCode": HTTPStatus.SERVICE_UNAVAILABLE
                         },
@@ -1707,24 +1712,26 @@ def reconcile_worker_service(challenge, *, renewing=True):
     if len(services) == 1 and not failures:
         service = services[0]
         if service.get("status") == "ACTIVE":
+            tags = {
+                tag["key"]: tag["value"] for tag in service.get("tags", [])
+            }
+            if tags.get("managed_by") != "evalai" or tags.get(
+                "challenge_pk"
+            ) != str(challenge.pk):
+                return False
+            # An interrupted teardown may have removed scaling before the
+            # service was deleted. Reapply the current policy on renewal.
+            if renewing and setup_auto_scaling_for_service(challenge) is False:
+                return False
             if challenge.workers is None:
-                # ECS created the service before the transaction rolled back.
-                # Reuse it, including a service scaled to zero.
-                tags = {
-                    tag["key"]: tag["value"] for tag in service.get("tags", [])
-                }
-                if tags.get("managed_by") != "evalai" or tags.get(
-                    "challenge_pk"
-                ) != str(challenge.pk):
-                    return False
-                if (
-                    renewing
-                    and setup_auto_scaling_for_service(challenge) is False
-                ):
-                    return False
+                # Adopt a service that survived a transaction rollback.
                 challenge.workers = service["desiredCount"]
                 challenge.task_def_arn = service["taskDefinition"]
                 challenge.save(update_fields=["workers", "task_def_arn"])
+            elif challenge.workers != service["desiredCount"]:
+                # A rollout or recovery owns any pending definition change.
+                challenge.workers = service["desiredCount"]
+                challenge.save(update_fields=["workers"])
             return True
         if service.get("status") != "INACTIVE":
             return False
@@ -1742,6 +1749,31 @@ def reconcile_worker_service(challenge, *, renewing=True):
             return False
         challenge.workers = None
         challenge.save(update_fields=["workers"])
+    elif renewing and challenge.task_def_arn:
+        # A previous retirement may have succeeded just before rollback.
+        # Preserve a valid dormant revision, including a pinned image.
+        try:
+            definition = client.describe_task_definition(
+                taskDefinition=challenge.task_def_arn
+            )["taskDefinition"]
+        except ClientError as exc:
+            if (
+                exc.response.get("Error", {}).get("Code")
+                != "TaskDefinitionNotFound"
+            ):
+                return False
+        else:
+            if definition.get("taskDefinitionArn") != challenge.task_def_arn:
+                return False
+            if definition.get("status") == "ACTIVE":
+                return True
+            if definition.get("status") not in {
+                "INACTIVE",
+                "DELETE_IN_PROGRESS",
+            }:
+                return False
+        challenge.task_def_arn = ""
+        challenge.save(update_fields=["task_def_arn"])
     return True
 
 

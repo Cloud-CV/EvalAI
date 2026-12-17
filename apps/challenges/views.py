@@ -5948,6 +5948,37 @@ def get_challenge_pending_submission_count(request, challenge_pk):
     )
 
 
+@api_view(["POST"])
+@throttle_classes([])
+@permission_classes(())
+@authentication_classes(())
+@transaction.atomic
+def request_worker_cleanup(request, challenge_pk):
+    """Record an expired Fargate deadline for the same consumer as renewals."""
+    from jobs.challenge_updates import request_update
+
+    auth_error = _authenticate_lambda_request(request)
+    if auth_error:
+        return auth_error
+    challenge = (
+        Challenge.objects.select_for_update()
+        .filter(
+            pk=challenge_pk,
+            uses_ec2_worker=False,
+            remote_evaluation=False,
+            is_docker_based=False,
+            end_date__isnull=False,
+        )
+        .first()
+    )
+    if not challenge:
+        return Response({"status": "skipped"})
+    if challenge.end_date > timezone.now():
+        return Response({"status": "renewed"})
+    request_update(challenge.pk, "end_date")
+    return Response({"status": "queued"}, status=status.HTTP_202_ACCEPTED)
+
+
 @api_view(["GET"])
 @throttle_classes([WorkerRateThrottle])
 @permission_classes(())
@@ -6058,6 +6089,7 @@ def update_evaluation_module_error(request, challenge_pk):
 @throttle_classes([])
 @permission_classes(())
 @authentication_classes(())
+@transaction.atomic
 def clear_challenge_worker_state(request, challenge_pk):
     """
     Internal API for the challenge-cleanup Lambda to clear DB worker state
@@ -6068,18 +6100,22 @@ def clear_challenge_worker_state(request, challenge_pk):
     this sync, stale ``workers > 0`` blocks start/recreate paths after the
     Lambda has already deleted the ECS service.
     """
+    from .worker_cleanup import confirmed_teardown
+
     auth_error = _authenticate_lambda_request(request)
     if auth_error:
         return auth_error
 
     try:
-        challenge = Challenge.objects.get(pk=challenge_pk)
+        challenge = Challenge.objects.select_for_update().get(pk=challenge_pk)
     except Challenge.DoesNotExist:
         return Response(
             {"error": f"Challenge with pk {challenge_pk} not found."},
             status=status.HTTP_404_NOT_FOUND,
         )
 
+    if not confirmed_teardown(challenge):
+        return Response(status=status.HTTP_409_CONFLICT)
     challenge.workers = None
     challenge.task_def_arn = ""
     challenge.save(update_fields=["workers", "task_def_arn"])

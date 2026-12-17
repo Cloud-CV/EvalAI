@@ -230,6 +230,10 @@ class ChallengeCreationTests(TransactionTestCase):
         self.assertEqual(self.create_challenge().status_code, 201)
         challenge = Challenge.objects.get()
         challenge.github_repository = "https://github.com/example/benchmark"
+        self.active["services"][0]["tags"] = [
+            {"key": "managed_by", "value": "evalai"},
+            {"key": "challenge_pk", "value": str(challenge.pk)},
+        ]
         challenge.queue = "example"
         challenge.save(update_fields=["github_repository", "queue"])
         ChallengeConfiguration.objects.create(
@@ -743,14 +747,16 @@ class ChallengeCreationTests(TransactionTestCase):
         self.pending = PendingChallengeUpdate.objects.create(
             challenge=challenge, operation="end_date"
         )
-        self.active["services"][0]["tags"] = [
-            {"key": "managed_by", "value": "evalai"},
-            {"key": "challenge_pk", "value": str(challenge.pk)},
-        ]
         self.success = {"ResponseMetadata": {"HTTPStatusCode": 200}}
         self.ecs.create_service.return_value = self.success
         self.ecs.delete_service.return_value = self.success
         self.ecs.deregister_task_definition.return_value = self.success
+        self.ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "ACTIVE",
+                "taskDefinitionArn": "current",
+            }
+        }
         self.scaling = self.mock_call(
             "challenges.aws_utils.setup_auto_scaling_for_service"
         )
@@ -820,7 +826,7 @@ class ChallengeCreationTests(TransactionTestCase):
 
     def test_disabled_challenge_does_not_start_workers(self):
         self.worker_update(disabled=True, workers=None, expired=False)
-        self.deliver(pending=False)
+        self.deliver(pending=True)
         self.ecs.create_service.assert_not_called()
 
     def test_renewal_recovers_when_deletion_outlives_the_transaction(self):
@@ -946,3 +952,193 @@ class ChallengeCreationTests(TransactionTestCase):
         self.assertEqual(challenge.task_def_arn, "")
         self.ecs.create_service.assert_not_called()
         self.reschedule.assert_not_called()
+
+    def test_renewal_repairs_failed_scaling_after_creation(self):
+        self.worker_update(workers=None, expired=False)
+        self.scaling.side_effect = [False, True]
+        self.ecs.describe_services.side_effect = [self.missing, self.active]
+        self.deliver(pending=True)
+        self.deliver(pending=False)
+        self.ecs.create_service.assert_called_once()
+        self.assertEqual(self.scaling.call_count, 2)
+        self.schedule.assert_called_once()
+        self.reschedule.assert_called_once()
+
+    def test_submission_start_keeps_cleanup_pending_even_without_renewal(self):
+        from challenges.aws_utils import ensure_workers_for_submission
+
+        challenge = self.worker_update(workers=None, expired=False)
+        self.pending.delete()
+        self.schedule.return_value = False
+        with self.settings(TEST=False), patch.object(
+            apply_pending_challenge_update, "delay"
+        ) as dispatch:
+            ensure_workers_for_submission(challenge)
+        self.pending = PendingChallengeUpdate.objects.get(challenge=challenge)
+        dispatch.assert_called_once_with(self.pending.pk)
+        self.deliver(pending=False)
+        self.reschedule.assert_called_once_with(challenge)
+        self.ecs.create_service.assert_called_once()
+
+    def test_renewal_restores_scaling_even_with_a_stale_positive_count(self):
+        challenge = self.worker_update(workers=2, expired=False)
+        self.active["services"][0]["desiredCount"] = 0
+        self.scaling.side_effect = [False, True]
+        self.deliver(pending=True)
+        self.deliver(pending=False)
+        self.assertEqual(self.scaling.call_count, 2)
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.workers, 0)
+        self.ecs.create_service.assert_not_called()
+
+    def test_renewal_cannot_reuse_an_inactive_task_definition(self):
+        challenge = self.worker_update(workers=None, expired=False)
+        self.ecs.describe_services.return_value = self.missing
+        self.ecs.describe_task_definition.side_effect = [
+            ClientError(
+                {"Error": {"Code": "AccessDenied"}}, "DescribeTaskDefinition"
+            ),
+            {
+                "taskDefinition": {
+                    "status": "ACTIVE",
+                    "taskDefinitionArn": "unrelated",
+                }
+            },
+            {
+                "taskDefinition": {
+                    "status": "UNKNOWN",
+                    "taskDefinitionArn": "current",
+                }
+            },
+            {
+                "taskDefinition": {
+                    "status": "INACTIVE",
+                    "taskDefinitionArn": "current",
+                }
+            },
+        ]
+
+        def register(client, queue, current):
+            self.assertFalse(current.task_def_arn)
+            current.task_def_arn = "fresh"
+            current.save(update_fields=["task_def_arn"])
+            return self.success
+
+        self.mock_call(
+            "challenges.aws_utils.register_task_def_by_challenge_pk",
+            side_effect=register,
+        )
+        for _ in range(3):
+            self.deliver(pending=True)
+            self.ecs.create_service.assert_not_called()
+        self.deliver(pending=False)
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.task_def_arn, "fresh")
+        self.assertEqual(
+            self.ecs.create_service.call_args.kwargs["taskDefinition"], "fresh"
+        )
+
+    def test_expiry_waits_for_all_inflight_scoring(self):
+        from jobs.models import Submission
+        from participants.models import ParticipantTeam
+
+        challenge = self.worker_update()
+        team = ParticipantTeam.objects.create(
+            team_name="Scoring", created_by=self.user
+        )
+        phase = ChallengePhase.objects.create(
+            challenge=challenge, name="Score", codename="score"
+        )
+        entry = Submission.objects.create(
+            challenge_phase=phase,
+            participant_team=team,
+            created_by=self.user,
+        )
+        for state in [
+            Submission.SUBMITTING,
+            Submission.SUBMITTED,
+            Submission.QUEUED,
+            Submission.RUNNING,
+            Submission.RESUMING,
+        ]:
+            Submission.objects.filter(pk=entry.pk).update(status=state)
+            self.deliver(pending=True)
+            self.ecs.delete_service.assert_not_called()
+        Submission.objects.filter(pk=entry.pk).update(
+            status=Submission.FINISHED
+        )
+        self.deliver(pending=False)
+        self.ecs.delete_service.assert_called_once()
+
+    def test_reenable_retries_deferred_edits(self):
+        challenge = self.worker_update(workers=1, disabled=True, expired=False)
+        self.pending.operation = "restart"
+        self.pending.save()
+        restart = self.mock_call("challenges.aws_utils.restart_workers")
+        self.deliver(pending=True)
+        restart.assert_not_called()
+        Challenge.objects.filter(pk=challenge.pk).update(is_disabled=False)
+        self.deliver(pending=False)
+        restart.assert_called_once()
+
+    def test_only_due_maintenance_can_request_cleanup(self):
+        challenge = self.worker_update()
+        url = reverse(
+            "challenges:request_worker_cleanup",
+            kwargs={"challenge_pk": challenge.pk},
+        )
+        self.pending.delete()
+        api = APIClient()
+        from uuid import uuid4
+
+        with patch.dict("os.environ", LAMBDA_AUTH_TOKEN=str(uuid4())):
+            self.assertEqual(api.post(url, {}).status_code, 401)
+        with patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ), patch.object(apply_pending_challenge_update, "delay"):
+            self.assertEqual(api.post(url, {}).status_code, 202)
+            self.assertEqual(api.post(url, {}).status_code, 202)
+            self.pending = PendingChallengeUpdate.objects.get()
+            challenge.end_date = timezone.now() + timedelta(days=2)
+            challenge.save(update_fields=["end_date"])
+            self.assertEqual(api.post(url, {}).status_code, 200)
+            self.deliver(pending=False)
+            self.assertFalse(PendingChallengeUpdate.objects.exists())
+            self.assertEqual(api.post(url, {}).status_code, 200)
+            self.assertFalse(PendingChallengeUpdate.objects.exists())
+        self.reschedule.assert_called_once()
+        self.ecs.delete_service.assert_not_called()
+
+    def test_rollback_requires_drained_worker_changes(self):
+        from io import StringIO
+
+        from django.core.management import CommandError, call_command
+
+        self.worker_update()
+        with self.assertRaisesRegex(CommandError, "pending"):
+            call_command("check_challenge_updates")
+        self.deliver(pending=False)
+        call_command("check_challenge_updates", stdout=StringIO())
+
+    def test_missing_owner_tags_never_change_existing_service_scaling(self):
+        self.worker_update(workers=1, expired=False)
+        self.active["services"][0]["tags"] = []
+        self.deliver(pending=True)
+        self.scaling.assert_not_called()
+        self.reschedule.assert_not_called()
+
+    def test_legacy_cleanup_cannot_clear_new_worker_metadata(self):
+        challenge = self.worker_update(workers=2, expired=False)
+        url = reverse(
+            "challenges:clear_challenge_worker_state",
+            kwargs={"challenge_pk": challenge.pk},
+        )
+        with patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            response = APIClient().post(url, {})
+        self.assertEqual(response.status_code, 409)
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.workers, 2)
+        self.assertEqual(challenge.task_def_arn, "current")
+        self.ecs.describe_services.assert_not_called()
