@@ -9418,6 +9418,17 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
             self._get("queue", "SPOT")["spot_quota_exceeded"],
         )
 
+    def test_the_queue_is_served_when_the_quota_record_cannot_be_read(self):
+        # The rest of the response does not depend on it.
+        with mock.patch(
+            "challenges.aws_utils.cache"
+        ) as quota_cache, mock.patch("challenges.aws_utils.logger"):
+            quota_cache.get.side_effect = ValueError("unpickling failed")
+            data = self._get("queue", "SPOT")
+
+        self.assertIsNone(data["spot_quota_exceeded"])
+        self.assertTrue(data["on_demand_fallback"])
+
     def test_meta_names_the_fallback_nodegroup_of_a_spot_challenge(self):
         data = self._get("meta", "SPOT")
         self.assertEqual(data["fallback_nodegroup_name"], "test-ng-on-demand")

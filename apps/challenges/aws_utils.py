@@ -5337,16 +5337,27 @@ def get_spot_quota_exceeded(challenge_pk):
 
     Returns:
         {str or None} -- the latest refused launch's status message, or None
-            when no launch was recently refused for the quota
+            when no launch was recently refused for the quota, or when the
+            record cannot be read
     """
     from django.utils import timezone
 
-    recorded = cache.get(_SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk))
-    if not recorded or timezone.now() - recorded["observed_at"] >= timedelta(
-        seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS
-    ):
+    try:
+        recorded = cache.get(_SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk))
+        if not recorded or timezone.now() - recorded[
+            "observed_at"
+        ] >= timedelta(seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS):
+            return None
+        return recorded["reason"]
+    except Exception:  # pylint: disable=broad-exception-caught
+        # The challenge queue API, which every worker polls, reads this:
+        # an unreadable record is no evidence, and the worker then keeps the
+        # usual Spot wait, rather than the whole response failing.
+        logger.exception(
+            "Could not read the Spot quota record of challenge %s.",
+            challenge_pk,
+        )
         return None
-    return recorded["reason"]
 
 
 @app.task(bind=True, max_retries=settings.EKS_NODEGROUP_SYNC_MAX_RETRIES)

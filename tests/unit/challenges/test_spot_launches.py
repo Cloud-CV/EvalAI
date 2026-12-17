@@ -473,6 +473,16 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
         self.assertIsNotNone(cache.get("spot-quota-exceeded-2319"))
         self.assertIsNone(get_spot_quota_exceeded(2319))
 
+    @patch("challenges.aws_utils.logger")
+    def test_a_record_that_cannot_be_read_is_no_refusal(self, mock_logger):
+        # The worker then keeps the usual Spot wait.
+        record_spot_launch_failures(2319, self.failures(True), NOW)
+
+        with patch("challenges.aws_utils.cache") as quota_cache:
+            quota_cache.get.side_effect = ValueError("unpickling failed")
+            self.assertIsNone(get_spot_quota_exceeded(2319))
+        mock_logger.exception.assert_called_once()
+
     def test_a_newer_reading_replaces_an_older_one(self):
         record_spot_launch_failures(2319, self.failures(True), NOW)
 
