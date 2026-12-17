@@ -1,8 +1,7 @@
-import io
 import logging
 import os
 import signal
-import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
 
@@ -24,8 +23,6 @@ from scripts.workers.remote_submission_worker import (
     process_submission_message,
     read_file_content,
     run_submission,
-    stderr_redirect,
-    stdout_redirect,
 )
 
 logger = logging.getLogger()
@@ -51,18 +48,6 @@ class TestGracefulKiller(unittest.TestCase):
         self.assertEqual(
             signal.getsignal(signal.SIGTERM), killer.exit_gracefully
         )
-
-
-class TestContextManagers(unittest.TestCase):
-    def test_stdout_redirect(self):
-        with io.StringIO() as buf, stdout_redirect(buf):
-            print("Hello, World!")
-            self.assertEqual(buf.getvalue(), "Hello, World!\n")
-
-    def test_stderr_redirect(self):
-        with io.StringIO() as buf, stderr_redirect(buf):
-            print("Error!", file=sys.stderr)
-            self.assertEqual(buf.getvalue(), "Error!\n")
 
 
 class TestAlarmHandler(unittest.TestCase):
@@ -101,18 +86,18 @@ class TestDownloadAndExtractZipFile(unittest.TestCase):
     @patch("os.remove")
     def test_download_failure(self, mock_remove, mock_get):
         # Simulate a failed file download
-        mock_get.side_effect = Exception("Network error")
+        mock_get.side_effect = Exception("X-Amz-Signature=private-download")
 
         with self.assertLogs(logger, level="ERROR") as log:
             download_and_extract_zip_file(
-                "http://example.com/test.zip",
+                "http://example.com/test.zip?X-Amz-Signature=private-download",
                 "/path/to/download.zip",
                 "/path/to/extract/",
             )
             self.assertIn(
-                "Failed to fetch file from http://example.com/test.zip, error Network error",
-                log.output[0],
+                "Failed to fetch worker input (Exception)", log.output[0]
             )
+            self.assertNotIn("private-download", log.output[0])
 
         mock_remove.assert_not_called()
 
@@ -146,6 +131,93 @@ class TestDownloadAndExtractZipFile(unittest.TestCase):
 
 
 class TestLoadChallenge(unittest.TestCase):
+    @patch.object(worker_mod.time, "sleep")
+    @patch.object(worker_mod, "make_request")
+    def test_annotation_throttle_waits_for_the_same_phase(
+        self, request, sleep
+    ):
+        response = requests.Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "7"
+        limited = requests.HTTPError(response=response)
+        grant = {"test_annotation": "https://files.invalid/test.txt"}
+        request.side_effect = [limited, grant]
+        self.assertEqual(
+            worker_mod.get_challenge_phases_by_challenge_pk(
+                1, annotation_for=2
+            ),
+            grant,
+        )
+        self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+        sleep.assert_called_once_with(7)
+        request.side_effect = limited
+        sleep.reset_mock()
+        with self.assertRaises(requests.HTTPError):
+            worker_mod.get_challenge_phases_by_challenge_pk(1)
+        self.assertEqual(sleep.call_count, 3)
+        response.status_code = 403
+        sleep.reset_mock()
+        with self.assertRaises(requests.HTTPError):
+            worker_mod.get_challenge_phases_by_challenge_pk(1)
+        sleep.assert_not_called()
+
+    @patch.object(worker_mod, "GracefulKiller")
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "load_challenge")
+    @patch.object(worker_mod.time, "sleep")
+    @patch.object(worker_mod, "get_message_from_sqs_queue")
+    @patch.object(worker_mod, "get_submission_by_pk")
+    @patch.object(worker_mod, "delete_message_from_sqs_queue")
+    @patch.object(worker_mod, "process_submission_message")
+    def test_terminal_or_superseded_delivery_is_acknowledged_without_running(
+        self, process, delete, submission, receive, sleep, load, create, killer
+    ):
+        killer.return_value.kill_now = True
+        receive.return_value = {
+            "body": {"submission_pk": 1, "evaluation_attempt": 0},
+            "receipt_handle": "message",
+        }
+        for state, attempt in (
+            ("failed", 0),
+            ("finished", 0),
+            ("resuming", 1),
+        ):
+            submission.return_value = {
+                "status": state,
+                "evaluation_attempt": attempt,
+            }
+            worker_mod.main()
+            process.assert_not_called()
+            delete.assert_called_once_with("message")
+            delete.reset_mock()
+
+    @patch.object(worker_mod, "GracefulKiller")
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "load_challenge")
+    @patch.object(worker_mod.time, "sleep")
+    @patch.object(worker_mod, "get_message_from_sqs_queue")
+    @patch.object(worker_mod, "get_submission_by_pk")
+    @patch.object(worker_mod, "delete_message_from_sqs_queue")
+    @patch.object(worker_mod, "process_submission_message")
+    def test_acknowledge_only_after_successful_processing(
+        self, process, delete, submission, receive, sleep, load, create, killer
+    ):
+        killer.return_value.kill_now = True
+        receive.return_value = {
+            "body": {"submission_pk": 1},
+            "receipt_handle": "message",
+        }
+        submission.return_value = {"status": "submitted"}
+        process.side_effect = [
+            RuntimeError("Worker file download failed"),
+            None,
+        ]
+        worker_mod.main()
+        delete.assert_not_called()
+        worker_mod.main()
+        self.assertEqual(process.call_count, 2)
+        delete.assert_called_once_with("message")
+
     @patch(
         "scripts.workers.remote_submission_worker.get_challenge_by_queue_name"
     )
@@ -197,16 +269,148 @@ class TestLoadChallenge(unittest.TestCase):
         with self.assertLogs(logger, level="ERROR") as log:
             with self.assertRaises(Exception):
                 load_challenge()
-            self.assertIn("Challenge with queue name", log.output[0])
+            self.assertIn("Failed to load the challenge", log.output[0])
 
         mock_create_dir.assert_called_once_with(CHALLENGE_DATA_BASE_DIR)
 
 
 class TestExtractChallengeData(unittest.TestCase):
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "create_dir")
+    @patch.object(worker_mod, "ChallengeEvaluator")
+    @patch.object(worker_mod, "download_and_extract_zip_file")
+    @patch.object(worker_mod, "get_challenge_phases_by_challenge_pk")
+    @patch.object(worker_mod, "download_and_extract_file")
+    def test_retry_an_unavailable_phase_with_a_fresh_download(
+        self, download, fetch, archive, evaluator, mkdir, package
+    ):
+        fetch.side_effect = [
+            RuntimeError,
+            {"test_annotation": "https://files.invalid/other.txt"},
+            {"test_annotation": "https://files.invalid/new.txt"},
+        ]
+        with patch.dict(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP, {1: {2: "old.txt"}}
+        ), patch.dict(worker_mod.EVALUATION_SCRIPTS, clear=True):
+            extract_challenge_data(
+                {
+                    "id": 1,
+                    "evaluation_script": "https://files.invalid/code.zip",
+                },
+                [{"id": pk, "request_annotation": True} for pk in (2, 3)],
+            )
+            self.assertIn(1, worker_mod.EVALUATION_SCRIPTS)
+            annotations = worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP[1]
+            self.assertEqual(annotations, {3: "other.txt"})
+            with patch.object(
+                worker_mod,
+                "update_submission_status",
+                side_effect=RuntimeError,
+            ) as status, self.assertRaises(RuntimeError):
+                run_submission(1, {"id": 2}, {"id": 4}, "input.txt", True)
+            status.assert_called_once()
+            fetch.assert_called_with(1, annotation_for=2)
+            self.assertEqual(annotations[2], "new.txt")
+            self.assertEqual(download.call_count, 2)
+
+    @patch.object(worker_mod, "create_dir_as_python_package")
+    @patch.object(worker_mod, "create_dir")
+    @patch.object(worker_mod, "ChallengeEvaluator")
+    @patch.object(worker_mod, "download_and_extract_zip_file")
+    @patch.object(worker_mod, "make_request")
+    @patch.object(worker_mod, "download_and_extract_file")
+    def test_fetch_each_annotation_after_archive_and_previous_download(
+        self, download, request, archive, evaluator, mkdir, package
+    ):
+        events = []
+        archive.side_effect = lambda *args: events.append("archive")
+
+        def authorize(url, method):
+            self.assertEqual(method, "GET")
+            phase_id = url.split("annotation_for=")[-1]
+            self.assertTrue(
+                url.endswith(
+                    "/challenges/1235/phases/?annotation_for=" + phase_id
+                )
+            )
+            events.append("authorize " + phase_id)
+            return {
+                "test_annotation": f"https://files.invalid/{phase_id}.json?expires=300"
+            }
+
+        request.side_effect = authorize
+        download.side_effect = lambda url, path: events.append(
+            os.path.basename(path)
+        )
+        self.addCleanup(worker_mod.EVALUATION_SCRIPTS.pop, 1235, None)
+        self.addCleanup(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP.pop, 1235, None
+        )
+        extract_challenge_data(
+            {
+                "id": 1235,
+                "evaluation_script": "https://files.invalid/code.zip",
+            },
+            [{"id": phase, "request_annotation": True} for phase in (1, 2)],
+        )
+        self.assertEqual(
+            events,
+            ["archive", "authorize 1", "1.json", "authorize 2", "2.json"],
+        )
+
+    def test_worker_negotiates_private_files(self):
+        self.assertEqual(
+            worker_mod.get_request_headers()["X-EvalAI-Worker-Files"], "1"
+        )
+
+    @patch("scripts.workers.remote_submission_worker.requests.get")
+    def test_rejected_file_download_stops_evaluation(self, get):
+        get.return_value.status_code = 403
+        with self.assertRaisesRegex(
+            RuntimeError, "Worker file download failed"
+        ):
+            worker_mod.download_and_extract_file(
+                "https://files.invalid/annotation", "unused"
+            )
+
     @patch(
         "scripts.workers.remote_submission_worker.download_and_extract_file"
     )
-    @patch("scripts.workers.remote_submission_worker.importlib.import_module")
+    @patch(
+        "scripts.workers.remote_submission_worker.download_and_extract_zip_file"
+    )
+    @patch("scripts.workers.remote_submission_worker.ChallengeEvaluator")
+    @patch("scripts.workers.remote_submission_worker.create_dir")
+    @patch(
+        "scripts.workers.remote_submission_worker.create_dir_as_python_package"
+    )
+    def test_annotation_filename_excludes_query_parameters(self, *mocks):
+        challenge = {
+            "id": 1234,
+            "evaluation_script": "https://files.invalid/code.zip",
+        }
+        phases = [
+            {
+                "id": 1,
+                "test_annotation": "https://files.invalid/labels.json?expires=300",
+            }
+        ]
+        self.addCleanup(worker_mod.EVALUATION_SCRIPTS.pop, 1234, None)
+        self.addCleanup(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP.pop, 1234, None
+        )
+        extract_challenge_data(challenge, phases)
+        self.assertEqual(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP[1234][1], "labels.json"
+        )
+
+    @patch(
+        "scripts.workers.remote_submission_worker.download_and_extract_file"
+    )
+    @patch(
+        "scripts.workers.remote_submission_worker.download_and_extract_zip_file"
+    )
+    @patch("scripts.workers.remote_submission_worker.ChallengeEvaluator")
     @patch("scripts.workers.remote_submission_worker.create_dir")
     @patch(
         "scripts.workers.remote_submission_worker.create_dir_as_python_package"
@@ -215,7 +419,8 @@ class TestExtractChallengeData(unittest.TestCase):
         self,
         mock_create_dir_as_pkg,
         mock_create_dir,
-        mock_import_module,
+        mock_evaluator,
+        mock_download_zip,
         mock_download_file,
     ):
         # Mock the challenge and phases data
@@ -228,7 +433,7 @@ class TestExtractChallengeData(unittest.TestCase):
         ]
 
         # Simulate an exception during import
-        mock_import_module.side_effect = ImportError("Import failed")
+        mock_evaluator.side_effect = ImportError("Import failed")
 
         with self.assertLogs(logger, level="ERROR") as log:
             with self.assertRaises(ImportError):
@@ -243,6 +448,7 @@ class TestExtractChallengeData(unittest.TestCase):
         )
 
         mock_download_file.assert_called_once()
+        mock_download_zip.assert_called_once()
 
     @patch(
         "scripts.workers.remote_submission_worker.download_and_extract_file"
@@ -250,7 +456,7 @@ class TestExtractChallengeData(unittest.TestCase):
     @patch(
         "scripts.workers.remote_submission_worker.download_and_extract_zip_file"
     )
-    @patch("scripts.workers.remote_submission_worker.importlib.import_module")
+    @patch("scripts.workers.remote_submission_worker.ChallengeEvaluator")
     @patch("scripts.workers.remote_submission_worker.create_dir")
     @patch(
         "scripts.workers.remote_submission_worker.create_dir_as_python_package"
@@ -259,7 +465,7 @@ class TestExtractChallengeData(unittest.TestCase):
         self,
         mock_create_dir_as_pkg,
         mock_create_dir,
-        mock_import_module,
+        mock_evaluator,
         mock_download_zip,
         mock_download_file,
     ):
@@ -280,7 +486,7 @@ class TestExtractChallengeData(unittest.TestCase):
 
         mock_download_file.assert_called_once()
         mock_download_zip.assert_called_once()
-        mock_import_module.assert_called_once()
+        mock_evaluator.assert_called_once()
 
     @patch(
         "scripts.workers.remote_submission_worker.get_challenge_by_queue_name"
@@ -299,7 +505,9 @@ class TestExtractChallengeData(unittest.TestCase):
     ):
         # Mock data
         mock_message = {"challenge_pk": 1, "phase_pk": 2, "submission_pk": 3}
-        mock_submission_instance = {"input_file": "file.txt"}
+        mock_submission_instance = {
+            "input_file": "https://example.com/file.txt?download=test"
+        }
         mock_challenge = {"remote_evaluation": True}
         mock_challenge_phase = Mock()
 
@@ -312,10 +520,13 @@ class TestExtractChallengeData(unittest.TestCase):
         process_submission_message(mock_message)
 
         # Assertions to ensure all functions are called with correct parameters
-        mock_extract_submission_data.assert_called_once_with(3)
+        mock_extract_submission_data.assert_called_once_with(3, None)
         mock_get_challenge_by_queue_name.assert_called_once()
         mock_get_challenge_phase_by_pk.assert_called_once_with(1, 2)
-        mock_run_submission.assert_called_once()  # Removed the incorrect assertion
+        mock_run_submission.assert_called_once()
+        self.assertEqual(
+            os.path.basename(mock_run_submission.call_args[0][3]), "file.txt"
+        )
 
     @patch("scripts.workers.remote_submission_worker.extract_submission_data")
     def test_process_submission_message_no_submission_instance(
@@ -330,7 +541,7 @@ class TestExtractChallengeData(unittest.TestCase):
         # Call the function and expect it to return early
         result = process_submission_message(mock_message)
         self.assertIsNone(result)
-        mock_extract_submission_data.assert_called_once_with(3)
+        mock_extract_submission_data.assert_called_once_with(3, None)
 
     @patch("scripts.workers.remote_submission_worker.requests.get")
     @patch("scripts.workers.remote_submission_worker.get_request_headers")
@@ -444,7 +655,7 @@ class TestExtractSubmissionDataNoSubmission(unittest.TestCase):
         mock_logger.critical.assert_called_once_with(
             "Submission {} does not exist".format(123)
         )
-        mock_traceback.print_exc.assert_called_once()
+        mock_traceback.print_exc.assert_not_called()
         assert result is None
 
 
@@ -459,7 +670,8 @@ class TestExtractSubmissionDataHappyPath(unittest.TestCase):
     def test_extract_submission_data_happy_path(
         self, mock_get_submission_by_pk, mock_create_dir, mock_download_file
     ):
-        submission = {"id": 42, "input_file": "/tmp/input.txt"}
+        url = "https://example.com/tmp/input.txt?download=test"
+        submission = {"id": 42, "input_file": url}
         mock_get_submission_by_pk.return_value = submission
 
         result = extract_submission_data(42)
@@ -474,7 +686,7 @@ class TestExtractSubmissionDataHappyPath(unittest.TestCase):
 
         mock_create_dir.assert_called_once_with(submission_data_directory)
         mock_download_file.assert_called_once_with(
-            "/tmp/input.txt", submission_input_file_path
+            url, submission_input_file_path
         )
         assert result == submission
 
@@ -502,7 +714,10 @@ class TestMakeRequestExceptions(unittest.TestCase):
         self.assertIs(raised.exception, transport_error)
         # The handler also has to survive long enough to log; that is what
         # broke when it referenced the unbound `response`.
-        mock_logger.exception.assert_called_once()
+        mock_logger.exception.assert_not_called()
+        mock_logger.info.assert_called_once_with(
+            "Failed to report submission result"
+        )
 
     @patch("scripts.workers.remote_submission_worker.logger")
     @patch("scripts.workers.remote_submission_worker.requests.put")
@@ -520,7 +735,10 @@ class TestMakeRequestExceptions(unittest.TestCase):
 
         self.assertIs(raised.exception, http_error)
         mock_put.return_value.raise_for_status.assert_called_once()
-        mock_logger.exception.assert_called_once()
+        mock_logger.exception.assert_not_called()
+        mock_logger.info.assert_called_once_with(
+            "Failed to report submission result"
+        )
 
 
 class TestMakeRequestPatchHttpError(unittest.TestCase):
@@ -533,6 +751,39 @@ class TestMakeRequestPatchHttpError(unittest.TestCase):
 
 
 class TestRunSubmission(unittest.TestCase):
+    @patch.object(worker_mod, "update_submission_status")
+    @patch.object(worker_mod, "update_submission_data")
+    def test_remote_dispatch_only_waits_for_acknowledgement(
+        self, update_data, update_status
+    ):
+        dispatcher = Mock()
+        dispatcher.evaluate.return_value = None
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            worker_mod, "SUBMISSION_DATA_DIR", folder
+        ), patch.dict(
+            worker_mod.PHASE_ANNOTATION_FILE_NAME_MAP, {1: {2: "ann.txt"}}
+        ), patch.dict(worker_mod.EVALUATION_SCRIPTS, {1: dispatcher}):
+            run_submission(
+                1,
+                {"id": 2, "codename": "phase"},
+                {"id": 3, "evaluation_attempt": 42},
+                "input.txt",
+                True,
+            )
+
+        self.assertTrue(dispatcher.evaluate.call_args[1]["acknowledge_only"])
+        update_status.assert_called_once()
+        self.assertEqual(
+            update_status.call_args.args[0]["evaluation_attempt"], 42
+        )
+        self.assertEqual(
+            dispatcher.evaluate.call_args.kwargs["submission_metadata"][
+                "evaluation_attempt"
+            ],
+            42,
+        )
+        update_data.assert_not_called()
+
     @patch("scripts.workers.remote_submission_worker.read_file_content")
     @patch("scripts.workers.remote_submission_worker.update_submission_data")
     @patch("scripts.workers.remote_submission_worker.update_submission_status")
@@ -560,7 +811,13 @@ class TestRunSubmission(unittest.TestCase):
         phase_pk = 2
         submission_pk = 3
         challenge_phase = {"id": phase_pk, "codename": "phase-code"}
-        submission = {"id": submission_pk}
+        submission = {
+            "id": submission_pk,
+            "environment_log_file": "private-link",
+            "input_file": "download-link",
+            "stdout_file": "diagnostic-link",
+            "submission_result_file": "result-link",
+        }
         user_annotation_file_path = "/tmp/user.txt"
         remote_evaluation = False
 
@@ -587,6 +844,20 @@ class TestRunSubmission(unittest.TestCase):
 
         mock_update_status.assert_called()
         mock_update_data.assert_called()
+        self.assertEqual(
+            mock_eval.evaluate.call_args[1]["submission_metadata"],
+            {"id": submission_pk},
+        )
+        self.assertEqual(submission["environment_log_file"], "private-link")
+        self.assertFalse(mock_eval.evaluate.call_args[1]["acknowledge_only"])
+        self.assertIs(
+            mock_eval.evaluate.call_args[1]["stdout"],
+            mock_open_func.return_value,
+        )
+        self.assertIs(
+            mock_eval.evaluate.call_args[1]["stderr"],
+            mock_open_func.return_value,
+        )
         mock_rmtree.assert_called()
 
     @patch("scripts.workers.remote_submission_worker.read_file_content")

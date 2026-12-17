@@ -261,7 +261,23 @@ def get_aws_credentials_for_challenge(challenge_pk):
     Returns:
         aws_key {dict} -- Dict containing aws keys for a challenge
     """
-    challenge = get_challenge_model(challenge_pk)
+    return get_aws_credentials_from_challenge(
+        get_challenge_model(challenge_pk)
+    )
+
+
+def get_aws_credentials_from_challenge(challenge):
+    """
+    Return the AWS credentials a challenge object's own fields select.
+
+    Unlike get_aws_credentials_for_challenge, the challenge is not read from
+    the database, so settings not saved yet can be checked.
+
+    Arguments:
+        challenge {<class 'apps.challenges.models.Challenge'>} -- challenge instance
+    Returns:
+        aws_key {dict} -- Dict containing aws keys for a challenge
+    """
     if challenge.use_host_credentials:
         # TODO - Add storage bucket name field in django models
         aws_keys = {
@@ -309,8 +325,8 @@ def generate_presigned_url(file_key_on_s3, challenge_pk):
         )
         response_data = {"presigned_url": response}
         return response_data
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not sign upload")
         response_data = {"error": "Could not fetch presigned url."}
         return response_data
 
@@ -336,7 +352,6 @@ def generate_presigned_url_for_multipart_upload(
         create_multipart_upload_kwargs = {
             "Bucket": aws_keys["AWS_STORAGE_BUCKET_NAME"],
             "Key": file_key_on_s3,
-            "ACL": "public-read",
         }
         if s3_tags:
             from jobs.s3_retention import encode_s3_tagging
@@ -366,8 +381,8 @@ def generate_presigned_url_for_multipart_upload(
             "presigned_urls": presigned_urls,
             "upload_id": upload_id,
         }
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not start multipart upload")
         response_data = {"error": "Could not fetch presigned urls."}
     return response_data
 
@@ -398,8 +413,8 @@ def complete_s3_multipart_file_upload(
             MultipartUpload={"Parts": parts},
             UploadId=upload_id,
         )
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not complete multipart upload")
         response_data = {"error": "Could not fetch presigned urls."}
     return response_data
 

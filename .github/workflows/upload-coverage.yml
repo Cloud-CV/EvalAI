@@ -25,6 +25,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Download pull request metadata from triggering run
         uses: actions/download-artifact@v4
@@ -57,11 +58,6 @@ jobs:
           pr_number="$(tr -d '[:space:]' < pr-metadata/pr_number.txt || true)"
           echo "number=${pr_number}" >> "$GITHUB_OUTPUT"
 
-      - name: List downloaded artifacts
-        run: |
-          echo "=== codecov-reports tree ==="
-          find codecov-reports -type f | sort || echo "(empty or missing)"
-
       - name: Verify coverage files exist
         run: |
           set -euo pipefail
@@ -85,7 +81,7 @@ jobs:
           flags: backend
           disable_search: true
           fail_ci_if_error: true
-          verbose: true
+          verbose: false
           override_commit: ${{ github.event.workflow_run.head_sha }}
           override_branch: ${{ github.event.workflow_run.head_branch }}
           override_pr: ${{ steps.pr.outputs.number }}
@@ -98,7 +94,7 @@ jobs:
           flags: frontend
           disable_search: true
           fail_ci_if_error: true
-          verbose: true
+          verbose: false
           override_commit: ${{ github.event.workflow_run.head_sha }}
           override_branch: ${{ github.event.workflow_run.head_branch }}
           override_pr: ${{ steps.pr.outputs.number }}

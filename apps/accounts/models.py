@@ -2,8 +2,8 @@ from __future__ import unicode_literals
 
 from base.models import TimeStampedModel
 from django.contrib.auth.models import User
-from django.db import models
-from django.db.models.signals import post_save
+from django.db import models, transaction
+from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 
 
@@ -109,3 +109,45 @@ class JwtToken(TimeStampedModel):
 def create_user_profile(sender, instance, created, **kwargs):
     if created:
         Profile.objects.create(user=instance)
+
+
+@receiver(pre_save, sender=User)
+def mark_credential_change(
+    sender, instance, raw, update_fields, using, **kwargs
+):
+    """Cover password writers outside the REST API, including Django admin."""
+    instance._revoke_evalai_tokens = False
+    if raw or instance._state.adding:
+        return
+    if not instance.is_active and (
+        update_fields is None or "is_active" in update_fields
+    ):
+        instance._revoke_evalai_tokens = True
+    elif update_fields is None or "password" in update_fields:
+        previous = (
+            sender.objects.filter(pk=instance.pk)
+            .values_list("password", flat=True)
+            .first()
+        )
+        instance._revoke_evalai_tokens = (
+            previous is not None and previous != instance.password
+        )
+    if (
+        instance._revoke_evalai_tokens
+        and not transaction.get_connection(using).in_atomic_block
+    ):
+        # Django can upgrade a password hash directly from check_password().
+        # In autocommit a post_save error cannot undo the write. Retire the
+        # credentials first so a cleanup error prevents the save entirely.
+        from .token_revocation import revoke_all_user_tokens
+
+        revoke_all_user_tokens(instance)
+        instance._revoke_evalai_tokens = False
+
+
+@receiver(post_save, sender=User)
+def revoke_changed_credentials(sender, instance, created, **kwargs):
+    if not created and getattr(instance, "_revoke_evalai_tokens", False):
+        from .token_revocation import revoke_all_user_tokens
+
+        revoke_all_user_tokens(instance)

@@ -1,5 +1,6 @@
 import logging
 import os
+from copy import copy
 from urllib.parse import urlencode
 
 import boto3
@@ -11,20 +12,14 @@ logger = logging.getLogger(__name__)
 
 
 def log_submission_artifact_upload_context(submission, source_label):
-    """Log revision + FK context whenever artifacts are persisted to storage.
-
-    Set ``EVALAI_GIT_REVISION`` at image build (see Dockerfiles); compare with
-    the API task to verify worker/API parity during incident response.
-    """
-    revision = os.environ.get("EVALAI_GIT_REVISION", "unknown")
+    """Log the submission and phase without copying deployment settings."""
     phase_pk = getattr(submission, "challenge_phase_id", None)
     remote_eval = submission.challenge_phase.challenge.remote_evaluation
     logger.info(
-        "submission_artifact_upload_context source=%s evalai_revision=%s "
+        "submission_artifact_upload_context source=%s "
         "submission_id=%s challenge_phase_id=%s challenge_id=%s "
         "remote_evaluation=%s",
         source_label,
-        revision,
         submission.pk,
         phase_pk,
         submission.challenge_phase.challenge.pk,
@@ -125,6 +120,22 @@ def should_tag_submission_artifacts(submission):
     if not getattr(default_storage, "bucket_name", None):
         return False
     return True
+
+
+def attach_artifact_retention_tags(submission, field):
+    """Apply managed retention on the initial write, even if the worker stops."""
+    if not should_tag_submission_artifacts(submission):
+        return
+    # S3 reads per-upload headers from the storage instance. Never change
+    # the shared backend used by other users or phases.
+    storage = copy(field.storage)
+    storage.headers = {
+        **storage.headers,
+        "x-amz-tagging": encode_s3_tagging(
+            build_submission_artifact_s3_tags(submission)
+        ),
+    }
+    field.storage = storage
 
 
 def get_celery_queue_for_retention_tagging():

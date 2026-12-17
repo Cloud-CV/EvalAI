@@ -189,6 +189,19 @@ class TestSeeding(BaseAPITestClass):
 
 
 class TestSlackNotification(BaseAPITestClass):
+    @patch("base.utils.requests.post")
+    def test_notification_failure_has_a_timeout_and_sanitized_log(self, post):
+        marker = "private-notification-data"
+        post.side_effect = requests.Timeout(marker)
+        with self.assertLogs("base.utils", level="ERROR") as logs:
+            result = send_slack_notification(
+                "https://notify.example.invalid/",
+                {"text": marker, "fields": []},
+            )
+        self.assertIsNone(result)
+        self.assertNotIn(marker, str(logs.output))
+        self.assertEqual(post.call_args.kwargs["timeout"], (3, 5))
+
     @responses.activate
     def test_if_slack_notification_works(self):
         message = {"text": "Testing slack functionality", "fields": []}

@@ -5,8 +5,6 @@ from __future__ import (
     unicode_literals,
 )
 
-import contextlib
-import importlib
 import json
 import logging
 import os
@@ -18,12 +16,21 @@ import tempfile
 import time
 import traceback
 import zipfile
+from contextlib import contextmanager
 from os.path import join
+from threading import current_thread, main_thread
+from time import monotonic
 from typing import List, Optional, Set
 
 import django
 import requests
 import yaml
+
+from evalai.worker_logs import WorkerLogRedactor, configure_worker_logging
+from scripts.workers.evaluator import ChallengeEvaluator
+
+if __name__ == "__main__":
+    configure_worker_logging()
 
 # fmt: off
 django.setup()  # isort:skip noqa:E402
@@ -39,8 +46,16 @@ from challenges.models import (  # noqa:E402
 from django.conf import settings  # noqa:E402
 from django.core.files.base import ContentFile  # noqa:E402
 from django.utils import timezone  # noqa:E402
+from jobs.evaluation import (  # noqa:E402
+    begin_remote_handoff,
+    check_evaluation_owner,
+    evaluation_is_current,
+    evaluation_lock,
+    record_remote_handoff,
+)
 from jobs.models import Submission  # noqa:E402
 from jobs.s3_retention import (  # noqa:E402
+    attach_artifact_retention_tags,
     enqueue_submission_artifact_retention_tagging,
     log_submission_artifact_upload_context,
 )
@@ -88,6 +103,13 @@ EVALUATION_SCRIPTS = {}
 PHASE_ANNOTATION_FILE_NAME_MAP = {}
 WORKER_LOGS_PREFIX = "WORKER_LOG"
 SUBMISSION_LOGS_PREFIX = "SUBMISSION_LOG"
+INPUT_DOWNLOAD_TIMEOUT = 15 * 60
+PENDING_EVALUATIONS = (
+    Submission.SUBMITTED,
+    Submission.QUEUED,
+    Submission.RESUMING,
+    Submission.RUNNING,
+)
 
 django.db.close_old_connections()
 
@@ -110,32 +132,16 @@ class ExecutionTimeLimitExceeded(Exception):
 class MultiOut(object):
     def __init__(self, *args):
         self.handles = args
+        self.redact = WorkerLogRedactor()
 
     def write(self, s):
+        s = self.redact.diagnostic(s)
         for f in self.handles:
             f.write(s)
 
     def flush(self):
         for f in self.handles:
             f.flush()
-
-
-@contextlib.contextmanager
-def stdout_redirect(where):
-    sys.stdout = where
-    try:
-        yield where
-    finally:
-        sys.stdout = sys.__stdout__
-
-
-@contextlib.contextmanager
-def stderr_redirect(where):
-    sys.stderr = where
-    try:
-        yield where
-    finally:
-        sys.stderr = sys.__stderr__
 
 
 def alarm_handler(signum, frame):
@@ -168,27 +174,53 @@ def serialize_submission_artifact(value):
             return str(value)
 
 
+@contextmanager
+def _input_deadline():
+    # The SQS consumer runs on the main thread. Interrupt even a read that
+    # keeps receiving bytes too slowly to return a complete chunk.
+    deadline = monotonic() + INPUT_DOWNLOAD_TIMEOUT
+    if (
+        current_thread() is not main_thread()
+        or signal.getitimer(signal.ITIMER_REAL)[0]
+    ):
+        yield deadline
+        return
+    previous = signal.signal(signal.SIGALRM, alarm_handler)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, INPUT_DOWNLOAD_TIMEOUT)
+        yield deadline
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def download_and_extract_file(url, download_location):
     """
     * Function to extract download a file.
     * `download_location` should include name of file as well.
     """
     try:
-        response = requests.get(url, stream=True)
-    except Exception as e:
-        logger.error(
-            "{} Failed to fetch file from {}, error {}".format(
-                WORKER_LOGS_PREFIX, url, e
-            )
-        )
-        traceback.print_exc()
-        response = None
-
-    if response and response.status_code == 200:
-        with open(download_location, "wb") as f:
-            for chunk in response.iter_content(chunk_size=1024):
-                if chunk:
-                    f.write(chunk)
+        with _input_deadline() as deadline, requests.get(
+            url, stream=True, timeout=(10, 60)
+        ) as response:
+            if response.status_code == 200:
+                with open(download_location, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=1024):
+                        if (
+                            monotonic() >= deadline
+                            or not evaluation_is_current()
+                        ):
+                            raise ExecutionTimeLimitExceeded
+                        if chunk:
+                            f.write(chunk)
+                if monotonic() >= deadline:
+                    raise ExecutionTimeLimitExceeded
+                return
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
+    # Never continue an evaluation with a missing or stale local file.
+    raise RuntimeError("Worker file download failed")
 
 
 def extract_zip_file(download_location, extract_location):
@@ -221,7 +253,6 @@ def delete_zip_file(download_location):
                 WORKER_LOGS_PREFIX, download_location, e
             )
         )
-        traceback.print_exc()
 
 
 def delete_submission_data_directory(location):
@@ -233,11 +264,11 @@ def delete_submission_data_directory(location):
     """
     try:
         shutil.rmtree(location)
-    except Exception as e:
-        logger.exception(
-            "{} Failed to delete submission data directory {}, error {}".format(
-                WORKER_LOGS_PREFIX, location, e
-            )
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.error(
+            "Could not remove submission directory (%s)", type(exc).__name__
         )
 
 
@@ -279,12 +310,9 @@ def download_and_extract_zip_file(url, download_location, extract_location):
     """
     try:
         response = requests.get(url, stream=True)
-    except Exception as e:
-        logger.error(
-            "{} Failed to fetch file from {}, error {}".format(
-                WORKER_LOGS_PREFIX, url, e
-            )
-        )
+    except Exception as exc:
+        # Signed URLs and request exception details may contain credentials.
+        logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
     if response and response.status_code == 200:
@@ -482,21 +510,13 @@ def read_challenge_constraint_overrides(
 def configure_challenge_pip_environment(
     challenge_data_directory: Optional[str] = None,
 ) -> Optional[str]:
-    """Build the effective challenge pip constraints and export them.
+    """Build constraints for one challenge without modifying the coordinator.
 
-    Derives a permissive constraints file from the worker's pinned manifest
-    (see ``build_challenge_pip_constraint_lines``) so a challenge may upgrade
-    non-ABI-critical packages while numpy stays capped, honoring any
-    per-challenge override file (``worker_constraint_overrides.txt``). Both
-    challenge dependency paths run pip: the ``requirements.txt`` install in
-    ``extract_challenge_data`` and the ``install()`` helper shipped inside a
-    challenge's ``evaluation_script/__init__.py`` (which runs
-    ``sys.executable -m pip install`` at import time). Exporting
-    ``PIP_CONSTRAINT``/``PIP_BUILD_CONSTRAINT`` makes *both* subprocesses
-    inherit the derived constraints.
+    Derive these from the worker manifest and any challenge overrides. The
+    evaluator sets both pip variables for the installer and the challenge
+    package's own install helper, including during import.
 
-    Returns the effective constraints file path applied, or ``None`` when no
-    manifest is found (environment left untouched, preserving prior behavior).
+    Return the effective constraints path, or None if there is no manifest.
     """
     manifest_path = get_challenge_pip_constraints_file()
     if not manifest_path:
@@ -558,9 +578,29 @@ def configure_challenge_pip_environment(
                 "enforced.".format(WORKER_LOGS_PREFIX, relaxed_names)
             )
 
-    os.environ["PIP_CONSTRAINT"] = effective_path
-    os.environ["PIP_BUILD_CONSTRAINT"] = effective_path
     return effective_path
+
+
+def _download_phase_annotation(challenge_id, phase):
+    from jobs.annotations import worker_annotation_url
+
+    phase_data_directory = PHASE_DATA_DIR.format(
+        challenge_id=challenge_id, phase_id=phase.id
+    )
+    create_dir(phase_data_directory)
+    annotation_file_url = worker_annotation_url(phase)
+    annotation_file_url = return_file_url_per_environment(annotation_file_url)
+    annotation_file_name = os.path.basename(phase.test_annotation.name)
+    annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
+        challenge_id=challenge_id,
+        phase_id=phase.id,
+        annotation_file=annotation_file_name,
+    )
+    download_and_extract_file(annotation_file_url, annotation_file_path)
+    # Publish only fully downloaded annotations, never a stale or partial file.
+    PHASE_ANNOTATION_FILE_NAME_MAP[challenge_id][phase.id] = (
+        annotation_file_name
+    )
 
 
 def extract_challenge_data(challenge, phases):
@@ -593,47 +633,15 @@ def extract_challenge_data(challenge, phases):
 
     # Derive the challenge-facing pip constraints from the worker's pinned
     # manifest (numpy capped for ABI safety, other packages floored so a
-    # challenge may upgrade them), honoring any per-challenge override file, and
-    # export them. Runs after the zip is extracted so the override file is
-    # visible, and before both pip paths: the requirements.txt install below and
-    # the challenge __init__.py install() helper that runs at import time.
+    # challenge may upgrade them). Do this after extraction so overrides are
+    # visible and before starting the installer or importing the package.
     constraints_file = configure_challenge_pip_environment(
         challenge_data_directory
     )
 
     requirements_location = join(challenge_data_directory, "requirements.txt")
-    if os.path.isfile(requirements_location):
-        pip_install_command = [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "-r",
-            requirements_location,
-        ]
-        if constraints_file:
-            pip_install_command += ["-c", constraints_file]
-        try:
-            subprocess.check_output(
-                pip_install_command, stderr=subprocess.STDOUT
-            )
-        except subprocess.CalledProcessError as e:
-            # Surface dependency-install failures directly on the challenge
-            # instead of swallowing them and continuing to a misleading
-            # import error below.
-            pip_output = (
-                e.output.decode("utf-8", errors="replace") if e.output else ""
-            )
-            error_message = (
-                "Failed to install requirements for challenge {}:\n{}".format(
-                    challenge.id, pip_output
-                )
-            )
-            challenge.evaluation_module_error = error_message
-            challenge.save()
-            logger.exception("{} {}".format(WORKER_LOGS_PREFIX, error_message))
-            raise
-    else:
+    if not os.path.isfile(requirements_location):
+        requirements_location = None
         logger.info(
             "No custom requirements for challenge {}".format(challenge.id)
         )
@@ -644,46 +652,41 @@ def extract_challenge_data(challenge, phases):
     create_dir(phase_data_base_directory)
 
     for phase in phases:
-        phase_data_directory = PHASE_DATA_DIR.format(
-            challenge_id=challenge.id, phase_id=phase.id
-        )
-        # create phase directory
-        create_dir(phase_data_directory)
-        annotation_file_url = phase.test_annotation.url
-        annotation_file_url = return_file_url_per_environment(
-            annotation_file_url
-        )
-        annotation_file_name = os.path.basename(phase.test_annotation.name)
-        PHASE_ANNOTATION_FILE_NAME_MAP[challenge.id][phase.id] = (
-            annotation_file_name
-        )
-        annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
-            challenge_id=challenge.id,
-            phase_id=phase.id,
-            annotation_file=annotation_file_name,
-        )
-        download_and_extract_file(annotation_file_url, annotation_file_path)
+        try:
+            _download_phase_annotation(challenge.id, phase)
+        except Exception as exc:
+            # Keep the other phases available. A delivery for this phase
+            # retries the download before it claims a running status.
+            logger.error(
+                "Annotation unavailable for challenge %s phase %s (%s)",
+                challenge.id,
+                phase.id,
+                type(exc).__name__,
+            )
 
+    previous = EVALUATION_SCRIPTS.pop(challenge.id, None)
+    if previous:
+        previous.close()
     try:
-        # import the challenge after everything is finished
-        importlib.invalidate_caches()
-        challenge_module = importlib.import_module(
-            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge.id)
+        EVALUATION_SCRIPTS[challenge.id] = ChallengeEvaluator(
+            BASE_TEMP_DIR,
+            CHALLENGE_IMPORT_STRING.format(challenge_id=challenge.id),
+            requirements=requirements_location,
+            constraints=constraints_file,
+            is_current=evaluation_is_current,
         )
-        EVALUATION_SCRIPTS[challenge.id] = challenge_module
         challenge.evaluation_module_error = None
         challenge.save()
-    except Exception:
-        # Catch the exception and save the traceback in the Challenge object's
-        # errors attribute
-        traceback_msg = traceback.format_exc()
-        challenge.evaluation_module_error = traceback_msg
+    except Exception as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            details = (exc.output or b"").decode("utf-8", errors="replace")
+            message = f"Failed to install requirements for challenge {challenge.id}:\n{details}"
+        else:
+            message = traceback.format_exc()
+        challenge.evaluation_module_error = WorkerLogRedactor()(message)
         challenge.save()
-
-        logger.exception(
-            "{} Exception raised while creating Python module for challenge_id: {}".format(
-                WORKER_LOGS_PREFIX, challenge.id
-            )
+        logger.error(
+            "%s Failed to load challenge %s", WORKER_LOGS_PREFIX, challenge.id
         )
         raise
 
@@ -698,7 +701,7 @@ def load_challenge(challenge):
     extract_challenge_data(challenge, phases)
 
 
-def extract_submission_data(submission_id):
+def extract_submission_data(submission_id, evaluation_attempt=None):
     """
     * Expects submission id and extracts input file for it.
 
@@ -718,7 +721,6 @@ def extract_submission_data(submission_id):
                 SUBMISSION_LOGS_PREFIX, submission_id
             )
         )
-        traceback.print_exc()
         # return from here so that the message can be acked
         # This also indicates that we don't want to take action
         # for message corresponding to which submission entry
@@ -733,6 +735,13 @@ def extract_submission_data(submission_id):
         )
         return None
 
+    # A retry can arrive after a static or ordinary evaluation finished.
+    # Older producers did not include an attempt number.
+    if submission.status not in PENDING_EVALUATIONS or (
+        evaluation_attempt is not None
+        and evaluation_attempt != submission.evaluation_attempt
+    ):
+        return None
     if submission.challenge_phase.challenge.is_static_dataset_code_upload:
         input_file = submission.submission_input_file
     else:
@@ -759,8 +768,40 @@ def extract_submission_data(submission_id):
     return submission
 
 
+class InvalidLeaderboardResult(Exception):
+    """The leaderboard rejected the result during publication."""
+
+
+@django.db.transaction.atomic
+def _start_submission(submission, verify_owner):
+    # The download runs outside the transaction. Both the owner of
+    # this attempt and the queued row must still match before any write.
+    if submission.status not in PENDING_EVALUATIONS:
+        return False
+    current = Submission.objects.select_for_update().filter(
+        pk=submission.pk,
+        status=submission.status,
+        started_at=submission.started_at,
+        rerun_resumed_at=submission.rerun_resumed_at,
+    )
+    if not current.exists():
+        return False
+    if verify_owner is not None:
+        verify_owner()
+    submission.status = Submission.RUNNING
+    submission.started_at = timezone.now()
+    submission.save(update_fields=["status", "started_at", "modified_at"])
+    return True
+
+
 def run_submission(
-    challenge_id, challenge_phase, submission, user_annotation_file_path
+    challenge_id,
+    challenge_phase,
+    submission,
+    user_annotation_file_path,
+    *,
+    verify_owner=None,
+    on_remote_handoff=None,
 ):
     """
     * receives a challenge id, phase id and user annotation file path
@@ -775,9 +816,9 @@ def run_submission(
 
     submission_output = None
     phase_id = challenge_phase.id
-    annotation_file_name = PHASE_ANNOTATION_FILE_NAME_MAP.get(
-        challenge_id
-    ).get(phase_id)
+    annotation_file_name = PHASE_ANNOTATION_FILE_NAME_MAP[challenge_id][
+        phase_id
+    ]
     annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
         challenge_id=challenge_id,
         phase_id=phase_id,
@@ -787,9 +828,11 @@ def run_submission(
         submission_id=submission.id
     )
 
-    submission.status = Submission.RUNNING
-    submission.started_at = timezone.now()
-    submission.save()
+    if (
+        submission.status != Submission.RUNNING
+        or challenge_phase.challenge.is_static_dataset_code_upload
+    ) and not _start_submission(submission, verify_owner):
+        return
 
     # create a temporary run directory under submission directory, so that
     # main directory does not gets polluted
@@ -799,89 +842,213 @@ def run_submission(
     stdout_file = join(temp_run_dir, "temp_stdout.txt")
     stderr_file = join(temp_run_dir, "temp_stderr.txt")
 
-    stdout = open(stdout_file, "a+")
-    stderr = open(stderr_file, "a+")
+    # A retry must not append to an earlier submission's diagnostics.
+    stdout = open(stdout_file, "w", encoding="utf-8")
+    stderr = open(stderr_file, "w", encoding="utf-8")
+    redact = WorkerLogRedactor()
 
     remote_evaluation = submission.challenge_phase.challenge.remote_evaluation
     log_submission_artifact_upload_context(
         submission, "submission_worker.run_submission.before_eval"
     )
 
+    log_enabled = not challenge_phase.disable_logs
+
+    def write_failure(message=""):
+        if log_enabled:
+            if message:
+                stderr.write(redact(message))
+            stderr.write(redact.diagnostic(traceback.format_exc()))
+
+    # Upload before publishing a terminal status. A worker that stops between
+    # files leaves a running row that another delivery can still finish.
+    artifact_groups = []
+    leaderboard_data_list = []
+    result_fields = []
+
+    def record_result(*fields):
+        # When publication can reject the score, commit its file references
+        # in the same transaction. Uploads themselves stay outside the lock.
+        if leaderboard_data_list:
+            result_fields.extend(fields)
+        else:
+            save_current(*fields)
+
+    def save_log(name, filename, text):
+        content = redact.diagnostic(text).encode("utf-8")
+        field = getattr(submission, name)
+        attach_artifact_retention_tags(submission, field)
+        field.save(filename, ContentFile(content), save=False)
+        save_current(name)
+        return field.name
+
+    def log_diagnostic_failure(exc):
+        logger.error(
+            "%s Could not save diagnostics for submission %s (%s)",
+            SUBMISSION_LOGS_PREFIX,
+            submission.id,
+            type(exc).__name__,
+        )
+
+    def save_logs(include_stderr):
+        streams = [("stdout_file", stdout_file, "stdout.txt")]
+        if include_stderr:
+            streams.append(("stderr_file", stderr_file, "stderr.txt"))
+        paths = []
+        artifact_groups.append(paths)
+        for name, path, filename in streams:
+            with open(path, "r", encoding="utf-8") as source:
+                text = source.read()
+            paths.append(save_log(name, filename, text))
+
+    def save_current(*fields, final=False, rejected=False):
+        # A newer attempt, cancellation or external result takes precedence.
+        # The lock covers only database writes, never file IO or scoring.
+        with django.db.transaction.atomic():
+            current = Submission.objects.select_for_update().filter(
+                pk=submission.pk,
+                status=Submission.RUNNING,
+                started_at=submission.started_at,
+                rerun_resumed_at=submission.rerun_resumed_at,
+            )
+            if not current.exists():
+                raise RuntimeError("Submission changed during evaluation")
+            require_owner()
+            if (
+                final
+                and submission.status == Submission.FINISHED
+                and leaderboard_data_list
+            ):
+                LeaderboardData.objects.filter(submission=submission).update(
+                    is_disabled=True
+                )
+                try:
+                    LeaderboardData.objects.bulk_create(leaderboard_data_list)
+                except (
+                    django.db.IntegrityError,
+                    django.db.DataError,
+                    TypeError,
+                    ValueError,
+                    OverflowError,
+                ) as exc:
+                    raise InvalidLeaderboardResult from exc
+            elif rejected:
+                # A failed replacement has its own diagnostic. Keep the last
+                # accepted score eligible without changing its result files.
+                if LeaderboardData.objects.filter(
+                    submission=submission, is_disabled=False
+                ).exists():
+                    submission.status = Submission.FINISHED
+            submission.save(update_fields=[*fields, "modified_at"])
+
+    def publish():
+        try:
+            save_current("status", "completed_at", *result_fields, final=True)
+        except InvalidLeaderboardResult:
+            # The failed transaction restored the previous leaderboard.
+            # Recheck ownership in a fresh transaction before marking failure.
+            logger.error("Leaderboard rejected submission %s", submission.pk)
+            submission.status = Submission.FAILED
+            if log_enabled:
+                require_owner()
+                try:
+                    # Database exceptions can include private row contents.
+                    path = save_log(
+                        "stderr_file",
+                        "stderr.txt",
+                        "The leaderboard rejected the score. Please contact the challenge host.\n",
+                    )
+                    artifact_groups.append([path])
+                except Exception as exc:
+                    log_diagnostic_failure(exc)
+            save_current("status", "completed_at", rejected=True)
+        for paths in artifact_groups:
+            if not paths:
+                continue
+            try:
+                enqueue_submission_artifact_retention_tagging(
+                    submission, paths
+                )
+            except Exception as exc:
+                logger.error(
+                    "%s Could not enqueue artifact retention for submission %s (%s)",
+                    SUBMISSION_LOGS_PREFIX,
+                    submission.pk,
+                    type(exc).__name__,
+                )
+
+    def require_owner():
+        if verify_owner is not None:
+            try:
+                verify_owner()
+            except Exception:
+                stdout.close()
+                stderr.close()
+                raise
+
+    def evaluate():
+        require_owner()
+        metadata = submission_serializer.data
+        if remote_evaluation:
+            metadata["evaluation_attempt"] = submission.evaluation_attempt
+        return EVALUATION_SCRIPTS[challenge_id].evaluate(
+            annotation_file_path,
+            user_annotation_file_path,
+            challenge_phase.codename,
+            submission_metadata=metadata,
+            acknowledge_only=remote_evaluation,
+            stdout=MultiOut(stdout, sys.stdout) if log_enabled else None,
+            stderr=MultiOut(stderr, sys.stderr) if log_enabled else None,
+        )
+
     if remote_evaluation:
+        try:
+            begin_remote_handoff(submission)
+        except Exception:
+            stdout.close()
+            stderr.close()
+            raise
         try:
             logger.info(
                 "{} Sending submission {} for remote evaluation".format(
                     SUBMISSION_LOGS_PREFIX, submission.id
                 )
             )
-            with stdout_redirect(
-                MultiOut(stdout, sys.__stdout__)
-            ) as _new_stdout, stderr_redirect(  # noqa
-                MultiOut(stderr, sys.__stderr__)
-            ) as _new_stderr:  # noqa
-                submission_output = EVALUATION_SCRIPTS[challenge_id].evaluate(
-                    annotation_file_path,
-                    user_annotation_file_path,
-                    challenge_phase.codename,
-                    submission_metadata=submission_serializer.data,
-                )
-            return
+            evaluate()
         except Exception:
-            stderr.write(traceback.format_exc())
+            require_owner()
+            write_failure()
             stderr.close()
             stdout.close()
             submission.status = Submission.FAILED
             submission.completed_at = timezone.now()
-            submission.save()
-            if not challenge_phase.disable_logs:
+            if log_enabled:
                 try:
                     log_submission_artifact_upload_context(
                         submission,
                         "submission_worker.run_submission.remote_eval_failed_logs",
                     )
-                    with open(stdout_file, "r") as stdout_fh:
-                        stdout_content = stdout_fh.read().encode("utf-8")
-                        submission.stdout_file.save(
-                            "stdout.txt", ContentFile(stdout_content)
-                        )
-                    with open(stderr_file, "r") as stderr_fh:
-                        stderr_content = stderr_fh.read().encode("utf-8")
-                        submission.stderr_file.save(
-                            "stderr.txt", ContentFile(stderr_content)
-                        )
-                    enqueue_submission_artifact_retention_tagging(
-                        submission,
-                        [
-                            submission.stdout_file.name,
-                            submission.stderr_file.name,
-                        ],
+                    save_logs(include_stderr=True)
+                except Exception as exc:
+                    logger.error(
+                        "%s Could not save remote diagnostics for submission %s (%s)",
+                        SUBMISSION_LOGS_PREFIX,
+                        submission.id,
+                        type(exc).__name__,
                     )
-                except Exception:
-                    logger.exception(
-                        "{} Failed to persist remote-eval logs for submission {}".format(
-                            SUBMISSION_LOGS_PREFIX, submission.id
-                        )
-                    )
+            publish()
+        else:
+            stdout.close()
+            stderr.close()
+            if on_remote_handoff is not None:
+                on_remote_handoff(submission.started_at)
+        shutil.rmtree(temp_run_dir)
+        return
 
-            # delete the complete temp run directory
-            shutil.rmtree(temp_run_dir)
-            return
-
-    # call `main` from globals and set `status` to running and hence
-    # `started_at`
     try:
         successful_submission_flag = True
-        with stdout_redirect(
-            MultiOut(stdout, sys.__stdout__)
-        ) as _new_stdout, stderr_redirect(  # noqa
-            MultiOut(stderr, sys.__stderr__)
-        ) as _new_stderr:  # noqa
-            submission_output = EVALUATION_SCRIPTS[challenge_id].evaluate(
-                annotation_file_path,
-                user_annotation_file_path,
-                challenge_phase.codename,
-                submission_metadata=submission_serializer.data,
-            )
+        submission_output = evaluate()
+        require_owner()
         """
         A submission will be marked successful only if it is of the format
             {
@@ -917,7 +1084,6 @@ def run_submission(
                 error_bars_dict[split_code_name] = split_error[split_code_name]
 
         if "result" in submission_output:
-            leaderboard_data_list = []
             for split_result in submission_output["result"]:
                 # get split_code_name that is the key of the result
                 split_code_name = list(split_result.keys())[0]
@@ -930,11 +1096,10 @@ def run_submission(
                         dataset_split__codename=split_code_name,
                     )
                 except Exception:
-                    stderr.write(
+                    write_failure(
                         "ORGINIAL EXCEPTION: No such relation between Challenge Phase and DatasetSplit"
                         " specified by Challenge Host \n"
                     )
-                    stderr.write(traceback.format_exc())
                     successful_submission_flag = False
                     break
 
@@ -943,23 +1108,23 @@ def run_submission(
                 try:
                     dataset_split = challenge_phase_split.dataset_split
                 except Exception:
-                    stderr.write(
+                    write_failure(
                         "ORGINIAL EXCEPTION: The codename specified by your Challenge Host doesn't match"
                         " with that in the evaluation Script.\n"
                     )
-                    stderr.write(traceback.format_exc())
                     successful_submission_flag = False
                     break
 
+                split_score = split_result.get(dataset_split.codename)
+                if split_score is None:
+                    raise ValueError("Each leaderboard split needs a result")
                 leaderboard_data = LeaderboardData()
                 leaderboard_data.challenge_phase_split = challenge_phase_split
                 leaderboard_data.submission = submission
                 leaderboard_data.leaderboard = (
                     challenge_phase_split.leaderboard
                 )
-                leaderboard_data.result = split_result.get(
-                    dataset_split.codename
-                )
+                leaderboard_data.result = split_score
                 leaderboard_data.is_disabled = False
 
                 if "error" in submission_output:
@@ -969,19 +1134,12 @@ def run_submission(
 
                 leaderboard_data_list.append(leaderboard_data)
 
-            if successful_submission_flag and leaderboard_data_list:
-                LeaderboardData.objects.filter(submission=submission).update(
-                    is_disabled=True
-                )
-                LeaderboardData.objects.bulk_create(leaderboard_data_list)
-
-        # Once the submission_output is processed, then save the submission
-        # object with appropriate status
         else:
             successful_submission_flag = False
 
     except Exception:
-        stderr.write(traceback.format_exc())
+        require_owner()
+        write_failure()
         successful_submission_flag = False
         # Set submission_output to None to handle case when evaluation script throws exception
         # In case of exception from evaluation script submission_output is
@@ -995,7 +1153,6 @@ def run_submission(
     )
     submission.status = submission_status
     submission.completed_at = timezone.now()
-    submission.save()
 
     # Always close redirected handles before reading temp log files.
     stdout.close()
@@ -1005,35 +1162,15 @@ def run_submission(
     # evaluate() return values (dict metadata without dumps, numpy scalars,
     # etc.) or retention-tagging failures used to raise here and skip logs,
     # leaving users with finished/failed submissions and empty file fields.
-    if not challenge_phase.disable_logs:
+    if log_enabled:
         try:
             log_submission_artifact_upload_context(
                 submission,
                 "submission_worker.run_submission.before_stdout_stderr",
             )
-            with open(stdout_file, "r") as stdout_fh:
-                stdout_content = stdout_fh.read().encode("utf-8")
-                submission.stdout_file.save(
-                    "stdout.txt", ContentFile(stdout_content)
-                )
-            if submission_status == Submission.FAILED:
-                with open(stderr_file, "r") as stderr_fh:
-                    stderr_content = stderr_fh.read().encode("utf-8")
-                    submission.stderr_file.save(
-                        "stderr.txt", ContentFile(stderr_content)
-                    )
-            artifact_paths = [submission.stdout_file.name]
-            if submission.stderr_file.name:
-                artifact_paths.append(submission.stderr_file.name)
-            enqueue_submission_artifact_retention_tagging(
-                submission, artifact_paths
-            )
-        except Exception:
-            logger.exception(
-                "{} Failed to persist stdout/stderr for submission {}".format(
-                    SUBMISSION_LOGS_PREFIX, submission.id
-                )
-            )
+            save_logs(include_stderr=submission_status == Submission.FAILED)
+        except Exception as exc:
+            log_diagnostic_failure(exc)
 
     # Persist result/metadata after logs so serialization or tagging failures
     # cannot drop stdout/stderr for participants.
@@ -1053,33 +1190,40 @@ def run_submission(
                 submission_output.get("submission_result", ""),
                 default=str,
             )
-            # Metadata is often a dict in evaluate() return values; ContentFile
-            # requires str/bytes, so serialize first (matches remote worker).
+            attach_artifact_retention_tags(
+                submission, submission.submission_result_file
+            )
+            submission.submission_result_file.save(
+                "submission_result.json",
+                ContentFile(submission_result),
+                save=False,
+            )
+            record_result("output", "submission_result_file")
+            paths = [submission.submission_result_file.name]
+            artifact_groups.append(paths)
+
             submission_metadata = serialize_submission_artifact(
                 submission_output.get("submission_metadata", "")
             )
-
-            submission.submission_result_file.save(
-                "submission_result.json", ContentFile(submission_result)
+            attach_artifact_retention_tags(
+                submission, submission.submission_metadata_file
             )
             submission.submission_metadata_file.save(
-                "submission_metadata.json", ContentFile(submission_metadata)
+                "submission_metadata.json",
+                ContentFile(submission_metadata),
+                save=False,
             )
-            submission.save()
-            enqueue_submission_artifact_retention_tagging(
-                submission,
-                [
-                    submission.submission_result_file.name,
-                    submission.submission_metadata_file.name,
-                ],
-            )
-        except Exception:
-            logger.exception(
-                "{} Failed to persist result/metadata for submission {}".format(
-                    SUBMISSION_LOGS_PREFIX, submission.id
-                )
+            record_result("submission_metadata_file")
+            paths.append(submission.submission_metadata_file.name)
+        except Exception as exc:
+            logger.error(
+                "%s Could not save result for submission %s (%s)",
+                SUBMISSION_LOGS_PREFIX,
+                submission.id,
+                type(exc).__name__,
             )
 
+    publish()
     # delete the complete temp run directory
     shutil.rmtree(temp_run_dir)
 
@@ -1092,65 +1236,75 @@ def process_submission_message(message):
     challenge_id = message.get("challenge_pk")
     phase_id = message.get("phase_pk")
     submission_id = message.get("submission_pk")
-    submission_instance = extract_submission_data(submission_id)
-    previous_submission_status = (
-        submission_instance.status if submission_instance else None
-    )
-
-    # so that the further execution does not happen
-    if not submission_instance:
-        return
-
-    # Never evaluate under a phase/challenge from the message body when it
-    # disagrees with the Submission row. A mismatched body would run the
-    # wrong annotation/script against another team's submission and then
-    # write status/leaderboard for that foreign row.
-    challenge_phase = submission_instance.challenge_phase
-    if (
-        challenge_phase.id != phase_id
-        or challenge_phase.challenge_id != challenge_id
-    ):
-        logger.error(
-            "{} Submission {} belongs to challenge {} phase {}, "
-            "but message claimed challenge {} phase {}. Skipping.".format(
-                WORKER_LOGS_PREFIX,
-                submission_id,
-                challenge_phase.challenge_id,
-                challenge_phase.id,
-                challenge_id,
-                phase_id,
-            )
+    try:
+        submission_instance = extract_submission_data(
+            submission_id, message.get("evaluation_attempt")
         )
-        return
+        if not submission_instance:
+            return
+        previous_submission_status = submission_instance.status
 
-    challenge_id = challenge_phase.challenge_id
+        # Never evaluate under a phase/challenge from the message body when it
+        # disagrees with the Submission row. A mismatched body would run the
+        # wrong annotation/script against another team's submission and then
+        # write status/leaderboard for that foreign row.
+        challenge_phase = submission_instance.challenge_phase
+        if (
+            challenge_phase.id != phase_id
+            or challenge_phase.challenge_id != challenge_id
+        ):
+            logger.error(
+                "{} Submission {} belongs to challenge {} phase {}, "
+                "but message claimed challenge {} phase {}. Skipping.".format(
+                    WORKER_LOGS_PREFIX,
+                    submission_id,
+                    challenge_phase.challenge_id,
+                    challenge_phase.id,
+                    challenge_id,
+                    phase_id,
+                )
+            )
+            return
 
-    if submission_instance.challenge_phase.challenge.is_static_dataset_code_upload:
-        input_file_name = submission_instance.submission_input_file.name
-    else:
-        input_file_name = submission_instance.input_file.name
-    user_annotation_file_path = join(
-        SUBMISSION_DATA_DIR.format(submission_id=submission_id),
-        os.path.basename(input_file_name),
-    )
-    run_submission(
-        challenge_id,
-        challenge_phase,
-        submission_instance,
-        user_annotation_file_path,
-    )
-    submission_instance.refresh_from_db()
-    trigger_eks_node_autoscale(
-        challenge_id,
-        trigger_source="submission_status_changed",
-        submission_pk=submission_id,
-        submission_status=submission_instance.status,
-        previous_submission_status=previous_submission_status,
-    )
-    # Delete submission data after processing submission
-    delete_submission_data_directory(
-        SUBMISSION_DATA_DIR.format(submission_id=submission_id)
-    )
+        challenge_id = challenge_phase.challenge_id
+        annotations = PHASE_ANNOTATION_FILE_NAME_MAP.get(challenge_id)
+        if annotations is not None and phase_id not in annotations:
+            _download_phase_annotation(challenge_id, challenge_phase)
+
+        if submission_instance.challenge_phase.challenge.is_static_dataset_code_upload:
+            input_file_name = submission_instance.submission_input_file.name
+        else:
+            if not _start_submission(
+                submission_instance, check_evaluation_owner
+            ):
+                return
+            input_file_name = submission_instance.input_file.name
+        user_annotation_file_path = join(
+            SUBMISSION_DATA_DIR.format(submission_id=submission_id),
+            os.path.basename(input_file_name),
+        )
+        run_submission(
+            challenge_id,
+            challenge_phase,
+            submission_instance,
+            user_annotation_file_path,
+            verify_owner=check_evaluation_owner,
+            on_remote_handoff=record_remote_handoff,
+        )
+        submission_instance.refresh_from_db()
+        trigger_eks_node_autoscale(
+            challenge_id,
+            trigger_source="submission_status_changed",
+            submission_pk=submission_id,
+            submission_status=submission_instance.status,
+            previous_submission_status=previous_submission_status,
+        )
+    finally:
+        # Each process owns a separate temporary root. This removes its
+        # download and scoring files even when a newer attempt supersedes it.
+        delete_submission_data_directory(
+            SUBMISSION_DATA_DIR.format(submission_id=submission_id)
+        )
 
 
 def process_add_challenge_message(message):
@@ -1169,22 +1323,27 @@ def process_add_challenge_message(message):
     extract_challenge_data(challenge, phases)
 
 
-def process_submission_callback(body):
+def process_submission_callback(body, *, limited_challenge_id=None):
     try:
-        logger.info(
-            "{} [x] Received submission message {}".format(
-                SUBMISSION_LOGS_PREFIX, body
-            )
-        )
+        logger.info("%s Received submission message", SUBMISSION_LOGS_PREFIX)
         body = yaml.safe_load(body)
         body = dict((k, int(v)) for k, v in body.items())
-        process_submission_message(body)
-    except Exception as e:
-        logger.exception(
-            "{} Exception while receiving message from submission queue with error {}".format(
-                SUBMISSION_LOGS_PREFIX, e
-            )
+        with evaluation_lock(
+            body["submission_pk"], limited_challenge_id=limited_challenge_id
+        ) as acquired:
+            if acquired is None:
+                return True
+            if not acquired:
+                return False
+            process_submission_message(body)
+        return True
+    except Exception as exc:
+        logger.error(
+            "%s Failed to process submission message (%s)",
+            SUBMISSION_LOGS_PREFIX,
+            type(exc).__name__,
         )
+        return False
 
 
 def load_challenge_and_return_max_submissions(q_params):
@@ -1206,21 +1365,9 @@ def load_challenge_and_return_max_submissions(q_params):
 
 def main():
     killer = GracefulKiller()
-    logger.info(
-        "{} Submission worker revision {} "
-        "(set EVALAI_GIT_REVISION at image build to match Django API)".format(
-            WORKER_LOGS_PREFIX,
-            os.environ.get("EVALAI_GIT_REVISION", "unknown"),
-        )
-    )
-    logger.info(
-        "{} Using {} as temp directory to store data".format(
-            WORKER_LOGS_PREFIX, BASE_TEMP_DIR
-        )
-    )
+    logger.info("%s Starting submission worker", WORKER_LOGS_PREFIX)
     delete_old_temp_directories()
     create_dir_as_python_package(COMPUTE_DIRECTORY_PATH)
-    sys.path.append(COMPUTE_DIRECTORY_PATH)
 
     q_params = {}
 
@@ -1233,88 +1380,38 @@ def main():
     else:
         q_params["end_date__gte"] = timezone.now()
 
-    if settings.DEBUG or settings.TEST:
-        if eval(LIMIT_CONCURRENT_SUBMISSION_PROCESSING):
-            if not challenge_pk:
-                logger.exception(
-                    "{} Please add CHALLENGE_PK for the challenge to be loaded in the docker.env file.".format(
-                        WORKER_LOGS_PREFIX
-                    )
-                )
-                sys.exit(1)
-            (
-                maximum_concurrent_submissions,
-                challenge,
-            ) = load_challenge_and_return_max_submissions(q_params)
-        else:
-            challenges = Challenge.objects.filter(**q_params)
-            for challenge in challenges:
-                load_challenge(challenge)
+    local = settings.DEBUG or settings.TEST
+    limit_concurrency = not local or str(
+        LIMIT_CONCURRENT_SUBMISSION_PROCESSING
+    ).lower() in ("1", "true", "yes")
+    if limit_concurrency:
+        if local and not challenge_pk:
+            logger.error(
+                "%s A challenge ID is required for limited concurrency.",
+                WORKER_LOGS_PREFIX,
+            )
+            sys.exit(1)
+        _, challenge = load_challenge_and_return_max_submissions(q_params)
     else:
-        (
-            maximum_concurrent_submissions,
-            challenge,
-        ) = load_challenge_and_return_max_submissions(q_params)
+        challenges = Challenge.objects.filter(**q_params)
+        for challenge in challenges:
+            load_challenge(challenge)
 
     # create submission base data directory
     create_dir_as_python_package(SUBMISSION_DATA_BASE_DIR)
     queue_name = os.environ.get("CHALLENGE_QUEUE", "evalai_submission_queue")
     queue = get_or_create_sqs_queue(queue_name, challenge)
+    admission = (
+        {"limited_challenge_id": challenge.pk} if limit_concurrency else {}
+    )
     while True:
         for message in queue.receive_messages(WaitTimeSeconds=20):
-            if json.loads(message.body).get(
-                "is_static_dataset_code_upload_submission"
-            ):
+            payload = json.loads(message.body)
+            if payload.get("is_static_dataset_code_upload_submission"):
                 continue
-            if settings.DEBUG or settings.TEST:
-                if eval(LIMIT_CONCURRENT_SUBMISSION_PROCESSING):
-                    current_running_submissions_count = (
-                        Submission.objects.filter(
-                            challenge_phase__challenge=challenge.id,
-                            status="running",
-                        ).count()
-                    )
-                    if (
-                        current_running_submissions_count
-                        == maximum_concurrent_submissions
-                    ):
-                        pass
-                    else:
-                        logger.info(
-                            "{} Processing message body: {}".format(
-                                WORKER_LOGS_PREFIX, message.body
-                            )
-                        )
-                        process_submission_callback(message.body)
-                        # Let the queue know that the message is processed
-                        message.delete()
-                else:
-                    logger.info(
-                        "{} Processing message body: {}".format(
-                            WORKER_LOGS_PREFIX, message.body
-                        )
-                    )
-                    process_submission_callback(message.body)
-                    # Let the queue know that the message is processed
-                    message.delete()
-            else:
-                current_running_submissions_count = Submission.objects.filter(
-                    challenge_phase__challenge=challenge.id, status="running"
-                ).count()
-                if (
-                    current_running_submissions_count
-                    == maximum_concurrent_submissions
-                ):
-                    pass
-                else:
-                    logger.info(
-                        "{} Processing message body: {}".format(
-                            WORKER_LOGS_PREFIX, message.body
-                        )
-                    )
-                    process_submission_callback(message.body)
-                    # Let the queue know that the message is processed
-                    message.delete()
+            # An unsuccessful fetch must remain available for redelivery.
+            if process_submission_callback(message.body, **admission):
+                message.delete()
         if killer.kill_now:
             break
         time.sleep(60)

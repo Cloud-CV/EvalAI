@@ -1,8 +1,10 @@
 from datetime import timedelta
+from unittest.mock import patch
 
 from accounts.tasks import deactivate_stale_bounced_accounts
 from allauth.account.models import EmailAddress
 from django.contrib.auth.models import User
+from django.db import DatabaseError
 from django.test import TestCase
 from django.utils import timezone
 
@@ -16,6 +18,50 @@ class TestDeactivateStaleBounced(TestCase):
             user=user, email=email, primary=True, verified=verified
         )
         return user
+
+    def test_failure_for_one_account_does_not_skip_other_accounts(self):
+        users = [
+            self._create_user(name, name + "@example.invalid")
+            for name in ("first", "second")
+        ]
+        for user in users:
+            user.profile.email_bounced = True
+            user.profile.email_bounced_at = timezone.now() - timedelta(
+                hours=25
+            )
+            user.profile.save()
+
+        order = []
+
+        def revoke(user):
+            order.append(user.pk)
+            if user.pk == users[0].pk:
+                raise DatabaseError
+
+        with patch(
+            "accounts.token_revocation.revoke_all_user_tokens",
+            side_effect=revoke,
+        ), self.assertLogs("accounts.tasks", level="ERROR") as logged:
+            self.assertEqual(deactivate_stale_bounced_accounts(), 1)
+        self.assertEqual(order, [user.pk for user in users])
+        for user in users:
+            user.refresh_from_db()
+            self.assertNotIn(user.email, str(logged.output))
+        self.assertTrue(users[0].is_active)
+        self.assertFalse(users[1].is_active)
+
+    def test_resolved_or_recent_bounce_is_rechecked_when_claimed(self):
+        from accounts.tasks import deactivate_if_still_bounced
+
+        user = self._create_user("resolved", "resolved@example.invalid")
+        cutoff = timezone.now() - timedelta(hours=24)
+        for bounced, when in ((False, None), (True, timezone.now())):
+            user.profile.email_bounced = bounced
+            user.profile.email_bounced_at = when
+            user.profile.save()
+            self.assertFalse(deactivate_if_still_bounced(user.pk, cutoff))
+        user.refresh_from_db()
+        self.assertTrue(user.is_active)
 
     def test_deactivates_account_after_24_hours(self):
         user = self._create_user("stale", "stale@test.com")

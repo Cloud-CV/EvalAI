@@ -70,10 +70,13 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Environment files (keep docker/env files, exclude local)
+# Runtime configuration is passed by Compose or ECS, never copied into images.
 .env
 .env.local
 *.env.local
+**/.env
+**/.aws/
+docker/prod/*.env
 
 # Temporary files
 *.tmp

@@ -6,10 +6,11 @@ describe('Unit tests for Sentry reporting', function () {
         $urlRouterProvider.deferIntercept();
     }));
 
-    var sentryReporting, $rootScope, Sentry, client, pageLoadSpan, scope, $provide, config, page;
+    var sentryReporting, urlSecrets, $rootScope, Sentry, client, pageLoadSpan, scope, $provide, config, page;
 
-    beforeEach(inject(function (_sentryReporting_, _$rootScope_) {
+    beforeEach(inject(function (_sentryReporting_, _urlSecrets_, _$rootScope_) {
         sentryReporting = _sentryReporting_;
+        urlSecrets = _urlSecrets_;
         $rootScope = _$rootScope_;
 
         client = { name: 'client' };
@@ -47,18 +48,18 @@ describe('Unit tests for Sentry reporting', function () {
         it('leaves Sentry off without a DSN, as in local development', function () {
             delete config.SENTRY_DSN;
 
-            expect(sentryReporting.setUp(Sentry, config, $provide, page)).toBeNull();
+            expect(sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets)).toBeNull();
             expect(Sentry.init).not.toHaveBeenCalled();
             expect($provide.decorator).not.toHaveBeenCalled();
         });
 
         it('leaves Sentry off when its script did not load', function () {
-            expect(sentryReporting.setUp(undefined, config, $provide, page)).toBeNull();
+            expect(sentryReporting.setUp(undefined, config, $provide, page, urlSecrets)).toBeNull();
             expect($provide.decorator).not.toHaveBeenCalled();
         });
 
         it('starts Sentry with the environment, release and sample rates of the config', function () {
-            var started = sentryReporting.setUp(Sentry, config, $provide, page);
+            var started = sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
 
             var options = Sentry.init.calls.mostRecent().args[0];
             expect(options.dsn).toBe(config.SENTRY_DSN);
@@ -89,7 +90,7 @@ describe('Unit tests for Sentry reporting', function () {
             }
 
             it('filters it out of an error, wherever the URL is', function () {
-                sentryReporting.setUp(Sentry, config, $provide, page);
+                sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
                 var beforeSend = Sentry.init.calls.mostRecent().args[0].beforeSend;
 
                 var sent = beforeSend({
@@ -118,7 +119,7 @@ describe('Unit tests for Sentry reporting', function () {
             });
 
             it('filters it out of a span name and attributes', function () {
-                sentryReporting.setUp(Sentry, config, $provide, page);
+                sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
                 var beforeSendSpan = Sentry.init.calls.mostRecent().args[0].beforeSendSpan;
 
                 var sent = beforeSendSpan({
@@ -131,7 +132,7 @@ describe('Unit tests for Sentry reporting', function () {
             });
 
             it('filters it out of allauth\'s own verification and reset links', function () {
-                sentryReporting.setUp(Sentry, config, $provide, page);
+                sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
                 var beforeSend = Sentry.init.calls.mostRecent().args[0].beforeSend;
 
                 var sent = beforeSend({
@@ -159,7 +160,7 @@ describe('Unit tests for Sentry reporting', function () {
                     sentryReporting.setUp(Sentry, config, $provide, {
                         href: href,
                         pathname: href.replace('https://eval.ai', '')
-                    });
+                    }, urlSecrets);
                     var options = Sentry.init.calls.mostRecent().args[0];
 
                     expect(Sentry.replayIntegration).not.toHaveBeenCalled();
@@ -170,7 +171,7 @@ describe('Unit tests for Sentry reporting', function () {
             });
 
             it('filters it out of a URL encoded inside another, as Google Analytics sends the page', function () {
-                sentryReporting.setUp(Sentry, config, $provide, page);
+                sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
                 var beforeSendSpan = Sentry.init.calls.mostRecent().args[0].beforeSendSpan;
 
                 var sent = beforeSendSpan({
@@ -191,7 +192,7 @@ describe('Unit tests for Sentry reporting', function () {
             });
 
             it('sends other URLs as they are', function () {
-                sentryReporting.setUp(Sentry, config, $provide, page);
+                sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
                 var beforeSend = Sentry.init.calls.mostRecent().args[0].beforeSend;
                 var urls = [
                     page.href,
@@ -212,7 +213,7 @@ describe('Unit tests for Sentry reporting', function () {
                     var started = sentryReporting.setUp(Sentry, config, $provide, {
                         href: href,
                         pathname: href.replace('https://eval.ai', '')
-                    });
+                    }, urlSecrets);
 
                     expect(Sentry.replayIntegration).not.toHaveBeenCalled();
                     expect(Sentry.init.calls.mostRecent().args[0].integrations).toEqual(['tracing']);
@@ -229,7 +230,7 @@ describe('Unit tests for Sentry reporting', function () {
         });
 
         it('sends trace headers to the API only, not to other hosts such as S3', function () {
-            sentryReporting.setUp(Sentry, config, $provide, page);
+            sentryReporting.setUp(Sentry, config, $provide, page, urlSecrets);
 
             expect(Sentry.init.calls.mostRecent().args[0].tracePropagationTargets).toEqual([
                 'https://eval.ai/api/'

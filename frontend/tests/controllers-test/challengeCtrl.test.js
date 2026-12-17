@@ -757,6 +757,38 @@ describe('Unit tests for challenge controller', function () {
             };
         });
 
+        it('accepts a direct download with a query after the extension', function () {
+            success = true;
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'https://files.example.org/submission.zip?version=two';
+            vm.currentPhaseAllowedSubmissionFileTypes = '.json, .zip, .csv';
+            vm.makeSubmission();
+            expect($rootScope.notify).toHaveBeenCalledWith('success', 'Your submission has been recorded succesfully!');
+        });
+
+        it('rejects missing or partial extensions for comma-separated allowed types', function () {
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.currentPhaseAllowedSubmissionFileTypes = '.json, .zip, .csv';
+            ['zip', 'entry.zi', 'entry.son', 'entry.'].forEach(function (name) {
+                vm.fileUrl = 'https://files.example.org/' + name;
+                expect(vm.makeSubmission()).toBe(false);
+            });
+        });
+
+        it('asks for HTTP or HTTPS when the URL scheme is unsupported', function () {
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'ftp://files.example.org/submission.zip';
+            vm.currentPhaseAllowedSubmissionFileTypes = ['zip'];
+            expect(vm.makeSubmission()).toBe(false);
+            expect(vm.subErrors.msg).toContain('HTTP or HTTPS');
+        });
+
         it('succesfully submission', function () {
             success = true;
             vm.isParticipated = true;
@@ -765,6 +797,38 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.startLoader).toHaveBeenCalledWith('Making Submission');
             expect($rootScope.notify).toHaveBeenCalledWith('success', 'Your submission has been recorded succesfully!');
             expect(vm.stopLoader).toHaveBeenCalled();
+        });
+
+        it('keeps a restricted URL upload private and explains how to publish it', function () {
+            success = true;
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'https://files.example.org/input.zip';
+            vm.currentPhaseAllowedSubmissionFileTypes = '.zip';
+            vm.isPublicSubmission = true;
+            vm.isCurrentPhaseRestrictedToSelectOneSubmission = true;
+            vm.currentPhaseLeaderboardPublic = true;
+            spyOn(utilities, 'sendRequest').and.callThrough();
+
+            vm.makeSubmission();
+
+            var data = utilities.sendRequest.calls.mostRecent().args[0].data;
+            expect(data.has('is_public')).toBe(false);
+            expect($rootScope.notify).toHaveBeenCalledWith('success',
+                'URL received. To publish, select this submission in My Submissions before the challenge closes. If it appears later, it stays private.');
+        });
+
+        it('does not offer a hidden publication action', function () {
+            success = true;
+            vm.isParticipated = vm.eligible_to_submit = vm.isSubmissionUsingUrl = true;
+            vm.fileUrl = 'https://files.example.org/input.zip';
+            vm.currentPhaseAllowedSubmissionFileTypes = '.zip';
+            vm.isCurrentPhaseRestrictedToSelectOneSubmission = true;
+            vm.currentPhaseLeaderboardPublic = false;
+            vm.makeSubmission();
+            expect($rootScope.notify).toHaveBeenCalledWith('success',
+                'URL received. This submission will remain private.');
         });
 
         it('404 backend error', function () {
@@ -1088,6 +1152,8 @@ describe('Unit tests for challenge controller', function () {
         });
 
         it('get the leaderboard of the current phase', function () {
+            vm.isCurrentPhaseRestrictedToSelectOneSubmission = true;
+            vm.phases.results[0].is_restricted_to_select_one_submission = false;
             submissionCountSuccess = null;
             submissionListSuccess = null;
             var phaseId = 1;
@@ -1098,6 +1164,7 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.phaseId).toEqual(phaseId);
 
             expect(vm.currentPhaseLeaderboardPublic).toEqual(true);
+            expect(vm.isCurrentPhaseRestrictedToSelectOneSubmission).toBe(false);
         });
 
         it('get the submission count \
@@ -1558,10 +1625,7 @@ describe('Unit tests for challenge controller', function () {
 
     describe('Unit tests for createNewTeam function \
         `participants/participant_team`', function () {
-        var success, successResponse;
-        var errorResponse = {
-            team_name: ['error']
-        };
+        var success, successResponse, errorResponse;
         var team_name_list = [
             {
                 next: null,
@@ -1586,6 +1650,9 @@ describe('Unit tests for challenge controller', function () {
         ];
 
         beforeEach(function () {
+            errorResponse = {
+                team_name: ['error']
+            };
             spyOn(vm, 'startLoader');
             spyOn(vm, 'stopLoader');
             spyOn(angular, 'element');
@@ -1651,6 +1718,15 @@ describe('Unit tests for challenge controller', function () {
             expect(angular.element).toHaveBeenCalledWith('.new-team-card');
             expect(vm.startLoader("Loading Teams"));
             expect(vm.team.error).toEqual(errorResponse.team_name[0]);
+            expect(vm.stopLoader).toHaveBeenCalled();
+            expect($rootScope.notify).toHaveBeenCalledWith("error", "New team couldn't be created.");
+        });
+
+        it('shows an error that is not about the team name, such as no response', function () {
+            success = false;
+            errorResponse = { error: "Could not reach EvalAI. Please check your connection and try again." };
+            vm.createNewTeam();
+            expect(vm.team.error).toEqual("Could not reach EvalAI. Please check your connection and try again.");
             expect(vm.stopLoader).toHaveBeenCalled();
             expect($rootScope.notify).toHaveBeenCalledWith("error", "New team couldn't be created.");
         });
@@ -3105,7 +3181,7 @@ describe('Unit tests for challenge controller', function () {
                 { phaseId: 42, defaultAttributes: { bar: true } }
             ];
             vm.phaseLeaderboardPublic = [
-                { phaseId: 42, leaderboardPublic: true }
+                { phaseId: 42, leaderboardPublic: true, restrictedToOne: true }
             ];
             vm.subErrors = { msg: 'previous error' };
 
@@ -3117,6 +3193,7 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.currentPhaseAllowedSubmissionFileTypes).toEqual('.csv');
             expect(vm.currentPhaseMetaAttributesVisibility).toEqual({ bar: true });
             expect(vm.currentPhaseLeaderboardPublic).toBe(true);
+            expect(vm.isCurrentPhaseRestrictedToSelectOneSubmission).toBe(true);
             expect(vm.subErrors.msg).toBe('');
         });
     });

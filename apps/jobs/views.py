@@ -9,7 +9,6 @@ from accounts.permissions import HasVerifiedEmail
 from base.throttles import WorkerRateThrottle
 from base.utils import (
     StandardResultSetPagination,
-    get_boto3_client,
     get_or_create_sqs_queue,
     is_user_a_staff,
     paginated_queryset,
@@ -29,17 +28,18 @@ from challenges.models import (
 from challenges.utils import (
     complete_s3_multipart_file_upload,
     generate_presigned_url_for_multipart_upload,
-    get_aws_credentials_for_challenge,
     get_challenge_model,
     get_challenge_phase_model,
     get_challenge_phase_split_model,
-    get_participant_model,
 )
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.signing import BadSignature
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Prefetch, Q
+from django.http import HttpResponse
+from django.urls import reverse
 from django.utils import dateparse, timezone
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -51,12 +51,10 @@ from hosts.utils import (
     is_user_a_staff_or_host,
     is_user_part_of_host_team,
 )
-from participants.models import ParticipantTeam
+from participants.models import Participant, ParticipantTeam
 from participants.utils import (
     get_participant_team_id_of_user_for_a_challenge,
-    get_participant_team_model,
     get_participant_team_of_user_for_a_challenge,
-    is_user_part_of_participant_team,
 )
 from rest_framework import permissions, status
 from rest_framework.decorators import (
@@ -65,20 +63,32 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
+from rest_framework.exceptions import APIException
+from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from apps.accounts.authentication import ExpiringTokenAuthentication
+from evalai.worker_logs import WorkerLogRedactor
 
+from .artifacts import (
+    LOG_FIELDS,
+    ArtifactDownloads,
+    filtered_log,
+    multipart_signer,
+    requests_code_upload_metadata,
+    resolve_artifact,
+    supports_private_files,
+)
 from .aws_utils import generate_aws_eks_bearer_token
 from .code_upload_pending import (
-    ON_DEMAND_JOB_NAME_SUFFIX,
     can_move_to_on_demand,
     get_code_upload_job_timing,
     is_move_to_on_demand,
 )
 from .constants import submission_status_to_exclude
+from .downloads import is_url_valid
 from .filters import SubmissionFilter
 from .models import Submission
 from .s3_retention import (
@@ -87,12 +97,21 @@ from .s3_retention import (
     log_submission_artifact_upload_context,
 )
 from .scoring_outbox import queue_for_scoring
-from .sender import publish_submission_message
+from .selection import (
+    confirm_upload_selection,
+    remember_upload_selection,
+    reserve_upload_selection,
+    save_submission_selection,
+)
+from .sender import notify_submission, publish_submission_message
 from .serializers import (
     CreateLeaderboardDataSerializer,
     LeaderboardDataSerializer,
     RemainingSubmissionDataSerializer,
+    SubmissionEditSerializer,
+    SubmissionMetadataSerializer,
     SubmissionSerializer,
+    save_submission_fields,
 )
 from .tasks import download_file_and_publish_submission_message
 from .utils import (
@@ -103,13 +122,60 @@ from .utils import (
     handle_submission_rerun,
     handle_submission_resume,
     is_job_failure_superseded,
-    is_url_valid,
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
     response_if_submissions_paused,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class StaleEvaluationReport(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = (
+        "The report does not match the current evaluation attempt."
+    )
+
+
+def _locked_worker_submission(request, challenge_pk):
+    """Serialize status and score writes with a resume of the same submission."""
+    submission = get_object_or_404(
+        Submission.objects.select_for_update(of=("self",)).select_related(
+            "challenge_phase__challenge"
+        ),
+        pk=request.data.get("submission"),
+        challenge_phase__challenge_id=challenge_pk,
+    )
+    challenge = submission.challenge_phase.challenge
+    # A remote evaluator keeps the attempt it received at dispatch. Legacy
+    # reports are safe only for the initial attempt. Code-upload jobs use
+    # their own Job identity and can run under a remote challenge too.
+    if (
+        challenge.remote_evaluation
+        and not challenge.is_docker_based
+        and str(request.data.get("evaluation_attempt", 0))
+        != str(submission.evaluation_attempt)
+    ):
+        raise StaleEvaluationReport
+    return submission
+
+
+def _save_worker_logs(request, submission, *, include_environment=False):
+    """Filter remote and code-upload diagnostics before writing any artifacts."""
+    challenge = submission.challenge_phase.challenge
+    auth = request.META.get("HTTP_AUTHORIZATION", "").partition(" ")[2]
+    redact = WorkerLogRedactor(
+        (auth, challenge.aws_access_key_id, challenge.aws_secret_access_key)
+    )
+    fields = ["stdout", "stderr"]
+    if include_environment:
+        fields.append("environment_log")
+    for field in fields:
+        content = redact.diagnostic(request.data.get(field, "") or "")
+        target = getattr(submission, f"{field}_file")
+        target.save(
+            f"{field}.txt", ContentFile(content.encode("utf-8")), save=False
+        )
 
 
 @extend_schema(
@@ -298,9 +364,9 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             request.user, challenge_id
         )
         try:
-            participant_team = ParticipantTeam.objects.get(
-                pk=participant_team_id
-            )
+            participant_team = active_submission_teams(
+                request.user, challenge.pk
+            ).get(pk=participant_team_id)
         except ParticipantTeam.DoesNotExist:
             response_data = {
                 "error": "You haven't participated in the challenge"
@@ -365,18 +431,24 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
             if not is_url_valid(request.data["file_url"]):
-                response_data = {"error": "The file URL does not exists!"}
+                response_data = {
+                    "error": "Provide a direct, publicly accessible HTTP or HTTPS file URL."
+                }
                 return Response(
                     response_data, status=status.HTTP_400_BAD_REQUEST
                 )
-            download_file_and_publish_submission_message.delay(
-                request.data,
-                request.user.id,
-                request.method,
-                challenge_phase_id,
+            download_file_and_publish_submission_message.apply_async(
+                args=(
+                    request.data,
+                    request.user.id,
+                    request.method,
+                    challenge_phase_id,
+                ),
+                argsrepr="(submission URL and metadata omitted)",
             )
             response_data = {
-                "message": "Please wait while your submission being evaluated!"
+                "message": "Please wait while your submission being evaluated!",
+                **deferred_visibility(challenge_phase),
             }
             return Response(response_data, status=status.HTTP_200_OK)
 
@@ -388,44 +460,17 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 submission_meta_attributes
             )
 
-        if request.data.get("is_public") is None:
+        # Apply the phase default before validation. DRF normalizes booleans
+        # from both JSON and form submissions.
+        if (
+            request.data.get("is_public") is None
+            or not challenge_phase.leaderboard_public
+        ):
+            # An upload default must never displace a team's explicit choice.
             request.data["is_public"] = (
-                True if challenge_phase.is_submission_public else False
+                challenge_phase.is_submission_public
+                and not challenge_phase.is_restricted_to_select_one_submission
             )
-        else:
-            request.data["is_public"] = json.loads(request.data["is_public"])
-            if (
-                request.data.get("is_public")
-                and challenge_phase.is_restricted_to_select_one_submission
-            ):
-                # Handle corner case for restrict one public lb submission
-                submissions_already_public = Submission.objects.filter(
-                    is_public=True,
-                    participant_team=participant_team,
-                    challenge_phase=challenge_phase,
-                )
-                # Make the existing public submission private before making the
-                # new submission public
-                if submissions_already_public.count() == 1:
-                    # Case when the phase is restricted to make only one
-                    # submission as public
-                    submission_serializer = SubmissionSerializer(
-                        submissions_already_public[0],
-                        data={"is_public": False},
-                        context={
-                            "participant_team": participant_team,
-                            "challenge_phase": challenge_phase,
-                            "request": request,
-                        },
-                        partial=True,
-                    )
-                    if submission_serializer.is_valid():
-                        submission_serializer.save()
-
-        # Override submission visibility if leaderboard_public = False for a
-        # challenge phase
-        if not challenge_phase.leaderboard_public:
-            request.data["is_public"] = challenge_phase.is_submission_public
 
         serializer = SubmissionSerializer(
             data=request.data,
@@ -459,15 +504,39 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 )
 
         if serializer.is_valid():
-            serializer.save()
-            response_data = serializer.data
-            submission = serializer.instance
+            select_after_dispatch = (
+                challenge_phase.is_restricted_to_select_one_submission
+                and serializer.validated_data.get("is_public") is True
+            )
+            if select_after_dispatch:
+                # The worker needs a committed input, but a failed dispatch
+                # must leave the team's previous result selected.
+                upload_version = reserve_upload_selection(
+                    participant_team, challenge_phase
+                )
+                submission = serializer.save(is_public=False)
+            else:
+                submission = save_submission_selection(
+                    serializer, participant_team, challenge_phase
+                )
             enqueue_submission_artifact_retention_tagging(
                 submission, [submission.input_file.name]
             )
             message["submission_pk"] = submission.id
-            # publish message in the queue
-            publish_submission_message(message)
+            if select_after_dispatch:
+                pending = remember_upload_selection(submission, upload_version)
+                if not publish_submission_message(message, notify=False):
+                    pending.delete()
+                    return Response(
+                        {"error": "Could not queue submission."},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+                submission = confirm_upload_selection(pending)
+                serializer.instance = submission
+                notify_submission(challenge, submission)
+            else:
+                publish_submission_message(message)
+            response_data = serializer.data
             trigger_eks_node_autoscale(
                 challenge_id,
                 trigger_source="submission_created",
@@ -498,6 +567,12 @@ def change_submission_data_and_visibility(
     # check if the challenge phase exists or not
     challenge_phase = get_challenge_phase_model(challenge_phase_pk)
 
+    if challenge_phase.challenge_id != challenge.pk:
+        return Response(
+            {"error": "Challenge phase does not exist"},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
     if not challenge.is_active:
         response_data = {"error": "Challenge is not active"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
@@ -509,84 +584,53 @@ def change_submission_data_and_visibility(
                 "error": "Sorry, cannot accept submissions since challenge phase is not public"
             }
             return Response(response_data, status=status.HTTP_403_FORBIDDEN)
-        elif request.data.get("is_baseline"):
+        elif "is_baseline" in request.data:
             response_data = {
                 "error": "Sorry, you are not authorized to make this request"
             }
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-    participant_team_pk = get_participant_team_id_of_user_for_a_challenge(
+    participant_team = active_submission_teams(
         request.user, challenge_pk
-    )
-
-    try:
-        participant_team = ParticipantTeam.objects.get(pk=participant_team_pk)
-    except ParticipantTeam.DoesNotExist:
+    ).first()
+    if participant_team is None:
         response_data = {"error": "You haven't participated in the challenge"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
+    edit = SubmissionEditSerializer(data=request.data, partial=True)
+    edit.is_valid(raise_exception=True)
     try:
-        submission = Submission.objects.get(
-            participant_team=participant_team,
-            challenge_phase=challenge_phase,
-            id=submission_pk,
+        submission = save_submission_selection(
+            edit, participant_team, challenge_phase, submission_pk
         )
     except Submission.DoesNotExist:
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    try:
-        is_public = request.data["is_public"]
-        if is_public is True:
-            when_made_public = datetime.datetime.now()
-            request.data["when_made_public"] = when_made_public
-
-            submissions_already_public = Submission.objects.filter(
-                is_public=True,
-                participant_team=participant_team,
-                challenge_phase=challenge_phase,
-            )
-            # Make the existing public submission private before making the new
-            # submission public
-            if (
-                challenge_phase.is_restricted_to_select_one_submission
-                and is_public
-                and submissions_already_public.count() == 1
-            ):
-                # Case when the phase is restricted to make only one submission
-                # as public
-                submission_serializer = SubmissionSerializer(
-                    submissions_already_public[0],
-                    data={"is_public": False},
-                    context={
-                        "participant_team": participant_team,
-                        "challenge_phase": challenge_phase,
-                        "request": request,
-                    },
-                    partial=True,
-                )
-                if submission_serializer.is_valid():
-                    submission_serializer.save()
-    except KeyError:
-        pass
-
-    serializer = SubmissionSerializer(
-        submission,
-        data=request.data,
-        context={
-            "participant_team": participant_team,
-            "challenge_phase": challenge_phase,
-            "request": request,
-        },
-        partial=True,
+    return Response(
+        SubmissionSerializer(submission, context={"request": request}).data
     )
 
-    if serializer.is_valid():
-        serializer.save()
-        response_data = serializer.data
-        return Response(response_data, status=status.HTTP_200_OK)
-    else:
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+def deferred_visibility(phase):
+    """Explain the separate selection step for deferred uploads."""
+    if not phase.is_restricted_to_select_one_submission:
+        return {}
+    message = "This submission starts private."
+    if phase.leaderboard_public:
+        message += (
+            " To publish, select this submission in My Submissions before"
+            " the challenge closes. If it appears later, it stays private."
+        )
+    return {"is_public": False, "visibility_message": message}
+
+
+def active_submission_teams(user, challenge_pk):
+    return ParticipantTeam.objects.filter(
+        challenge=challenge_pk,
+        participants__user=user,
+        participants__status__in=(Participant.SELF, Participant.ACCEPTED),
+    ).distinct()
 
 
 @extend_schema(
@@ -1105,31 +1149,45 @@ def get_submission_by_pk(request, submission_id):
         return Response(response_data, status=status.HTTP_404_NOT_FOUND)
 
     host_team = submission.challenge_phase.challenge.creator
-    if (
-        request.user.id == submission.created_by_id
-        or is_user_part_of_host_team(request.user, host_team)
-    ):
+    is_host = is_user_part_of_host_team(request.user, host_team)
+    if request.user.id == submission.created_by_id or is_host:
         if request.method == "GET":
+            challenge = submission.challenge_phase.challenge
+            metadata_only = is_host and requests_code_upload_metadata(
+                request, challenge
+            )
+            # Older remote workers forward all fields to the evaluator.
+            omit_downloads = metadata_only or (
+                is_host
+                and challenge.remote_evaluation
+                and not supports_private_files(request)
+            )
+            serializer = SubmissionSerializer(
+                submission,
+                context={"request": request, "omit_downloads": omit_downloads},
+            )
+            response_data = serializer.data
+            if metadata_only:
+                response_data["awaiting_scoring"] = bool(
+                    challenge.is_static_dataset_code_upload
+                    and submission.status == Submission.RUNNING
+                    and submission.submission_input_file
+                )
+            elif is_host and supports_private_files(request):
+                response_data["evaluation_attempt"] = (
+                    submission.evaluation_attempt
+                )
+            return Response(
+                response_data, headers={"Cache-Control": "private, no-store"}
+            )
+
+        elif request.method == "DELETE":
+            submission.ignore_submission = True
+            submission.save(update_fields=["ignore_submission", "modified_at"])
             serializer = SubmissionSerializer(
                 submission, context={"request": request}
             )
-            response_data = serializer.data
-            return Response(response_data, status=status.HTTP_200_OK)
-
-        elif request.method == "DELETE":
-            serializer = SubmissionSerializer(
-                submission,
-                data=request.data,
-                context={"ignore_submission": True, "request": request},
-                partial=True,
-            )
-            if serializer.is_valid():
-                serializer.save()
-                response_data = serializer.data
-                return Response(response_data, status=status.HTTP_200_OK)
-            return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response(serializer.data)
     response_data = {
         "error": "Sorry, you are not authorized to access this submission."
     }
@@ -1357,11 +1415,6 @@ def update_submission(request, challenge_pk):
         challenge_phase_pk = request.data.get("challenge_phase")
         submission_pk = request.data.get("submission")
         submission_status = request.data.get("submission_status", "").lower()
-        stdout_content = request.data.get("stdout", "").encode("utf-8")
-        stderr_content = request.data.get("stderr", "").encode("utf-8")
-        environment_log_content = request.data.get(
-            "environment_log", ""
-        ).encode("utf-8")
         submission_result = request.data.get("result", "")
         metadata = request.data.get("metadata", "")
         submission = get_submission_model(submission_pk)
@@ -1497,33 +1550,32 @@ def update_submission(request, challenge_pk):
                 if show_to_participant:
                     public_results.append(accuracies)
 
-            try:
-                with transaction.atomic():
-                    for serializer in leaderboard_data_list:
-                        serializer.save()
-            except IntegrityError:
-                logger.exception(
-                    "Failed to update submission_id {} related metadata".format(
-                        submission_pk
-                    )
-                )
-                response_data = {
-                    "error": "Failed to update submission_id {} related metadata".format(
-                        submission_pk
-                    )
-                }
-                return Response(
-                    response_data, status=status.HTTP_400_BAD_REQUEST
-                )
-
         with transaction.atomic():
             # Read the row under a lock, before the uploads: a static upload
             # or a move to an On-Demand Job saved meanwhile is seen here and
             # kept by the save below, and one arriving now waits for this
             # report.
-            submission = Submission.objects.select_for_update().get(
-                pk=submission.pk
-            )
+            submission = _locked_worker_submission(request, challenge_pk)
+            if successful_submission:
+                try:
+                    with transaction.atomic():
+                        for serializer in leaderboard_data_list:
+                            serializer.save()
+                except IntegrityError:
+                    logger.error(
+                        "Failed to update submission_id {} related metadata".format(
+                            submission_pk
+                        )
+                    )
+                    response_data = {
+                        "error": "Failed to update submission_id {} related metadata".format(
+                            submission_pk
+                        )
+                    }
+                    return Response(
+                        response_data, status=status.HTTP_400_BAD_REQUEST
+                    )
+
             if job_failure:
                 # A Job the submission no longer runs as is refused first,
                 # whatever the submission's state: the worker then leaves
@@ -1573,17 +1625,7 @@ def update_submission(request, challenge_pk):
 
             submission.status = submission_status
             submission.completed_at = timezone.now()
-            submission.stdout_file.save(
-                "stdout.txt", ContentFile(stdout_content), save=False
-            )
-            submission.stderr_file.save(
-                "stderr.txt", ContentFile(stderr_content), save=False
-            )
-            submission.environment_log_file.save(
-                "environment_log.txt",
-                ContentFile(environment_log_content),
-                save=False,
-            )
+            _save_worker_logs(request, submission, include_environment=True)
             submission.submission_result_file.save(
                 "submission_result.json",
                 ContentFile(str(public_results)),
@@ -1722,13 +1764,7 @@ def update_submission(request, challenge_pk):
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
-            if job_name.endswith(ON_DEMAND_JOB_NAME_SUFFIX):
-                # Read the row under a lock: a rerun or cancellation saved
-                # meanwhile is seen here, and one arriving now waits for
-                # this report.
-                submission = Submission.objects.select_for_update().get(
-                    pk=submission.pk
-                )
+            submission = _locked_worker_submission(request, challenge_pk)
             jobs = submission.job_name
             previous_submission_status = submission.status
             moved_to_on_demand = is_move_to_on_demand(
@@ -1784,8 +1820,13 @@ def update_submission(request, challenge_pk):
                 submission.job_deadline_at,
                 submission.challenge_phase.challenge.submission_time_limit,
             )
-            serializer.save(
-                job_time_limit=job_time_limit, job_deadline_at=job_deadline_at
+            save_submission_fields(
+                submission,
+                {
+                    **serializer.validated_data,
+                    "job_time_limit": job_time_limit,
+                    "job_deadline_at": job_deadline_at,
+                },
             )
         trigger_eks_node_autoscale(
             challenge_pk,
@@ -1972,6 +2013,7 @@ def update_submission(request, challenge_pk):
 @throttle_classes([WorkerRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def update_partially_evaluated_submission(request, challenge_pk):
     """
     API endpoint to update submission related attributes
@@ -2015,15 +2057,13 @@ def update_partially_evaluated_submission(request, challenge_pk):
         }
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
+    submission = _locked_worker_submission(request, challenge_pk)
     if request.method == "PUT":
         challenge_phase_pk = request.data.get("challenge_phase")
         submission_pk = request.data.get("submission")
         submission_status = request.data.get("submission_status", "").lower()
-        stdout_content = request.data.get("stdout", "")
-        stderr_content = request.data.get("stderr", "")
         submission_result = request.data.get("result", "")
         metadata = request.data.get("metadata", "")
-        submission = get_submission_model(submission_pk)
 
         public_results = []
         successful_submission = (
@@ -2177,12 +2217,7 @@ def update_partially_evaluated_submission(request, challenge_pk):
 
         submission.status = submission_status
         submission.completed_at = timezone.now()
-        submission.stdout_file.save(
-            "stdout.txt", ContentFile(stdout_content), save=False
-        )
-        submission.stderr_file.save(
-            "stderr.txt", ContentFile(stderr_content), save=False
-        )
+        _save_worker_logs(request, submission)
         submission.submission_result_file.save(
             "submission_result.json",
             ContentFile(str(public_results)),
@@ -2193,7 +2228,17 @@ def update_partially_evaluated_submission(request, challenge_pk):
             ContentFile(str(metadata)),
             save=False,
         )
-        submission.save()
+        submission.save(
+            update_fields=[
+                "status",
+                "completed_at",
+                "modified_at",
+                "stdout_file",
+                "stderr_file",
+                "submission_result_file",
+                "submission_metadata_file",
+            ]
+        )
         enqueue_submission_artifact_retention_tagging(
             submission,
             [
@@ -2212,10 +2257,9 @@ def update_partially_evaluated_submission(request, challenge_pk):
         submission_pk = request.data.get("submission")
         submission_status = request.data.get("submission_status", "").lower()
         job_name = request.data.get("job_name", "").lower()
-        submission = get_submission_model(submission_pk)
         jobs = submission.job_name
         if job_name:
-            jobs.append(job_name)
+            submission.job_name = [*(jobs or []), job_name]
         if submission_status not in [
             Submission.RUNNING,
             Submission.PARTIALLY_EVALUATED,
@@ -2228,8 +2272,9 @@ def update_partially_evaluated_submission(request, challenge_pk):
             data = {
                 "status": submission_status,
                 "started_at": str(timezone.now()),
-                "job_name": jobs,
             }
+            if job_name:
+                data["job_name"] = submission.job_name
             serializer = SubmissionSerializer(
                 submission,
                 data=data,
@@ -2237,7 +2282,7 @@ def update_partially_evaluated_submission(request, challenge_pk):
                 context={"request": request},
             )
             if serializer.is_valid():
-                serializer.save()
+                save_submission_fields(submission, serializer.validated_data)
                 return Response(serializer.data, status=status.HTTP_200_OK)
             else:
                 return Response(
@@ -2248,8 +2293,6 @@ def update_partially_evaluated_submission(request, challenge_pk):
             or submission_status == Submission.FINISHED
         ):
             challenge_phase_pk = request.data.get("challenge_phase")
-            stdout_content = request.data.get("stdout", "")
-            stderr_content = request.data.get("stderr", "")
             submission_result = request.data.get("result", "")
 
             try:
@@ -2386,18 +2429,23 @@ def update_partially_evaluated_submission(request, challenge_pk):
 
             submission.status = submission_status
             submission.completed_at = timezone.now()
-            submission.stdout_file.save(
-                "stdout.txt", ContentFile(stdout_content), save=False
-            )
-            submission.stderr_file.save(
-                "stderr.txt", ContentFile(stderr_content), save=False
-            )
+            _save_worker_logs(request, submission)
             submission.submission_result_file.save(
                 "submission_result.json",
                 ContentFile(str(public_results)),
                 save=False,
             )
-            submission.save()
+            fields = [
+                "status",
+                "completed_at",
+                "modified_at",
+                "stdout_file",
+                "stderr_file",
+                "submission_result_file",
+            ]
+            if job_name:
+                fields.append("job_name")
+            submission.save(update_fields=fields)
             enqueue_submission_artifact_retention_tagging(
                 submission,
                 [
@@ -2714,6 +2762,16 @@ def get_submission_message_from_queue(request, queue_name):
         }
         return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
 
+    if (
+        challenge.remote_evaluation
+        and not supports_private_files(request)
+        and not requests_code_upload_metadata(request, challenge)
+    ):
+        # Leave jobs available for an upgraded worker during rolling deploys.
+        return Response(
+            {"error": "Upgrade the remote worker before fetching jobs."},
+            status=status.HTTP_409_CONFLICT,
+        )
     queue = get_or_create_sqs_queue(queue_name, challenge)
     try:
         messages = queue.receive_messages()
@@ -2849,61 +2907,48 @@ def delete_submission_message_from_queue(request, queue_name):
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_signed_url_for_submission_related_file(request):
-    """Returns S3 signed URL for a particular file residing on S3 bucket
-
-    Arguments:
-        request {object} -- Request object
-
-    Returns:
-        Response object -- Response object with appropriate response code (200/400/403/404)
-    """
-
-    # Assumption: file will be stored in this format:
-    # 'team_{id}/submission_{id}/.../file.log'
-    bucket = request.query_params.get("bucket", None)
-    key = request.query_params.get("key", None)
-
-    if not bucket or not key:
-        response_data = {"error": "key and bucket names can't be empty"}
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    try:
-        splits = key.split("/")
-        participant_team_id, submission_id = (
-            splits[0].replace("team_", ""),
-            splits[1].replace("submission_", ""),
-        )
-    except Exception:
-        response_data = {
-            "error": "Invalid file path format. Please try again with correct file path format."
-        }
-        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-
-    participant_team = get_participant_team_model(participant_team_id)
-    submission = get_submission_model(submission_id)
-    challenge_pk = submission.challenge_phase.challenge.pk
-
-    if submission.participant_team != participant_team:
-        response_data = {
-            "error": "You are not authorized to access this file."
-        }
-        return Response(response_data, status=status.HTTP_403_FORBIDDEN)
-
-    if is_user_part_of_participant_team(
-        request.user, participant_team
-    ) or is_user_a_host_of_challenge(request.user, challenge_pk):
-        aws_keys = get_aws_credentials_for_challenge(challenge_pk)
-        s3 = get_boto3_client("s3", aws_keys)
-        url = s3.generate_presigned_url(
-            ClientMethod="get_object", Params={"Bucket": bucket, "Key": key}
-        )
-        response_data = {"signed_url": url}
-        return Response(response_data, status=status.HTTP_200_OK)
-    else:
-        response_data = {
-            "error": "You are not authorized to access this file."
-        }
-        return Response(response_data, status=status.HTTP_403_FORBIDDEN)
+    """Authorize the stored file and re-filter diagnostics on every read."""
+    submission, field = resolve_artifact(request.query_params)
+    url = submission and ArtifactDownloads(request.user).url(
+        request, submission, field
+    )
+    headers = {"Cache-Control": "private, no-store"}
+    if url and field not in LOG_FIELDS:
+        return Response({"signed_url": url}, headers=headers)
+    if url:
+        if (
+            "submission" not in request.query_params
+            and request.query_params.get("delivery") != "filtered"
+            and request.query_params.get("download") != "1"
+        ):
+            return Response(
+                {
+                    "error": "Use delivery=filtered for log text or download=1 for a file."
+                },
+                status=status.HTTP_406_NOT_ACCEPTABLE,
+                headers=headers,
+            )
+        text = filtered_log(submission, field)
+        if text is not None:
+            filename = f"submission-{submission.pk}-{field}.txt"
+            if request.query_params.get("download") != "1":
+                return Response(
+                    {"filename": filename, "log": text}, headers=headers
+                )
+            response = HttpResponse(
+                text, content_type="text/plain; charset=utf-8"
+            )
+            response["Content-Disposition"] = (
+                f'attachment; filename="{filename}"'
+            )
+            response["Cache-Control"] = headers["Cache-Control"]
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
+    return Response(
+        {"error": "Submission file unavailable."},
+        status=status.HTTP_404_NOT_FOUND,
+        headers=headers,
+    )
 
 
 @api_view(["PATCH"])
@@ -3273,16 +3318,13 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
     )
     submission_data = request.data.copy()
 
-    if submission_data.get("is_public") is None:
-        submission_data["is_public"] = (
-            True if challenge_phase.is_submission_public else False
-        )
-    else:
-        submission_data["is_public"] = json.loads(request.data["is_public"])
-
-    # Override submission visibility if leaderboard_public = False for a
-    # challenge phase
-    if not challenge_phase.leaderboard_public:
+    # A multipart reservation has no completed input to select yet.
+    if challenge_phase.is_restricted_to_select_one_submission:
+        submission_data["is_public"] = False
+    elif (
+        submission_data.get("is_public") is None
+        or not challenge_phase.leaderboard_public
+    ):
         submission_data["is_public"] = challenge_phase.is_submission_public
 
     submission_data["input_file"] = input_file
@@ -3325,9 +3367,13 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
         else:
             response_data = {
                 "presigned_urls": response.get("presigned_urls"),
-                "upload_id": response.get("upload_id"),
+                "upload_id": multipart_signer(submission).sign(
+                    response["upload_id"]
+                ),
                 "submission_pk": submission.pk,
             }
+            if not submission.is_public:
+                response_data.update(deferred_visibility(challenge_phase))
             response = Response(response_data, status=status.HTTP_201_CREATED)
         return response
     response_data = {"error": serializer.errors}
@@ -3458,8 +3504,32 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
         file_key_on_s3 = "{}/{}".format(
             settings.MEDIAFILES_LOCATION, submission.input_file.name
         )
+        try:
+            if not isinstance(upload_id, str):
+                raise BadSignature
+            original_id = multipart_signer(submission).unsign(upload_id)
+        except BadSignature:
+            recovery = {"error": "Invalid or outdated upload."}
+            if submission.status in (
+                Submission.SUBMITTED,
+                Submission.SUBMITTING,
+            ):
+                recovery.update(
+                    error="Invalid or outdated upload. Cancel this pending submission before starting a new upload.",
+                    cancel_url=reverse(
+                        "jobs:update_submission_meta",
+                        kwargs={
+                            "challenge_pk": challenge.pk,
+                            "submission_pk": submission.pk,
+                        },
+                    ),
+                )
+            return Response(
+                recovery,
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         data = complete_s3_multipart_file_upload(
-            file_parts, upload_id, file_key_on_s3, challenge.pk
+            file_parts, original_id, file_key_on_s3, challenge.pk
         )
         if data.get("error"):
             response_data = data
@@ -3471,6 +3541,8 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
                 "upload_id": upload_id,
                 "submission_pk": submission.pk,
             }
+            if not submission.is_public:
+                response_data.update(deferred_visibility(challenge_phase))
             response = Response(response_data, status=status.HTTP_201_CREATED)
     except Submission.DoesNotExist:
         response_data = {"error": "Submission does not exist"}
@@ -3594,6 +3666,7 @@ def send_submission_message(request, challenge_phase_pk, submission_pk):
 
     submission_message = {
         "submission_pk": submission.pk,
+        "evaluation_attempt": submission.evaluation_attempt,
         "phase_pk": submission.challenge_phase_id,
         "challenge_pk": challenge.pk,
     }
@@ -3640,16 +3713,23 @@ def update_submission_started_at(request, submission_pk):
         response_data = {"error": "Submission does not exist"}
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
-    now = timezone.now()
     challenge = submission.challenge_phase.challenge
+    if not (
+        is_user_a_staff(request.user)
+        or is_user_a_host_of_challenge(request.user, challenge.pk)
+    ):
+        # The start time identifies the active evaluation, even for jobs
+        # without a deadline. Apply the same check to both update paths.
+        return Response(
+            {"error": "Submission does not exist"},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    now = timezone.now()
     refreshed = 0
     if (
         submission.status == Submission.RUNNING
         and submission.job_deadline_at is not None
-        and (
-            is_user_a_staff(request.user)
-            or is_user_a_host_of_challenge(request.user, challenge.pk)
-        )
     ):
         job_time_limit, job_deadline_at = get_code_upload_job_timing(
             Submission.RUNNING,
@@ -3680,61 +3760,31 @@ def update_submission_started_at(request, submission_pk):
 @throttle_classes([UserRateThrottle])
 @permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
 @authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
+@transaction.atomic
 def update_submission_meta(request, challenge_pk, submission_pk):
-    """
-    Common API Endpoint for updating the submission meta data for hosts and participants.
-    """
-
-    if is_user_a_host_of_challenge(request.user, challenge_pk):
-        submission = get_submission_model(submission_pk)
-
-        serializer = SubmissionSerializer(
-            submission,
-            data=request.data,
-            context={
-                "request": request,
-            },
-            partial=True,
+    """Apply only role-appropriate actions to a submission in this challenge."""
+    host = is_user_a_host_of_challenge(request.user, challenge_pk)
+    submissions = Submission.objects.filter(
+        pk=submission_pk,
+        challenge_phase__challenge_id=challenge_pk,
+    )
+    if not host:
+        teams = active_submission_teams(request.user, challenge_pk)
+        submissions = submissions.filter(participant_team__in=teams)
+    submission = submissions.select_for_update().first()
+    if submission is None:
+        return Response(
+            {"error": "Submission does not exist"},
+            status=status.HTTP_404_NOT_FOUND,
         )
-
-        if serializer.is_valid():
-            serializer.save()
-            response_data = serializer.data
-            return Response(response_data, status=status.HTTP_200_OK)
-        else:
-            return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
-            )
-    else:
-        participant_team_pk = get_participant_team_id_of_user_for_a_challenge(
-            request.user, challenge_pk
-        )
-
-        participant_team = get_participant_model(participant_team_pk)
-
-        try:
-            submission = Submission.objects.get(
-                id=submission_pk,
-                participant_team=participant_team,
-            )
-        except Submission.DoesNotExist:
-            response_data = {
-                "error": "Submission {} does not exist".format(submission_pk)
-            }
-            return Response(response_data, status=status.HTTP_404_NOT_FOUND)
-
-        serializer = SubmissionSerializer(
-            submission,
-            data=request.data,
-            context={"request": request},
-            partial=True,
-        )
-
-        if serializer.is_valid():
-            serializer.save()
-            response_data = serializer.data
-            return Response(response_data, status=status.HTTP_200_OK)
-        else:
-            return Response(
-                serializer.errors, status=status.HTTP_400_BAD_REQUEST
-            )
+    edit = SubmissionMetadataSerializer(
+        submission,
+        data=request.data,
+        partial=True,
+        context={"is_host": host},
+    )
+    edit.is_valid(raise_exception=True)
+    edit.save()
+    return Response(
+        SubmissionSerializer(submission, context={"request": request}).data
+    )
