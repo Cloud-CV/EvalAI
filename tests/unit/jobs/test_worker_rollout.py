@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 from io import StringIO
@@ -73,6 +74,37 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.challenge.refresh_from_db()
         self.assertFalse(self.challenge.is_submission_paused)
         self.assertFalse(self.challenge_phase.submissions.exists())
+
+    @patch("jobs.views.ensure_workers_for_submission")
+    @patch("jobs.views.trigger_eks_node_autoscale")
+    @patch("jobs.sender.get_or_create_sqs_queue")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_file_route_sends_only_to_its_verified_challenge(
+        self, workers, resolve, scale, ensure
+    ):
+        from jobs.sender import publish_submission_message
+
+        self.run_rollout("prepare")
+        workers.return_value.deploy.return_value.definition = "verified"
+        workers.return_value.ready.return_value = True
+        self.run_rollout("deploy")
+        response = self.client.post(
+            self.url,
+            {"status": "submitting", "input_file": self.input_file},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
+        send = resolve.return_value.send_message
+        send.assert_called_once()
+        body = json.loads(send.call_args.kwargs["MessageBody"])
+        self.assertEqual(int(body["challenge_pk"]), self.challenge.pk)
+        self.assertEqual(body["submission_pk"], response.data["id"])
+        with self.assertRaisesRegex(ValueError, "Mismatched"):
+            publish_submission_message(
+                {**body, "challenge_pk": self.challenge.pk + 1},
+                destination=(self.challenge, resolve.return_value),
+            )
+        send.assert_called_once()
 
     @patch("jobs.views.is_url_valid", return_value=True)
     @patch(
@@ -172,13 +204,18 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             created_by=self.user1,
         )
         row = Submission.objects.filter(pk=submission.pk)
-        row.update(status=Submission.FAILED)
+        row.update(
+            status=Submission.FAILED,
+            rerun_resumed_at=timezone.now() - timedelta(minutes=1),
+        )
+        previous = row.get().evaluation_attempt
         url = reverse(
             "jobs:resume_submission", kwargs={"submission_pk": submission.pk}
         )
         lookup.side_effect = RuntimeError("Queue unavailable")
         self.assertEqual(self.client.post(url).status_code, 503)
         self.assertEqual(row.get().status, Submission.FAILED)
+        self.assertEqual(row.get().evaluation_attempt, previous)
         queue.send_message.assert_not_called()
         lookup.side_effect = [
             queue,
@@ -188,6 +225,10 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertEqual(self.client.post(url).status_code, 200)
         self.assertEqual(row.get().status, Submission.RESUMING)
         queue.send_message.assert_called_once()
+        attempt = row.get().evaluation_attempt
+        self.assertGreater(attempt, previous)
+        body = json.loads(queue.send_message.call_args.kwargs["MessageBody"])
+        self.assertEqual(body["evaluation_attempt"], attempt)
         resolve.assert_not_called()
 
     def test_rollback_preflight_defaults_to_running_django_revision_only(self):
@@ -732,6 +773,56 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertFalse(PendingWorkerRollout.blocks(other.pk))
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
 
+    @patch("jobs.scoring_outbox.publish_submission_message")
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_early_scoring_retry_allows_automatic_verification(
+        self, workers, publish
+    ):
+        from jobs.tasks import verify_new_worker_activations
+
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(is_disabled=True)
+        self.run_rollout("prepare")
+        self.run_rollout("deploy")
+        rows.update(is_disabled=False)
+        pending = timezone.now()
+        submission = Submission.objects.create(
+            challenge_phase=self.challenge_phase,
+            participant_team=self.participant_team,
+            created_by=self.user1,
+            scoring_publish_pending_since=pending,
+        )
+        self.assertFalse(queue_for_scoring(submission, pending))
+        publish.assert_not_called()
+        workers.return_value.deploy.return_value.definition = "verified"
+        workers.return_value.ready.return_value = True
+        verify_new_worker_activations()
+        self.assertTrue(queue_for_scoring(submission, pending))
+        publish.assert_called_once()
+        submission.refresh_from_db()
+        self.assertIsNone(submission.scoring_publish_pending_since)
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_automatic_outbox_verification_does_not_retry_a_failure(
+        self, workers
+    ):
+        from challenges.models import WorkerDeployment
+
+        WorkerDeployment.objects.create(
+            commit_id=self.revision, checking=False
+        )
+        self.assertTrue(
+            PendingWorkerRollout.blocks(self.challenge.pk, accepted=True)
+        )
+        self.assertTrue(PendingWorkerRollout.objects.get().activation_pending)
+        workers.return_value.deploy.side_effect = RuntimeError
+        with self.assertRaises(CommandError):
+            self.run_rollout("activate")
+        self.run_rollout("activate")
+        workers.return_value.deploy.assert_called_once()
+        self.assertFalse(PendingWorkerRollout.objects.get().activation_pending)
+        self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+
     @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
     def test_background_verification_never_releases_a_failed_or_independent_hold(
         self, workers
@@ -971,11 +1062,18 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertEqual(rows.get().workers, 1)
         self.assertTrue(PendingWorkerStart.objects.exists())
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertEqual(scale.call_count, 1)
+        schedule.assert_not_called()
+        update.assert_not_called()
         self.run_rollout("activate")
         self.assertTrue(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertEqual(scale.call_count, 2)
+        update.assert_called_once()
         self.run_rollout("activate")
         self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        self.assertEqual(scale.call_count, 3)
         self.assertEqual(update.call_count, 2)
+        schedule.assert_not_called()
         client.return_value.create_service.assert_called_once()
 
     @patch("challenges.aws_utils.schedule_challenge_cleanup")
@@ -1049,15 +1147,23 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
                 observed.append(rows.get().workers)
             return save(instance, *args, **kwargs)
 
-        with patch.object(Challenge, "save", after_read):
+        retention = self.challenge.sqs_retention_period + 60
+        with patch.object(Challenge, "save", after_read), patch(
+            "challenges.aws_utils.update_sqs_retention_period_task.delay"
+        ):
             response = self.client.post(
                 reverse("challenges:update_challenge_attributes"),
-                {"challenge_pk": self.challenge.pk, "is_disabled": True},
+                {
+                    "challenge_pk": self.challenge.pk,
+                    "is_disabled": True,
+                    "sqs_retention_period": retention,
+                },
                 format="json",
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(observed, [None, 1])
         self.assertTrue(rows.get().is_disabled)
+        self.assertEqual(rows.get().sqs_retention_period, retention)
         self.assertEqual(rows.get().workers, 1)
         self.assertFalse(PendingWorkerStart.objects.exists())
         client.return_value.create_service.assert_called_once()
@@ -1187,6 +1293,50 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         ecs.create_service.assert_called_once()
         scaling.assert_called_once()
         schedule.assert_called_once()
+
+    @patch("challenges.management.commands.worker_rollout.Command.deploy")
+    @patch("challenges.aws_utils._start_code_upload_service")
+    def test_foreground_deploy_covers_more_than_one_batch(self, start, deploy):
+        from challenges.models import PendingWorkerStart
+
+        self.verified_docker()
+        ids = [self.challenge.pk] + [
+            Challenge.objects.create(
+                title=f"Pending {i}",
+                creator=self.challenge_host_team,
+                start_date=self.challenge.start_date,
+                end_date=self.challenge.end_date,
+            ).pk
+            for i in range(10)
+        ]
+        Challenge.objects.filter(pk__in=ids).update(
+            is_docker_based=True, approved_by_admin=True, workers=None
+        )
+        for pk in ids:
+            PendingWorkerStart.objects.create(challenge_id=pk)
+        start.side_effect = lambda pk: PendingWorkerStart.objects.filter(
+            challenge_id=pk
+        ).delete()
+        self.run_rollout("deploy")
+        self.assertEqual(start.call_count, len(ids))
+        self.assertFalse(PendingWorkerStart.objects.exists())
+
+    @patch("challenges.management.commands.worker_rollout.Command.deploy")
+    @patch("challenges.aws_utils._start_code_upload_service")
+    def test_foreground_reports_untried_starts_at_the_deadline(
+        self, start, deploy
+    ):
+        from challenges.models import PendingWorkerStart
+
+        self.verified_docker()
+        PendingWorkerStart.objects.create(challenge=self.challenge)
+        with patch(
+            "challenges.aws_utils.time.monotonic", side_effect=[0, 10000]
+        ), self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        start.assert_not_called()
+        self.assertIn("not attempted 1", self.output.getvalue())
+        self.assertTrue(PendingWorkerStart.objects.exists())
 
     def test_start_rotates_past_locked_rows(self):
         from contextlib import contextmanager
@@ -1603,6 +1753,48 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
                     self.client.patch(url, payload, format="json").status_code,
                     400,
                 )
+
+    @patch("challenges.views._authenticate_lambda_request", return_value=None)
+    @patch("challenges.worker_cleanup.confirmed_teardown")
+    def test_teardown_only_clears_the_expired_matching_recovery(
+        self, confirmed, authenticate
+    ):
+        from challenges.models import WorkerRecovery
+
+        url = reverse(
+            "challenges:clear_challenge_worker_state",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(workers=0, task_def_arn="current")
+        records = WorkerRecovery.objects.filter(challenge=self.challenge)
+        WorkerRecovery.objects.create(
+            challenge=self.challenge,
+            recovery_id=uuid4(),
+            source_task_def_arn="current",
+            proposed_task_def_arn="replacement",
+            expires_at=timezone.now() + timedelta(minutes=1),
+        )
+        confirmed.return_value = True
+        self.assertEqual(self.client.post(url).status_code, 409)
+        self.assertTrue(records.exists())
+        records.update(expires_at=timezone.now() - timedelta(seconds=1))
+        confirmed.return_value = False
+        self.assertEqual(self.client.post(url).status_code, 409)
+        self.assertTrue(records.exists())
+        self.assertEqual(rows.get().task_def_arn, "current")
+        confirmed.return_value = True
+        self.assertEqual(self.client.post(url).status_code, 200)
+        self.assertFalse(records.exists())
+        self.assertEqual(rows.get().task_def_arn, "")
+        WorkerRecovery.objects.create(
+            challenge=self.challenge,
+            recovery_id=uuid4(),
+            source_task_def_arn="different",
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        self.assertEqual(self.client.post(url).status_code, 200)
+        self.assertTrue(records.exists())
 
     def test_recovery_requires_a_separate_callback_identity(self):
         url = reverse(

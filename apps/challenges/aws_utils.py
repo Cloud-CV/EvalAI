@@ -3796,8 +3796,8 @@ def request_code_upload_start(challenge_id):
     _start_code_upload_service(challenge_id)
 
 
-def retry_code_upload_starts(revision):
-    """Retry a bounded batch after verification and on activation ticks."""
+def retry_code_upload_starts(revision, *, timeout=None):
+    """Try each start once during deploy, or a small batch on a timer."""
     from django.utils import timezone
 
     from .models import PendingWorkerStart, WorkerDeployment
@@ -3806,17 +3806,25 @@ def retry_code_upload_starts(revision):
     # Outstanding holds can keep a deployment open. Each start still
     # checks the current receipt and hold under its own worker lock.
     if not deployment or deployment.commit_id != revision:
-        return
+        return set()
     ids = (
         PendingWorkerStart.objects.filter(
             challenge__is_disabled=False,
             challenge__end_date__gt=timezone.now(),
         )
         .order_by("last_attempt", "pk")
-        .values_list("challenge_id", flat=True)[:10]
+        .values_list("challenge_id", flat=True)
     )
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if deadline is None:
+        ids = ids[:10]
+    attempted = set()
     for challenge_id in ids:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        attempted.add(challenge_id)
         _start_code_upload_service(challenge_id)
+    return attempted
 
 
 def _start_code_upload_service(challenge_id):

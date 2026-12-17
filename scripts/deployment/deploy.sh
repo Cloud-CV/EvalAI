@@ -36,6 +36,15 @@ validate_target_environment() {
     fi
 }
 
+lock_deployment_checkout() {
+    # Use the same directory and descriptor as the remote deployment.
+    exec 9<.
+    if ! flock -n 9; then
+        echo "Could not acquire the deployment lock." >&2
+        exit 1
+    fi
+}
+
 resolve_deployment_instance_id() {
     if [[ -n "${TARGET_INSTANCE_ID:-}" ]]; then
         echo "${TARGET_INSTANCE_ID}"
@@ -245,6 +254,14 @@ if ! git merge-base --is-ancestor "\${deploy_checkout_commit}" "\${deploy_branch
     echo "ERROR: commit \${deploy_checkout_commit} is not on origin/\${TARGET_ENVIRONMENT}." >&2
     exit 1
 fi
+# Older images cannot prepare holds or verify running workers. Keep the
+# current checkout intact for its rollback checks and a coordinated switch.
+if ! git cat-file -e "\${deploy_checkout_commit}:apps/challenges/management/commands/worker_rollout.py" ||
+   ! git cat-file -e "\${deploy_checkout_commit}:docker/prod/django/check_worker_recovery.py"; then
+    echo "Automatic deployment requires a release with worker verification." >&2
+    echo "Pause intake and recovery, drain deliveries and stop scheduled work. Run scripts/deployment/deploy.sh check-rollback \${TARGET_ENVIRONMENT} on the running release before a manual rollback." >&2
+    exit 1
+fi
 # The image pulls and the worker refresh below select images by COMMIT_ID. Pin
 # it to the commit the copy moves to, so that a deploy run without a commit ID
 # (COMMIT_ID=latest) cannot pair one commit's compose file with another
@@ -343,8 +360,20 @@ case "${operation_name}" in
         docker compose -f "docker-compose-${target_environment}.yml" up -d nodejs_v2
         echo "Completed deploy operation."
         ;;
+    check-rollback)
+        validate_target_environment
+        lock_deployment_checkout
+        # These checks need the current schema and running application.
+        # They cannot pause external producers or drain queues themselves.
+        docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python manage.py worker_rollout check-rollback </dev/null
+        docker compose -f "docker-compose-${target_environment}.yml" exec -T \
+            django python manage.py check_challenge_updates </dev/null
+        echo "Database checks passed. Keep intake, scheduled work and recovery paused until workers are verified."
+        ;;
     deploy-celery)
         validate_target_environment
+        lock_deployment_checkout
         # A standalone replacement must not start an older scheduler that
         # can replay deferred work before the receiving workers are ready.
         docker compose -f "docker-compose-${target_environment}.yml" exec -T \
@@ -486,7 +515,7 @@ case "${operation_name}" in
         ;;
     *)
         echo "EvalAI deployment utility script"
-        echo "Usage: $0 {auto_deploy|pull|prepare-release|deploy-django|deploy-nodejs|deploy-nodejs-v2|deploy-celery|deploy-worker|deploy-worker-py3-8|deploy-remote-worker|deploy-workers|scale|clean} [environment]"
+        echo "Usage: $0 {auto_deploy|pull|prepare-release|deploy-django|deploy-nodejs|deploy-nodejs-v2|deploy-celery|check-rollback|deploy-worker|deploy-worker-py3-8|deploy-remote-worker|deploy-workers|scale|clean} [environment]"
         echo
         echo "Examples:"
         echo "  ./scripts/deployment/deploy.sh auto_deploy"

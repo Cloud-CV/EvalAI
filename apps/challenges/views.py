@@ -6195,14 +6195,26 @@ def clear_challenge_worker_state(request, challenge_pk):
 
     if not confirmed_teardown(challenge):
         return Response(status=status.HTTP_409_CONFLICT)
-    if challenge.workers is not None or challenge.task_def_arn != "":
-        challenge.workers = None
-        challenge.task_def_arn = ""
-        challenge.save(update_fields=["workers", "task_def_arn"])
+    if challenge.workers is None and challenge.task_def_arn == "":
+        return _cleared_worker_response(challenge)
 
+    challenge.workers = None
+    if WorkerRecovery.active().filter(challenge=challenge).exists():
+        return Response(status=status.HTTP_409_CONFLICT)
+    WorkerRecovery.objects.filter(
+        challenge=challenge,
+        source_task_def_arn=challenge.task_def_arn,
+        expires_at__lte=timezone.now(),
+    ).delete()
+    challenge.task_def_arn = ""
+    challenge.save(update_fields=["workers", "task_def_arn"])
+    return _cleared_worker_response(challenge)
+
+
+def _cleared_worker_response(challenge):
     return Response(
         {
-            "message": (f"Worker state cleared for challenge {challenge_pk}."),
+            "message": (f"Worker state cleared for challenge {challenge.pk}."),
             "challenge_pk": challenge.pk,
             "workers": challenge.workers,
             "task_def_arn": challenge.task_def_arn,

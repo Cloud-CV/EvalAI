@@ -141,9 +141,15 @@ docker() {
 
 
 @pytest.mark.parametrize("revision", ["b" * 40, ""])
-@pytest.mark.parametrize("fail", ["", "preflight", "image", "mismatch"])
+@pytest.mark.parametrize(
+    "fail", ["", "lock", "preflight", "image", "mismatch"]
+)
 def test_standalone_celery_requires_current_checks(fail, revision, tmp_path):
     stub = """
+flock() {
+    echo called-lock
+    [[ "$*" == "-n 9" && "$FAIL" != "lock" ]]
+}
 docker() {
     case "$*" in
         *" exec -T django python manage.py worker_rollout check-rollback") step=preflight ;;
@@ -182,14 +188,98 @@ docker() {
     if fail == "mismatch" and not revision:
         # An omitted revision follows Django regardless of the registry tag.
         fail = ""
-    expected = ["called-preflight", "called-image", "called-start"]
+    expected = [
+        "called-lock",
+        "called-preflight",
+        "called-image",
+        "called-start",
+    ]
     if fail == "mismatch":
-        expected = ["called-preflight"]
+        expected = ["called-lock", "called-preflight"]
     elif fail:
         expected = expected[: expected.index("called-" + fail) + 1]
     assert [
         line
         for line in result.stdout.splitlines()
         if line.startswith("called-")
+    ] == expected
+    assert bool(result.returncode) == bool(fail)
+
+
+@pytest.mark.parametrize(
+    "missing", ["worker_rollout.py", "check_worker_recovery.py"]
+)
+def test_auto_deploy_refuses_legacy_target_before_checkout(missing, tmp_path):
+    script = DEPLOY.read_text().split("<<ENDSSH\n", 1)[1]
+    start = script.index("git fetch --quiet")
+    stop = script.index("# Authenticate against", start)
+    commands = script[start:stop].replace("\\$", "$")
+    stub = """
+set -euo pipefail
+git() {
+    case "$1" in
+        fetch|merge-base) return 0 ;;
+        rev-parse) echo "$COMMIT_ID" ;;
+        cat-file) [[ "$*" != *"$MISSING"* ]] ;;
+        checkout) echo checkout ;;
+        log) return 0 ;;
+        *) return 5 ;;
+    esac
+}
+"""
+    result = subprocess.run(
+        ["/bin/bash", "-c", stub + commands],
+        cwd=tmp_path,
+        env={
+            "PATH": str(tmp_path),
+            "TARGET_ENVIRONMENT": "staging",
+            "DRY_RUN_DEPLOYMENT": "false",
+            "COMMIT_ID": "a" * 40,
+            "MISSING": missing,
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert "checkout" not in result.stdout
+    assert "check-rollback" in result.stderr
+
+
+@pytest.mark.parametrize("fail", ["", "lock", "holds", "updates"])
+def test_rollback_preflight_only_checks_running_release(fail, tmp_path):
+    stub = """
+flock() { echo called-lock; [[ "$*" == "-n 9" && "$FAIL" != "lock" ]]; }
+docker() {
+    case "$*" in
+        *" exec -T django python manage.py worker_rollout check-rollback") step=holds ;;
+        *" exec -T django python manage.py check_challenge_updates") step=updates ;;
+        *) echo unexpected-action; return 2 ;;
+    esac
+    echo "called-$step"
+    [[ "$step" != "$FAIL" ]]
+}
+"""
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            stub + DEPLOY.read_text(),
+            "deploy.sh",
+            "check-rollback",
+            "staging",
+        ],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "FAIL": fail},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    expected = ["called-lock", "called-holds", "called-updates"]
+    if fail:
+        expected = expected[: expected.index("called-" + fail) + 1]
+    assert "unexpected-action" not in result.stdout
+    assert [
+        s for s in result.stdout.splitlines() if s.startswith("called-")
     ] == expected
     assert bool(result.returncode) == bool(fail)

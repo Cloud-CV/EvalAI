@@ -176,16 +176,15 @@ class Command(BaseCommand):
         elif action == "check-rollback":
             self.check_rollback()
         elif action in {"deploy", "activate"}:
+            foreground = action == "deploy"
             try:
                 try:
-                    self.deploy(
-                        revision, activations_only=action == "activate"
-                    )
+                    self.deploy(revision, activations_only=not foreground)
                 finally:
                     # Preparation and the closing query can fail on an
                     # unrelated lock after individual releases committed.
-                    retry_code_upload_starts(revision)
-                if action == "deploy" and self.pending_managed_start():
+                    ready = self.retry_starts(revision, foreground)
+                if not ready:
                     raise RolloutError
             except Exception:
                 # SDK errors and task definitions can include sensitive values.
@@ -195,17 +194,30 @@ class Command(BaseCommand):
         elif action == "confirm":
             self.confirm(revision, hold_id)
 
-    @staticmethod
-    def pending_managed_start():
+    def retry_starts(self, revision, foreground):
+        attempted = retry_code_upload_starts(
+            revision, timeout=ROLLOUT_TIMEOUT if foreground else None
+        )
+        if not foreground:
+            return True
         pending = PendingWorkerStart.objects.filter(
             challenge__is_disabled=False,
             challenge__approved_by_admin=True,
             challenge__is_docker_based=True,
             challenge__end_date__gt=timezone.now(),
         ).select_related("challenge")
-        return any(
-            not independently_managed(start.challenge) for start in pending
-        )
+        remaining = {
+            start.challenge_id
+            for start in pending
+            if not independently_managed(start.challenge)
+        }
+        if remaining:
+            self.stdout.write(
+                "Pending managed starts — "
+                f"attempted {len(remaining & attempted)}, "
+                f"not attempted {len(remaining - attempted)}."
+            )
+        return not remaining
 
     def status(self, revision):
         for pk in PendingWorkerStart.objects.order_by("pk").values_list(
@@ -369,6 +381,11 @@ class Command(BaseCommand):
             unverified = unverified | active_worker_challenges().filter(
                 pk__in=changed_queues
             )
+        if finishing is None:
+            # A foreground deployment owns any earlier outbox holds too.
+            PendingWorkerRollout.objects.filter(
+                commit_id=revision, activation_pending=True
+            ).update(activation_pending=False)
         missing = reserve_candidates(
             unverified.exclude(
                 pk__in=PendingWorkerRollout.objects.values("challenge_id")
@@ -399,7 +416,9 @@ class Command(BaseCommand):
         new = (
             active_worker_challenges()
             .exclude(
-                pk__in=PendingWorkerRollout.objects.values("challenge_id")
+                pk__in=PendingWorkerRollout.objects.exclude(
+                    activation_pending=True, commit_id=revision
+                ).values("challenge_id")
             )
             .exclude(
                 pk__in=VerifiedWorker.objects.filter(
@@ -412,6 +431,11 @@ class Command(BaseCommand):
             return deployment, []
         lock_publications_for_rollout()
         ids = reserve_candidates(new)
+        # Claim fresh outbox holds exactly once. A failed attempt must be
+        # inspected just like any other failure, never retried as brand new.
+        PendingWorkerRollout.objects.filter(
+            challenge_id__in=ids, activation_pending=True, commit_id=revision
+        ).delete()
         PendingWorkerRollout.objects.bulk_create(
             [
                 PendingWorkerRollout(challenge_id=pk, commit_id=revision)

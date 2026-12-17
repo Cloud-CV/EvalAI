@@ -898,10 +898,7 @@ def update_sqs_retention_period_for_challenge(
         serialized_obj = serializers.serialize("json", [instance])
         aws.update_sqs_retention_period_task.delay(serialized_obj)
         # Update challenge
-        curr = getattr(instance, "{}".format(field_name))
-        challenge = instance
-        challenge._original_sqs_retention_period = curr
-        challenge.save()
+        instance._original_sqs_retention_period = instance.sqs_retention_period
 
 
 @receiver(signals.post_save, sender="challenges.Challenge")
@@ -1148,6 +1145,7 @@ class PendingWorkerRollout(models.Model):
         Challenge, on_delete=models.CASCADE, related_name="+"
     )
     commit_id = models.CharField(max_length=40)
+    activation_pending = models.BooleanField(default=False)
     confirmation_fingerprint = models.CharField(
         max_length=64, blank=True, default=""
     )
@@ -1200,7 +1198,15 @@ class PendingWorkerRollout(models.Model):
             # deploy without scanning every submission on the intake path.
             cls.objects.get_or_create(
                 challenge_id=challenge_id,
-                defaults={"commit_id": latest.commit_id},
+                defaults={
+                    "commit_id": latest.commit_id,
+                    # A retry can arrive before the scheduler discovers
+                    # a new worker. Only that first check is automatic.
+                    "activation_pending": not latest.checking
+                    and not VerifiedWorker.objects.filter(
+                        challenge_id=challenge_id, deployment=latest
+                    ).exists(),
+                },
             )
             return True
         return active_worker_challenges().filter(pk=challenge_id).exists()

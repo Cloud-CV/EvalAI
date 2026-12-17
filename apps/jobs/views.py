@@ -492,7 +492,7 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
             },
         )
         message = {
-            "challenge_pk": challenge_id,
+            "challenge_pk": challenge.pk,
             "phase_pk": challenge_phase_id,
             "is_static_dataset_code_upload_submission": False,
         }

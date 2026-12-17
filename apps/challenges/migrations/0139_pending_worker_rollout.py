@@ -131,6 +131,7 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 ("commit_id", models.CharField(max_length=40)),
+                ("activation_pending", models.BooleanField(default=False)),
                 (
                     "confirmation_fingerprint",
                     models.CharField(blank=True, default="", max_length=64),
