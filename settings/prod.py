@@ -83,6 +83,14 @@ _RESET_URL = re.compile(
 _RESET_KEY_URL = re.compile(
     "(" + _route("password/reset/key/") + ")(" + _URL_PART + ")", re.IGNORECASE
 )
+# Sentry may include a complete URL, a standalone query string or a copy of
+# the same temporary download grant in an exception's local variables.
+_DOWNLOAD_GRANT = re.compile(
+    r"(?:^|[?&]|%(?:25)?(?:3F|26))"
+    r"(?:Signature|AWSAccessKeyId|X-Amz-(?:Signature|Credential|Security-Token))"
+    r"(?:=|%(?:25)?3D)([^&#\s\"'<>]+)",
+    re.IGNORECASE,
+)
 # Keys and tokens are longer; a shorter match, such as the "dist" of a
 # relative template URL, is not filtered wherever else it appears.
 _MIN_SECRET_LENGTH = 8
@@ -97,6 +105,7 @@ def _without_url_secrets(event):
     found = set()
 
     def collect(text):
+        found.update(m.group(1) for m in _DOWNLOAD_GRANT.finditer(text))
         found.update(m.group(2) for m in _VERIFICATION_URL.finditer(text))
         found.update(m.group(4) for m in _RESET_URL.finditer(text))
         for m in _RESET_KEY_URL.finditer(text):
@@ -202,6 +211,7 @@ STATIC_URL = "https://%s/%s/" % (AWS_S3_CUSTOM_DOMAIN, STATICFILES_LOCATION)
 MEDIAFILES_LOCATION = "media"
 MEDIA_URL = "https://%s/%s/" % (AWS_S3_CUSTOM_DOMAIN, MEDIAFILES_LOCATION)
 DEFAULT_FILE_STORAGE = "settings.custom_storages.MediaStorage"
+SUBMISSION_FILE_STORAGE = "settings.custom_storages.SubmissionStorage"
 
 # Setup Email Backend related settings
 EMAIL_BACKEND = "django_ses.SESBackend"

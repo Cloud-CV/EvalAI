@@ -65,6 +65,16 @@ class TestEvalAIInterface(unittest.TestCase):
         self.assertEqual(full_url, "http://dummy.api.server/api/test")
 
     @patch("scripts.workers.worker_utils.requests.request")
+    def test_code_upload_requests_metadata_without_file_grants(self, request):
+        self.api.get_message_from_sqs_queue()
+        self.api.get_submission_by_pk(1)
+        self.assertEqual(request.call_count, 2)
+        for call in request.call_args_list:
+            headers = call.kwargs["headers"]
+            self.assertEqual(headers["X-EvalAI-Worker"], "code-upload")
+            self.assertNotIn("X-EvalAI-Worker-Files", headers)
+
+    @patch("scripts.workers.worker_utils.requests.request")
     def test_get_message_from_sqs_queue(self, mock_request):
         mock_response = MagicMock()
         mock_response.json.return_value = {"message": "test"}
@@ -76,7 +86,10 @@ class TestEvalAIInterface(unittest.TestCase):
         mock_request.assert_called_once_with(
             method="GET",
             url=self.api.return_url_per_environment(url),
-            headers=self.api.get_request_headers(),
+            headers={
+                **self.api.get_request_headers(),
+                "X-EvalAI-Worker": "code-upload",
+            },
             data=None,
         )
 
@@ -92,7 +105,10 @@ class TestEvalAIInterface(unittest.TestCase):
         mock_request.assert_called_once_with(
             method="GET",
             url=self.api.return_url_per_environment(url),
-            headers=self.api.get_request_headers(),
+            headers={
+                **self.api.get_request_headers(),
+                "X-EvalAI-Worker": "code-upload",
+            },
             data=None,
         )
 

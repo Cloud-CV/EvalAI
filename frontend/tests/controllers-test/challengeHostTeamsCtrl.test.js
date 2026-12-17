@@ -303,6 +303,13 @@ describe('Unit tests for challenge host team controller', function () {
             expect($rootScope.notify).toHaveBeenCalledWith("error", errorResponse.error[0]);
         });
 
+        it('shows an error the API sends as a string whole', function () {
+            success = false;
+            errorResponse = { error: "ChallengeHostTeam does not exist" };
+            vm.updateChallengeHostTeamData(true);
+            expect($rootScope.notify).toHaveBeenCalledWith("error", "ChallengeHostTeam does not exist");
+        });
+
         it('invalid form submission', function () {
             var updateChallengeHostTeamDataForm = false;
             vm.updateChallengeHostTeamData(updateChallengeHostTeamDataForm);
@@ -334,11 +341,12 @@ describe('Unit tests for challenge host team controller', function () {
                 previous: 'page=2',
             }
         ];
-        var errorResponse = {
-            team_name: ['error']
-        };
+        var errorResponse;
 
         beforeEach(function () {
+            errorResponse = {
+                team_name: ['error']
+            };
             spyOn(vm, 'startLoader');
             spyOn(vm, 'stopLoader');
             spyOn(angular, 'element');
@@ -407,6 +415,15 @@ describe('Unit tests for challenge host team controller', function () {
             expect(vm.team.error).toEqual('error')
             expect(vm.stopLoader).toHaveBeenCalled();
             expect($rootScope.notify).toHaveBeenCalledWith("error", errorResponse.team_name[0]);
+        });
+
+        it('shows an error that is not about the team name, such as no response', function () {
+            success = false;
+            errorResponse = { error: "Could not reach EvalAI. Please check your connection and try again." };
+            vm.createNewTeam();
+            expect(vm.team.error).toEqual("Could not reach EvalAI. Please check your connection and try again.");
+            expect(vm.stopLoader).toHaveBeenCalled();
+            expect($rootScope.notify).toHaveBeenCalledWith("error", "Could not reach EvalAI. Please check your connection and try again.");
         });
     });
 

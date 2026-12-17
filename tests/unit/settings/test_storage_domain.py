@@ -65,6 +65,18 @@ class TestStorageDomainConfiguration(SimpleTestCase):
         self._reload_prod()
         self._reload_staging()
 
+    def test_submission_storage_is_separate_in_staging_and_production(self):
+        for load in (self._reload_prod, self._reload_staging):
+            config = load(AWS_S3_CUSTOM_DOMAIN="cdn.example.org")
+            self.assertEqual(
+                config.SUBMISSION_FILE_STORAGE,
+                "settings.custom_storages.SubmissionStorage",
+            )
+            self.assertEqual(
+                config.DEFAULT_FILE_STORAGE,
+                "settings.custom_storages.MediaStorage",
+            )
+
     def test_defaults_to_the_bucket_s3_domain(self):
         # With the variable absent, behaviour must be exactly what it was
         # before, so merging this changes nothing in production.

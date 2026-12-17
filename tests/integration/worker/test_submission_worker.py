@@ -1,8 +1,12 @@
 import json
 import os
 import shutil
+import sys
+import tempfile
 import time
+from contextlib import closing
 from datetime import timedelta
+from pathlib import Path
 
 import mock
 from allauth.account.models import EmailAddress
@@ -26,6 +30,7 @@ from participants.models import Participant, ParticipantTeam
 from rest_framework.test import APIClient, APITestCase
 
 import scripts.workers.submission_worker as submission_worker
+from scripts.workers.evaluator import ChallengeEvaluator
 
 
 class BaseTestClass(APITestCase):
@@ -144,7 +149,7 @@ class ProcessSubmissionCallbackTestClass(BaseTestClass):
         submission_worker.process_submission_callback(body)
         mock_psm.assert_called_with(message)
 
-    @mock.patch("scripts.workers.submission_worker.logger.exception")
+    @mock.patch("scripts.workers.submission_worker.logger.error")
     @mock.patch("scripts.workers.submission_worker.process_submission_message")
     def test_process_submission_callback_with_exception(
         self, mock_psm, mock_logger
@@ -156,53 +161,53 @@ class ProcessSubmissionCallbackTestClass(BaseTestClass):
         }
         body = json.dumps(message)
 
-        mock_psm.side_effect = Exception("test error")
+        mock_psm.side_effect = Exception("AUTH_TOKEN=fake-message-token")
 
         submission_worker.process_submission_callback(body)
 
-        mock_logger.assert_called_with(
-            "{} Exception while receiving message from submission queue with error test error".format(
-                self.SUBMISSION_LOGS_PREFIX
-            )
+        mock_logger.assert_called_once_with(
+            "%s Failed to process submission message (%s)",
+            self.SUBMISSION_LOGS_PREFIX,
+            "Exception",
         )
 
-    @mock.patch(
-        "scripts.workers.submission_worker.SUBMISSION_DATA_DIR",
-        "mocked/dir/submission_{submission_id}",
-    )
-    @mock.patch(
-        "scripts.workers.submission_worker.os.path.basename",
-        return_value="user_annotation_file.txt",
-    )
     @mock.patch("scripts.workers.submission_worker.run_submission")
-    def test_process_submission_message_succesfully(
-        self, mock_rs, mock_basename
-    ):
+    def test_process_submission_message_succesfully(self, mock_rs):
+        def check_input(challenge_id, phase, submission, file_path, **hooks):
+            self.assertEqual(Path(file_path).read_bytes(), b"test input")
+
+        mock_rs.side_effect = check_input
         message = {
             "challenge_pk": self.challenge.pk,
             "phase_pk": self.challenge_phase.pk,
             "submission_pk": self.submission.pk,
         }
-        user_annotation_file_path = (
-            "mocked/dir/submission_{}/user_annotation_file.txt".format(
-                self.submission.pk
+        with tempfile.TemporaryDirectory() as root:
+            directory = os.path.join(root, "submission_{submission_id}")
+            path = os.path.join(directory, "{input_file}")
+            with mock.patch.multiple(
+                submission_worker,
+                SUBMISSION_DATA_DIR=directory,
+                SUBMISSION_INPUT_FILE_PATH=path,
+            ), mock.patch.object(submission_worker.requests, "get") as get:
+                response = get.return_value
+                response.__enter__.return_value = response
+                response.status_code = 200
+                response.iter_content.return_value = [b"test input"]
+                submission_worker.process_submission_message(message)
+            target = path.format(
+                submission_id=self.submission.pk,
+                input_file=os.path.basename(self.submission.input_file.name),
             )
-        )
-
-        with mock.patch(
-            "scripts.workers.submission_worker.extract_submission_data"
-        ) as mock_esd:
-            submission_worker.process_submission_message(message)
-            mock_esd.assert_called_with(self.submission.pk)
-
-        submission_worker.process_submission_message(message)
-
-        mock_rs.assert_called_with(
-            self.challenge.pk,
-            self.challenge_phase,
-            self.submission,
-            user_annotation_file_path,
-        )
+            self.assertFalse(Path(target).exists())
+            mock_rs.assert_called_once_with(
+                self.challenge.pk,
+                self.challenge_phase,
+                self.submission,
+                target,
+                verify_owner=submission_worker.check_evaluation_owner,
+                on_remote_handoff=submission_worker.record_remote_handoff,
+            )
 
     @mock.patch("scripts.workers.submission_worker.extract_submission_data")
     def test_process_submission_message_when_submission_does_not_exist(
@@ -292,23 +297,86 @@ class ExtractSubmissionDataTestClass(BaseTestClass):
 
 
 class ExtractChallengeDataTestClass(BaseTestClass):
-    @mock.patch("scripts.workers.submission_worker.importlib.import_module")
-    @mock.patch("scripts.workers.submission_worker.logger.exception")
-    def test_extract_challenge_data_import_error(
-        self, mock_logger, mock_import
-    ):
-        phases = [self.challenge_phase]
-        challenge = self.challenge
-
-        mock_import.side_effect = ImportError
-
-        with self.assertRaises(Exception):
-            submission_worker.extract_challenge_data(challenge, phases)
-            mock_logger.assert_called_with(
-                "Exception raised while creating Python module for challenge_id: {}".format(
-                    self.challenge.pk
-                )
+    @mock.patch(
+        "scripts.workers.submission_worker.download_and_extract_zip_file"
+    )
+    def test_extract_challenge_data_import_error(self, mock_download):
+        def write_broken_package(url, zip_path, directory):
+            Path(directory, "__init__.py").write_text(
+                'raise ImportError("missing package\\nRDS_PASSWORD=fake-db-value")'
             )
+
+        mock_download.side_effect = write_broken_package
+        self.challenge.evaluation_script = "evaluation.zip"
+        with mock.patch.dict(os.environ), mock.patch.object(
+            submission_worker, "EVALUATION_SCRIPTS", {}
+        ), self.assertRaisesRegex(RuntimeError, "missing package"):
+            submission_worker.extract_challenge_data(self.challenge, [])
+        self.challenge.refresh_from_db()
+        self.assertIn(
+            "missing package", self.challenge.evaluation_module_error
+        )
+        self.assertNotIn(
+            "fake-db-value", self.challenge.evaluation_module_error
+        )
+
+    def test_submission_artifacts_never_receive_the_worker_environment(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {"NEW_UNRELATED_SETTING": "synthetic-environment-value"},
+        ):
+            compute = Path(tmp, "compute")
+            compute.mkdir()
+            (compute / "scorer.py").write_text(
+                """
+import os, sys
+def evaluate(annotation, submission, phase, submission_metadata):
+    print("checking submission", submission_metadata["id"])
+    print(os.getenv("NEW_UNRELATED_SETTING", "clean environment"))
+    print("AWS_SECRET_ACCESS_KEY=old-test-key")
+    print("failed validation", file=sys.stderr)
+    raise ValueError("RDS_PASSWORD=old-test-password")
+"""
+            )
+            mapping = {
+                self.challenge.pk: {self.challenge_phase.pk: "test.txt"}
+            }
+
+            def evaluate(*args, **kwargs):
+                # Simulate unrelated coordinator activity during evaluation.
+                print("coordinator-only message")
+                print("coordinator-only warning", file=sys.stderr)
+                return scorer.evaluate(*args, **kwargs)
+
+            with closing(
+                ChallengeEvaluator(tmp, "scorer")
+            ) as scorer, mock.patch.multiple(
+                submission_worker,
+                EVALUATION_SCRIPTS={
+                    self.challenge.pk: mock.Mock(evaluate=evaluate)
+                },
+                PHASE_ANNOTATION_FILE_NAME_MAP=mapping,
+                SUBMISSION_DATA_DIR=os.path.join(
+                    tmp, "submission_{submission_id}"
+                ),
+            ):
+                self.challenge_phase.disable_logs = False
+                submission_worker.run_submission(
+                    self.challenge.pk,
+                    self.challenge_phase,
+                    self.submission,
+                    "input.txt",
+                )
+
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.FAILED)
+        stdout = self.submission.stdout_file.read()
+        stderr = self.submission.stderr_file.read()
+        self.assertIn(b"clean environment", stdout)
+        self.assertIn(b"failed validation", stderr)
+        self.assertNotIn(b"synthetic-environment-value", stdout + stderr)
+        self.assertNotIn(b"old-test-", stdout + stderr)
+        self.assertNotIn(b"coordinator-only", stdout + stderr)
 
 
 @mock.patch("scripts.workers.submission_worker.SubmissionSerializer.data", "")
@@ -321,7 +389,9 @@ class ExtractChallengeDataTestClass(BaseTestClass):
     "mocked/dir/challenge_data/challenge_{challenge_id}/phase_data/phase_{phase_id}/test_annotation_file.txt",
 )
 @mock.patch("scripts.workers.submission_worker.ContentFile")
-@mock.patch("scripts.workers.submission_worker.open")
+@mock.patch(
+    "scripts.workers.submission_worker.open", new_callable=mock.mock_open
+)
 @mock.patch("scripts.workers.submission_worker.timezone")
 @mock.patch("scripts.workers.submission_worker.shutil")
 @mock.patch(
@@ -416,6 +486,9 @@ class RunSubmissionTestClass(BaseTestClass):
             user_annotation_file_path,
             self.challenge_phase.codename,
             submission_metadata="",
+            acknowledge_only=False,
+            stdout=mock.ANY,
+            stderr=mock.ANY,
         )
 
         mock_lb.assert_not_called()
@@ -493,6 +566,9 @@ class RunSubmissionTestClass(BaseTestClass):
             user_annotation_file_path,
             self.challenge_phase.codename,
             submission_metadata="",
+            acknowledge_only=False,
+            stdout=mock.ANY,
+            stderr=mock.ANY,
         )
 
         mock_lb.objects.bulk_create.assert_not_called()

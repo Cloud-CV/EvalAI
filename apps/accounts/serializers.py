@@ -1,11 +1,17 @@
 from allauth.account.models import EmailAddress
 from base.utils import get_user_by_email
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password
 from django.contrib.auth.models import User
+from django.db import transaction
 from participants.utils import (
     has_participated_in_require_complete_profile_challenge,
 )
-from rest_auth.serializers import PasswordResetSerializer
+from rest_auth.serializers import (
+    PasswordChangeSerializer,
+    PasswordResetConfirmSerializer,
+    PasswordResetSerializer,
+)
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
@@ -35,7 +41,6 @@ class UserDetailsSerializer(serializers.ModelSerializer):
             "username",
             "first_name",
             "last_name",
-            "password",
         )
         read_only_fields = ("email", "username")
 
@@ -190,6 +195,7 @@ class ProfileSerializer(UserDetailsSerializer):
             raise ValidationError(errors)
         return attrs
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         profile_data = validated_data.pop("profile", {})
         fields_locked = self._is_profile_fields_locked()
@@ -200,36 +206,19 @@ class ProfileSerializer(UserDetailsSerializer):
                 validated_data.pop(field, None)
                 profile_data.pop(field, None)
 
-        instance = super(ProfileSerializer, self).update(
-            instance, validated_data
-        )
+        # A profile edit can overlap password recovery or email confirmation.
+        # Restrict each update to the fields owned by this request.
+        user_fields = validated_data.keys() & {"first_name", "last_name"}
+        for field in user_fields:
+            setattr(instance, field, validated_data[field])
+        if user_fields:
+            instance.save(update_fields=user_fields)
 
         profile, _ = Profile.objects.get_or_create(user=instance)
         if profile_data:
-            profile.affiliation = profile_data.get(
-                "affiliation", profile.affiliation
-            )
-            profile.github_url = profile_data.get(
-                "github_url", profile.github_url
-            )
-            profile.google_scholar_url = profile_data.get(
-                "google_scholar_url", profile.google_scholar_url
-            )
-            profile.linkedin_url = profile_data.get(
-                "linkedin_url", profile.linkedin_url
-            )
-            if not fields_locked:
-                if profile_data.get("address_street") is not None:
-                    profile.address_street = profile_data["address_street"]
-                if profile_data.get("address_city") is not None:
-                    profile.address_city = profile_data["address_city"]
-                if profile_data.get("address_state") is not None:
-                    profile.address_state = profile_data["address_state"]
-                if profile_data.get("address_country") is not None:
-                    profile.address_country = profile_data["address_country"]
-                if profile_data.get("university") is not None:
-                    profile.university = profile_data["university"]
-            profile.save()
+            for field, value in profile_data.items():
+                setattr(profile, field, value)
+            profile.save(update_fields=[*profile_data, "modified_at"])
         return instance
 
 
@@ -278,7 +267,9 @@ class EmailBounceSerializer(serializers.ModelSerializer):
         """Reset bounce fields after the user confirms a new email."""
         self.instance.email_bounced = False
         self.instance.email_bounced_at = None
-        self.instance.save(update_fields=["email_bounced", "email_bounced_at"])
+        self.instance.save(
+            update_fields=["email_bounced", "email_bounced_at", "modified_at"]
+        )
         return self.instance
 
 
@@ -289,6 +280,7 @@ class UserDeactivateSerializer(serializers.ModelSerializer):
         model = get_user_model()
         fields = ("is_active",)
 
+    @transaction.atomic
     def deactivate(self):
         self.instance.is_active = False
         self.instance.save(update_fields=["is_active"])
@@ -335,6 +327,42 @@ class UpdateEmailSerializer(serializers.Serializer):
             user=user, email=new_email, primary=False, verified=False
         )
         return email_address
+
+
+class AtomicPasswordSaveMixin:
+    @transaction.atomic
+    def save(self):
+        # Validation precedes save. Never overwrite a concurrent password
+        # change, deactivation or profile update with the earlier user object.
+        current = (
+            User.objects.select_for_update()
+            .filter(pk=self.user.pk, is_active=True)
+            .first()
+        )
+        if current is None or current.password != self.user.password:
+            raise ValidationError("Account changed. Please try again.")
+        self.set_password_form.user = current
+        # The User save signal revokes tokens in this same transaction. Leave
+        # the old session hash unchanged so Django also expires this session.
+        return self.set_password_form.save()
+
+
+class CustomPasswordChangeSerializer(
+    AtomicPasswordSaveMixin, PasswordChangeSerializer
+):
+    """Save a validated password change and revoke previous credentials."""
+
+    def validate_old_password(self, value):
+        # Validation must be read-only. The locked save replaces the hash.
+        if not check_password(value, self.user.password):
+            raise ValidationError("Invalid password")
+        return value
+
+
+class CustomPasswordResetConfirmSerializer(
+    AtomicPasswordSaveMixin, PasswordResetConfirmSerializer
+):
+    """Save a validated password reset and revoke previous credentials."""
 
 
 class CustomPasswordResetSerializer(PasswordResetSerializer):
