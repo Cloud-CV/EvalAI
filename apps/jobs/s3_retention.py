@@ -1,5 +1,6 @@
 import logging
 import os
+from copy import copy
 from urllib.parse import urlencode
 
 import boto3
@@ -119,6 +120,22 @@ def should_tag_submission_artifacts(submission):
     if not getattr(default_storage, "bucket_name", None):
         return False
     return True
+
+
+def attach_artifact_retention_tags(submission, field):
+    """Apply managed retention on the initial write, even if the worker stops."""
+    if not should_tag_submission_artifacts(submission):
+        return
+    # S3 reads per-upload headers from the storage instance. Never change
+    # the shared backend used by other users or phases.
+    storage = copy(field.storage)
+    storage.headers = {
+        **storage.headers,
+        "x-amz-tagging": encode_s3_tagging(
+            build_submission_artifact_s3_tags(submission)
+        ),
+    }
+    field.storage = storage
 
 
 def get_celery_queue_for_retention_tagging():

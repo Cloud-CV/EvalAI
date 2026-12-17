@@ -13,6 +13,7 @@ from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
 from jobs.constants import submission_status_to_exclude
+from jobs.fields import SubmissionFileField
 from participants.models import ParticipantTeam
 from rest_framework.exceptions import PermissionDenied
 
@@ -94,8 +95,8 @@ class Submission(TimeStampedModel):
     completed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     when_made_public = models.DateTimeField(null=True, blank=True)
     # Model to store submitted submission files by the user
-    input_file = models.FileField(upload_to=SubmissionArtifactFileName())
-    submission_input_file = models.FileField(
+    input_file = SubmissionFileField(upload_to=SubmissionArtifactFileName())
+    submission_input_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
         blank=True,
@@ -106,27 +107,27 @@ class Submission(TimeStampedModel):
     # Model to store large submission file (> 400 MB's) URLs submitted by the
     # user
     input_file_url = models.URLField(max_length=1000, null=True, blank=True)
-    stdout_file = models.FileField(
+    stdout_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
         blank=True,
     )
-    stderr_file = models.FileField(
+    stderr_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
         blank=True,
     )
-    environment_log_file = models.FileField(
+    environment_log_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
         blank=True,
     )
-    submission_result_file = models.FileField(
+    submission_result_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
         blank=True,
     )
-    submission_metadata_file = models.FileField(
+    submission_metadata_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
         blank=True,
@@ -166,6 +167,13 @@ class Submission(TimeStampedModel):
                 name="sub_phase_team_date_idx",
             ),
         ]
+
+    @property
+    def evaluation_attempt(self):
+        """A stable integer shared by the producer and worker for this run."""
+        if not self.rerun_resumed_at:
+            return 0
+        return round(self.rerun_resumed_at.timestamp() * 1_000_000)
 
     @property
     def execution_time(self):
@@ -286,3 +294,21 @@ class Submission(TimeStampedModel):
 
         submission_instance = super(Submission, self).save(*args, **kwargs)
         return submission_instance
+
+
+class EvaluationLease(models.Model):
+    """One renewable claim per local evaluation, independent of DB sessions."""
+
+    submission = models.OneToOneField(
+        Submission,
+        primary_key=True,
+        on_delete=models.CASCADE,
+        related_name="+",
+    )
+    owner = models.UUIDField()
+    expires_at = models.DateTimeField()
+    dispatch_attempt = models.BigIntegerField(null=True)
+    handed_off_for = models.DateTimeField(null=True)
+
+    class Meta:
+        app_label = "jobs"

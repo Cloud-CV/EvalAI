@@ -15,6 +15,7 @@ import time
 import traceback
 import zipfile
 from os.path import join
+from urllib.parse import urlsplit
 
 import requests
 
@@ -90,15 +91,16 @@ def download_and_extract_file(url, download_location):
     * `download_location` should include name of file as well.
     """
     try:
-        response = requests.get(url)
+        response = requests.get(url, timeout=(10, 60))
     except Exception as exc:
         # Signed URLs and request exception details may contain credentials.
         logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
-    if response and response.status_code == 200:
-        with open(download_location, "wb") as f:
-            f.write(response.content)
+    if response is None or response.status_code != 200:
+        raise RuntimeError("Worker file download failed")
+    with open(download_location, "wb") as f:
+        f.write(response.content)
 
 
 def download_and_extract_zip_file(url, download_location, extract_location):
@@ -177,6 +179,27 @@ def load_challenge():
     extract_challenge_data(challenge, phases)
 
 
+def _download_phase_annotation(challenge_pk, phase_pk, url=None):
+    create_dir(
+        PHASE_DATA_DIR.format(challenge_id=challenge_pk, phase_id=phase_pk)
+    )
+    if not url:
+        # Acquire the grant immediately before transfer, including on a retry.
+        grant = get_challenge_phases_by_challenge_pk(
+            challenge_pk, annotation_for=phase_pk
+        )
+        if isinstance(grant, list):
+            # Older servers return the full phase list.
+            grant = next(item for item in grant if item["id"] == phase_pk)
+        url = grant["test_annotation"]
+    name = os.path.basename(urlsplit(url).path)
+    path = PHASE_ANNOTATION_FILE_PATH.format(
+        challenge_id=challenge_pk, phase_id=phase_pk, annotation_file=name
+    )
+    download_and_extract_file(url, path)
+    PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk][phase_pk] = name
+
+
 def extract_challenge_data(challenge, phases):
     """
     * Expects a challenge object and an array of phase object
@@ -205,22 +228,21 @@ def extract_challenge_data(challenge, phases):
     create_dir(phase_data_base_directory)
 
     for phase in phases:
-        phase_data_directory = PHASE_DATA_DIR.format(
-            challenge_id=challenge.get("id"), phase_id=phase.get("id")
-        )
-        # create phase directory
-        create_dir(phase_data_directory)
-        annotation_file_url = phase.get("test_annotation")
-        annotation_file_name = os.path.basename(phase.get("test_annotation"))
-        PHASE_ANNOTATION_FILE_NAME_MAP[challenge.get("id")][
-            phase.get("id")
-        ] = annotation_file_name
-        annotation_file_path = PHASE_ANNOTATION_FILE_PATH.format(
-            challenge_id=challenge.get("id"),
-            phase_id=phase.get("id"),
-            annotation_file=annotation_file_name,
-        )
-        download_and_extract_file(annotation_file_url, annotation_file_path)
+        try:
+            _download_phase_annotation(
+                challenge["id"],
+                phase["id"],
+                None
+                if phase.get("request_annotation")
+                else phase.get("test_annotation"),
+            )
+        except Exception as exc:
+            logger.error(
+                "Annotation unavailable for challenge %s phase %s (%s)",
+                challenge["id"],
+                phase["id"],
+                type(exc).__name__,
+            )
     previous = EVALUATION_SCRIPTS.pop(challenge["id"], None)
     if previous:
         previous.close()
@@ -241,10 +263,26 @@ def process_submission_callback(body):
     try:
         logger.info("Received submission message")
         process_submission_message(body)
+        return True
     except Exception as exc:
         logger.error(
             "Failed to process submission message (%s)", type(exc).__name__
         )
+        return False
+
+
+def delivery_complete(submission, attempt):
+    return submission.get("status") in (
+        "finished",
+        "failed",
+        "cancelled",
+        "partially_evaluated",
+        "archived",
+    ) or (
+        attempt is not None
+        and "evaluation_attempt" in submission
+        and attempt != submission["evaluation_attempt"]
+    )
 
 
 def process_submission_message(message):
@@ -255,7 +293,9 @@ def process_submission_message(message):
     challenge_pk = int(message.get("challenge_pk"))
     phase_pk = message.get("phase_pk")
     submission_pk = message.get("submission_pk")
-    submission_instance = extract_submission_data(submission_pk)
+    submission_instance = extract_submission_data(
+        submission_pk, message.get("evaluation_attempt")
+    )
 
     # so that the further execution does not happen
     if not submission_instance:
@@ -268,7 +308,7 @@ def process_submission_message(message):
         raise
     user_annotation_file_path = join(
         SUBMISSION_DATA_DIR.format(submission_id=submission_pk),
-        os.path.basename(submission_instance.get("input_file")),
+        os.path.basename(urlsplit(submission_instance["input_file"]).path),
     )
     run_submission(
         challenge_pk,
@@ -279,7 +319,7 @@ def process_submission_message(message):
     )
 
 
-def extract_submission_data(submission_pk):
+def extract_submission_data(submission_pk, evaluation_attempt=None):
     """
     * Expects submission id and extracts input file for it.
     """
@@ -293,12 +333,16 @@ def extract_submission_data(submission_pk):
         # does not exist
         return
 
+    if delivery_complete(submission, evaluation_attempt):
+        return
     submission_input_file = submission.get("input_file")
 
     submission_data_directory = SUBMISSION_DATA_DIR.format(
         submission_id=submission.get("id")
     )
-    submission_input_file_name = os.path.basename(submission_input_file)
+    submission_input_file_name = os.path.basename(
+        urlsplit(submission_input_file).path
+    )
     submission_input_file_path = SUBMISSION_INPUT_FILE_PATH.format(
         submission_id=submission.get("id"),
         input_file=submission_input_file_name,
@@ -312,6 +356,7 @@ def extract_submission_data(submission_pk):
 
 def get_request_headers():
     headers = {"Authorization": "Token {}".format(AUTH_TOKEN)}
+    headers["X-EvalAI-Worker-Files"] = "1"
     return headers
 
 
@@ -333,18 +378,7 @@ def make_request(url, method, data=None):
             response = requests.put(url=url, headers=headers, data=data)
             response.raise_for_status()
         except requests.exceptions.RequestException:
-            # `response` is unbound when requests.put() itself raises, and the
-            # message used `{}` with the `%` operator, so this handler raised
-            # TypeError/NameError and masked the original failure. Match the
-            # PATCH/POST branches: logger.exception already logs the traceback.
-            logger.exception(
-                "The worker is not able to establish connection with EvalAI"
-            )
-            raise
-        except requests.exceptions.HTTPError:
-            logger.exception(
-                f"The request to URL {url} is failed due to {response.json()}"
-            )
+            logger.info("Failed to report submission result")
             raise
         return response.json()
 
@@ -357,11 +391,6 @@ def make_request(url, method, data=None):
                 "The worker is not able to establish connection with EvalAI"
             )
             raise
-        except requests.exceptions.HTTPError:
-            logger.info(
-                f"The request to URL {url} is failed due to {response.json()}"
-            )
-            raise
         return response.json()
 
     elif method == "POST":
@@ -371,11 +400,6 @@ def make_request(url, method, data=None):
         except requests.exceptions.RequestException:
             logger.info(
                 "The worker is not able to establish connection with EvalAI"
-            )
-            raise
-        except requests.exceptions.HTTPError:
-            logger.info(
-                f"The request to URL {url} is failed due to {response.json()}"
             )
             raise
         return response.json()
@@ -404,11 +428,25 @@ def get_submission_by_pk(submission_pk):
     return response
 
 
-def get_challenge_phases_by_challenge_pk(challenge_pk):
+def get_challenge_phases_by_challenge_pk(challenge_pk, annotation_for=None):
     url = URLS.get("get_challenge_phases_by_challenge_pk").format(challenge_pk)
+    if annotation_for is not None:
+        url += "?annotation_for={}".format(int(annotation_for))
     url = return_url_per_environment(url)
-    response = make_request(url, "GET")
-    return response
+    # Several workers can share a host's API budget. Retry only a rate
+    # limit and only this request, without restarting the archive transfer.
+    for retry in range(4):
+        try:
+            return make_request(url, "GET")
+        except requests.HTTPError as exc:
+            response = exc.response
+            if response is None or response.status_code != 429 or retry == 3:
+                raise
+            try:
+                delay = int(response.headers.get("Retry-After", "60"))
+            except (TypeError, ValueError):
+                delay = 60
+            time.sleep(min(120, max(1, delay)))
 
 
 def get_challenge_by_queue_name():
@@ -472,6 +510,8 @@ def run_submission(
     submission_output = None
     phase_pk = challenge_phase.get("id")
     submission_pk = submission.get("id")
+    if phase_pk not in PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk]:
+        _download_phase_annotation(challenge_pk, phase_pk)
     annotation_file_name = PHASE_ANNOTATION_FILE_NAME_MAP[challenge_pk][
         phase_pk
     ]
@@ -484,9 +524,12 @@ def run_submission(
         submission_id=submission.get("id")
     )
 
+    # Use the identity fetched with the input, never a later lookup.
+    attempt = submission.get("evaluation_attempt", 0)
     submission_data = {
         "submission_status": "running",
         "submission": submission_pk,
+        "evaluation_attempt": attempt,
     }
     update_submission_status(submission_data, challenge_pk)
     status = "running"
@@ -506,10 +549,15 @@ def run_submission(
         logger.info(
             "Sending submission {} for evaluation".format(submission_pk)
         )
-        # The API request runs with host credentials. Do not forward the
-        # host-only environment log link to the evaluator on retries.
-        metadata = submission.copy()
-        metadata.pop("environment_log_file", None)
+        # The worker downloads the input with host credentials. The evaluator
+        # receives the local path and must never inherit those download grants.
+        metadata = {
+            key: value
+            for key, value in submission.items()
+            if not key.endswith("_file") and key != "evaluation_attempt"
+        }
+        if remote_evaluation:
+            metadata["evaluation_attempt"] = attempt
         submission_output = EVALUATION_SCRIPTS[challenge_pk].evaluate(
             annotation_file_path,
             user_annotation_file_path,
@@ -534,6 +582,7 @@ def run_submission(
         submission_data = {
             "challenge_phase": phase_pk,
             "submission": submission_pk,
+            "evaluation_attempt": attempt,
             "submission_status": status,
             "stdout": stdout_content,
             "stderr": stderr_content,
@@ -555,6 +604,7 @@ def run_submission(
     submission_data = {
         "challenge_phase": phase_pk,
         "submission": submission_pk,
+        "evaluation_attempt": attempt,
         "submission_status": status,
         "stdout": stdout_content,
         "stderr": stderr_content,
@@ -592,16 +642,17 @@ def main():
             submission_pk = message_body.get("submission_pk")
             submission = get_submission_by_pk(submission_pk)
             if submission:
-                if submission.get("status") == "finished":
+                if delivery_complete(
+                    submission, message_body.get("evaluation_attempt")
+                ):
                     message_receipt_handle = message.get("receipt_handle")
                     delete_message_from_sqs_queue(message_receipt_handle)
-                elif submission.get("status") == "running":
-                    continue
-                else:
-                    message_receipt_handle = message.get("receipt_handle")
-                    process_submission_callback(message_body)
-                    # Let the queue know that the message is processed
-                    delete_message_from_sqs_queue(message_receipt_handle)
+                elif submission.get(
+                    "status"
+                ) != "running" and process_submission_callback(message_body):
+                    delete_message_from_sqs_queue(
+                        message.get("receipt_handle")
+                    )
         time.sleep(5)
         if killer.kill_now:
             break

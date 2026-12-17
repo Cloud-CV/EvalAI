@@ -325,8 +325,8 @@ def generate_presigned_url(file_key_on_s3, challenge_pk):
         )
         response_data = {"presigned_url": response}
         return response_data
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not sign upload")
         response_data = {"error": "Could not fetch presigned url."}
         return response_data
 
@@ -352,7 +352,6 @@ def generate_presigned_url_for_multipart_upload(
         create_multipart_upload_kwargs = {
             "Bucket": aws_keys["AWS_STORAGE_BUCKET_NAME"],
             "Key": file_key_on_s3,
-            "ACL": "public-read",
         }
         if s3_tags:
             from jobs.s3_retention import encode_s3_tagging
@@ -382,8 +381,8 @@ def generate_presigned_url_for_multipart_upload(
             "presigned_urls": presigned_urls,
             "upload_id": upload_id,
         }
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not start multipart upload")
         response_data = {"error": "Could not fetch presigned urls."}
     return response_data
 
@@ -414,8 +413,8 @@ def complete_s3_multipart_file_upload(
             MultipartUpload={"Parts": parts},
             UploadId=upload_id,
         )
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.error("Could not complete multipart upload")
         response_data = {"error": "Could not fetch presigned urls."}
     return response_data
 

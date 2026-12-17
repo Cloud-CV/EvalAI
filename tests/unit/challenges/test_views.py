@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+import secrets
 import shutil
 import zipfile
 from datetime import timedelta
@@ -6083,16 +6084,17 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
         )
         self.client.force_authenticate(user=self.user5)
         host = self.client.get(url).data["results"][0]
-        self.assertTrue(
-            host["environment_log_file"].endswith("environment.txt")
-        )
+        self.assertTrue(host["environment_log_file"])
+        self.assertNotIn("environment.txt", host["environment_log_file"])
 
         self.client.force_authenticate(user=self.user6)
         participant = self.client.get(url).data["results"][0]
         self.assertNotIn("environment_log_file", participant)
         for field in ("stdout_file", "stderr_file"):
             self.assertTrue(participant[field])
+            self.assertTrue(host[field])
             self.assertEqual(participant[field], host[field])
+            self.assertNotIn("ticket=", participant[field])
 
         self.client.force_authenticate(user=self.user7)
         response = self.client.get(url)
@@ -6375,8 +6377,33 @@ class DownloadAllSubmissionsFileTest(BaseAPITestClass):  # pylint: disable=too-m
                 },
             )
         )
-        response = self.client.get(self.url, {})
+        with self.settings(FRONTEND_ORIGIN="http://example.com/"):
+            response = self.client.get(self.url, {})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            f"http://example.com/web/submission-files?submission={self.submission.pk}&field=input_file",
+            response.content.decode("utf-8"),
+        )
+        self.assertNotIn(
+            self.submission.input_file.name.encode(), response.content
+        )
+        for hostname in (None, "django"):
+            with self.settings(HOSTNAME=hostname, FRONTEND_ORIGIN=None):
+                local = self.client.get(self.url)
+            self.assertIn(
+                b"http://localhost:8888/web/submission-files?", local.content
+            )
+
+    def test_bulk_exports_preload_the_challenge_for_authorization(self):
+        from challenges.queryset import get_submissions_queryset
+
+        rows = list(get_submissions_queryset(self.challenge_phase))
+        self.assertTrue(rows)
+        with self.assertNumQueries(0):
+            self.assertEqual(
+                rows[0].challenge_phase.challenge.creator_id,
+                self.challenge.creator_id,
+            )
 
     def test_download_all_submissions_for_host_with_custom_fields(self):
         self.url = (  # pylint: disable=attribute-defined-outside-init
@@ -7145,6 +7172,67 @@ class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
             verified=True,
         )
 
+    @override_settings(
+        SUBMISSION_FILE_STORAGE="settings.custom_storages.SubmissionStorage"
+    )
+    @mock.patch("challenges.views.worker_annotation_url")
+    def test_private_phase_list_never_advertises_a_public_annotation(
+        self, url
+    ):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertTrue(response.data)
+        for row in response.data:
+            self.assertIsNone(row["test_annotation"])
+            self.assertTrue(row["request_annotation"])
+        url.assert_not_called()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+        url.assert_not_called()
+
+    @mock.patch("challenges.views.worker_annotation_url")
+    def test_only_upgraded_host_workers_receive_private_annotations(self, url):
+        url.return_value = "https://files.invalid/annotation.json"
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        url.assert_not_called()
+        response = self.client.get(self.url, HTTP_X_EVALAI_WORKER_FILES="1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertTrue(response.data)
+        for row in response.data:
+            self.assertTrue(row["request_annotation"])
+            self.assertIsNone(row["test_annotation"])
+        url.assert_not_called()
+        phase_id = response.data[0]["id"]
+        query = {"annotation_for": phase_id}
+        self.assertEqual(self.client.get(self.url, query).status_code, 400)
+        for invalid in ("bad", "9999999999"):
+            response = self.client.get(
+                self.url,
+                {"annotation_for": invalid},
+                HTTP_X_EVALAI_WORKER_FILES="1",
+            )
+            self.assertEqual(response.status_code, 404)
+        url.assert_not_called()
+        response = self.client.get(
+            self.url, query, HTTP_X_EVALAI_WORKER_FILES="1"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertEqual(response.data, {"test_annotation": url.return_value})
+        self.assertEqual(url.call_args.args[0].pk, phase_id)
+        url.reset_mock()
+        self.client.force_authenticate(user=self.user1)
+        self.assertEqual(
+            self.client.get(
+                self.url, query, HTTP_X_EVALAI_WORKER_FILES="1"
+            ).status_code,
+            401,
+        )
+        url.assert_not_called()
+
     def test_get_challenge_phases_by_challenge_pk(self):
         expected = [
             {
@@ -7345,6 +7433,64 @@ class GetAWSCredentialsForParticipantTeamTest(BaseChallengePhaseClass):
 
 @mock_s3
 class PresignedURLAnnotationTest(BaseChallengePhaseClass):
+    @mock.patch("challenges.views.complete_s3_multipart_file_upload")
+    @mock.patch("challenges.views.generate_presigned_url_for_multipart_upload")
+    def test_annotation_completion_requires_the_private_upload_for_that_phase(
+        self, initiate, complete
+    ):
+        self.client.force_authenticate(user=self.challenge_host.user)
+        original = secrets.token_urlsafe(24)
+        initiate.return_value = {"upload_id": original, "presigned_urls": []}
+        complete.return_value = {}
+
+        def endpoint(action, phase):
+            return reverse_lazy(
+                f"challenges:{action}",
+                kwargs={"challenge_phase_pk": phase.pk},
+            )
+
+        phase = self.challenge_phase
+        start = endpoint("get_annotation_file_presigned_url", phase)
+        finish = endpoint("finish_annotation_file_upload", phase)
+        other = endpoint(
+            "finish_annotation_file_upload", self.private_challenge_phase
+        )
+        issued = self.client.post(start, {"file_name": "labels.txt"})
+        self.assertEqual(issued.status_code, status.HTTP_200_OK)
+        upload_id = issued.data["upload_id"]
+
+        def submit(url, value):
+            return self.client.post(
+                url, {"upload_id": value, "parts": "[]"}, format="json"
+            )
+
+        for url, invalid in (
+            (finish, original),
+            (finish, upload_id + "x"),
+            (finish, []),
+            (other, upload_id),
+        ):
+            denied = submit(url, invalid)
+            self.assertEqual(denied.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertNotIn(original, str(denied.data))
+            complete.assert_not_called()
+
+        previous = phase.test_annotation.name
+        phase.test_annotation.name = "test_annotations/replacement.txt"
+        phase.save(update_fields=["test_annotation"])
+        self.assertEqual(
+            submit(finish, upload_id).status_code, status.HTTP_400_BAD_REQUEST
+        )
+        complete.assert_not_called()
+        phase.test_annotation.name = previous
+        phase.save(update_fields=["test_annotation"])
+        accepted = submit(finish, upload_id)
+        self.assertEqual(accepted.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(accepted.data["upload_id"], upload_id)
+        complete.assert_called_once_with(
+            [], original, initiate.call_args[0][0], phase.challenge.pk
+        )
+
     @mock.patch("challenges.utils.get_aws_credentials_for_challenge")
     def test_get_annotation_presigned_url(self, mock_get_aws_creds):
         self.url = (  # pylint: disable=attribute-defined-outside-init

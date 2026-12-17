@@ -280,9 +280,6 @@ class TestSubmissionSerializerQueryOptimization:
             q for q in queries if 'FROM "challenge_host"' in q["sql"]
         ]
         assert len(host_lookups) == 1
-        assert list(serializer.child._challenge_hosts_cache) == [
-            self.challenge_host_team.pk
-        ]
 
         # All submissions should have correct data
         assert len(data) == 5

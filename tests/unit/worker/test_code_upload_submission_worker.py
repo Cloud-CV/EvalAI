@@ -3853,6 +3853,18 @@ class TestAwaitingScoring(unittest.TestCase):
     MODULE = "scripts.workers.code_upload_submission_worker"
 
     def test_is_awaiting_scoring(self):
+        self.assertTrue(
+            is_awaiting_scoring(
+                {"is_static_dataset_code_upload": True},
+                {"awaiting_scoring": True, "submission_input_file": None},
+            )
+        )
+        self.assertFalse(
+            is_awaiting_scoring(
+                {"is_static_dataset_code_upload": True},
+                {"awaiting_scoring": False, "submission_input_file": "old"},
+            )
+        )
         static = {"is_static_dataset_code_upload": True}
         handed_off = {
             "submission_input_file": "https://bucket/predictions.json"

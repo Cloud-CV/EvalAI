@@ -412,6 +412,7 @@ class TestHandleSubmissionResume(unittest.TestCase):
     ):
         # Set up mock objects
         mock_submission = mock.Mock()
+        mock_submission.evaluation_attempt = 123
         mock_submission.challenge_phase.challenge.is_docker_based = True
         mock_submission.challenge_phase.challenge.is_static_dataset_code_upload = False
         mock_submission.input_file.url = "http://example.com/input_file"
@@ -450,6 +451,7 @@ class TestHandleSubmissionResume(unittest.TestCase):
                 "challenge_pk": 3,
                 "phase_pk": 2,
                 "submission_pk": 1,
+                "evaluation_attempt": 123,
                 "is_static_dataset_code_upload_submission": False,
                 "submitted_image_uri": "http://example.com/image_uri",
             },

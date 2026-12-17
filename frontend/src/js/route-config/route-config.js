@@ -592,9 +592,10 @@
 
         var get_submission_related_files = {
             name: "get-submission-related-files",
-            url: "/web/submission-files?bucket&key",
+            url: "/web/submission-files?bucket&key&submission&field",
             controller: "SubmissionFilesCtrl",
             controllerAs: "submission_files",
+            authenticate: true
         };
 
         // call all states here
