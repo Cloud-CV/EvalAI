@@ -7,6 +7,7 @@ from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.base import ContentFile
+from django.core.management import CommandError, call_command
 from django.db import transaction
 from django.http import HttpRequest
 from django.utils import timezone
@@ -100,13 +101,29 @@ def download_file_and_publish_submission_message(
                     ]
                 )
 
-        queue_downloaded_submission(submission, pending_since)
-        logger.info("Message published to submission worker successfully!")
+        if queue_downloaded_submission(submission, pending_since):
+            logger.info("Message published to submission worker successfully!")
     except SoftTimeLimitExceeded:
         raise
     except Exception as exc:
         # HTTP exceptions and tracebacks can include a signed URL.
         logger.error("URL submission failed (%s)", type(exc).__name__)
+
+
+@app.task
+def verify_new_worker_activations():
+    """Verify workers first activated between releases, using this build."""
+    import os
+
+    revision = os.environ.get("EVALAI_GIT_REVISION")
+    if not revision or revision == "unknown":
+        return
+    try:
+        call_command("worker_rollout", "activate", commit_id=revision)
+    except CommandError:
+        logger.warning(
+            "Worker activation deferred. Check worker_rollout status."
+        )
 
 
 @app.task

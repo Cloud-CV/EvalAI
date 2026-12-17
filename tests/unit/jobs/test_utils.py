@@ -1327,12 +1327,14 @@ class TestComputeRemainingLimits(unittest.TestCase):
 
 
 class TestResponseIfSubmissionsPaused(unittest.TestCase):
-    def test_returns_none_when_not_paused(self):
-        challenge = MagicMock()
+    @patch("jobs.utils.PendingWorkerRollout.blocks", return_value=False)
+    def test_returns_none_when_not_paused(self, blocked):
+        challenge = MagicMock(pk=1)
         challenge.is_submission_paused = False
         phase = MagicMock()
         phase.is_submission_paused = False
         self.assertIsNone(response_if_submissions_paused(challenge, phase))
+        blocked.assert_called_once_with(challenge.pk)
 
     def test_challenge_paused_returns_406_body(self):
         challenge = MagicMock()

@@ -274,6 +274,10 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 # whose email bounced, and scout.tasks.send_daily_outreach, which emails
 # challenge organizers.
 CELERY_BEAT_SCHEDULE = {
+    "verify-new-worker-activations": {
+        "task": "jobs.tasks.verify_new_worker_activations",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Fails code-upload submissions stuck in a pending status, which would
     # otherwise keep their challenge's GPU node up, and alerts on challenges
     # with waiting submissions but no worker.

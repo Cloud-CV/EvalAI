@@ -1,5 +1,7 @@
 from __future__ import unicode_literals
 
+import uuid
+
 from base.models import TimeStampedModel, model_field_name
 from base.utils import RandomFileName, get_slug, is_model_field_changed
 from django.conf import settings
@@ -918,6 +920,261 @@ def handle_end_date_change_for_challenge(
             # Node scaling and ECS worker cleanup can fail independently.
             request_update(instance.pk, "eks")
         instance._original_end_date = instance.end_date
+
+
+class WorkerRecovery(models.Model):
+    """One active memory recovery per service, bounded by the invocation lifetime."""
+
+    challenge = models.OneToOneField(
+        Challenge, on_delete=models.CASCADE, related_name="+", primary_key=True
+    )
+    recovery_id = models.UUIDField()
+    source_task_def_arn = models.CharField(max_length=2048)
+    proposed_task_def_arn = models.CharField(
+        max_length=2048, blank=True, default=""
+    )
+    expires_at = models.DateTimeField()
+
+    @classmethod
+    def active(cls):
+        return cls.objects.filter(expires_at__gt=timezone.now())
+
+    @classmethod
+    def reconcile(cls, challenge, *, hold_id=None):
+        """Resolve a lost completion before replacing a worker or reservation.
+
+        The caller owns a rollout hold or the worker lock. Only retire the
+        proposal after verifying the service and checking the snapshot again.
+        """
+        from django.db import transaction
+
+        from .worker_queue import same_queue_source
+        from .worker_rollout import confirmed_replacement, worker_config
+
+        recovery = (
+            cls.objects.filter(
+                challenge=challenge, expires_at__lte=timezone.now()
+            )
+            .exclude(proposed_task_def_arn="")
+            .first()
+        )
+        if not recovery:
+            return True
+        if recovery.source_task_def_arn != challenge.task_def_arn:
+            return False
+        try:
+            sizing = confirmed_replacement(
+                challenge, recovery.proposed_task_def_arn, allow_original=True
+            )
+        except Exception:
+            # Keep the proposal and never propagate provider diagnostics.
+            return False
+        with transaction.atomic():
+            current = Challenge.objects.select_for_update().get(
+                pk=challenge.pk
+            )
+            if (
+                current.is_disabled
+                or not same_queue_source(challenge, current)
+                or worker_config(current, "") != worker_config(challenge, "")
+            ):
+                return False
+            if (
+                hold_id is not None
+                and not PendingWorkerRollout.objects.filter(
+                    pk=hold_id, challenge=current
+                ).exists()
+            ):
+                return False
+            removed, _ = cls.objects.filter(
+                pk=recovery.pk,
+                recovery_id=recovery.recovery_id,
+                source_task_def_arn=current.task_def_arn,
+                proposed_task_def_arn=recovery.proposed_task_def_arn,
+                expires_at__lte=timezone.now(),
+            ).delete()
+            if not removed:
+                return False
+            if sizing is not None:
+                challenge.task_def_arn = recovery.proposed_task_def_arn
+                challenge.worker_memory, challenge.worker_cpu_cores = sizing
+                Challenge.objects.filter(pk=current.pk).update(
+                    task_def_arn=challenge.task_def_arn,
+                    worker_memory=challenge.worker_memory,
+                    worker_cpu_cores=challenge.worker_cpu_cores,
+                )
+        return True
+
+
+class WorkerDeployment(models.Model):
+    """A preparation has its own identity even when the revision is retried."""
+
+    commit_id = models.CharField(max_length=40)
+    checking = models.BooleanField(default=True)
+
+    @classmethod
+    def latest(cls):
+        return cls.objects.order_by("-pk").first()
+
+    def receipts(self):
+        return VerifiedWorker.objects.filter(
+            deployment=self,
+            fingerprint=worker_identity("challenge__"),
+        )
+
+    def unverified(self):
+        return active_worker_challenges().exclude(
+            pk__in=self.receipts().values("challenge_id")
+        )
+
+
+def worker_identity(prefix=""):
+    """Compare worker selection even after bulk updates that bypass signals.
+
+    Use the same PostgreSQL expression on both reads. Keep only a digest,
+    never a second copy of a custom image URL. Resource scaling and memory
+    recovery may legitimately replace a managed task definition.
+    """
+    fields = (
+        "queue",
+        "use_host_sqs",
+        "remote_evaluation",
+        "uses_ec2_worker",
+        "ec2_instance_id",
+        "worker_image_url",
+        "worker_python_version",
+        "is_docker_based",
+        "is_static_dataset_code_upload",
+    )
+    return models.Func(
+        *(prefix + field for field in fields),
+        models.Case(
+            models.When(
+                **{prefix + "use_host_sqs": True},
+                then=models.F(prefix + "queue_aws_region"),
+            )
+        ),
+        template="encode(sha256(convert_to(jsonb_build_array(%(expressions)s)::text, 'UTF8')), 'hex')",
+        output_field=models.CharField(max_length=64),
+    )
+
+
+def worker_fingerprint(challenge_id):
+    return (
+        Challenge.objects.annotate(fingerprint=worker_identity())
+        .values_list("fingerprint", flat=True)
+        .get(pk=challenge_id)
+    )
+
+
+class VerifiedWorker(models.Model):
+    """Latest verified deployment and managed image digests per challenge."""
+
+    challenge = models.OneToOneField(
+        Challenge, primary_key=True, on_delete=models.CASCADE, related_name="+"
+    )
+    deployment = models.ForeignKey(WorkerDeployment, on_delete=models.CASCADE)
+    images = JSONField(default=dict)
+    fingerprint = models.CharField(max_length=64)
+    queue_fingerprint = models.CharField(max_length=64, blank=True, default="")
+
+
+def active_worker_challenges():
+    return Challenge.objects.filter(
+        models.Q(approved_by_admin=True)
+        | models.Q(workers__isnull=False)
+        | models.Q(task_def_arn__gt=""),
+        is_disabled=False,
+        end_date__gt=timezone.now(),
+    )
+
+
+class PendingWorkerStart(models.Model):
+    """EKS is ready. Only the code-upload service still needs to start."""
+
+    challenge = models.OneToOneField(
+        Challenge, primary_key=True, on_delete=models.CASCADE, related_name="+"
+    )
+    request_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    create_fingerprint = models.CharField(
+        max_length=32, blank=True, default=""
+    )
+    service_name = models.CharField(max_length=255, blank=True, default="")
+    last_attempt = models.DateTimeField(default=timezone.now)
+
+
+class PendingWorkerRollout(models.Model):
+    """Block new work independently of the host's challenge and phase settings."""
+
+    challenge = models.OneToOneField(
+        Challenge, on_delete=models.CASCADE, related_name="+"
+    )
+    commit_id = models.CharField(max_length=40)
+    activation_pending = models.BooleanField(default=False)
+    confirmation_fingerprint = models.CharField(
+        max_length=64, blank=True, default=""
+    )
+
+    @classmethod
+    def blocks(cls, challenge_id, *, accepted=False, queue=None):
+        return (
+            cls.requires_verification(
+                challenge_id, accepted=accepted, queue=queue
+            )
+            or PendingWorkerStart.objects.filter(
+                challenge_id=challenge_id
+            ).exists()
+        )
+
+    @classmethod
+    def requires_verification(
+        cls, challenge_id, *, accepted=False, queue=None
+    ):
+        if cls.objects.filter(challenge_id=challenge_id).exists():
+            return True
+        # A challenge can become eligible even after the final deployment
+        # query. Keep the receipt requirement until the next preparation.
+        latest = WorkerDeployment.latest()
+        if latest is None:
+            return False
+        destination = (
+            latest.receipts()
+            .filter(challenge_id=challenge_id)
+            .values_list("queue_fingerprint", flat=True)
+            .first()
+        )
+        if destination == "":
+            return False
+        if destination:
+            from .worker_queue import QueueUnavailable, queue_fingerprint
+
+            try:
+                if destination == queue_fingerprint(
+                    Challenge.objects.get(pk=challenge_id), queue
+                ):
+                    return False
+            except (Challenge.DoesNotExist, QueueUnavailable):
+                # A transient lookup failure can be retried without replacing
+                # a valid confirmation.
+                return True
+        if accepted:
+            # The caller holds the shared publication lock. An outbox retry
+            # can be the first contact after expiry. Make it selectable by
+            # deploy without scanning every submission on the intake path.
+            cls.objects.get_or_create(
+                challenge_id=challenge_id,
+                defaults={
+                    "commit_id": latest.commit_id,
+                    # A retry can arrive before the scheduler discovers
+                    # a new worker. Only that first check is automatic.
+                    "activation_pending": not latest.checking
+                    and not VerifiedWorker.objects.filter(
+                        challenge_id=challenge_id, deployment=latest
+                    ).exists(),
+                },
+            )
+            return True
+        return active_worker_challenges().filter(pk=challenge_id).exists()
 
 
 class DatasetSplit(TimeStampedModel):

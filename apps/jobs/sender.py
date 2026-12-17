@@ -5,14 +5,38 @@ import logging
 import uuid
 
 from base.utils import get_or_create_sqs_queue, send_slack_notification
-from challenges.models import Challenge
+from challenges.models import Challenge, PendingWorkerRollout, WorkerDeployment
 
 from .utils import get_submission_model
 
 logger = logging.getLogger(__name__)
 
 
-def publish_submission_message(message, *, notify=True):
+def prepare_submission_dispatch(challenge):
+    """Pin the destination under the publication lock before changing state.
+
+    The returned keyword arguments stay in this process, outside the SQS
+    payload. None defers the operation before any status change or upload.
+    """
+    if not WorkerDeployment.objects.exists():
+        return None if PendingWorkerRollout.blocks(challenge.pk) else {}
+    current = Challenge.objects.get(pk=challenge.pk)
+    queue = None
+    if current.use_host_sqs:
+        from base.utils import get_sqs_queue
+
+        try:
+            queue = get_sqs_queue(current.queue, current)
+        except Exception:
+            return None
+        if queue is None:
+            return None
+    if PendingWorkerRollout.blocks(current.pk, queue=queue):
+        return None
+    return {"destination": (current, queue)}
+
+
+def publish_submission_message(message, *, notify=True, destination=None):
     """
     Publish a submission evaluation message to the challenge SQS queue.
 
@@ -47,18 +71,34 @@ def publish_submission_message(message, *, notify=True):
         Returns SQS response
     """
 
-    try:
-        challenge = Challenge.objects.get(pk=message["challenge_pk"])
-    except Challenge.DoesNotExist:
-        logger.exception(
-            "Challenge does not exist for the given id {}".format(
-                message["challenge_pk"]
+    queue = None
+    if destination is not None:
+        challenge, queue = destination
+        if challenge.pk != message["challenge_pk"]:
+            raise ValueError("Mismatched submission destination.")
+    else:
+        try:
+            challenge = Challenge.objects.get(pk=message["challenge_pk"])
+        except Challenge.DoesNotExist:
+            logger.exception(
+                "Challenge does not exist for the given id {}".format(
+                    message["challenge_pk"]
+                )
             )
-        )
-        return
+            return
     queue_name = challenge.queue
     slack_url = challenge.slack_webhook_url if notify else None
-    queue = get_or_create_sqs_queue(queue_name, challenge)
+    if queue is None:
+        queue = get_or_create_sqs_queue(queue_name, challenge)
+    # Outbox callers can retain a retry mark on a late routing change.
+    if (
+        destination is None
+        and challenge.use_host_sqs is True
+        and PendingWorkerRollout.blocks(
+            challenge.pk, accepted=True, queue=queue
+        )
+    ):
+        raise RuntimeError("The destination queue requires verification.")
     # FIFO grouping and Slack both need the submission; load once.
     submission = None
     if queue_name.endswith(".fifo") or slack_url:

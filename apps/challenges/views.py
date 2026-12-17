@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from os.path import basename, isfile, join
 
@@ -69,6 +70,7 @@ from django.db import transaction
 from django.db.models import Count, Prefetch
 from django.http import HttpResponse
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.views.decorators.cache import never_cache
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -152,9 +154,11 @@ from .models import (
     ChallengeSponsor,
     ChallengeTemplate,
     LeaderboardData,
+    PendingWorkerRollout,
     PWCChallengeLeaderboard,
     StarChallenge,
     UserInvitation,
+    WorkerRecovery,
 )
 from .permissions import IsChallengeCreator
 from .queryset import get_submissions_queryset
@@ -3903,12 +3907,18 @@ def scale_resources_by_challenge_pk(request, challenge_pk):
         and worker_memory == 2048
     ):
         response = scale_resources(challenge, worker_cpu_cores, worker_memory)
+        if (
+            response["ResponseMetadata"]["HTTPStatusCode"]
+            == status.HTTP_409_CONFLICT
+        ):
+            return Response(
+                {"error": response["Error"]}, status=status.HTTP_409_CONFLICT
+            )
         if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
+            error = response.get("Error")
             if (
-                response.get(
-                    "Error", {"Message": "No error", "Code": "No error"}
-                ).get("Code", "No error code")
-                == "ClientException"
+                isinstance(error, dict)
+                and error.get("Code") == "ClientException"
             ):
                 response_data = {
                     "error": "Challenge workers are inactive or do not exist."
@@ -5744,6 +5754,7 @@ def update_challenge_attributes(request):
         "sqs_retention_period",
     }
 
+    fields = set()
     for key, value in request.data.items():
         if key == "challenge_pk":
             continue
@@ -5753,11 +5764,20 @@ def update_challenge_attributes(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         setattr(challenge, key, value)
+        fields.add(key)
 
+    # An unrelated edit must not restore old capacity, task settings or
+    # diagnostics loaded before an in-flight worker operation completed.
+    if "title" in fields:
+        fields.add("slug")
     try:
-        challenge.save()
-    except Exception as e:
-        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        if fields:
+            challenge.save(update_fields=fields | {"modified_at"})
+    except Exception:
+        return Response(
+            {"error": "Unable to update challenge attributes."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     response_data = {
         "message": f"Challenge attributes updated successfully for challenge with primary key {challenge_pk}!"
@@ -5824,11 +5844,21 @@ def modify_leaderboard_data(request):
         return Response(response_data, status=status.HTTP_200_OK)
 
 
-def _authenticate_lambda_request(request):
+def _authenticate_lambda_request(request, *, worker_recovery=False):
     """
     Authenticate internal Lambda requests via shared bearer token.
     """
     expected_token = os.environ.get("LAMBDA_AUTH_TOKEN")
+    if worker_recovery:
+        dedicated = os.environ.get("WORKER_RECOVERY_AUTH_TOKEN")
+        if not dedicated or constant_time_compare(
+            dedicated, expected_token or ""
+        ):
+            return Response(
+                {"error": "Worker recovery is not configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        expected_token = dedicated
     if not expected_token:
         return Response(
             {"error": "Server misconfiguration: LAMBDA_AUTH_TOKEN not set."},
@@ -5843,7 +5873,7 @@ def _authenticate_lambda_request(request):
         )
 
     token = auth_header[len("Bearer ") :]
-    if token != expected_token:
+    if not constant_time_compare(token, expected_token):
         return Response(
             {"error": "Invalid auth token."},
             status=status.HTTP_403_FORBIDDEN,
@@ -6028,6 +6058,7 @@ def get_autoscale_eligible_challenges(request):
 @throttle_classes([])
 @permission_classes(())
 @authentication_classes(())
+@transaction.atomic
 def update_evaluation_module_error(request, challenge_pk):
     """
     Internal API endpoint for Lambda functions to update evaluation_module_error
@@ -6037,25 +6068,108 @@ def update_evaluation_module_error(request, challenge_pk):
     Used by the OOM handler Lambda to notify challenge hosts when a worker
     is killed due to OutOfMemoryError.
     """
-    auth_error = _authenticate_lambda_request(request)
+    if not isinstance(request.data, Mapping):
+        return Response(status=status.HTTP_400_BAD_REQUEST)
+    starting = "remaining_ms" in request.data
+    proposing = "proposed_task_def_arn" in request.data
+    recovery_request = starting or proposing or "recovery_id" in request.data
+    auth_error = _authenticate_lambda_request(
+        request, worker_recovery=recovery_request
+    )
     if auth_error:
         return auth_error
 
-    # Validate request body
     error_message = request.data.get("evaluation_module_error")
-    if error_message is None:
+    recovery_id = request.data.get("recovery_id")
+    if recovery_request:
+        try:
+            recovery_id = uuid.UUID(str(recovery_id))
+        except ValueError:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+    if not starting and not proposing and error_message is None:
         return Response(
             {"error": "evaluation_module_error field is required."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
     try:
-        challenge = Challenge.objects.get(pk=challenge_pk)
+        challenge = Challenge.objects.select_for_update().get(pk=challenge_pk)
     except Challenge.DoesNotExist:
         return Response(
             {"error": f"Challenge with pk {challenge_pk} not found."},
             status=status.HTTP_404_NOT_FOUND,
         )
+
+    # The deployment command takes this same challenge lock before it
+    # establishes a hold. One writer can own the ECS change at a time.
+    if starting:
+        from .worker_changes import reserve_worker_changes
+
+        remaining = request.data["remaining_ms"]
+        if type(remaining) is not int or not 0 < remaining <= 7200000:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        if (
+            not challenge.task_def_arn
+            or challenge.is_disabled
+            or not reserve_worker_changes([challenge.pk])
+            or PendingWorkerRollout.blocks(challenge.pk)
+            or WorkerRecovery.active().filter(challenge=challenge).exists()
+        ):
+            return Response(status=status.HTTP_409_CONFLICT)
+        source = request.data.get("source_task_def_arn")
+        # Even an event for the stored source can predate a replacement
+        # applied by an invocation whose callback never arrived.
+        if (
+            not WorkerRecovery.reconcile(challenge)
+            or source != challenge.task_def_arn
+        ):
+            return Response(status=status.HTTP_409_CONFLICT)
+        WorkerRecovery.objects.update_or_create(
+            challenge=challenge,
+            defaults={
+                "recovery_id": recovery_id,
+                "source_task_def_arn": challenge.task_def_arn,
+                "proposed_task_def_arn": "",
+                "expires_at": timezone.now()
+                + timedelta(milliseconds=remaining, minutes=1),
+            },
+        )
+        return Response({"reserved": True})
+
+    if recovery_id is not None:
+        current = WorkerRecovery.active().filter(
+            challenge=challenge,
+            recovery_id=recovery_id,
+            source_task_def_arn=challenge.task_def_arn,
+        )
+        if proposing:
+            target = request.data["proposed_task_def_arn"]
+            if (
+                not isinstance(target, str)
+                or not target
+                or len(target) > 2048
+                or target == challenge.task_def_arn
+            ):
+                return Response(status=status.HTTP_400_BAD_REQUEST)
+            if not current.filter(
+                proposed_task_def_arn__in=("", target)
+            ).update(proposed_task_def_arn=target):
+                return Response(status=status.HTTP_409_CONFLICT)
+            return Response({"recorded": True})
+        if request.data.get("task_def_arn") is not None:
+            current = current.exclude(proposed_task_def_arn="").filter(
+                proposed_task_def_arn=request.data["task_def_arn"]
+            )
+        # A failed ECS response does not establish that the change failed.
+        # Retain any proposal until completion or expiry for reconciliation.
+        elif current.exclude(proposed_task_def_arn="").exists():
+            current = None
+        if current is not None and not current.delete()[0]:
+            return Response(status=status.HTTP_409_CONFLICT)
+    elif request.data.get("task_def_arn") is not None:
+        # A delayed response from an older Lambda cannot overwrite a
+        # verified definition, even after its rollout hold has cleared.
+        return Response(status=status.HTTP_409_CONFLICT)
 
     redact = WorkerLogRedactor(
         (challenge.aws_access_key_id, challenge.aws_secret_access_key)
@@ -6123,6 +6237,13 @@ def clear_challenge_worker_state(request, challenge_pk):
         return _cleared_worker_response(challenge)
 
     challenge.workers = None
+    if WorkerRecovery.active().filter(challenge=challenge).exists():
+        return Response(status=status.HTTP_409_CONFLICT)
+    WorkerRecovery.objects.filter(
+        challenge=challenge,
+        source_task_def_arn=challenge.task_def_arn,
+        expires_at__lte=timezone.now(),
+    ).delete()
     challenge.task_def_arn = ""
     challenge.save(update_fields=["workers", "task_def_arn"])
     return _cleared_worker_response(challenge)

@@ -10,6 +10,7 @@ from datetime import timedelta
 from os.path import join
 from smtplib import SMTPException
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import boto3
 import mock
@@ -8865,6 +8866,42 @@ class TestUpdateChallengeAttributes(BaseAPITestClass):
 
 
 class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
+    def reserve_worker_recovery(self, client):
+        value = str(uuid4())
+        identity = mock.patch.dict(
+            os.environ, WORKER_RECOVERY_AUTH_TOKEN=value
+        )
+        identity.start()
+        self.addCleanup(identity.stop)
+        header = f"Bearer {value}"
+        client.credentials(HTTP_AUTHORIZATION=header)
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            task_def_arn="original"
+        )
+        recovery_id = str(uuid4())
+        reservation = client.patch(
+            self.url,
+            {
+                "recovery_id": recovery_id,
+                "source_task_def_arn": "original",
+                "remaining_ms": 60000,
+            },
+            format="json",
+        )
+        self.assertEqual(reservation.status_code, status.HTTP_200_OK)
+        proposal = client.patch(
+            self.url,
+            {
+                "recovery_id": recovery_id,
+                "proposed_task_def_arn": self.replacement,
+            },
+            format="json",
+        )
+        self.assertEqual(proposal.status_code, status.HTTP_200_OK)
+        return recovery_id
+
+    replacement = "updated-definition"
+
     def setUp(self):
         super().setUp()
         self.url = reverse_lazy(
@@ -8980,10 +9017,11 @@ class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
             response = client.patch(
                 self.url,
                 {
+                    "recovery_id": self.reserve_worker_recovery(client),
                     "evaluation_module_error": "OOM auto-retry: 2048 -> 3072 MB",
                     "worker_memory": 3072,
                     "worker_cpu_cores": 512,
-                    "task_def_arn": "arn:aws:ecs:us-east-1:123:task-def/worker:2",
+                    "task_def_arn": self.replacement,
                 },
                 format="json",
             )
@@ -8994,7 +9032,7 @@ class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
         self.assertEqual(self.challenge.worker_cpu_cores, 512)
         self.assertEqual(
             self.challenge.task_def_arn,
-            "arn:aws:ecs:us-east-1:123:task-def/worker:2",
+            self.replacement,
         )
 
     def test_partial_worker_config_update(self):
