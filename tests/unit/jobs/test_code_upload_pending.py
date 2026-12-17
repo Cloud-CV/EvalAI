@@ -1140,7 +1140,7 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
         self, mock_slack, mock_failures
     ):
         # The second run no longer sees the failure: it is kept for it.
-        mock_failures.side_effect = [(True, QUOTA_FAILURE), (True, None)]
+        mock_failures.side_effect = [(True, QUOTA_FAILURE), (False, None)]
         self.make_submission(Submission.SUBMITTED)
 
         with mock.patch(
@@ -1293,16 +1293,51 @@ class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
 
         self.assertEqual(mock_slack.call_count, 2)
 
+    def test_a_failed_resend_does_not_extend_how_long_the_alert_is_kept(
+        self, mock_slack, mock_failures
+    ):
+        # An alert Slack refuses for the whole interval is dropped then, not
+        # sent hours late.
+        self.make_submission(Submission.SUBMITTED)
+        mock_failures.side_effect = [
+            (True, QUOTA_FAILURE),
+            (False, None),
+            (False, None),
+        ]
+        mock_slack.return_value = None
+        key = "spot-launch-failure-alert-undelivered-{}".format(
+            self.challenge.pk
+        )
+
+        with mock.patch("jobs.tasks.cache", wraps=cache) as spy:
+            alert_on_failed_spot_launches()
+            kept = [c for c in spy.set.call_args_list if c.args[0] == key]
+            # The resend fails to be written, then Slack refuses it.
+            with mock.patch(
+                "jobs.tasks._has_on_demand_fallback",
+                side_effect=DatabaseError("connection lost"),
+            ), mock.patch("jobs.tasks.logger"):
+                alert_on_failed_spot_launches()
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(
+            [c for c in spy.set.call_args_list if c.args[0] == key], kept
+        )
+        self.assertEqual(cache.get(key), QUOTA_FAILURE)
+        self.assertEqual(mock_slack.call_count, 2)
+
     def test_an_alert_slack_refused_is_sent_after_its_failures_age_out(
         self, mock_slack, mock_failures
     ):
         # Auto Scaling can leave more than the lookback between two failed
         # launches, so the run after a refused post may see no failure.
         self.make_submission(Submission.SUBMITTED)
+        # With none in the lookback, the reader settles nothing.
         mock_failures.side_effect = [
             (True, QUOTA_FAILURE),
-            (True, None),
-            (True, None),
+            (False, None),
+            (False, None),
         ]
         mock_slack.side_effect = [None, mock.Mock(ok=True)]
 

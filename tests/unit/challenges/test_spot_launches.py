@@ -7,9 +7,11 @@ sign was submissions moving to On-Demand one by one.
 
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
+from unittest.mock import call as mock_call
 
 from botocore.exceptions import ClientError
 from challenges.aws_utils import (
+    SPOT_QUOTA_EXCEEDED_TTL_SECONDS,
     get_failed_spot_launches,
     get_spot_quota_exceeded,
     read_spot_launch_failures,
@@ -108,7 +110,7 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
         )
         self.assertTrue(failures["quota_refused"])
         self.autoscaling.describe_scaling_activities.assert_called_once_with(
-            AutoScalingGroupName="spot-asg", MaxRecords=50
+            AutoScalingGroupName="spot-asg", MaxRecords=100
         )
         self.eks.describe_nodegroup.assert_called_once_with(
             clusterName="cluster", nodegroupName="main-nodegroup"
@@ -142,13 +144,107 @@ class TestGetFailedSpotLaunches(SimpleTestCase):
             activity(12, "Failed", SHORTAGE),
         )
 
-        self.assertFalse(failures["quota_refused"])
+        # False clears a recorded refusal; None would keep it.
+        self.assertIs(failures["quota_refused"], False)
         self.assertIn("MaxSpotInstanceCountExceeded", failures["error_codes"])
 
     def test_ambiguous_failures_alone_tell_nothing_about_the_quota(self):
         failures = self.failures(activity(12, "Failed", CAPACITY))
 
         self.assertIsNone(failures["quota_refused"])
+
+    def test_a_success_ends_a_refusal_an_ambiguous_failure_cannot_renew(self):
+        # The quota allowed a node at the success, whatever came before it.
+        failures = self.failures(
+            activity(28, "Failed", QUOTA),
+            activity(20, "Successful"),
+            activity(12, "Failed", CAPACITY),
+        )
+
+        self.assertIs(failures["quota_refused"], False)
+        self.assertEqual(failures["count"], 1)
+
+    def test_a_cancelled_launch_that_names_its_error_failed(self):
+        # AWS marks a failed launch Failed or Cancelled.
+        failures = self.failures(
+            activity(20, "Failed", CAPACITY),
+            activity(12, "Cancelled", QUOTA),
+        )
+
+        self.assertEqual(failures["count"], 2)
+        self.assertEqual(failures["reason"], QUOTA)
+        self.assertTrue(failures["quota_refused"])
+
+    def test_a_cancellation_alone_is_not_a_failure(self):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [
+                activity(2, "Cancelled", "Launch cancelled."),
+                activity(9, "Failed", QUOTA),
+            ]
+        }
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+
+        failures = self.failures(
+            activity(20, "Failed", QUOTA),
+            activity(12, "Cancelled", ""),
+            activity(4, "Failed", QUOTA),
+        )
+        self.assertEqual(failures["count"], 2)
+
+    def test_launches_on_later_pages_are_read(self):
+        # AWS may return fewer activities than asked for while more remain.
+        self.autoscaling.describe_scaling_activities.side_effect = [
+            {
+                "Activities": [activity(5, "Failed", "", kind="Terminating")],
+                "NextToken": "page-2",
+            },
+            {"Activities": [], "NextToken": "page-3"},
+            {"Activities": [activity(12, "Failed", QUOTA)]},
+        ]
+
+        failures = get_failed_spot_launches(self.challenge, SINCE)
+
+        self.assertEqual(failures["count"], 1)
+        self.assertTrue(failures["quota_refused"])
+        self.assertEqual(
+            self.autoscaling.describe_scaling_activities.call_args_list[-1],
+            mock_call(
+                AutoScalingGroupName="spot-asg",
+                MaxRecords=100,
+                NextToken="page-3",
+            ),
+        )
+
+    def test_pages_before_the_window_are_not_read(self):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [
+                activity(12, "Failed", QUOTA),
+                activity(45, "Successful"),
+            ],
+            "NextToken": "page-2",
+        }
+
+        failures = get_failed_spot_launches(self.challenge, SINCE)
+
+        self.assertEqual(failures["count"], 1)
+        self.autoscaling.describe_scaling_activities.assert_called_once()
+
+    @patch("challenges.aws_utils.logger")
+    def test_more_activities_than_are_read_settle_nothing(self, mock_logger):
+        self.autoscaling.describe_scaling_activities.return_value = {
+            "Activities": [activity(5, "Failed", QUOTA)],
+            "NextToken": "more",
+        }
+
+        self.assertEqual(
+            read_spot_launch_failures(self.challenge, SINCE), (False, None)
+        )
+        self.assertEqual(
+            self.autoscaling.describe_scaling_activities.call_count, 5
+        )
+        mock_logger.warning.assert_called_once()
 
     def test_launches_that_cannot_be_read_are_told_apart(self):
         self.autoscaling.describe_scaling_activities.side_effect = ClientError(
@@ -292,6 +388,13 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
 
     def setUp(self):
         cache.clear()
+        # Just after the readings these tests record.
+        patcher = patch(
+            "django.utils.timezone.now",
+            return_value=LATER + timedelta(minutes=1),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def failures(self, quota_refused):
         return {
@@ -338,6 +441,24 @@ class TestSpotQuotaExceededRecord(SimpleTestCase):
         record_spot_launch_failures(2320, self.failures(True), LATER)
         record_spot_launch_failures(2320, None, NOW)
         self.assertEqual(get_spot_quota_exceeded(2320), QUOTA)
+
+    def test_a_reading_as_old_as_the_record_lasts_is_not_recorded(self):
+        # A later run's record may have come and expired since it was read.
+        now = LATER + timedelta(minutes=1)
+
+        record_spot_launch_failures(
+            2319,
+            self.failures(True),
+            now - timedelta(seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS),
+        )
+        self.assertIsNone(get_spot_quota_exceeded(2319))
+
+        record_spot_launch_failures(
+            2319,
+            self.failures(True),
+            now - timedelta(seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS - 1),
+        )
+        self.assertEqual(get_spot_quota_exceeded(2319), QUOTA)
 
     def test_a_newer_reading_replaces_an_older_one(self):
         record_spot_launch_failures(2319, self.failures(True), NOW)

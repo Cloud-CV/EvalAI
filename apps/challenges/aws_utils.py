@@ -5076,6 +5076,55 @@ SPOT_QUOTA_ERROR_CODE = "MaxSpotInstanceCountExceeded"
 # failed with UnfulfillableCapacity and MaxSpotInstanceCountExceeded by turns.
 _AMBIGUOUS_SPOT_ERROR_CODES = frozenset(["UnfulfillableCapacity"])
 
+# The most pages of an Auto Scaling group's activities read at once, of up to
+# 100 each: far more than a nodegroup records in the half hour the alert
+# task reads back.
+_MAX_SCALING_ACTIVITY_PAGES = 5
+
+
+def _read_scaling_activities(autoscaling_client, group_name, since):
+    """
+    Return an Auto Scaling group's activities back to a time, or None.
+
+    AWS lists them newest first, in pages that may hold fewer than asked for
+    while more remain, so pages are read until one reaches back before
+    `since` or none is left. None when they go on past
+    _MAX_SCALING_ACTIVITY_PAGES pages.
+    """
+    activities = []
+    request = {"AutoScalingGroupName": group_name, "MaxRecords": 100}
+    for _ in range(_MAX_SCALING_ACTIVITY_PAGES):
+        page = autoscaling_client.describe_scaling_activities(**request)
+        activities.extend(page["Activities"])
+        oldest = (
+            page["Activities"][-1].get("StartTime")
+            if page["Activities"]
+            else None
+        )
+        if not page.get("NextToken") or (oldest and oldest < since):
+            return activities
+        request["NextToken"] = page["NextToken"]
+    return None
+
+
+def _launch_failed(activity):
+    """
+    Return whether an Auto Scaling launch activity failed.
+
+    AWS marks a failed launch Failed or Cancelled, with the cause in its
+    status message. A cancelled one counts only when that message names an
+    AWS error: a cancellation alone does not say why.
+    """
+    status = activity.get("StatusCode")
+    return status == "Failed" or (
+        status == "Cancelled"
+        and bool(
+            _SCALING_ACTIVITY_ERROR_CODE.search(
+                activity.get("StatusMessage") or ""
+            )
+        )
+    )
+
 
 def get_failed_spot_launches(challenge_obj, since):
     """
@@ -5100,7 +5149,9 @@ def get_failed_spot_launches(challenge_obj, since):
             error_codes {list} -- the AWS error codes they name, sorted
             quota_refused {bool or None} -- whether the latest of them that
                 tells a used-up quota from a lack of capacity names the quota
-                (SPOT_QUOTA_ERROR_CODE); None when none of them tells
+                (SPOT_QUOTA_ERROR_CODE). When none of them tells: False if a
+                launch succeeded before them, which shows the quota allowed
+                a node since any earlier refusal; otherwise None
             quota_reason {str} -- that failure's status message, which names
                 the quota error, when quota_refused; otherwise ""
     """
@@ -5117,8 +5168,10 @@ def read_spot_launch_failures(challenge_obj, since):
             get_failed_spot_launches returns it. conclusive is False when the
             launches say nothing either way: they could not be read (no
             cluster or a database error looking for it, credentials, an AWS
-            error, no main nodegroup or Auto Scaling group found), or none was
-            attempted since `since`, or the latest is still in progress. A
+            error, no main nodegroup or Auto Scaling group found, or more
+            activities than are read), or none was attempted since `since`,
+            or the latest is still in progress or was cancelled for no
+            stated error. A
             caller then keeps what it knew. With conclusive, None means the
             latest launch succeeded or the nodegroup is not on Spot.
     """
@@ -5153,14 +5206,21 @@ def read_spot_launch_failures(challenge_obj, since):
         ) or []
         if not groups:
             return False, None
-        activities = autoscaling_client.describe_scaling_activities(
-            AutoScalingGroupName=groups[0]["name"], MaxRecords=50
-        )["Activities"]
+        activities = _read_scaling_activities(
+            autoscaling_client, groups[0]["name"], since
+        )
     except (ClientError, BotoCoreError, KeyError) as e:
         logger.warning(
             "Could not read the Spot node launches of challenge %s: %s",
             challenge_obj.pk,
             e,
+        )
+        return False, None
+    if activities is None:
+        logger.warning(
+            "Too many scaling activities to read the Spot node launches of "
+            "challenge %s.",
+            challenge_obj.pk,
         )
         return False, None
 
@@ -5178,13 +5238,15 @@ def read_spot_launch_failures(challenge_obj, since):
         return False, None
     if launches[-1].get("StatusCode") == "Successful":
         return True, None
-    if launches[-1].get("StatusCode") != "Failed":
+    if not _launch_failed(launches[-1]):
         return False, None
     failed = []
+    succeeded = False
     for activity in launches:
         if activity.get("StatusCode") == "Successful":
             failed = []
-        elif activity.get("StatusCode") == "Failed":
+            succeeded = True
+        elif _launch_failed(activity):
             failed.append(activity)
     error_codes = set()
     quota_refused = None
@@ -5198,6 +5260,8 @@ def read_spot_launch_failures(challenge_obj, since):
             quota_refused = SPOT_QUOTA_ERROR_CODE in telling
             if quota_refused:
                 quota_reason = message
+    if quota_refused is None and succeeded:
+        quota_refused = False
     return True, {
         "count": len(failed),
         "first_failed_at": failed[0]["StartTime"],
@@ -5226,19 +5290,27 @@ def record_spot_launch_failures(challenge_pk, failures, observed_at):
     get_spot_quota_exceeded) and then moves waiting submissions to On-Demand
     at once, rather than after SPOT_CAPACITY_WAIT_SECONDS each. Only call it
     with conclusive launches (see read_spot_launch_failures). None, or
-    failures whose latest telling one is a lack of capacity, clear it;
-    failures none of which tells leave it as it was.
+    failures whose quota_refused is False (the latest telling one is a lack
+    of capacity, or none tells and a launch succeeded before them), clear
+    it; failures whose quota_refused is None leave it as it was.
 
     The record keeps when its launches were read. A reading older than that
     is not recorded, so a run that read the launches and then stalled cannot
-    write over what a later run found.
+    write over what a later run found. Nor is a reading as old as the
+    record's TTL: a later run's record may have come and expired since.
 
     Arguments:
         challenge_pk {int} -- challenge primary key
         failures {dict or None} -- as get_failed_spot_launches returns them
         observed_at {datetime} -- when the launches were read
     """
+    from django.utils import timezone
+
     if failures and failures["quota_refused"] is None:
+        return
+    if timezone.now() - observed_at >= timedelta(
+        seconds=SPOT_QUOTA_EXCEEDED_TTL_SECONDS
+    ):
         return
     key = _SPOT_QUOTA_EXCEEDED_KEY.format(challenge_pk)
     recorded = cache.get(key)

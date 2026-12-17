@@ -481,8 +481,11 @@ def _alert_if_spot_cannot_start(challenge, now):
     sent again on the next runs, even once they are older than
     SPOT_LAUNCH_LOOKBACK: Auto Scaling retries a failing launch less often
     as the failures go on (up to 32 minutes apart on that challenge), so the
-    next run may see none. Its text is written again for each attempt, so
-    that what it says about the fallback is current.
+    next run may see none. They are kept for SPOT_LAUNCH_ALERT_INTERVAL_SECONDS
+    from when they were last seen, which a failed resend does not extend, so
+    an alert Slack refuses for that long is dropped rather than sent hours
+    late. Its text is written again for each attempt, so that what it says
+    about the fallback is current.
     """
     # One check of a challenge at a time. A check that outlives the lock is
     # still kept from writing over a later one's reading: see
@@ -506,7 +509,8 @@ def _check_spot_launches(challenge, now):
     undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
         challenge.pk
     )
-    if not failures:
+    resending = not failures
+    if resending:
         failures = cache.get(undelivered_key)
         if failures is None:
             return False
@@ -516,9 +520,7 @@ def _check_spot_launches(challenge, now):
     try:
         text = _spot_launch_alert_text(challenge, failures)
     except Exception:
-        cache.set(
-            undelivered_key, failures, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS
-        )
+        _keep_undelivered_spot_alert(undelivered_key, failures, resending)
         raise
     # As for the no-worker alert: at most once per interval, and two runs at
     # once cannot both send it.
@@ -533,10 +535,20 @@ def _check_spot_launches(challenge, now):
     else:
         # Free the slot for the next run, and keep what it has to report.
         cache.delete(alert_key)
-        cache.set(
-            undelivered_key, failures, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS
-        )
+        _keep_undelivered_spot_alert(undelivered_key, failures, resending)
     return delivered
+
+
+def _keep_undelivered_spot_alert(key, failures, resending):
+    """
+    Keep the failures of a Spot alert that was not sent, for the next runs.
+
+    Failures this run saw are kept for SPOT_LAUNCH_ALERT_INTERVAL_SECONDS.
+    Kept failures it failed to resend are left as they are, to expire when
+    they were due to.
+    """
+    if not resending:
+        cache.set(key, failures, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS)
 
 
 @app.task
