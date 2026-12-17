@@ -92,7 +92,17 @@ uwsgi() { echo started; }
 
 
 @pytest.mark.parametrize(
-    "fail", ["", "identity", "prepare", "up", "celery", "deploy"]
+    "fail",
+    [
+        "",
+        "identity",
+        "image-command",
+        "prepare",
+        "up",
+        "celery",
+        "live-command",
+        "deploy",
+    ],
 )
 def test_rollout_order_and_exit_status(fail, tmp_path):
     script = DEPLOY.read_text().split("<<ENDSSH\n", 1)[1]
@@ -106,9 +116,12 @@ def test_rollout_order_and_exit_status(fail, tmp_path):
         "\\$", "$"
     )
     stub = """
+exec 3>&1
 docker() {
     case "$*" in
         *" django python /code/docker/prod/django/check_worker_recovery.py") step=identity ;;
+        *" run --rm --no-deps django python manage.py help check_challenge_updates") step=image-command ;;
+        *" exec -T django python manage.py help check_challenge_updates") step=live-command ;;
         *" manage.py migrate "*) step=migrate ;;
         *" worker_rollout prepare --commit-id $COMMIT_ID"*) step=prepare ;;
         *" up -d --force-recreate "*) step=up ;;
@@ -116,7 +129,7 @@ docker() {
         *" exec -T django "*" worker_rollout deploy --commit-id $COMMIT_ID"*) step=deploy ;;
         *) return 0 ;;
     esac
-    echo "$step"
+    echo "$step" >&3
     [[ "$step" != "$FAIL" ]]
 }
 """
@@ -133,7 +146,16 @@ docker() {
         text=True,
         timeout=5,
     )
-    expected = ["identity", "migrate", "prepare", "up", "celery", "deploy"]
+    expected = [
+        "identity",
+        "image-command",
+        "migrate",
+        "prepare",
+        "up",
+        "celery",
+        "live-command",
+        "deploy",
+    ]
     if fail:
         expected = expected[: expected.index(fail) + 1]
     assert result.stdout.splitlines() == expected
@@ -207,7 +229,12 @@ docker() {
 
 
 @pytest.mark.parametrize(
-    "missing", ["worker_rollout.py", "check_worker_recovery.py"]
+    "missing",
+    [
+        "worker_rollout.py",
+        "check_worker_recovery.py",
+        "check_challenge_updates.py",
+    ],
 )
 def test_auto_deploy_refuses_legacy_target_before_checkout(missing, tmp_path):
     script = DEPLOY.read_text().split("<<ENDSSH\n", 1)[1]

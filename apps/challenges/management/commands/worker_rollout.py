@@ -4,6 +4,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
+from datetime import timedelta
 
 from challenges.aws_utils import (
     get_worker_image_for_challenge,
@@ -142,10 +143,15 @@ class Command(BaseCommand):
                 "activate",
                 "status",
                 "confirm",
+                "cancel-start",
                 "check-rollback",
             ),
         )
         parser.add_argument("--commit-id")
+        parser.add_argument("--challenge-id", type=int)
+        parser.add_argument(
+            "--request-id", help="Suspended start ID shown by status."
+        )
         parser.add_argument(
             "--hold-id",
             type=int,
@@ -168,13 +174,17 @@ class Command(BaseCommand):
         if action == "status":
             return self.status(revision)
         with exclusive_rollout():
+            if action == "cancel-start":
+                return self.cancel_start(
+                    revision, options["challenge_id"], options["request_id"]
+                )
             self.change(action, revision, options["hold_id"])
 
     def change(self, action, revision, hold_id):
         if action == "prepare":
             self.prepare(revision)
         elif action == "check-rollback":
-            self.check_rollback()
+            self.check_rollback(revision)
         elif action in {"deploy", "activate"}:
             foreground = action == "deploy"
             try:
@@ -220,10 +230,13 @@ class Command(BaseCommand):
         return not remaining
 
     def status(self, revision):
-        for pk in PendingWorkerStart.objects.order_by("pk").values_list(
-            "pk", flat=True
-        ):
-            self.stdout.write(f"Challenge {pk}, waiting for service start")
+        for start in PendingWorkerStart.objects.select_related(
+            "challenge"
+        ).order_by("pk"):
+            message = f"Challenge {start.pk}, waiting for service start"
+            if self.suspended(start.challenge):
+                message += f", suspended request {start.request_id}"
+            self.stdout.write(message)
         deployment = WorkerDeployment.latest()
         if deployment:
             changed, unavailable = check_host_queues(deployment)
@@ -262,8 +275,78 @@ class Command(BaseCommand):
                 f"Challenge {hold.challenge_id}, hold {hold.pk}, {state}"
             )
 
+    @staticmethod
+    def suspended(challenge):
+        return (
+            challenge.is_disabled
+            or not challenge.end_date
+            or challenge.end_date <= timezone.now()
+        )
+
     @transaction.atomic
-    def check_rollback(self):
+    def cancel_start(self, revision, challenge_id, request_id):
+        """Abandon only one suspended, unprovisioned service before rollback."""
+        latest = WorkerDeployment.latest()
+        if not latest or latest.commit_id != revision:
+            raise CommandError("Check the current worker deployment revision.")
+        if not challenge_id or not request_id:
+            raise CommandError(
+                "Specify --challenge-id and --request-id from status."
+            )
+        challenge = (
+            Challenge.objects.select_for_update()
+            .filter(pk=challenge_id)
+            .first()
+        )
+        if challenge is None or not reserve_worker_changes([challenge_id]):
+            raise CommandError("Challenge missing or worker busy.")
+        start = (
+            PendingWorkerStart.objects.select_for_update()
+            .filter(pk=challenge_id)
+            .first()
+        )
+        if not start or str(start.request_id) != request_id:
+            raise CommandError(
+                "Start request changed. Check worker_rollout status."
+            )
+        if (
+            not self.suspended(challenge)
+            or not challenge.is_docker_based
+            or independently_managed(challenge)
+            or challenge.workers is not None
+            or not challenge.queue
+            or WorkerRecovery.objects.filter(challenge=challenge)
+            .filter(
+                Q(expires_at__gt=timezone.now()) | ~Q(proposed_task_def_arn="")
+            )
+            .exists()
+        ):
+            raise CommandError(
+                "Reconcile the worker before cancelling this start."
+            )
+        # A new service can take time to appear after a lost create response.
+        if (
+            start.create_fingerprint
+            and start.last_attempt > timezone.now() - timedelta(minutes=5)
+        ):
+            raise CommandError(
+                "Start attempt too recent. Retry after five minutes."
+            )
+        try:
+            absent = ManagedWorkers(revision).start_absent(challenge, start)
+        except Exception:
+            absent = False
+        if not absent:
+            raise CommandError(
+                "Service or task absence unconfirmed. Keep the start pending."
+            )
+        start.delete()
+        self.stdout.write(
+            f"Cancelled suspended start for challenge {challenge_id}."
+        )
+
+    @transaction.atomic
+    def check_rollback(self, revision):
         # A snapshot for a quiesced deployment. Old beat processes cannot
         # see holds and would replay deferred submissions as soon as they start.
         lock_publications_for_rollout()
@@ -283,6 +366,10 @@ class Command(BaseCommand):
                 "Drain pending scoring before reverting Celery."
             )
         latest = WorkerDeployment.latest()
+        if latest and latest.commit_id != revision:
+            raise CommandError(
+                "The latest worker deployment has a different revision."
+            )
         if latest and (latest.checking or latest.unverified().exists()):
             raise CommandError("Finish worker verification before rollback.")
         self.stdout.write(
@@ -360,7 +447,13 @@ class Command(BaseCommand):
 
     @transaction.atomic
     def reconcile(
-        self, revision, *, finishing=None, failed=False, changed_queues=()
+        self,
+        revision,
+        *,
+        finishing=None,
+        failed=False,
+        changed_queues=(),
+        seen_holds=(),
     ):
         # The closing pass creates holds for activations during polling.
         # Only services without a receipt for this preparation need a retry.
@@ -381,11 +474,24 @@ class Command(BaseCommand):
             unverified = unverified | active_worker_challenges().filter(
                 pk__in=changed_queues
             )
+        late = 0
         if finishing is None:
             # A foreground deployment owns any earlier outbox holds too.
             PendingWorkerRollout.objects.filter(
                 commit_id=revision, activation_pending=True
             ).update(activation_pending=False)
+        else:
+            # A scoring retry can already have inserted a hold for an
+            # activation after the deploy snapshot. Count that hold too.
+            # Independent workers can rotate their own confirmation ID
+            # during this pass. They already have an inspected fingerprint.
+            late = (
+                PendingWorkerRollout.objects.filter(
+                    commit_id=revision, confirmation_fingerprint=""
+                )
+                .exclude(pk__in=seen_holds)
+                .count()
+            )
         missing = reserve_candidates(
             unverified.exclude(
                 pk__in=PendingWorkerRollout.objects.values("challenge_id")
@@ -397,9 +503,10 @@ class Command(BaseCommand):
                 for pk in missing
             ]
         )
-        deployment.checking = not finishing or failed or bool(missing)
+        outstanding = late + len(missing)
+        deployment.checking = not finishing or failed or bool(outstanding)
         deployment.save(update_fields=["checking"])
-        return deployment, len(missing)
+        return deployment, outstanding
 
     @transaction.atomic
     def prepare_activations(self, revision):
@@ -431,15 +538,20 @@ class Command(BaseCommand):
             return deployment, []
         lock_publications_for_rollout()
         ids = reserve_candidates(new)
-        # Claim fresh outbox holds exactly once. A failed attempt must be
-        # inspected just like any other failure, never retried as brand new.
-        PendingWorkerRollout.objects.filter(
-            challenge_id__in=ids, activation_pending=True, commit_id=revision
-        ).delete()
+        existing = set(
+            PendingWorkerRollout.objects.filter(
+                challenge_id__in=ids
+            ).values_list("challenge_id", flat=True)
+        )
         PendingWorkerRollout.objects.bulk_create(
             [
-                PendingWorkerRollout(challenge_id=pk, commit_id=revision)
+                PendingWorkerRollout(
+                    challenge_id=pk,
+                    commit_id=revision,
+                    activation_pending=True,
+                )
                 for pk in ids
+                if pk not in existing
             ]
         )
         return deployment, ids
@@ -473,6 +585,16 @@ class Command(BaseCommand):
         targets = {}
         external = disabled = verified = 0
         for hold in holds:
+            # Claim just before the first attempt. A crash earlier in the
+            # batch must not strand later, unattempted automatic holds.
+            if (
+                hold.activation_pending
+                and not PendingWorkerRollout.objects.filter(
+                    pk=hold.pk, activation_pending=True, commit_id=revision
+                ).update(activation_pending=False)
+            ):
+                failed += 1
+                continue
             # A disabled service must not be restarted. Keep its hold for
             # verification if it is ever re-enabled.
             if hold.challenge.is_disabled:
@@ -518,7 +640,10 @@ class Command(BaseCommand):
 
         if not activations_only:
             _, activated = self.reconcile(
-                revision, finishing=deployment, failed=bool(failed)
+                revision,
+                finishing=deployment,
+                failed=bool(failed),
+                seen_holds=[hold.pk for hold in holds],
             )
             failed += activated
         self.stdout.write(

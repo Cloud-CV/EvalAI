@@ -257,6 +257,7 @@ fi
 # Older images cannot prepare holds or verify running workers. Keep the
 # current checkout intact for its rollback checks and a coordinated switch.
 if ! git cat-file -e "\${deploy_checkout_commit}:apps/challenges/management/commands/worker_rollout.py" ||
+   ! git cat-file -e "\${deploy_checkout_commit}:apps/jobs/management/commands/check_challenge_updates.py" ||
    ! git cat-file -e "\${deploy_checkout_commit}:docker/prod/django/check_worker_recovery.py"; then
     echo "Automatic deployment requires a release with worker verification." >&2
     echo "Pause intake and recovery, drain deliveries and stop scheduled work. Run scripts/deployment/deploy.sh check-rollback \${TARGET_ENVIRONMENT} on the running release before a manual rollback." >&2
@@ -288,6 +289,10 @@ fi
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" pull django nodejs celery memcached
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm --no-deps \
   django python /code/docker/prod/django/check_worker_recovery.py </dev/null
+# A rollback must also cover accepted uploads and host updates. Check
+# command discovery here without requiring the new tables before migration.
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" run --rm --no-deps \
+  django python manage.py help check_challenge_updates </dev/null >/dev/null
 # Release steps run once here, before any application container starts, because
 # container-start.sh no longer runs them per container. Detach stdin so compose
 # cannot consume the remaining commands from the SSH heredoc.
@@ -308,6 +313,8 @@ docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" up -d --force-recr
 docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T celery \
   python -c 'import os, sys; sys.exit(os.getenv("EVALAI_GIT_REVISION") != sys.argv[1])' \
   "\${COMMIT_ID}" </dev/null
+docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T \
+  django python manage.py help check_challenge_updates </dev/null >/dev/null
 if ! docker compose -f "docker-compose-\${TARGET_ENVIRONMENT}.yml" exec -T \
   django python manage.py worker_rollout deploy --commit-id "\${COMMIT_ID}" \
   </dev/null; then

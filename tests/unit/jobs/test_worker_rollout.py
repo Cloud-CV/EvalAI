@@ -4,7 +4,7 @@ from datetime import timedelta
 from io import StringIO
 from time import monotonic, sleep
 from unittest import skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 from challenges.models import Challenge, ChallengePhase, PendingWorkerRollout
@@ -78,23 +78,30 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
     @patch("jobs.views.ensure_workers_for_submission")
     @patch("jobs.views.trigger_eks_node_autoscale")
     @patch("jobs.sender.get_or_create_sqs_queue")
-    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    @patch("base.utils.get_sqs_queue")
     def test_file_route_sends_only_to_its_verified_challenge(
-        self, workers, resolve, scale, ensure
+        self, lookup, resolve, scale, ensure
     ):
         from jobs.sender import publish_submission_message
 
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            queue="route", use_host_sqs=True, remote_evaluation=True
+        )
+        queue = lookup.return_value
+        queue.attributes = {"QueueArn": "verified-route"}
         self.run_rollout("prepare")
-        workers.return_value.deploy.return_value.definition = "verified"
-        workers.return_value.ready.return_value = True
         self.run_rollout("deploy")
+        self.run_rollout(
+            "confirm", hold_id=PendingWorkerRollout.objects.get().pk
+        )
         response = self.client.post(
             self.url,
             {"status": "submitting", "input_file": self.input_file},
             format="multipart",
         )
         self.assertEqual(response.status_code, 201)
-        send = resolve.return_value.send_message
+        resolve.assert_not_called()
+        send = queue.send_message
         send.assert_called_once()
         body = json.loads(send.call_args.kwargs["MessageBody"])
         self.assertEqual(int(body["challenge_pk"]), self.challenge.pk)
@@ -102,7 +109,7 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         with self.assertRaisesRegex(ValueError, "Mismatched"):
             publish_submission_message(
                 {**body, "challenge_pk": self.challenge.pk + 1},
-                destination=(self.challenge, resolve.return_value),
+                destination=(self.challenge, queue),
             )
         send.assert_called_once()
 
@@ -236,6 +243,14 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         for action in ("prepare", "deploy", "confirm"):
             with self.assertRaises(CommandError):
                 call_command("worker_rollout", action, stdout=self.output)
+
+    def test_rollback_requires_the_persisted_deployment_revision(self):
+        from challenges.models import WorkerDeployment
+
+        Challenge.objects.filter(pk=self.challenge.pk).update(is_disabled=True)
+        WorkerDeployment.objects.create(commit_id="b" * 40, checking=False)
+        with self.assertRaisesRegex(CommandError, "revision"):
+            self.run_rollout("check-rollback")
 
     def test_prepare_requires_running_image_and_valid_revision(self):
         with patch.dict("os.environ", EVALAI_GIT_REVISION="other"):
@@ -689,6 +704,41 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertFalse(PendingWorkerRollout.objects.exists())
 
     @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_scoring_hold_created_while_polling_requires_a_retry(
+        self, workers
+    ):
+        from challenges.models import WorkerDeployment
+
+        other = self.another_challenge()
+        Challenge.objects.filter(pk=other.pk).update(is_disabled=True)
+        self.run_rollout("prepare")
+        manager = workers.return_value
+        manager.deploy.return_value.definition = "verified"
+
+        def publish(target):
+            Challenge.objects.filter(pk=other.pk).update(is_disabled=False)
+            self.assertTrue(
+                PendingWorkerRollout.blocks(other.pk, accepted=True)
+            )
+            return True
+
+        manager.ready.side_effect = publish
+        with self.assertRaises(CommandError):
+            self.run_rollout("deploy")
+        self.assertTrue(WorkerDeployment.latest().checking)
+        self.assertEqual(
+            PendingWorkerRollout.objects.get().challenge_id, other.pk
+        )
+        self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
+        manager.reset_mock()
+        manager.ready.side_effect = None
+        manager.ready.return_value = True
+        self.run_rollout("deploy")
+        manager.deploy.assert_called_once_with(other)
+        self.assertFalse(WorkerDeployment.latest().checking)
+        self.assertFalse(PendingWorkerRollout.objects.exists())
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
     def test_storage_change_after_registration_preserves_hold(self, workers):
         self.run_rollout("prepare")
 
@@ -801,6 +851,27 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         publish.assert_called_once()
         submission.refresh_from_db()
         self.assertIsNone(submission.scoring_publish_pending_since)
+
+    @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
+    def test_unattempted_activation_survives_an_interrupted_batch(
+        self, workers
+    ):
+        from challenges.management.commands.worker_rollout import Command
+        from challenges.models import WorkerDeployment
+
+        WorkerDeployment.objects.create(
+            commit_id=self.revision, checking=False
+        )
+        self.assertTrue(
+            PendingWorkerRollout.blocks(self.challenge.pk, accepted=True)
+        )
+        Command().prepare_activations(self.revision)
+        self.assertTrue(PendingWorkerRollout.objects.get().activation_pending)
+        workers.return_value.deploy.return_value.definition = "verified"
+        workers.return_value.ready.return_value = True
+        self.run_rollout("activate")
+        workers.return_value.deploy.assert_called_once()
+        self.assertFalse(PendingWorkerRollout.objects.exists())
 
     @patch("challenges.management.commands.worker_rollout.ManagedWorkers")
     def test_automatic_outbox_verification_does_not_retry_a_failure(
@@ -1042,6 +1113,111 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         )
         return rows
 
+    @patch("challenges.worker_rollout.get_boto3_client")
+    def test_cancel_start_keeps_a_suspended_challenge_closed(self, provider):
+        from challenges.models import PendingWorkerStart
+
+        rows = self.verified_docker()
+        rows.update(is_disabled=True)
+        pending = PendingWorkerStart.objects.create(
+            challenge=self.challenge,
+            service_name="example_service",
+            create_fingerprint=uuid4().hex,
+        )
+        ecs = provider.return_value
+        ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        pages = ecs.get_paginator.return_value.paginate
+        pages.return_value = [{"taskArns": []}]
+        self.run_rollout("status")
+        self.assertIn(str(pending.request_id), self.output.getvalue())
+        with self.assertRaisesRegex(CommandError, "starts"):
+            self.run_rollout("check-rollback")
+        with self.assertRaisesRegex(CommandError, "recent"):
+            self.run_rollout(
+                "cancel-start",
+                challenge_id=self.challenge.pk,
+                request_id=str(pending.request_id),
+            )
+        ecs.describe_services.assert_not_called()
+        PendingWorkerStart.objects.update(
+            last_attempt=timezone.now() - timedelta(minutes=10)
+        )
+        self.run_rollout(
+            "cancel-start",
+            challenge_id=self.challenge.pk,
+            request_id=str(pending.request_id),
+        )
+        self.assertTrue(rows.get().is_disabled)
+        self.assertIsNone(rows.get().workers)
+        self.assertEqual(rows.get().task_def_arn, "verified")
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        self.assertEqual(
+            ecs.describe_services.call_args.kwargs["services"],
+            ["example_service"],
+        )
+        self.assertEqual(pages.call_args.kwargs["family"], "example")
+        ecs.create_service.assert_not_called()
+        ecs.delete_service.assert_not_called()
+        self.run_rollout("check-rollback")
+
+    @patch("challenges.worker_rollout.get_boto3_client")
+    def test_cancellation_rejects_stale_or_unconfirmed_starts(self, provider):
+        from challenges.models import PendingWorkerStart, WorkerRecovery
+
+        rows = self.verified_docker()
+        pending = PendingWorkerStart.objects.create(challenge=self.challenge)
+
+        def cancel(request=pending.request_id):
+            self.run_rollout(
+                "cancel-start",
+                challenge_id=rows.get().pk,
+                request_id=str(request),
+            )
+
+        with self.assertRaises(CommandError):
+            cancel()
+        expired = timezone.now() - timedelta(days=1)
+        rows.update(end_date=expired)
+        with self.assertRaises(CommandError):
+            cancel(uuid4())
+        recovery = WorkerRecovery.objects.create(
+            challenge=self.challenge,
+            recovery_id=uuid4(),
+            source_task_def_arn="verified",
+            expires_at=timezone.now() + timedelta(minutes=1),
+        )
+        with self.assertRaises(CommandError):
+            cancel()
+        provider.assert_not_called()
+        recovery.delete()
+        ecs = provider.return_value
+        ecs.describe_services.side_effect = [
+            RuntimeError("private provider response"),
+            {"services": []},
+            {"services": [{"status": "ACTIVE"}]},
+            {"failures": [{"reason": "MISSING"}]},
+            {"failures": [{"reason": "MISSING"}]},
+            {"failures": [{"reason": "MISSING"}]},
+        ]
+        ecs.get_paginator.return_value.paginate.side_effect = [
+            [],
+            [{"taskArns": ["running"]}],
+            [{"taskArns": []}],
+        ]
+        for _ in range(5):
+            with self.assertRaises(CommandError) as error:
+                cancel()
+            self.assertNotIn("private provider response", str(error.exception))
+            self.assertEqual(
+                PendingWorkerStart.objects.get().request_id, pending.request_id
+            )
+        cancel()
+        self.assertEqual(rows.get().end_date, expired)
+        self.assertFalse(PendingWorkerStart.objects.exists())
+        self.run_rollout("check-rollback")
+
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
     @patch("challenges.aws_utils.schedule_challenge_cleanup")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
@@ -1058,6 +1234,9 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         }
         scale.side_effect = [False, True, True]
         update.side_effect = [False, True]
+        actions = Mock()
+        actions.attach_mock(scale, "scale")
+        actions.attach_mock(update, "update")
         request_code_upload_start(self.challenge.pk)
         self.assertEqual(rows.get().workers, 1)
         self.assertTrue(PendingWorkerStart.objects.exists())
@@ -1073,6 +1252,16 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertFalse(PendingWorkerRollout.blocks(self.challenge.pk))
         self.assertEqual(scale.call_count, 3)
         self.assertEqual(update.call_count, 2)
+        self.assertEqual(
+            actions.mock_calls,
+            [
+                call.scale(self.challenge),
+                call.scale(self.challenge),
+                call.update(self.challenge),
+                call.scale(self.challenge),
+                call.update(self.challenge),
+            ],
+        )
         schedule.assert_not_called()
         client.return_value.create_service.assert_called_once()
 
@@ -1150,7 +1339,7 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         retention = self.challenge.sqs_retention_period + 60
         with patch.object(Challenge, "save", after_read), patch(
             "challenges.aws_utils.update_sqs_retention_period_task.delay"
-        ):
+        ) as dispatch:
             response = self.client.post(
                 reverse("challenges:update_challenge_attributes"),
                 {
@@ -1165,6 +1354,20 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertTrue(rows.get().is_disabled)
         self.assertEqual(rows.get().sqs_retention_period, retention)
         self.assertEqual(rows.get().workers, 1)
+        # The durable receiver replaces the direct Celery handoff when
+        # the challenge update migration is included in this release.
+        from jobs import models as job_models
+
+        if hasattr(job_models, "PendingChallengeUpdate"):
+            dispatch.assert_not_called()
+            self.assertEqual(
+                job_models.PendingChallengeUpdate.objects.filter(
+                    challenge=self.challenge, operation="sqs_retention_period"
+                ).count(),
+                1,
+            )
+        else:
+            dispatch.assert_called_once()
         self.assertFalse(PendingWorkerStart.objects.exists())
         client.return_value.create_service.assert_called_once()
 
@@ -1787,6 +1990,7 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
         self.assertEqual(self.client.post(url).status_code, 200)
         self.assertFalse(records.exists())
         self.assertEqual(rows.get().task_def_arn, "")
+        rows.update(workers=0, task_def_arn="current")
         WorkerRecovery.objects.create(
             challenge=self.challenge,
             recovery_id=uuid4(),
@@ -1794,6 +1998,8 @@ class WorkerRolloutTest(SubmissionAPIFixtures):
             expires_at=timezone.now() - timedelta(minutes=1),
         )
         self.assertEqual(self.client.post(url).status_code, 200)
+        self.assertEqual(rows.get().task_def_arn, "")
+        self.assertIsNone(rows.get().workers)
         self.assertTrue(records.exists())
 
     def test_recovery_requires_a_separate_callback_identity(self):

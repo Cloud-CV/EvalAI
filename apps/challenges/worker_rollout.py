@@ -163,6 +163,19 @@ class ManagedWorkers:
             raise RolloutError
         return services[0]
 
+    def start_absent(self, challenge, start):
+        """Require both the intended service and its worker tasks to be absent."""
+        name = get_ecs_service_name(challenge.queue)
+        if start.service_name and start.service_name != name:
+            return False
+        if start.create_fingerprint and not start.service_name:
+            return False
+        if self._service(name) is not None:
+            return False
+        return not self._task_arns(
+            family=sanitize_ecs_resource_name(challenge.queue)
+        )
+
     def _definition(self, challenge):
         settings = get_image_settings_for_challenge(
             challenge, self.revision, rollout=True
@@ -235,7 +248,16 @@ class ManagedWorkers:
         pages = self.ecs.get_paginator("list_tasks").paginate(
             cluster=self.cluster, desiredStatus="RUNNING", **selector
         )
-        return {arn for page in pages for arn in page["taskArns"]}
+        tasks = set()
+        received = False
+        for page in pages:
+            if not isinstance(page.get("taskArns"), list):
+                raise RolloutError
+            tasks.update(page["taskArns"])
+            received = True
+        if not received:
+            raise RolloutError
+        return tasks
 
     def ready(self, target):
         service = self._service(target.service)
