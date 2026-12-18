@@ -133,6 +133,7 @@ from .aws_utils import (
     get_fallback_nodegroup_state,
     get_log_group_name,
     get_logs_from_cloudwatch,
+    get_spot_quota_exceeded,
     is_on_demand_fallback_enabled,
     restart_ec2_instance,
     restart_workers,
@@ -3621,6 +3622,11 @@ def get_challenge_by_queue_name(request, queue_name):
         and is_on_demand_fallback_enabled(challenge)
     )
     response_data["fallback_nodegroup_name"] = fallback_nodegroup_name
+    # AWS's message when the account's Spot quota refused the challenge's
+    # Spot launches: the worker then moves waiting submissions at once.
+    response_data["spot_quota_exceeded"] = get_spot_quota_exceeded(
+        challenge.pk
+    )
     return Response(response_data, status=status.HTTP_200_OK)
 
 

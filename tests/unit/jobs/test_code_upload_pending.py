@@ -4,11 +4,21 @@ import shutil
 from datetime import timedelta
 from unittest import mock
 
-from challenges.models import Challenge, ChallengePhase
+from challenges.aws_utils import (
+    _resolve_nodegroup_name,
+    get_spot_quota_exceeded,
+    record_spot_launch_failures,
+)
+from challenges.models import (
+    Challenge,
+    ChallengeEvaluationCluster,
+    ChallengePhase,
+)
 from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import DatabaseError
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
@@ -24,7 +34,9 @@ from jobs.code_upload_pending import (
 )
 from jobs.models import Submission
 from jobs.tasks import (
+    SPOT_LAUNCH_LOOKBACK,
     STALE_SUBMISSION_STDERR,
+    alert_on_failed_spot_launches,
     fail_stale_code_upload_submissions,
 )
 from participants.models import ParticipantTeam
@@ -981,3 +993,503 @@ class FailStaleCodeUploadSubmissionsTest(CodeUploadPendingTestCase):
             side_effect=RuntimeError("boom"),
         ):
             self.assertEqual(fail_stale_code_upload_submissions(), 0)
+
+
+LOCMEM_CACHE = {
+    "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+}
+QUOTA_FAILURE = {
+    "count": 3,
+    "first_failed_at": timezone.now().replace(hour=15, minute=4),
+    "reason": "Could not launch Spot Instances. MaxSpotInstanceCountExceeded "
+    "- Max spot instance count exceeded.",
+    "error_codes": ["MaxSpotInstanceCountExceeded"],
+    "quota_refused": True,
+}
+QUOTA_FAILURE["quota_reason"] = QUOTA_FAILURE["reason"]
+
+
+@override_settings(CACHES=LOCMEM_CACHE)
+@mock.patch("jobs.tasks.read_spot_launch_failures")
+@mock.patch("jobs.tasks.send_slack_notification")
+class AlertOnFailedSpotLaunchesTest(CodeUploadPendingTestCase):
+    """A Spot challenge whose Spot nodes fail to start is reported once."""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type="SPOT"
+        )
+        # Most tests run the task several times in a row; the lock, which
+        # holds off a second run for minutes, is tested on its own.
+        patcher = mock.patch("jobs.tasks.SPOT_LAUNCH_CHECK_LOCK_SECONDS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def with_ready_fallback(self):
+        """Give the challenge the ready fallback the worker can move to."""
+        ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="cluster",
+            nodegroup_name="nodegroup",
+            fallback_nodegroup_name="nodegroup-on-demand",
+            fallback_nodegroup_ready=True,
+        )
+        patcher = mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_failed_launches_are_alerted_with_the_quota_advice(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        self.assertEqual(alert_on_failed_spot_launches(), 1)
+
+        checked, since = mock_failures.call_args[0]
+        self.assertEqual(checked.pk, self.challenge.pk)
+        self.assertAlmostEqual(
+            since,
+            timezone.now() - SPOT_LAUNCH_LOOKBACK,
+            delta=timedelta(minutes=1),
+        )
+        message = mock_slack.call_args.kwargs["message"]
+        self.assertEqual(message["text"], "Spot nodes cannot start")
+        value = message["fields"][0]["value"]
+        self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", value)
+        self.assertIn("MaxSpotInstanceCountExceeded - Max spot", value)
+        self.assertIn("Spot vCPU quota", value)
+
+    def test_the_alert_says_submissions_move_only_with_a_ready_fallback(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+        cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="cluster",
+            nodegroup_name="nodegroup",
+            fallback_nodegroup_name="nodegroup-on-demand",
+            fallback_nodegroup_ready=True,
+        )
+
+        with mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        ):
+            alert_on_failed_spot_launches()
+            cache.clear()
+            ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+                fallback_nodegroup_ready=False
+            )
+            alert_on_failed_spot_launches()
+
+        with_fallback, without_fallback = (
+            call.kwargs["message"]["fields"][0]["value"]
+            for call in mock_slack.call_args_list
+        )
+        self.assertIn("moves each submission to On-Demand", with_fallback)
+        self.assertNotIn("moves each submission", without_fallback)
+        self.assertIn(
+            "no ready On-Demand fallback nodegroup", without_fallback
+        )
+
+    def test_a_resent_alert_states_the_fallback_as_it_is_now(
+        self, mock_slack, mock_failures
+    ):
+        # Refused while the fallback was not ready; resent once it is, after
+        # its failures aged out.
+        self.make_submission(Submission.SUBMITTED)
+        cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge,
+            name="cluster",
+            nodegroup_name="nodegroup",
+            fallback_nodegroup_name="nodegroup-on-demand",
+            fallback_nodegroup_ready=False,
+        )
+        mock_failures.side_effect = [(True, QUOTA_FAILURE), (True, None)]
+        mock_slack.side_effect = [None, mock.Mock(ok=True)]
+
+        with mock.patch(
+            "challenges.aws_utils."
+            "_resolve_eks_node_autoscale_lambda_function_name",
+            return_value="autoscale-lambda",
+        ):
+            alert_on_failed_spot_launches()
+            ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+                fallback_nodegroup_ready=True
+            )
+            alert_on_failed_spot_launches()
+
+        refused, resent = (
+            call.kwargs["message"]["fields"][0]["value"]
+            for call in mock_slack.call_args_list
+        )
+        self.assertIn("no ready On-Demand fallback nodegroup", refused)
+        # The launch that followed cleared the refusal: the worker waits.
+        self.assertIn("moves to On-Demand after", resent)
+        self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", resent)
+
+    def test_an_alert_that_fails_to_be_written_is_tried_again(
+        self, mock_slack, mock_failures
+    ):
+        # The second run no longer sees the failure: it is kept for it.
+        mock_failures.side_effect = [(True, QUOTA_FAILURE), (False, None)]
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch(
+            "jobs.tasks._has_on_demand_fallback",
+            side_effect=[DatabaseError("connection lost"), False],
+        ), mock.patch("jobs.tasks.logger") as mock_logger:
+            alert_on_failed_spot_launches()
+            alert_on_failed_spot_launches()
+
+        mock_logger.exception.assert_called_once()
+        mock_slack.assert_called_once()
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("3 Spot node launch(es) failed since 15:04 UTC", value)
+
+    def test_capacity_failures_are_alerted_without_the_quota_advice(
+        self, mock_slack, mock_failures
+    ):
+        self.with_ready_fallback()
+        mock_failures.return_value = (
+            True,
+            dict(
+                QUOTA_FAILURE,
+                error_codes=["InsufficientInstanceCapacity"],
+                quota_refused=False,
+            ),
+        )
+        self.make_submission(Submission.QUEUED)
+
+        alert_on_failed_spot_launches()
+
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertNotIn("Spot vCPU quota", value)
+        self.assertIn("SPOT_CAPACITY_WAIT_SECONDS", value)
+
+    def test_a_quota_refusal_is_kept_for_the_worker(
+        self, mock_slack, mock_failures
+    ):
+        self.with_ready_fallback()
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        self.assertEqual(
+            get_spot_quota_exceeded(self.challenge.pk),
+            QUOTA_FAILURE["reason"],
+        )
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("moves each submission to On-Demand as soon as", value)
+
+        # Recorded on every run, not only when the alert is sent.
+        mock_failures.return_value = (True, None)
+        alert_on_failed_spot_launches()
+
+        self.assertIsNone(get_spot_quota_exceeded(self.challenge.pk))
+
+    def test_launches_that_cannot_be_read_keep_the_recorded_refusal(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+        alert_on_failed_spot_launches()
+
+        # AWS could not be read this time: nothing says the quota was raised.
+        mock_failures.return_value = (False, None)
+        alert_on_failed_spot_launches()
+
+        self.assertEqual(
+            get_spot_quota_exceeded(self.challenge.pk),
+            QUOTA_FAILURE["reason"],
+        )
+
+    def test_ambiguous_failures_keep_the_move_the_worker_makes(
+        self, mock_slack, mock_failures
+    ):
+        # A refusal recorded earlier stands, so the worker still moves at
+        # once, and the alert must say so.
+        self.with_ready_fallback()
+        record_spot_launch_failures(
+            self.challenge.pk,
+            QUOTA_FAILURE,
+            timezone.now() - timedelta(minutes=1),
+        )
+        mock_failures.return_value = (
+            True,
+            dict(
+                QUOTA_FAILURE,
+                error_codes=["UnfulfillableCapacity"],
+                quota_refused=None,
+                quota_reason="",
+            ),
+        )
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        self.assertEqual(
+            get_spot_quota_exceeded(self.challenge.pk),
+            QUOTA_FAILURE["reason"],
+        )
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("moves each submission to On-Demand as soon as", value)
+
+    def test_quota_advice_without_a_move_when_capacity_failed_last(
+        self, mock_slack, mock_failures
+    ):
+        self.with_ready_fallback()
+        # A quota refusal earlier, then a capacity shortage: the quota may
+        # have been raised since, so submissions keep the usual wait.
+        mock_failures.return_value = (
+            True,
+            dict(
+                QUOTA_FAILURE,
+                error_codes=[
+                    "InsufficientInstanceCapacity",
+                    "MaxSpotInstanceCountExceeded",
+                ],
+                quota_refused=False,
+            ),
+        )
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        self.assertIsNone(get_spot_quota_exceeded(self.challenge.pk))
+        value = mock_slack.call_args.kwargs["message"]["fields"][0]["value"]
+        self.assertIn("Spot vCPU quota", value)
+        self.assertIn("SPOT_CAPACITY_WAIT_SECONDS", value)
+
+    def test_the_alert_repeats_only_after_the_interval(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+        alert_on_failed_spot_launches()
+
+        mock_slack.assert_called_once()
+
+    def test_the_alert_is_retried_until_slack_takes_it(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+        mock_slack.side_effect = [None, mock.Mock(ok=True)]
+
+        for _ in range(3):
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(mock_slack.call_count, 2)
+
+    def test_the_alert_does_not_depend_on_recording_the_quota(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch(
+            "jobs.tasks.record_spot_launch_failures",
+            side_effect=ValueError("unpickling failed"),
+        ), mock.patch("jobs.tasks.logger") as mock_logger:
+            self.assertEqual(alert_on_failed_spot_launches(), 1)
+
+        mock_slack.assert_called_once()
+        mock_logger.exception.assert_called_once()
+
+    def test_the_lookback_is_counted_from_each_check(
+        self, mock_slack, mock_failures
+    ):
+        # Not from the start of the run, which may have spent minutes on
+        # other challenges first: a refusal would then count for longer.
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        _, since = mock_failures.call_args[0]
+        recorded = cache.get(
+            "spot-quota-exceeded-{}".format(self.challenge.pk)
+        )
+        self.assertEqual(since, recorded["observed_at"] - SPOT_LAUNCH_LOOKBACK)
+
+    def test_a_failed_resend_does_not_extend_how_long_the_alert_is_kept(
+        self, mock_slack, mock_failures
+    ):
+        # An alert Slack refuses for the whole interval is dropped then, not
+        # sent hours late.
+        self.make_submission(Submission.SUBMITTED)
+        mock_failures.side_effect = [
+            (True, QUOTA_FAILURE),
+            (False, None),
+            (False, None),
+        ]
+        mock_slack.return_value = None
+        key = "spot-launch-failure-alert-undelivered-{}".format(
+            self.challenge.pk
+        )
+
+        with mock.patch("jobs.tasks.cache", wraps=cache) as spy:
+            alert_on_failed_spot_launches()
+            kept = [c for c in spy.set.call_args_list if c.args[0] == key]
+            # The resend fails to be written, then Slack refuses it.
+            with mock.patch(
+                "jobs.tasks._has_on_demand_fallback",
+                side_effect=DatabaseError("connection lost"),
+            ), mock.patch("jobs.tasks.logger"):
+                alert_on_failed_spot_launches()
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(
+            [c for c in spy.set.call_args_list if c.args[0] == key], kept
+        )
+        self.assertEqual(cache.get(key), QUOTA_FAILURE)
+        self.assertEqual(mock_slack.call_count, 2)
+
+    def test_an_alert_slack_refused_is_sent_after_its_failures_age_out(
+        self, mock_slack, mock_failures
+    ):
+        # Auto Scaling can leave more than the lookback between two failed
+        # launches, so the run after a refused post may see no failure.
+        self.make_submission(Submission.SUBMITTED)
+        # With none in the lookback, the reader settles nothing.
+        mock_failures.side_effect = [
+            (True, QUOTA_FAILURE),
+            (False, None),
+            (False, None),
+        ]
+        mock_slack.side_effect = [None, mock.Mock(ok=True)]
+
+        for _ in range(3):
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(mock_slack.call_count, 2)
+        first, second = (
+            call.kwargs["message"] for call in mock_slack.call_args_list
+        )
+        self.assertEqual(first, second)
+        self.assertIn(
+            "MaxSpotInstanceCountExceeded", second["fields"][0]["value"]
+        )
+
+    def test_working_spot_launches_are_not_alerted(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, None)
+        self.make_submission(Submission.SUBMITTED)
+
+        self.assertEqual(alert_on_failed_spot_launches(), 0)
+        mock_slack.assert_not_called()
+
+    def test_only_spot_challenges_with_pending_submissions_are_read(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.FINISHED)
+
+        alert_on_failed_spot_launches()
+
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            worker_capacity_type="ON_DEMAND"
+        )
+        self.make_submission(Submission.SUBMITTED)
+
+        alert_on_failed_spot_launches()
+
+        mock_failures.assert_not_called()
+        mock_slack.assert_not_called()
+
+    def test_a_challenge_another_run_is_checking_is_skipped(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+        lock_key = "spot-launch-check-{}".format(self.challenge.pk)
+        cache.add(lock_key, True, 60)
+
+        with mock.patch("jobs.tasks.SPOT_LAUNCH_CHECK_LOCK_SECONDS", 4 * 60):
+            self.assertEqual(alert_on_failed_spot_launches(), 0)
+            mock_failures.assert_not_called()
+
+            cache.delete(lock_key)
+            self.assertEqual(alert_on_failed_spot_launches(), 1)
+
+    def test_a_check_leaves_its_lock_to_expire(
+        self, mock_slack, mock_failures
+    ):
+        # Never released, so a check cannot release a lock another run took
+        # after its own expired. It lasts less than the task's interval.
+        mock_failures.return_value = (True, QUOTA_FAILURE)
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch("jobs.tasks.SPOT_LAUNCH_CHECK_LOCK_SECONDS", 4 * 60):
+            alert_on_failed_spot_launches()
+            alert_on_failed_spot_launches()
+
+            self.assertEqual(mock_failures.call_count, 1)
+            cache.delete("spot-launch-check-{}".format(self.challenge.pk))
+            alert_on_failed_spot_launches()
+
+        self.assertEqual(mock_failures.call_count, 2)
+
+    def test_an_error_on_one_challenge_is_logged_not_raised(
+        self, mock_slack, mock_failures
+    ):
+        mock_failures.side_effect = RuntimeError("AWS is down")
+        self.make_submission(Submission.SUBMITTED)
+
+        with mock.patch("jobs.tasks.logger") as mock_logger:
+            self.assertEqual(alert_on_failed_spot_launches(), 0)
+
+        mock_logger.exception.assert_called_once()
+
+
+class ResolveNodegroupNameTest(CodeUploadPendingTestCase):
+    """The Spot check, like a recreate, may record the main nodegroup."""
+
+    def test_a_name_recorded_while_one_is_resolved_is_kept(self):
+        # The Spot check resolves an unrecorded main nodegroup from AWS, as
+        # provisioning or a recreate records a newer one.
+        cluster = ChallengeEvaluationCluster.objects.create(
+            challenge=self.challenge, name="cluster", nodegroup_name=None
+        )
+        client = mock.Mock()
+
+        def list_nodegroups(clusterName):
+            ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+                nodegroup_name="new-nodegroup"
+            )
+            return {"nodegroups": ["old-nodegroup"]}
+
+        client.list_nodegroups.side_effect = list_nodegroups
+
+        _resolve_nodegroup_name(client, self.challenge.pk, cluster)
+
+        cluster.refresh_from_db()
+        self.assertEqual(cluster.nodegroup_name, "new-nodegroup")
+
+        # With nothing recorded meanwhile, the resolved name is recorded.
+        ChallengeEvaluationCluster.objects.filter(pk=cluster.pk).update(
+            nodegroup_name=None
+        )
+        cluster.refresh_from_db()
+        client.list_nodegroups.side_effect = None
+        client.list_nodegroups.return_value = {"nodegroups": ["old-nodegroup"]}
+
+        _resolve_nodegroup_name(client, self.challenge.pk, cluster)
+
+        cluster.refresh_from_db()
+        self.assertEqual(cluster.nodegroup_name, "old-nodegroup")

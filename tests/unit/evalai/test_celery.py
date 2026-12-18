@@ -39,6 +39,11 @@ class CeleryBeatScheduleTest(SimpleTestCase):
             self.scheduled_tasks(),
         )
 
+    def test_the_spot_launch_alert_is_scheduled(self):
+        self.assertIn(
+            "jobs.tasks.alert_on_failed_spot_launches", self.scheduled_tasks()
+        )
+
     def test_tasks_awaiting_review_are_not_scheduled(self):
         self.assertFalse(
             {
