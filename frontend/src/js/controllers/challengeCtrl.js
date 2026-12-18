@@ -305,6 +305,55 @@
             utilities.sendRequest(parameters);
         };
 
+        // The countdowns to when a phase takes submissions again: one per
+        // phase in the table of remaining submissions, and one for the phase
+        // picked to submit to.
+        var phaseCountdowns = [];
+        var selectedPhaseCountdown = null;
+
+        function stopPhaseCountdowns() {
+            phaseCountdowns.forEach(function (countdown) {
+                $interval.cancel(countdown);
+            });
+            phaseCountdowns = [];
+        }
+
+        // Count down remainingTime, the seconds the API gives as a phase's
+        // limits.remaining_time (a number, or a string of one). Calls show
+        // with the time left now and then each second, and done once it has
+        // run out, a second or more after the start. It counts to a fixed
+        // end, so a background tab, whose timers the browser slows, still
+        // shows the right time. Returns the $interval to cancel.
+        function startSubmissionCountdown(remainingTime, show, done) {
+            var endsAt = Date.now() + Math.max(0, Number(remainingTime) || 0) * 1000;
+            var countdown = $interval(function () {
+                var secondsLeft = secondsUntil(endsAt);
+                show(splitSeconds(secondsLeft));
+                if (secondsLeft === 0) {
+                    $interval.cancel(countdown);
+                    done();
+                }
+            }, 1000);
+            show(splitSeconds(secondsUntil(endsAt)));
+            return countdown;
+        }
+
+        function secondsUntil(time) {
+            return Math.max(0, Math.ceil((time - Date.now()) / 1000));
+        }
+
+        // Whole seconds as the page shows them: days, hours, minutes, and
+        // seconds with two digits.
+        function splitSeconds(seconds) {
+            var secondsPart = seconds % 60;
+            return {
+                days: Math.floor(seconds / 86400),
+                hours: Math.floor(seconds % 86400 / 3600),
+                minutes: Math.floor(seconds % 3600 / 60),
+                seconds: secondsPart < 10 ? "0" + secondsPart : secondsPart
+            };
+        }
+
             vm.displayDockerSubmissionInstructions = function (isDockerBased, isParticipated) {
             // get remaining submission for docker based challenge
             if (isDockerBased && isParticipated == true && vm.eligible_to_submit) {
@@ -314,44 +363,27 @@
                 parameters.callback = {
                     onSuccess: function (response) {
                         vm.phaseRemainingSubmissions = response.data;
-                        var details = vm.phaseRemainingSubmissions.phases;
-                        for (var i = 0; i < details.length; i++) {
-                            if (details[i].limits.submission_limit_exceeded === true) {
-                                vm.phaseRemainingSubmissionsFlags[details[i].id] = "maxExceeded";
-                            } else if (details[i].limits.remaining_submissions_today_count > 0) {
-                                vm.phaseRemainingSubmissionsFlags[details[i].id] = "showSubmissionNumbers";
+                        stopPhaseCountdowns();
+                        vm.phaseRemainingSubmissions.phases.forEach(function (phase) {
+                            if (phase.limits.submission_limit_exceeded === true) {
+                                vm.phaseRemainingSubmissionsFlags[phase.id] = "maxExceeded";
+                            } else if (phase.limits.remaining_submissions_today_count > 0) {
+                                vm.phaseRemainingSubmissionsFlags[phase.id] = "showSubmissionNumbers";
                             } else {
-                                vm.eachPhase = details[i];
-                                vm.phaseRemainingSubmissionsFlags[details[i].id] = "showClock";
-                                vm.countDownTimer = function () {
-                                    vm.remainingTime = vm.eachPhase.limits.remaining_time;
-                                    vm.days = Math.floor(vm.remainingTime / 24 / 60 / 60);
-                                    vm.hoursLeft = Math.floor((vm.remainingTime) - (vm.days * 86400));
-                                    vm.hours = Math.floor(vm.hoursLeft / 3600);
-                                    vm.minutesLeft = Math.floor((vm.hoursLeft) - (vm.hours * 3600));
-                                    vm.minutes = Math.floor(vm.minutesLeft / 60);
-                                    vm.remainingSeconds = Math.floor(vm.remainingTime % 60);
-                                    if (vm.remainingSeconds < 10) {
-                                        vm.remainingSeconds = "0" + vm.remainingSeconds;
+                                vm.phaseRemainingSubmissionsFlags[phase.id] = "showClock";
+                                phaseCountdowns.push(startSubmissionCountdown(
+                                    phase.limits.remaining_time,
+                                    function (timeLeft) {
+                                        vm.phaseRemainingSubmissionsCountdown[phase.id] = timeLeft;
+                                    },
+                                    function () {
+                                        // The phase takes submissions again:
+                                        // get its new limits.
+                                        vm.displayDockerSubmissionInstructions(isDockerBased, isParticipated);
                                     }
-                                    vm.phaseRemainingSubmissionsCountdown[details[i].id] = {
-                                        "days": vm.days,
-                                        "hours": vm.hours,
-                                        "minutes": vm.minutes,
-                                        "seconds": vm.remainingSeconds
-                                    };
-                                    if (vm.remainingTime === 0) {
-                                        vm.phaseRemainingSubmissionsFlags[details[i].id] = "showSubmissionNumbers";
-                                    } else {
-                                        vm.remainingSeconds--;
-                                    }
-                                };
-                                setInterval(function () {
-                                    $rootScope.$apply(vm.countDownTimer);
-                                }, 1000);
-                                vm.countDownTimer();
+                                ));
                             }
-                        }
+                        });
                         utilities.hideLoader();
                     },
                     onError: function (response) {
@@ -2121,6 +2153,7 @@
         };
 
         vm.showRemainingSubmissions = function(phaseID) {
+            $interval.cancel(selectedPhaseCountdown);
             vm.remainingSubmissions = {};
             vm.remainingTime = {};
             vm.showClock = false;
@@ -2150,27 +2183,20 @@
                             vm.message = details;
                             vm.showClock = true;
                             vm.disableSubmit = true;
-                            vm.countDownTimer = function() {
-                                vm.remainingTime = vm.message.remaining_time;
-                                vm.days = Math.floor(vm.remainingTime / 24 / 60 / 60);
-                                vm.hoursLeft = Math.floor((vm.remainingTime) - (vm.days * 86400));
-                                vm.hours = Math.floor(vm.hoursLeft / 3600);
-                                vm.minutesLeft = Math.floor((vm.hoursLeft) - (vm.hours * 3600));
-                                vm.minutes = Math.floor(vm.minutesLeft / 60);
-                                vm.remainingSeconds = Math.floor(vm.remainingTime % 60);
-                                if (vm.remainingSeconds < 10) {
-                                    vm.remainingSeconds = "0" + vm.remainingSeconds;
+                            selectedPhaseCountdown = startSubmissionCountdown(
+                                details.remaining_time,
+                                function(timeLeft) {
+                                    vm.days = timeLeft.days;
+                                    vm.hours = timeLeft.hours;
+                                    vm.minutes = timeLeft.minutes;
+                                    vm.remainingSeconds = timeLeft.seconds;
+                                },
+                                function() {
+                                    // The phase takes submissions again: get
+                                    // its new limits.
+                                    vm.showRemainingSubmissions(phaseID);
                                 }
-                                if (vm.remainingTime === 0) {
-                                    vm.showSubmissionNumbers = true;
-                                } else {
-                                    vm.remainingSeconds--;
-                                }
-                            };
-                            setInterval(function() {
-                                $rootScope.$apply(vm.countDownTimer);
-                            }, 1000);
-                            vm.countDownTimer();
+                            );
                         }
                     }
                 },
@@ -3106,6 +3132,8 @@
         };
 
         $scope.$on('$destroy', function() {
+            stopPhaseCountdowns();
+            $interval.cancel(selectedPhaseCountdown);
             vm.stopFetchingSubmissions();
             vm.stopLeaderboard();
             vm.stopLoadingLogs();
