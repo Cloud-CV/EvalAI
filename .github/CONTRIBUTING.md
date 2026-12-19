@@ -100,7 +100,11 @@ are required for these jobs. After a successful run, the separate
 branch reads the reports and PR metadata, uses the repository's `CODECOV_TOKEN`
 and posts the `upload-coverage / Codecov` status on the triggering commit.
 
-A green check does not publish images or release services. See the
+On a protected `staging` push, a fourth job can start the staging pipeline
+after all three jobs succeed. Pull requests skip this job. It exchanges
+GitHub OIDC for temporary AWS credentials on a fresh runner and requests
+the tested commit without checking out code or downloading artifacts.
+See the
 [staging release requirements](../docs/source/04-development/deployment/production-deployment.md#staging-release-requirements)
 before rolling out a change. Review the workflow on each release branch
 separately. Do not copy legacy deployment credentials into test jobs.
