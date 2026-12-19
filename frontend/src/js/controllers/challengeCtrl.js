@@ -310,6 +310,12 @@
         // picked to submit to.
         var phaseCountdowns = [];
         var selectedPhaseCountdown = null;
+        // Counts the requests for the picked phase's limits, so the answer
+        // to an earlier pick is ignored.
+        var selectedPhaseRequests = 0;
+        // Set once the page has closed: limits that arrive later start no
+        // countdown.
+        var countdownsStopped = false;
 
         function stopPhaseCountdowns() {
             phaseCountdowns.forEach(function (countdown) {
@@ -323,9 +329,18 @@
         // with the time left now and then each second, and done once it has
         // run out, a second or more after the start. It counts to a fixed
         // end, so a background tab, whose timers the browser slows, still
-        // shows the right time. Returns the $interval to cancel.
+        // shows the right time. Returns the $interval to cancel, or null.
+        //
+        // A time already up shows as zero, with no countdown and no done:
+        // fetching the limits again would give the same answer, every second.
+        // Nor does a countdown start once the page has closed.
         function startSubmissionCountdown(remainingTime, show, done) {
-            var endsAt = Date.now() + Math.max(0, Number(remainingTime) || 0) * 1000;
+            var seconds = Number(remainingTime) || 0;
+            if (seconds <= 0 || countdownsStopped) {
+                show(splitSeconds(0));
+                return null;
+            }
+            var endsAt = Date.now() + seconds * 1000;
             var countdown = $interval(function () {
                 var secondsLeft = secondsUntil(endsAt);
                 show(splitSeconds(secondsLeft));
@@ -2154,6 +2169,7 @@
 
         vm.showRemainingSubmissions = function(phaseID) {
             $interval.cancel(selectedPhaseCountdown);
+            var request = ++selectedPhaseRequests;
             vm.remainingSubmissions = {};
             vm.remainingTime = {};
             vm.showClock = false;
@@ -2163,6 +2179,10 @@
             parameters.method = 'GET';
             parameters.callback = {
                 onSuccess: function(response) {
+                    if (request !== selectedPhaseRequests) {
+                        // Another phase was picked since.
+                        return;
+                    }
                     var status = response.status;
                     for (var phase in response.data.phases) {
                         if (response.data.phases[phase].id == phaseID) {
@@ -3132,6 +3152,7 @@
         };
 
         $scope.$on('$destroy', function() {
+            countdownsStopped = true;
             stopPhaseCountdowns();
             $interval.cancel(selectedPhaseCountdown);
             vm.stopFetchingSubmissions();

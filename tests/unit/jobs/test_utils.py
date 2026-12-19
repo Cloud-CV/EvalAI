@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from unittest import TestCase, mock
 from unittest.mock import MagicMock, Mock, patch
 
@@ -10,6 +11,7 @@ from jobs.utils import (
     handle_submission_resume,
     reorder_submissions_comparator_to_key,
     response_if_submissions_paused,
+    start_of_next_month,
 )
 from jobs.views import _compute_remaining_limits
 from rest_framework import status
@@ -1324,6 +1326,83 @@ class TestComputeRemainingLimits(unittest.TestCase):
         result = _compute_remaining_limits(phase, 0, 3, 0, now)
         self.assertEqual(result["remaining_submissions_this_month_count"], 2)
         self.assertEqual(result["remaining_submissions_today_count"], 2)
+
+
+class TestStartOfNextMonth(unittest.TestCase):
+    # (now, the start of the next month)
+    CASES = [
+        # On the 1st of a 31-day month, 30 days later is the same month.
+        (
+            datetime(2027, 1, 1, 12, tzinfo=timezone.utc),
+            datetime(2027, 2, 1, tzinfo=timezone.utc),
+        ),
+        # On the 30th or 31st before a short month, it is two months on.
+        (
+            datetime(2027, 1, 30, 12, tzinfo=timezone.utc),
+            datetime(2027, 2, 1, tzinfo=timezone.utc),
+        ),
+        (
+            datetime(2027, 1, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
+            datetime(2027, 2, 1, tzinfo=timezone.utc),
+        ),
+        (
+            datetime(2026, 12, 15, 8, 30, 15, 500, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, tzinfo=timezone.utc),
+        ),
+        (
+            datetime(2028, 2, 29, 12, tzinfo=timezone.utc),
+            datetime(2028, 3, 1, tzinfo=timezone.utc),
+        ),
+    ]
+
+    def test_is_midnight_on_the_first_of_the_next_month(self):
+        for now, next_month in self.CASES:
+            with self.subTest(now=now):
+                self.assertEqual(start_of_next_month(now), next_month)
+
+    def test_the_monthly_limit_counts_down_to_it(self):
+        phase = MagicMock(
+            max_submissions=100,
+            max_submissions_per_month=5,
+            max_submissions_per_day=10,
+        )
+        for now, next_month in self.CASES:
+            with self.subTest(now=now):
+                result = _compute_remaining_limits(phase, 5, 5, 1, now)
+                self.assertEqual(result["remaining_time"], next_month - now)
+
+    @patch("jobs.utils.timezone.now")
+    @patch("jobs.utils.Submission")
+    @patch("jobs.utils.get_participant_team_id_of_user_for_a_challenge")
+    @patch("jobs.utils.get_challenge_phase_model")
+    def test_the_monthly_limit_of_a_submission_counts_down_to_it(
+        self,
+        mock_get_challenge_phase_model,
+        mock_get_team_id,
+        mock_Submission,
+        mock_now,
+    ):
+        mock_get_challenge_phase_model.return_value = MagicMock(
+            max_submissions=10,
+            max_submissions_per_month=2,
+            max_submissions_per_day=1,
+        )
+        mock_get_team_id.return_value = 123
+        mock_qs = MagicMock()
+        mock_Submission.objects.filter.return_value.exclude.return_value = (
+            mock_qs
+        )
+        mock_qs.filter.return_value = mock_qs
+        mock_qs.count.side_effect = [1, 2, 0]
+        mock_now.return_value = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+
+        response, _ = get_remaining_submission_for_a_phase(MagicMock(), 1, 1)
+
+        self.assertEqual(
+            response["remaining_time"],
+            datetime(2027, 2, 1, tzinfo=timezone.utc)
+            - datetime(2027, 1, 1, 12, tzinfo=timezone.utc),
+        )
 
 
 class TestResponseIfSubmissionsPaused(unittest.TestCase):

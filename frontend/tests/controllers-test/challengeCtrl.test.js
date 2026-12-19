@@ -807,6 +807,38 @@ describe('Unit tests for challenge controller', function () {
                 expect(requests).toBe(3);
             });
 
+            it('shows zero, and asks no more, when the time is already up', function () {
+                // As the API gave on the 1st of a 31-day month.
+                successResponse = limitsUsedUp('-43200.0', '90061.0');
+
+                vm.displayDockerSubmissionInstructions(true, true);
+                wait(1);
+                wait(1);
+
+                expect(shown(7)).toEqual({ days: 0, hours: 0, minutes: 0, seconds: '00' });
+                expect(requests).toBe(1);
+            });
+
+            it('starts no countdown for limits that arrive after the page closed', function () {
+                var answer;
+                utilities.sendRequest = function (parameters) {
+                    requests++;
+                    var callback = parameters.callback;
+                    answer = function () {
+                        callback.onSuccess({ data: angular.copy(successResponse) });
+                    };
+                };
+                successResponse = limitsUsedUp('1.5', '1.5');
+                vm.displayDockerSubmissionInstructions(true, true);
+
+                $scope.$destroy();
+                answer();
+                wait(1);
+                wait(1);
+
+                expect(requests).toBe(1);
+            });
+
             it('stops when the page closes', function () {
                 successResponse = limitsUsedUp('3661.5', '1.5');
                 vm.displayDockerSubmissionInstructions(true, true);
@@ -2229,6 +2261,67 @@ describe('Unit tests for challenge controller', function () {
             // Phase 1's time ran out, but it is no longer the one picked.
             expect(requests).toBe(2);
             expect([vm.hours, vm.minutes, vm.remainingSeconds]).toEqual([9, 59, 58]);
+        });
+
+        describe('when the limits arrive later', function () {
+            var requests, answers;
+
+            function limitsFor(phaseId, remainingTime) {
+                return { data: { phases: [{ id: phaseId, limits: { submission_limit_exceeded: false,
+                    remaining_submissions_today_count: 0, remaining_time: remainingTime } }] }, status: 200 };
+            }
+
+            beforeEach(function () {
+                jasmine.clock().install();
+                jasmine.clock().mockDate(new Date(Date.UTC(2026, 11, 14, 15, 20, 0)));
+                requests = 0;
+                answers = [];
+                utilities.sendRequest = function (parameters) {
+                    requests++;
+                    answers.push(parameters.callback);
+                };
+            });
+
+            function waitSeconds(seconds) {
+                jasmine.clock().tick(seconds * 1000);
+                $interval.flush(seconds * 1000);
+            }
+
+            it('ignores the limits of a phase picked before the last one', function () {
+                vm.showRemainingSubmissions(1);
+                vm.showRemainingSubmissions(2);
+
+                answers[0].onSuccess(limitsFor(1, '1.5'));
+                answers[1].onSuccess(limitsFor(2, '36000.0'));
+                waitSeconds(2);
+
+                // Phase 1's time ran out, but no one asks for its limits.
+                expect(requests).toBe(2);
+                expect([vm.hours, vm.minutes, vm.remainingSeconds]).toEqual([9, 59, 58]);
+            });
+
+            it('keeps the last phase picked when an earlier answer comes after it', function () {
+                vm.showRemainingSubmissions(1);
+                vm.showRemainingSubmissions(2);
+
+                answers[1].onSuccess(limitsFor(2, '36000.0'));
+                answers[0].onSuccess(limitsFor(1, '1.5'));
+                waitSeconds(2);
+
+                expect(requests).toBe(2);
+                expect(vm.message.remaining_time).toBe('36000.0');
+                expect([vm.hours, vm.minutes, vm.remainingSeconds]).toEqual([9, 59, 58]);
+            });
+
+            it('starts no countdown once the page has closed', function () {
+                vm.showRemainingSubmissions(1);
+
+                $scope.$destroy();
+                answers[0].onSuccess(limitsFor(1, '1.5'));
+                waitSeconds(3);
+
+                expect(requests).toBe(1);
+            });
         });
 
         it('backend error', function () {

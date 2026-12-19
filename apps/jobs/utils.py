@@ -44,6 +44,16 @@ def response_if_submissions_paused(challenge, challenge_phase):
     return None
 
 
+def start_of_next_month(moment):
+    """Midnight on the first day of the month after moment's, in its time
+    zone. Adding 30 days instead stays in the month on the 1st of a 31-day
+    month, and skips one on the 30th or 31st of the month before a short one.
+    """
+    return (moment.replace(day=1) + datetime.timedelta(days=32)).replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+
+
 def get_remaining_submission_for_a_phase(
     user,
     challenge_phase_pk,
@@ -114,13 +124,7 @@ def get_remaining_submission_for_a_phase(
     # Check for monthy submission limit
     elif submissions_done_this_month_count >= max_submissions_per_month_count:
         date_time_now = timezone.now()
-        next_month_start_date_time = date_time_now + datetime.timedelta(
-            days=+30
-        )
-        next_month_start_date_time = next_month_start_date_time.replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-        remaining_time = next_month_start_date_time - date_time_now
+        remaining_time = start_of_next_month(date_time_now) - date_time_now
 
         if submissions_done_today_count >= max_submissions_per_day_count:
             response_data = {

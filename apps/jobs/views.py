@@ -125,6 +125,7 @@ from .utils import (
     reorder_submissions_comparator,
     reorder_submissions_comparator_to_key,
     response_if_submissions_paused,
+    start_of_next_month,
 )
 
 logger = logging.getLogger(__name__)
@@ -976,10 +977,7 @@ def _compute_remaining_limits(
         }
 
     if submissions_done_this_month_count >= max_submissions_per_month_count:
-        next_month_start = (now + datetime.timedelta(days=30)).replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-        remaining_time = next_month_start - now
+        remaining_time = start_of_next_month(now) - now
         if submissions_done_today_count >= max_submissions_per_day_count:
             return {
                 "message": "Both daily and monthly submission limits are exhausted!",
