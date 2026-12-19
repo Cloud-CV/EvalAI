@@ -62,7 +62,7 @@ def test_only_a_successful_staging_push_can_request_a_release():
     assert job["runs-on"] == "ubuntu-24.04"
     guard, auth, dispatch = job["steps"]
     assert guard["id"] == "guard"
-    assert '"$STAGING_PIPELINE_NAME" =~' in guard["run"]
+    assert '"$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$' in guard["run"]
     assert "role/evalai-staging-github-start$" in guard["run"]
     for step in (guard, dispatch):
         assert "uses" not in step
@@ -78,7 +78,7 @@ def test_only_a_successful_staging_push_can_request_a_release():
     assert auth["with"]["role-duration-seconds"] == 900
     assert auth["with"]["aws-region"] == "us-east-1"
     assert "aws codepipeline start-pipeline-execution" in dispatch["run"]
-    assert '--name "$STAGING_PIPELINE_NAME"' in dispatch["run"]
+    assert '--name="$STAGING_PIPELINE_NAME"' in dispatch["run"]
     command = dispatch["run"]
     assert "revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" in command
     assert '--client-request-token "staging-${GITHUB_SHA}"' in command

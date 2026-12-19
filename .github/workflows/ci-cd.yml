@@ -228,7 +228,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9.@_-]{0,99}$ ]] || {
+          [[ "$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$ ]] || {
             echo "::error::Missing or invalid staging pipeline name."
             exit 1
           }
@@ -279,7 +279,7 @@ jobs:
             exit 0
           fi
           aws codepipeline start-pipeline-execution \
-            --region us-east-1 --name "$STAGING_PIPELINE_NAME" \
+            --region us-east-1 --name="$STAGING_PIPELINE_NAME" \
             --source-revisions "actionName=Source,revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" \
             --client-request-token "staging-${GITHUB_SHA}" \
             --query pipelineExecutionId --output text --no-cli-pager
