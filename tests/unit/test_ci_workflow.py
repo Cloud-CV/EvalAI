@@ -62,7 +62,9 @@ def test_only_a_successful_staging_push_can_request_a_release():
     assert job["runs-on"] == "ubuntu-24.04"
     guard, auth, dispatch = job["steps"]
     assert guard["id"] == "guard"
-    assert '"$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$' in guard["run"]
+    assert (
+        '"$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$' in guard["run"]
+    )
     assert "role/evalai-staging-github-start$" in guard["run"]
     for step in (guard, dispatch):
         assert "uses" not in step
