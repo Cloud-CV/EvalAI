@@ -876,6 +876,26 @@ describe('Unit tests for challenge controller', function () {
                 expect(utilities.handlePermissionDeniedError).not.toHaveBeenCalled();
             });
 
+            it('stays on the page when a refresh of the limits is refused', function () {
+                successResponse = limitsUsedUp('1.5', '90061.0');
+                vm.displayDockerSubmissionInstructions(true, true);
+                utilities.sendRequest = function (parameters) {
+                    requests++;
+                    // As when the team was removed from the challenge since.
+                    parameters.callback.onError({ data: { error: 'Not a participant' }, status: 403 });
+                };
+
+                wait(1);
+                wait(1);
+
+                expect(requests).toBe(2);
+                expect(utilities.handlePermissionDeniedError).not.toHaveBeenCalled();
+
+                // A refusal of the limits the page asked for still counts.
+                vm.displayDockerSubmissionInstructions(true, true);
+                expect(utilities.handlePermissionDeniedError).toHaveBeenCalled();
+            });
+
             it('stops when the page closes', function () {
                 successResponse = limitsUsedUp('3661.5', '1.5');
                 vm.displayDockerSubmissionInstructions(true, true);

@@ -413,8 +413,13 @@
                         utilities.hideLoader();
                     },
                     onError: function (response) {
+                        var refreshing = phaseLimitsRefreshing;
                         phaseLimitsRefreshing = false;
-                        if (countdownsStopped) {
+                        // A refresh runs in the background, perhaps while
+                        // another tab of the challenge is open: it is no
+                        // reason to leave the page. The table keeps the
+                        // countdown at zero.
+                        if (countdownsStopped || refreshing) {
                             return;
                         }
                         utilities.handlePermissionDeniedError($state, response);
