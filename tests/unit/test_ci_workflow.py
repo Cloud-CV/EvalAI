@@ -34,7 +34,13 @@ def test_validation_jobs_have_no_deployment_access():
         assert checkouts
         for checkout in checkouts:
             assert checkout["with"]["persist-credentials"] is False
-    assert not re.search(r"\bsecrets\s*[.\[]", workflow, re.IGNORECASE)
+    secret = "${{ secrets.STAGING_PIPELINE_NAME }}"
+    assert workflow.count(secret) == 1
+    assert config["jobs"]["start_staging"]["env"] == {
+        "STAGING_PIPELINE_NAME": secret
+    }
+    remaining = workflow.replace(secret, "")
+    assert not re.search(r"\bsecrets\s*[.\[]", remaining, re.IGNORECASE)
     assert "scripts/deployment/" not in workflow
 
 
@@ -56,6 +62,7 @@ def test_only_a_successful_staging_push_can_request_a_release():
     assert job["runs-on"] == "ubuntu-24.04"
     guard, auth, dispatch = job["steps"]
     assert guard["id"] == "guard"
+    assert '"$STAGING_PIPELINE_NAME" =~' in guard["run"]
     assert "role/evalai-staging-github-start$" in guard["run"]
     for step in (guard, dispatch):
         assert "uses" not in step
@@ -71,7 +78,7 @@ def test_only_a_successful_staging_push_can_request_a_release():
     assert auth["with"]["role-duration-seconds"] == 900
     assert auth["with"]["aws-region"] == "us-east-1"
     assert "aws codepipeline start-pipeline-execution" in dispatch["run"]
-    assert "--name evalai-staging " in dispatch["run"]
+    assert '--name "$STAGING_PIPELINE_NAME"' in dispatch["run"]
     command = dispatch["run"]
     assert "revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" in command
     assert '--client-request-token "staging-${GITHUB_SHA}"' in command
@@ -88,3 +95,37 @@ def test_ci_provides_the_artifacts_expected_by_coverage():
     }
     expected = {"pr-metadata", "ci-backend-reports", "ci-frontend-reports"}
     assert expected <= artifacts
+
+
+def test_coverage_survives_only_a_staging_request_failure():
+    coverage = WORKFLOW.with_name("upload-coverage.yml")
+    jobs = yaml.safe_load(coverage.read_text())["jobs"]
+    check = jobs["check_staging_failure"]
+    assert check["permissions"] == {"actions": "read"}
+    assert check["if"] == (
+        "github.event.workflow_run.conclusion == 'failure' && "
+        "github.event.workflow_run.event == 'push' && "
+        "github.event.workflow_run.head_branch == 'staging' && "
+        "github.event.workflow_run.head_repository.full_name "
+        "== github.repository && "
+        "github.event.workflow_run.path == '.github/workflows/ci-cd.yml'"
+    )
+    (verify,) = check["steps"]
+    assert "uses" not in verify
+    assert "secrets" not in str(check)
+    script = verify["run"]
+    assert "/actions/runs/${RUN_ID}/jobs?filter=latest" in script
+    assert ".head_sha == $sha" in script
+    assert ".run_id == $run" in script
+    assert ".total_count == 4" in script
+    for key, job in yaml.safe_load(WORKFLOW.read_text())["jobs"].items():
+        result = "failure" if key == "start_staging" else "success"
+        assert f'["{job["name"]}", "{result}"]' in script
+    upload = jobs["upload_coverage"]
+    assert upload["needs"] == "check_staging_failure"
+    assert " ".join(upload["if"].split()) == (
+        "${{ !cancelled() && "
+        "(github.event.workflow_run.conclusion == 'success' || "
+        "(needs.check_staging_failure.result == 'success' && "
+        "needs.check_staging_failure.outputs.ready == 'true')) }}"
+    )

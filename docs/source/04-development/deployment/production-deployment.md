@@ -20,14 +20,19 @@ The `ci-cd` workflow requests an AWS release only for a protected push to
 `staging` after code quality, backend tests and the frontend build and tests
 all pass. Pull requests and pushes to other branches cannot start this job.
 The separate Codecov report remains a PR check. The request job does not
-wait for that report or for a second approval.
+wait for that report or for a second approval. If only the staging request
+fails, a read-only check verifies all three successful validation jobs for
+that commit before uploading coverage. The release failure stays visible.
 
-Create the staging pipeline and verify its release checks before setting
-the repository Actions variable `STAGING_PIPELINE_ROLE_ARN`. An empty
-variable disables release requests. Use a dedicated GitHub OIDC role named
+Store the staging pipeline name in the repository Actions secret
+`STAGING_PIPELINE_NAME`. Only the release job maps it into its environment.
+A missing or malformed name fails the check before AWS authentication.
+Create the pipeline and verify its release checks before setting the
+repository Actions variable `STAGING_PIPELINE_ROLE_ARN`. Leave this variable
+unset to disable release requests. Use a dedicated GitHub OIDC role named
 `evalai-staging-github-start` with a 15-minute session. Restrict trust to
 this repository, the `ci-cd` workflow and the staging branch. Grant only
-`codepipeline:StartPipelineExecution` on `evalai-staging` in `us-east-1`.
+`codepipeline:StartPipelineExecution` on that staging pipeline in `us-east-1`.
 Keep application credentials out of GitHub. Do not reuse an SSH deployment role.
 
 Configure the CodeConnections action named `Source` for `Cloud-CV/EvalAI`,

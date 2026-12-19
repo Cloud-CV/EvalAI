@@ -213,6 +213,8 @@ jobs:
       vars.STAGING_PIPELINE_ROLE_ARN != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      STAGING_PIPELINE_NAME: ${{ secrets.STAGING_PIPELINE_NAME }}
     permissions:
       contents: read
       id-token: write
@@ -226,6 +228,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          [[ "$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9.@_-]{0,99}$ ]] || {
+            echo "::error::Missing or invalid staging pipeline name."
+            exit 1
+          }
           [[ "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/evalai-staging-github-start$ ]] || {
             echo "::error::Invalid staging role ARN."
             exit 1
@@ -273,7 +279,7 @@ jobs:
             exit 0
           fi
           aws codepipeline start-pipeline-execution \
-            --region us-east-1 --name evalai-staging \
+            --region us-east-1 --name "$STAGING_PIPELINE_NAME" \
             --source-revisions "actionName=Source,revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" \
             --client-request-token "staging-${GITHUB_SHA}" \
             --query pipelineExecutionId --output text --no-cli-pager
