@@ -2393,6 +2393,19 @@ describe('Unit tests for challenge controller', function () {
                 expect(requests).toBe(2);
             });
 
+            it('leaves the loader alone, and says nothing, when a refresh of the picked phase fails', function () {
+                vm.phaseId = '1';
+                vm.showRemainingSubmissions(1);
+                answers[0].onSuccess(limitsFor(1, '1.5'));
+                waitSeconds(2);
+                expect(requests).toBe(2);
+
+                answers[1].onError({ data: { error: 'Server error' }, status: 500 });
+
+                expect(vm.stopLoader).not.toHaveBeenCalled();
+                expect($rootScope.notify).not.toHaveBeenCalled();
+            });
+
             it('leaves the limits alone once another tab changed the phase', function () {
                 vm.phaseId = '1';
                 vm.showRemainingSubmissions(1);

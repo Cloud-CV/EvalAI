@@ -2192,7 +2192,8 @@
             utilities.sendRequest(parameters);
         };
 
-        vm.showRemainingSubmissions = function(phaseID) {
+        // refreshing: the countdown ran out, and the page didn't ask.
+        vm.showRemainingSubmissions = function(phaseID, refreshing) {
             $interval.cancel(selectedPhaseCountdown);
             var request = ++selectedPhaseRequests;
             vm.remainingSubmissions = {};
@@ -2243,7 +2244,7 @@
                                     // phase since. They share vm.phaseId,
                                     // which the radio button sets as text.
                                     if (vm.phaseId == phaseID) {
-                                        vm.showRemainingSubmissions(phaseID);
+                                        vm.showRemainingSubmissions(phaseID, true);
                                     }
                                 }
                             );
@@ -2251,7 +2252,10 @@
                     }
                 },
                 onError: function(response) {
-                    if (request !== selectedPhaseRequests || countdownsStopped) {
+                    // A refresh started no loader and has nothing to say:
+                    // the loader on screen may be another tab's, such as
+                    // My Submissions loading.
+                    if (request !== selectedPhaseRequests || countdownsStopped || refreshing) {
                         return;
                     }
                     var details = response.data;
