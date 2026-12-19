@@ -1,11 +1,10 @@
 name: ci-cd
 
-# Preview for the staging branch alone. Production and master stay separate.
+# Keep all PRs eligible for validation and downstream coverage.
 'on':
   push:
     branches: [staging]
   pull_request:
-    branches: [staging]
 
 permissions:
   contents: read

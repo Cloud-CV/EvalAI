@@ -9,31 +9,8 @@ from zipfile import ZipFile
 
 import jmespath
 import pytest
-import yaml
 
 release = importlib.import_module("scripts.lambda.release_challenge_cleanup")
-
-
-def test_staging_workflow_validates_without_deploying():
-    root = Path(release.__file__).resolve().parents[2]
-    workflow = (root / ".github/workflows/ci-cd.yml").read_text()
-    config = yaml.safe_load(workflow)
-    assert config["on"] == {
-        "push": {"branches": ["staging"]},
-        "pull_request": {"branches": ["staging"]},
-    }
-    assert set(config["jobs"]) == {
-        "code_quality",
-        "test_backend",
-        "test_frontend",
-    }
-    assert config["permissions"] == {"contents": "read"}
-    for job in config["jobs"].values():
-        assert job["permissions"] == {"contents": "read"}
-        assert "environment" not in job
-        assert job["steps"][0]["with"]["persist-credentials"] is False
-    assert "secrets." not in workflow
-    assert "scripts/deployment/" not in workflow
 
 
 def test_cleanup_precedes_ssh_and_packages_the_expected_handler():

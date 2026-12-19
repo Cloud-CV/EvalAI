@@ -14,19 +14,41 @@ EvalAI production runs on AWS with containerized Django, workers, and managed da
 
 Use environment-specific Django settings modules (`production`, `staging`). Secrets (database URLs, AWS keys, auth keys) must be supplied via environment variables or your secret manager — never committed to the repository.
 
-## Deploying changes
+## Staging release requirements
 
-Follow your organization's CI/CD pipeline (see `.github/workflows/` in the repo). Typical steps:
+On this branch, `ci-cd` runs validation only. It no longer calls
+`scripts/deployment/push.sh` or `scripts/deployment/deploy.sh auto_deploy`.
+A staging push does not publish images, run migrations, restart services
+or update either Lambda. Staging releases are paused until a separate
+release process enforces the checks below. Keep workers disabled in the
+meantime. Check the production branch's own release process separately.
 
-1. Run tests and lint in CI.
-2. Build and push container images.
-3. Roll out API and worker deployments with health checks.
-4. Run database migrations when models change — see [Migrations](../maintenance/migrations.html).
-5. After API containers restart, production/staging deploys run `python manage.py refresh_worker_task_definitions --commit-id <git-sha>` to re-register ECS worker task definitions with the newly pushed ECR images.
+1. Pin the tested Git commit and image digests. Verify the staging account,
+   region and deployment target. Use a dedicated release role outside PR jobs.
+2. **Before starting Django**, run `python3 scripts/lambda/release_challenge_cleanup.py`
+   from that exact revision with `DEPLOYMENT_BRANCH_NAME=staging`, the verified
+   `AWS_REGION` and `AWS_ACCOUNT_ID`, and `DRY_RUN_DEPLOYMENT=false`. Require
+   success. The helper checks the handler and Scheduler targets, updates
+   the code if needed, waits for old invocations to drain and rechecks the
+   digest, revision and targets. On interruption, rerun the helper and wait
+   for it to finish. A dry run or a standalone Lambda update cannot replace
+   this check. The legacy deploy script skips it outside GitHub Actions.
+3. Run [migrations](../maintenance/migrations.html) once with a dedicated
+   migration identity. Verify API and frontend readiness separately.
+4. Include workers only in a release authorized to resume scoring. The
+   legacy rollout calls `python manage.py worker_rollout prepare --commit-id <git-sha>`
+   before replacing services and `python manage.py worker_rollout deploy --commit-id <git-sha>`
+   after the new Django and Celery revisions are ready. Keep intake closed
+   on failure and inspect `python manage.py worker_rollout status` for holds.
+5. For releases with EKS scoring enabled, follow the
+   [Lambda and sweep checks](scaling-guidelines.html#eks-node-auto-scaling).
+   A failed readiness check still fails the release.
 
 ## ECS worker images and ECR lifecycle
 
-ECS task definitions pin container image digests at registration time. EvalAI refreshes Fargate worker task definitions on each deploy so workers do not reference ECR images deleted by lifecycle policies.
+ECS task definitions pin container image digests at registration time. Retain
+the digests used by active tasks and rollback revisions. Validation alone
+does not refresh worker task definitions.
 
 **Recommended ECR lifecycle rules:**
 
@@ -34,7 +56,9 @@ ECS task definitions pin container image digests at registration time. EvalAI re
 - Avoid deleting image digests immediately after retagging `:latest`.
 - Per-challenge Python versions (`3.7`, `3.8`, `3.9`) are selected via `worker_python_version` (default `3.9`) or a custom `worker_image_url`.
 
-**Manual recovery:**
+**Manual recovery for enabled workers only**
+
+A task definition refresh does not perform the coordinated rollout above.
 
 ```bash
 python manage.py refresh_worker_task_definitions --commit-id=<git-sha>
