@@ -876,6 +876,18 @@ describe('Unit tests for challenge controller', function () {
                 expect(utilities.handlePermissionDeniedError).not.toHaveBeenCalled();
             });
 
+            it('leaves the loader to the view that started it when the limits are refreshed', function () {
+                successResponse = limitsUsedUp('1.5', '90061.0');
+                vm.displayDockerSubmissionInstructions(true, true);
+                expect(utilities.hideLoader).toHaveBeenCalledTimes(1);
+
+                wait(1);
+                wait(1);
+
+                expect(requests).toBe(2);
+                expect(utilities.hideLoader).toHaveBeenCalledTimes(1);
+            });
+
             it('stays on the page when a refresh of the limits is refused', function () {
                 successResponse = limitsUsedUp('1.5', '90061.0');
                 vm.displayDockerSubmissionInstructions(true, true);

@@ -380,6 +380,7 @@
                 parameters.data = {};
                 parameters.callback = {
                     onSuccess: function (response) {
+                        var refreshing = phaseLimitsRefreshing;
                         phaseLimitsRefreshing = false;
                         if (countdownsStopped) {
                             // The page closed; the loader is another page's.
@@ -410,7 +411,11 @@
                                 ));
                             }
                         });
-                        utilities.hideLoader();
+                        // A refresh started no loader: one on screen is
+                        // another view's, such as a leaderboard loading.
+                        if (!refreshing) {
+                            utilities.hideLoader();
+                        }
                     },
                     onError: function (response) {
                         var refreshing = phaseLimitsRefreshing;
