@@ -86,22 +86,23 @@ If the code is mergeable (you get a message saying “Able to merge”), go ahea
     - For further query regarding rebasing, visit https://github.com/todotxt/todo.txt-android/wiki/Squash-All-Commits-Related-to-a-Single-Issue-into-a-Single-Commit
     - Once rebasing is done, the reviewer will approve and merge the PR.
 
-### GitHub Actions deployment configuration
+### GitHub Actions validation
 
-The CI/CD workflow in `.github/workflows/ci-cd.yml` expects deployment configuration to be stored in GitHub Environments (`staging` and `production`) using descriptive secret names:
+On this branch, `ci-cd` validates pushes to `staging` and pull requests against
+any base branch, including promotions to `master` and `production`. GitHub uses
+the workflow available for each PR. Check the target branch before promotion.
+The three jobs run code quality checks, backend tests and frontend tests.
+Pull requests also run the migration check.
 
-- Environment secrets: `AWS_ACCOUNT_ID`, `AWS_REGION`, `AWS_OIDC_DEPLOYMENT_ROLE_ARN`, `DEPLOYMENT_INSTANCE_ID`, `DEPLOYMENT_SSH_PRIVATE_KEY`, `DEPLOYMENT_SSH_KNOWN_HOSTS`
-- Repository secrets (optional for authenticated Docker Hub access): `DOCKER_USERNAME`, `DOCKER_PASSWORD`
-- Optional repository secret `CODECOV_TOKEN` for Codecov: the `upload_coverage` job in `.github/workflows/ci-cd.yml` runs after tests; uploads use the token when set, and for public repositories Codecov can accept GitHub Actions uploads without it. A failed upload fails the same `ci-cd` workflow run.
+No deployment environment, AWS credentials, SSH keys or Docker Hub secrets
+are required for these jobs. After a successful run, the separate
+[`upload-coverage` workflow](workflows/upload-coverage.yml) on the default
+branch reads the reports and PR metadata, uses the repository's `CODECOV_TOKEN`
+and posts the `upload-coverage / Codecov` status on the triggering commit.
 
-The deployment job uses AWS OIDC role assumption and does not require long-lived AWS access keys in GitHub secrets.
-
-The deployment job reaches the server over SSH tunnelled through AWS Systems Manager Session Manager, so there is no jump host and the server needs no inbound SSH rule:
-
-- `DEPLOYMENT_INSTANCE_ID` is the EC2 instance ID of the environment's server (`i-...`).
-- The server runs the SSM agent and has an instance profile with the AWS-managed policy `AmazonSSMManagedInstanceCore`.
-- The role in `AWS_OIDC_DEPLOYMENT_ROLE_ARN` is allowed `ssm:StartSession` on that instance and on the `AWS-StartSSHSession` document.
-- The same role is allowed `ssmmessages:OpenDataChannel` (plus `ssm:TerminateSession` to close its sessions) on `arn:aws:ssm:*:*:session/*`, limited to sessions whose `ssm:resourceTag/aws:ssmmessages:session-id` equals its `${aws:userid}`.
-- `DEPLOYMENT_SSH_KNOWN_HOSTS` holds the server's host key under the name `evalai-deploy-target`, the `HostKeyAlias` that `scripts/deployment/deploy.sh` uses.
+A green check does not publish images or release services. See the
+[staging release requirements](../docs/source/04-development/deployment/production-deployment.md#staging-release-requirements)
+before rolling out a change. Review the workflow on each release branch
+separately. Do not copy legacy deployment credentials into test jobs.
 
 Congratulations, you have successfully contributed to Project EvalAI!

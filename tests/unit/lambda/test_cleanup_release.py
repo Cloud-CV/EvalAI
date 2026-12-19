@@ -13,12 +13,8 @@ import pytest
 release = importlib.import_module("scripts.lambda.release_challenge_cleanup")
 
 
-def test_workflow_replaces_cleanup_before_deploying_services():
+def test_cleanup_precedes_ssh_and_packages_the_expected_handler():
     root = Path(release.__file__).resolve().parents[2]
-    workflow = (root / ".github/workflows/ci-cd.yml").read_text()
-    assert workflow.index(
-        "bash ./scripts/deployment/push.sh"
-    ) < workflow.index("bash ./scripts/deployment/deploy.sh auto_deploy")
     script = (root / "scripts/deployment/deploy.sh").read_text()
     assert (
         script.index("perform_auto_deploy()")

@@ -1,32 +1,16 @@
 name: ci-cd
 
-on:
-  # Scoped to integration branches only — feature-branch pushes are covered by
-  # the pull_request event, preventing a double-trigger on same-repo PRs.
+# Keep all PRs eligible for validation and downstream coverage.
+'on':
   push:
-    branches:
-      - master
-      - staging
-      - production
+    branches: [staging]
   pull_request:
-  workflow_dispatch:
-    inputs:
-      deployment_environment_name:
-        description: "Deployment environment to target (staging or production)"
-        required: true
-        type: choice
-        options:
-          - staging
-          - production
-        default: staging
-      run_deployment_in_dry_mode:
-        description: "Validate deployment access without updating remote services"
-        required: true
-        type: boolean
-        default: true
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-cd-${{ github.ref }}
+  group: staging-validation-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -47,7 +31,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: write # BuildKit GHA cache (type=gha) export
     env:
       COMPOSE_FILE: docker-compose.yml:docker/docker-compose.ci-cache.yml
 
@@ -60,9 +43,6 @@ jobs:
 
       - name: Set up CI environment
         uses: ./.github/actions/ci-setup
-        with:
-          docker-username: ${{ secrets.DOCKER_USERNAME }}
-          docker-password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Run code quality checks
         run: |
@@ -102,7 +82,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: write # artifacts + BuildKit GHA cache export
     env:
       COMPOSE_FILE: docker-compose.yml:docker/docker-compose.ci-cache.yml
 
@@ -115,9 +94,6 @@ jobs:
 
       - name: Set up CI environment
         uses: ./.github/actions/ci-setup
-        with:
-          docker-username: ${{ secrets.DOCKER_USERNAME }}
-          docker-password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Run backend tests
         run: |
@@ -144,7 +120,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: write # artifacts + BuildKit GHA cache export
     env:
       COMPOSE_FILE: docker-compose.yml:docker/docker-compose.ci-cache.yml
 
@@ -157,9 +132,6 @@ jobs:
 
       - name: Set up CI environment
         uses: ./.github/actions/ci-setup
-        with:
-          docker-username: ${{ secrets.DOCKER_USERNAME }}
-          docker-password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Run frontend build and tests
         env:
@@ -224,208 +196,3 @@ jobs:
             coverage/frontend/TEST-frontend.xml
             coverage/frontend/lcov.info
           if-no-files-found: error
-
-  package_and_deploy_services:
-    name: Package and Deploy Services
-    runs-on: ubuntu-24.04
-    needs:
-      - code_quality
-      - test_backend
-      - test_frontend
-    permissions:
-      contents: read
-      id-token: write
-    if: >
-      (github.event_name == 'push' && (github.ref_name == 'staging' || github.ref_name == 'production')) ||
-      (github.event_name == 'workflow_dispatch' && (github.event.inputs.deployment_environment_name == 'staging' || github.event.inputs.deployment_environment_name == 'production'))
-    environment: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deployment_environment_name || github.ref_name }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Determine deployment context
-        id: deployment_context
-        run: |
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            echo "deployment_environment_name=${{ github.event.inputs.deployment_environment_name }}" >> "$GITHUB_OUTPUT"
-            echo "run_deployment_in_dry_mode=${{ github.event.inputs.run_deployment_in_dry_mode }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "deployment_environment_name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "run_deployment_in_dry_mode=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Validate required deployment configuration
-        env:
-          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          AWS_OIDC_DEPLOYMENT_ROLE_ARN: ${{ secrets.AWS_OIDC_DEPLOYMENT_ROLE_ARN }}
-          DEPLOYMENT_INSTANCE_ID: ${{ secrets.DEPLOYMENT_INSTANCE_ID }}
-          DEPLOYMENT_SSH_PRIVATE_KEY: ${{ secrets.DEPLOYMENT_SSH_PRIVATE_KEY }}
-          DEPLOYMENT_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOYMENT_SSH_KNOWN_HOSTS }}
-        run: |
-          required_variable_names=(
-            AWS_ACCOUNT_ID
-            AWS_REGION
-            AWS_OIDC_DEPLOYMENT_ROLE_ARN
-            DEPLOYMENT_INSTANCE_ID
-            DEPLOYMENT_SSH_PRIVATE_KEY
-            DEPLOYMENT_SSH_KNOWN_HOSTS
-          )
-
-          for required_variable_name in "${required_variable_names[@]}"; do
-            if [ -z "${!required_variable_name}" ]; then
-              echo "Required configuration '${required_variable_name}' is missing."
-              exit 1
-            fi
-          done
-
-      - name: Configure AWS credentials from OIDC role
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_OIDC_DEPLOYMENT_ROLE_ARN }}
-          aws-region: ${{ secrets.AWS_REGION }}
-
-      - name: Set up Python runtime
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_RUNTIME_VERSION }}
-          cache: pip
-
-      - name: Install deployment dependencies
-        run: |
-          pip install --upgrade pip
-          pip install awscli=="${AWS_COMMAND_LINE_INTERFACE_VERSION}"
-
-      # deploy.sh tunnels SSH through Session Manager, which the AWS CLI drives
-      # through this plugin.
-      - name: Install Session Manager plugin
-        run: |
-          if ! command -v session-manager-plugin >/dev/null 2>&1; then
-            curl --fail --silent --show-error --location \
-              "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" \
-              --output "$RUNNER_TEMP/session-manager-plugin.deb"
-            sudo dpkg -i "$RUNNER_TEMP/session-manager-plugin.deb"
-          fi
-          session-manager-plugin --version
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        env:
-          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
-          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
-        run: |
-          if [ -n "${DOCKER_USERNAME}" ] && [ -n "${DOCKER_PASSWORD}" ]; then
-            echo "${DOCKER_PASSWORD}" | docker login -u "${DOCKER_USERNAME}" --password-stdin
-          else
-            echo "Skipping Docker Hub authentication (secrets not configured)."
-          fi
-
-      - name: Prepare SSH key and known hosts
-        id: ssh_materials
-        env:
-          DEPLOYMENT_SSH_PRIVATE_KEY: ${{ secrets.DEPLOYMENT_SSH_PRIVATE_KEY }}
-          DEPLOYMENT_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOYMENT_SSH_KNOWN_HOSTS }}
-        run: |
-          ssh_private_key_path="$RUNNER_TEMP/evalai_deployment_key"
-          known_hosts_path="$RUNNER_TEMP/evalai_known_hosts"
-
-          printf '%s\n' "$DEPLOYMENT_SSH_PRIVATE_KEY" > "$ssh_private_key_path"
-          chmod 600 "$ssh_private_key_path"
-
-          printf '%s\n' "$DEPLOYMENT_SSH_KNOWN_HOSTS" > "$known_hosts_path"
-          chmod 600 "$known_hosts_path"
-
-          echo "ssh_private_key_path=${ssh_private_key_path}" >> "$GITHUB_OUTPUT"
-          echo "known_hosts_path=${known_hosts_path}" >> "$GITHUB_OUTPUT"
-
-      - name: Package and deploy services
-        id: deploy_services
-        env:
-          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          DEPLOYMENT_BRANCH_NAME: ${{ steps.deployment_context.outputs.deployment_environment_name }}
-          CI_EVENT_NAME: ${{ github.event_name }}
-          IS_PULL_REQUEST_BUILD: "false"
-          DRY_RUN_DEPLOYMENT: ${{ steps.deployment_context.outputs.run_deployment_in_dry_mode }}
-          TARGET_INSTANCE_ID: ${{ secrets.DEPLOYMENT_INSTANCE_ID }}
-          SSH_PRIVATE_KEY_PATH: ${{ steps.ssh_materials.outputs.ssh_private_key_path }}
-          DEPLOY_SSH_KNOWN_HOSTS_PATH: ${{ steps.ssh_materials.outputs.known_hosts_path }}
-          COMPOSE_BAKE: true
-          DOCKER_BUILDKIT: 1
-        run: |
-          export COMMIT_ID="$(git rev-parse HEAD)"
-          bash ./scripts/deployment/push.sh
-          bash ./scripts/deployment/deploy.sh auto_deploy || {
-            result=$?
-            if [[ "$result" == 75 ]]; then
-              echo "frontend_readiness_failed=true" >> "$GITHUB_OUTPUT"
-            fi
-            exit "$result"
-          }
-
-      # Deploying this Lambda by hand meant its code and its EventBridge sweep
-      # schedule could silently fall behind the repository: production ran a
-      # build with no sweep support and no sweep rule at all, so a single
-      # dropped event-driven invocation left a nodegroup running indefinitely
-      # with nothing to reconcile it.
-      - name: Deploy EKS node autoscale Lambda
-        # Keep the release failed but reconcile the independent sweep if
-        # only the final frontend readiness check failed.
-        if: success() || (failure() && !cancelled() && steps.deploy_services.outputs.frontend_readiness_failed == 'true')
-        env:
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          ENVIRONMENT: ${{ steps.deployment_context.outputs.deployment_environment_name }}
-          EVALAI_API_SERVER: ${{ secrets.EVALAI_API_SERVER }}
-          LAMBDA_AUTH_TOKEN: ${{ secrets.LAMBDA_AUTH_TOKEN }}
-          DRY_RUN_DEPLOYMENT: ${{ steps.deployment_context.outputs.run_deployment_in_dry_mode }}
-        run: |
-          function_name="evalai-${ENVIRONMENT}-auto-scale-eks-nodes"
-          rule_name="${function_name}-sweep"
-
-          if [ "${DRY_RUN_DEPLOYMENT}" = "true" ]; then
-            echo "Dry run: checking the autoscale Lambda and its sweep schedule."
-
-            if ! aws lambda get-function --region "${AWS_REGION}" \
-                --function-name "${function_name}" >/dev/null; then
-              echo "Autoscale Lambda '${function_name}' is missing." >&2
-              exit 1
-            fi
-
-            # Existence alone is too weak a check. A disabled rule matches
-            # nothing and never self-triggers on its schedule, and a target
-            # registered without the sweep input makes EventBridge invoke the
-            # Lambda with an empty event, which the handler rejects as a
-            # malformed single-challenge request. Either leaves autoscaling
-            # with no reconciliation while looking correctly configured.
-            if ! rule_state="$(aws events describe-rule \
-                --region "${AWS_REGION}" --name "${rule_name}" \
-                --query State --output text)"; then
-              echo "Sweep schedule '${rule_name}' is missing. Autoscaling has" >&2
-              echo "no reconciliation safety net until a real deployment runs." >&2
-              exit 1
-            fi
-
-            if [ "${rule_state}" != "ENABLED" ]; then
-              echo "Sweep schedule '${rule_name}' is ${rule_state}, so it never" >&2
-              echo "fires and no challenge is ever reconciled." >&2
-              exit 1
-            fi
-
-            sweep_input="$(aws events list-targets-by-rule \
-              --region "${AWS_REGION}" --rule "${rule_name}" \
-              --query "Targets[?Id=='1'].Input | [0]" --output text)"
-
-            if [ "${sweep_input}" != '{"sweep":true}' ]; then
-              echo "Sweep target input is '${sweep_input}', expected" >&2
-              echo "'{\"sweep\":true}'. The schedule would invoke the Lambda" >&2
-              echo "without asking it to sweep." >&2
-              exit 1
-            fi
-
-            exit 0
-          fi
-
-          bash ./scripts/lambda/deploy_auto_scale_eks_nodes_lambda.sh
