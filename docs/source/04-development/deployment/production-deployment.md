@@ -16,12 +16,27 @@ Use environment-specific Django settings modules (`production`, `staging`). Secr
 
 ## Staging release requirements
 
-On this branch, `ci-cd` runs validation only. It no longer calls
-`scripts/deployment/push.sh` or `scripts/deployment/deploy.sh auto_deploy`.
-A staging push does not publish images, run migrations, restart services
-or update either Lambda. Staging releases are paused until a separate
-release process enforces the checks below. Keep workers disabled in the
-meantime. Check the production branch's own release process separately.
+The `ci-cd` workflow requests an AWS release only for a protected push to
+`staging` after code quality, backend tests and the frontend build and tests
+all pass. Pull requests and pushes to other branches cannot start this job.
+The separate Codecov report remains a PR check. The request job does not
+wait for that report or for a second approval.
+
+Create the staging pipeline and verify its release checks before setting
+the repository Actions variable `STAGING_PIPELINE_ROLE_ARN`. An empty
+variable disables release requests. Use a dedicated GitHub OIDC role named
+`evalai-staging-github-start` with a 15-minute session. Restrict trust to
+this repository, the `ci-cd` workflow and the staging branch. Grant only
+`codepipeline:StartPipelineExecution` on `evalai-staging` in `us-east-1`.
+Keep application credentials out of GitHub. Do not reuse an SSH deployment role.
+
+Configure the CodeConnections action named `Source` for `Cloud-CV/EvalAI`,
+branch `staging`, with `DetectChanges` disabled and no push triggers. Accept
+only the tested commit ID. A successful request means AWS accepted the
+execution. Check the pipeline outcome and application health separately.
+Before building and again before switching traffic, verify the source revision
+against the current staging head and its successful GitHub validation jobs.
+Keep scoring disabled. Production follows its own release process.
 
 1. Pin the tested Git commit and image digests. Verify the staging account,
    region and deployment target. Use a dedicated release role outside PR jobs.

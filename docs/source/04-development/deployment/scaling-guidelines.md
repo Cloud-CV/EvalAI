@@ -23,7 +23,7 @@ It runs in two modes:
 
 ### Releasing the autoscaler
 
-The validation-only `ci-cd` workflow does not update the Lambda or its
+The `ci-cd` staging request job does not update the Lambda or its
 EventBridge rule. Leave both off while staging scoring is paused. Before
 enabling EKS scoring, the release operator must reconcile the function and
 sweep from the tested revision. Repeat this after each applicable service
