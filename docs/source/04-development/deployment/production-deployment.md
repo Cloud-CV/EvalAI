@@ -39,7 +39,11 @@ meantime. Check the production branch's own release process separately.
    legacy rollout calls `python manage.py worker_rollout prepare --commit-id <git-sha>`
    before replacing services and `python manage.py worker_rollout deploy --commit-id <git-sha>`
    after the new Django and Celery revisions are ready. Keep intake closed
-   on failure and inspect `python manage.py worker_rollout status` for holds.
+   on failure. In the running Django container, inspect holds with
+   `python manage.py worker_rollout status --commit-id <git-sha>`. Replace
+   `<git-sha>` with the full 40-character lowercase hexadecimal commit
+   matching that image's `EVALAI_GIT_REVISION`. The command rejects a
+   missing or mismatched revision before it lists holds.
 5. For releases with EKS scoring enabled, follow the
    [Lambda and sweep checks](scaling-guidelines.html#eks-node-auto-scaling).
    A failed readiness check still fails the release.

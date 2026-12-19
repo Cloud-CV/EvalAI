@@ -48,10 +48,14 @@ Repeat them after reconciliation. Stop on a failed check.
 2. In EventBridge, verify `evalai-staging-auto-scale-eks-nodes-sweep` is
    `ENABLED` with the expected schedule (default `rate(10 minutes)`).
 3. Confirm target ID `1` points to that exact Lambda ARN with constant JSON
-   input `{"sweep":true}`. Verify the Lambda allows EventBridge to invoke it
-   from this rule. A successful code update alone does not verify the sweep.
+   input `{"sweep":true}`. Use `aws lambda get-policy` on the staging function
+   to verify an Allow statement for `events.amazonaws.com` with action
+   `lambda:InvokeFunction`, the exact function ARN and `AWS:SourceArn`
+   restricted to this rule's ARN. An existing statement ID can cause the
+   script to skip adding permission even when the grant is stale. Stop
+   if the policy cannot be read or the grant does not match.
 
-The deployment role needs `lambda:GetFunction`, `lambda:GetFunctionConfiguration`, `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`, `lambda:AddPermission`, `events:PutRule`, `events:DescribeRule`, `events:PutTargets`, and `events:ListTargetsByRule`. `lambda:GetFunctionConfiguration` is what the `aws lambda wait function-updated` waiter polls, so a role without it fails mid-deployment even though the update itself succeeded.
+The deployment role needs `lambda:GetPolicy` for the staging function, `lambda:GetFunction`, `lambda:GetFunctionConfiguration`, `lambda:UpdateFunctionCode`, `lambda:UpdateFunctionConfiguration`, `lambda:AddPermission`, `events:PutRule`, `events:DescribeRule`, `events:PutTargets`, and `events:ListTargetsByRule`. `lambda:GetFunctionConfiguration` is what the `aws lambda wait function-updated` waiter polls, so a role without it fails mid-deployment even though the update itself succeeded.
 
 Pass `DLQ_ARN` to route failed asynchronous invocations to a dead-letter queue. The script only sets the dead-letter configuration; the Lambda's own execution role still needs `sqs:SendMessage` on that queue, or `sns:Publish` on that topic, or failed invocations are counted as `DeadLetterErrors` instead of arriving. The handler raises on unrecoverable failures rather than returning an error status code, so those failures appear in the Lambda `Errors` metric — alarm on it.
 
