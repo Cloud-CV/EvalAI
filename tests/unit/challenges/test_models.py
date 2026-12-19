@@ -18,6 +18,7 @@ from django.test import TestCase
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
 from jobs.models import Submission
+from jobs.tasks import apply_pending_challenge_update
 from participants.models import ParticipantTeam
 
 
@@ -180,6 +181,14 @@ class ChallengeTestCase(BaseTestCase):
             self.challenge.end_date, self.challenge.get_end_date()
         )
 
+    @patch(
+        "jobs.challenge_updates.transaction.on_commit",
+        lambda callback: callback(),
+    )
+    @patch(
+        "jobs.tasks.apply_pending_challenge_update.delay",
+        lambda pk: apply_pending_challenge_update(pk),
+    )
     @patch("challenges.aws_utils.trigger_eks_node_autoscale")
     def test_end_date_change_triggers_eks_autoscale_for_docker_challenge(
         self, mock_trigger_eks_node_autoscale

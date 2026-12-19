@@ -10,6 +10,7 @@ from datetime import timedelta
 from os.path import join
 from smtplib import SMTPException
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import boto3
 import mock
@@ -33,6 +34,7 @@ from challenges.models import (
 from challenges.serializers import HOST_ONLY_CHALLENGE_FIELDS
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings
@@ -8260,9 +8262,7 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             "challenges:create_or_update_github_challenge",
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
-        with mock.patch("challenges.views.requests.get") as download:
-            download.return_value.status_code = 200
-            download.return_value.content = self.test_zip_file.read()
+        with mock.patch("challenges.views.extract_zip_file") as extract:
             response = self.client.post(
                 url,
                 {
@@ -8272,7 +8272,7 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
                 format="multipart",
             )
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
-        download.assert_not_called()
+        extract.assert_not_called()
         self.assertFalse(ChallengeConfiguration.objects.exists())
 
     def test_create_challenge_using_github_success(self):
@@ -8281,25 +8281,19 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "Success": "Challenge Challenge Title has been created successfully and sent for review to EvalAI Admin."  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "Success": "Challenge Challenge Title has been created successfully and sent for review to EvalAI Admin."  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json(), expected)
         self.assertEqual(Challenge.objects.count(), 1)
         self.assertEqual(DatasetSplit.objects.count(), 1)
         self.assertEqual(Leaderboard.objects.count(), 1)
@@ -8326,21 +8320,15 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         github_repository = "https://github.com/yourusername/repository"
 
         # First push - create challenge
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            self.assertEqual(response.status_code, 201)
-
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
         # Verify challenge and ChallengeConfiguration were created
         challenge = Challenge.objects.get(github_repository=github_repository)
         initial_challenge_configs = ChallengeConfiguration.objects.filter(
@@ -8364,33 +8352,21 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
                 content_type="application/zip",
             )
 
-        input_zip_file_2 = SimpleUploadedFile(
-            "test_sample.zip",
-            b"Dummy File Content",
-            content_type="application/zip",
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": test_zip_file_2,
+            },
+            format="multipart",
         )
-
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = test_zip_file_2.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": input_zip_file_2,
-                },
-                format="multipart",
+        self.assertEqual(response.status_code, 200)
+        expected = {
+            "Success": (
+                "The challenge Challenge Title has been updated successfully"
             )
-            self.assertEqual(response.status_code, 200)
-            expected = {
-                "Success": (
-                    "The challenge Challenge Title has been updated successfully"
-                )
-            }
-            self.assertEqual(response.json(), expected)
-
+        }
+        self.assertEqual(response.json(), expected)
         # Verify that there's still only one ChallengeConfiguration
         # and it's the same one (updated, not a new one)
         updated_challenge_configs = ChallengeConfiguration.objects.filter(
@@ -8438,19 +8414,14 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             )
 
         # First push - create challenge with 4 phase splits
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = test_zip_multi_splits.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": test_zip_multi_splits,
+            },
+            format="multipart",
+        )
         self.assertEqual(
             response.status_code,
             201,
@@ -8474,24 +8445,14 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             )
 
         with CaptureQueriesContext(connection) as context:
-            with mock.patch("challenges.views.requests.get") as m:
-                resp = mock.Mock()
-                resp.content = test_zip_multi_splits_2.read()
-                resp.status_code = 200
-                m.return_value = resp
-                response = self.client.post(
-                    self.url,
-                    {
-                        "GITHUB_REPOSITORY": github_repository,
-                        "zip_configuration": SimpleUploadedFile(
-                            "test_sample.zip",
-                            b"Dummy File Content",
-                            content_type="application/zip",
-                        ),
-                    },
-                    format="multipart",
-                )
-
+            response = self.client.post(
+                self.url,
+                {
+                    "GITHUB_REPOSITORY": github_repository,
+                    "zip_configuration": test_zip_multi_splits_2,
+                },
+                format="multipart",
+            )
         self.assertEqual(response.status_code, 200)
 
         cps_select_queries = [
@@ -8609,26 +8570,20 @@ class ValidateChallengeTest(APITestCase):  # pylint: disable=attribute-defined-o
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "GITHUB_BRANCH_NAME": "refs/heads/challenge",
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "Success": "The challenge config has been validated successfully"  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "GITHUB_BRANCH_NAME": "refs/heads/challenge",
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "Success": "The challenge config has been validated successfully"  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
 
     def test_validate_challenge_using_failure(self):
         self.maxDiff = None  # pylint: disable=attribute-defined-outside-init
@@ -8637,43 +8592,36 @@ class ValidateChallengeTest(APITestCase):  # pylint: disable=attribute-defined-o
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_incorrect_file.read()
-            resp.status_code = 200
-
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "error": "Please add the challenge title\n"
-                "Please add the challenge description\n"
-                "Please add the evaluation details\n"
-                "Please add the terms and conditions.\n"
-                "Please add the submission guidelines.\n"
-                "ERROR: There is no key for the evaluation script in the YAML file. Please add it and then try again!\n"  # noqa: C0301
-                "ERROR: Please add the start_date and end_date.\n"  # noqa: C0301
-                "ERROR: The 'default_order_by' value 'aa' in the schema for the leaderboard with ID: 1 is not a valid label.\n"  # noqa: C0301
-                "ERROR: No codename found for the challenge phase. Please add a codename and try again!\n"  # noqa: C0301
-                " ERROR: There is no key for description in phase Dev Phase.\n"  # noqa: C0301
-                "ERROR: Please add the start_date and end_date in challenge phase 1.\n"  # noqa: C0301
-                "ERROR: Please enter the following fields for the submission meta attribute in challenge phase 1: description, type\n"  # noqa: C0301
-                "ERROR: Challenge phase 1 has the following schema errors:\n"  # noqa: C0301
-                " {'description': [ErrorDetail(string='This field is required.', code='required')], 'max_submissions_per_month': [ErrorDetail(string='This field may not be null.', code='null')]}\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 1.\n"  # noqa: C0301
-                "ERROR: Invalid phased id 1 found in challenge phase split 1.\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 2.\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 3."  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 400)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "zip_configuration": self.test_zip_incorrect_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "error": "Please add the challenge title\n"
+            "Please add the challenge description\n"
+            "Please add the evaluation details\n"
+            "Please add the terms and conditions.\n"
+            "Please add the submission guidelines.\n"
+            "ERROR: There is no key for the evaluation script in the YAML file. Please add it and then try again!\n"  # noqa: C0301
+            "ERROR: Please add the start_date and end_date.\n"  # noqa: C0301
+            "ERROR: The 'default_order_by' value 'aa' in the schema for the leaderboard with ID: 1 is not a valid label.\n"  # noqa: C0301
+            "ERROR: No codename found for the challenge phase. Please add a codename and try again!\n"  # noqa: C0301
+            " ERROR: There is no key for description in phase Dev Phase.\n"  # noqa: C0301
+            "ERROR: Please add the start_date and end_date in challenge phase 1.\n"  # noqa: C0301
+            "ERROR: Please enter the following fields for the submission meta attribute in challenge phase 1: description, type\n"  # noqa: C0301
+            "ERROR: Challenge phase 1 has the following schema errors:\n"  # noqa: C0301
+            " {'description': [ErrorDetail(string='This field is required.', code='required')], 'max_submissions_per_month': [ErrorDetail(string='This field may not be null.', code='null')]}\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 1.\n"  # noqa: C0301
+            "ERROR: Invalid phased id 1 found in challenge phase split 1.\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 2.\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 3."  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), expected)
 
 
 class TestLeaderboardData(BaseAPITestClass):
@@ -8919,6 +8867,42 @@ class TestUpdateChallengeAttributes(BaseAPITestClass):
 
 
 class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
+    def reserve_worker_recovery(self, client):
+        value = str(uuid4())
+        identity = mock.patch.dict(
+            os.environ, WORKER_RECOVERY_AUTH_TOKEN=value
+        )
+        identity.start()
+        self.addCleanup(identity.stop)
+        header = f"Bearer {value}"
+        client.credentials(HTTP_AUTHORIZATION=header)
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            task_def_arn="original"
+        )
+        recovery_id = str(uuid4())
+        reservation = client.patch(
+            self.url,
+            {
+                "recovery_id": recovery_id,
+                "source_task_def_arn": "original",
+                "remaining_ms": 60000,
+            },
+            format="json",
+        )
+        self.assertEqual(reservation.status_code, status.HTTP_200_OK)
+        proposal = client.patch(
+            self.url,
+            {
+                "recovery_id": recovery_id,
+                "proposed_task_def_arn": self.replacement,
+            },
+            format="json",
+        )
+        self.assertEqual(proposal.status_code, status.HTTP_200_OK)
+        return recovery_id
+
+    replacement = "updated-definition"
+
     def setUp(self):
         super().setUp()
         self.url = reverse_lazy(
@@ -9034,10 +9018,11 @@ class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
             response = client.patch(
                 self.url,
                 {
+                    "recovery_id": self.reserve_worker_recovery(client),
                     "evaluation_module_error": "OOM auto-retry: 2048 -> 3072 MB",
                     "worker_memory": 3072,
                     "worker_cpu_cores": 512,
-                    "task_def_arn": "arn:aws:ecs:us-east-1:123:task-def/worker:2",
+                    "task_def_arn": self.replacement,
                 },
                 format="json",
             )
@@ -9048,7 +9033,7 @@ class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
         self.assertEqual(self.challenge.worker_cpu_cores, 512)
         self.assertEqual(
             self.challenge.task_def_arn,
-            "arn:aws:ecs:us-east-1:123:task-def/worker:2",
+            self.replacement,
         )
 
     def test_partial_worker_config_update(self):
@@ -9401,6 +9386,48 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
             response = client.get(url, format="json")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         return response.data
+
+    @override_settings(
+        CACHES={
+            "default": {
+                "BACKEND": "django.core.cache.backends.locmem.LocMemCache"
+            }
+        }
+    )
+    def test_worker_learns_when_the_spot_quota_refuses_launches(self):
+        from challenges.aws_utils import record_spot_launch_failures
+
+        cache.clear()
+        self.assertIsNone(self._get("queue", "SPOT")["spot_quota_exceeded"])
+
+        record_spot_launch_failures(
+            self.challenge.pk,
+            {
+                "reason": "MaxSpotInstanceCountExceeded - Max spot instance "
+                "count exceeded.",
+                "error_codes": ["MaxSpotInstanceCountExceeded"],
+                "quota_refused": True,
+                "quota_reason": "MaxSpotInstanceCountExceeded - Max spot "
+                "instance count exceeded.",
+            },
+            timezone.now(),
+        )
+
+        self.assertIn(
+            "MaxSpotInstanceCountExceeded",
+            self._get("queue", "SPOT")["spot_quota_exceeded"],
+        )
+
+    def test_the_queue_is_served_when_the_quota_record_cannot_be_read(self):
+        # The rest of the response does not depend on it.
+        with mock.patch(
+            "challenges.aws_utils.cache"
+        ) as quota_cache, mock.patch("challenges.aws_utils.logger"):
+            quota_cache.get.side_effect = ValueError("unpickling failed")
+            data = self._get("queue", "SPOT")
+
+        self.assertIsNone(data["spot_quota_exceeded"])
+        self.assertTrue(data["on_demand_fallback"])
 
     def test_meta_names_the_fallback_nodegroup_of_a_spot_challenge(self):
         data = self._get("meta", "SPOT")
@@ -9896,7 +9923,109 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
             response = self._client_with_auth().post(url, {}, format="json")
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_clears_workers_and_task_def_arn(self):
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_confirmed_cleanup_normalizes_a_null_revision(self, client):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example",
+            workers=None,
+            task_def_arn=None,
+            end_date=timezone.now() - timedelta(days=1),
+        )
+        client.return_value.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            response = self.client.post(self.url, {}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["task_def_arn"], "")
+        self.assertEqual(rows.get().task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_expired_cleanup_preserves_an_active_dormant_definition(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example",
+            workers=0,
+            end_date=timezone.now() - timedelta(hours=1),
+        )
+        ecs = client.return_value
+        ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "ACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 409
+            )
+        current = rows.get()
+        self.assertEqual(current.workers, 0)
+        self.assertEqual(current.task_def_arn, self.challenge.task_def_arn)
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_renewal_accepts_exact_service_teardown_and_repeated_delivery(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(hours=1)
+        )
+        ecs = client.return_value
+        ecs.describe_services.side_effect = [
+            {
+                "services": [
+                    {
+                        "status": "INACTIVE",
+                        "taskDefinition": self.challenge.task_def_arn,
+                    }
+                ]
+            },
+            {"failures": [{"reason": "MISSING"}]},
+        ]
+        ecs.describe_task_definition.side_effect = RuntimeError(
+            "no remaining references"
+        )
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 200
+            )
+            with mock.patch.object(Challenge, "save") as save:
+                self.assertEqual(
+                    self.client.post(self.url, {}, format="json").status_code,
+                    200,
+                )
+                save.assert_not_called()
+        ecs.describe_task_definition.assert_not_called()
+        self.assertIsNone(rows.get().workers)
+        self.assertEqual(rows.get().task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_clears_workers_and_task_def_arn(self, client):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            end_date=timezone.now() - timedelta(hours=1), queue="example"
+        )
+        client.return_value.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        client.return_value.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "INACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
         with mock.patch.dict(
             os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}
         ):
@@ -9910,3 +10039,82 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
         self.challenge.refresh_from_db()
         self.assertIsNone(self.challenge.workers)
         self.assertEqual(self.challenge.task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_cleanup_cannot_clear_a_live_or_renewed_service(self, client):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(hours=1)
+        )
+        service = client.return_value.describe_services
+        service.return_value = {"failures": [{"reason": "MISSING"}]}
+        client.return_value.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "ACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
+        with mock.patch.dict(os.environ, LAMBDA_AUTH_TOKEN=self.auth_token):
+            api = self._client_with_auth()
+            self.assertEqual(
+                api.post(self.url, {}, format="json").status_code, 409
+            )
+            service.assert_called_once()
+            service.reset_mock()
+            rows.update(end_date=timezone.now() - timedelta(hours=1))
+            service.side_effect = [
+                {
+                    "services": [
+                        {
+                            "status": "ACTIVE",
+                            "taskDefinition": self.challenge.task_def_arn,
+                        }
+                    ]
+                },
+                {
+                    "services": [
+                        {"status": "DRAINING", "taskDefinition": "previous"}
+                    ]
+                },
+                {"failures": [{"reason": "UNKNOWN"}]},
+                RuntimeError("unavailable"),
+            ]
+            for _ in range(4):
+                self.assertEqual(
+                    api.post(self.url, {}, format="json").status_code, 409
+                )
+            self.assertEqual(service.call_count, 4)
+        current = rows.get()
+        self.assertEqual(current.workers, 2)
+        self.assertEqual(current.task_def_arn, self.challenge.task_def_arn)
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_renewal_can_rebuild_only_after_the_exact_old_definition_retired(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(days=1)
+        )
+        ecs = client.return_value
+        ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        definition = {"status": "INACTIVE", "taskDefinitionArn": "previous"}
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": definition
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 409
+            )
+            self.assertEqual(rows.get().workers, 2)
+            definition["taskDefinitionArn"] = self.challenge.task_def_arn
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 200
+            )
+        current = rows.get()
+        self.assertIsNone(current.workers)
+        self.assertEqual(current.task_def_arn, "")

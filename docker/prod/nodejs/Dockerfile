@@ -43,7 +43,7 @@ RUN apt-get update && \
 WORKDIR /code
 
 # Copy package files first for better caching
-COPY package.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
+COPY package.json package-lock.json bower.json gulpfile.js .eslintrc karma.conf.js .npmrc ./
 
 # Configure npm with optimized settings
 RUN npm config set fetch-timeout 600000 && \
@@ -60,9 +60,9 @@ RUN --mount=type=cache,target=/root/.npm \
     npm link gulp && \
     npm cache clean --force
 
-# Install project dependencies with BuildKit cache mount (production only)
+# Install project dependencies exactly as locked in package-lock.json (production only)
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --only=production --no-audit --no-fund
+    npm ci --omit=dev --no-audit --no-fund
 
 # Copy frontend source
 COPY frontend /code/frontend
@@ -109,13 +109,26 @@ RUN rm -rf /root/.npm && \
     rm -rf /root/.cache/bower && \
     rm -rf /tmp/*
 
-# Stage 2: Nginx stage (already minimal with alpine)
-FROM nginx:1.13-alpine
+# Stage 2: Nginx
+FROM nginx:1.30.8-alpine
 
 ARG NODE_ENV=production
 
 # Copy nginx configuration
 COPY docker/prod/nodejs/nginx_${NODE_ENV}.conf /etc/nginx/conf.d/default.conf
+
+# Translate the legacy config only when all listeners under "ssl on"
+# explicitly use TLS. Reject unfamiliar listeners on either side of the
+# directive, including listener settings supplied by an include.
+RUN awk ' \
+    /^[[:space:]]*server[[:space:]]*\{/ { tls = legacy = unknown = 0 } \
+    /^[[:space:]]*listen[[:space:]]+443[[:space:]]*;[[:space:]]*(#.*)?$/ { sub(/443[[:space:]]*;/, "443 ssl;") } \
+    /^[[:space:]]*listen[[:space:]]+443[[:space:]]+ssl[[:space:]]*;[[:space:]]*(#.*)?$/ { tls = 1; print; next } \
+    /(^|[;{}])[[:space:]]*(listen|include)([[:space:]]|$)/ { unknown = 1; if (legacy) exit 1 } \
+    /^[[:space:]]*ssl[[:space:]]+on[[:space:]]*;[[:space:]]*(#.*)?$/ { if (!tls || unknown) exit 1; legacy = 1; next } \
+    /^[[:space:]]*ssl[[:space:]]+off[[:space:]]*;[[:space:]]*(#.*)?$/ { next } \
+    { print }' /etc/nginx/conf.d/default.conf > /tmp/nginx.conf && \
+    mv /tmp/nginx.conf /etc/nginx/conf.d/default.conf
 
 # Copy built frontend assets from builder stage
 COPY --from=builder /code /code

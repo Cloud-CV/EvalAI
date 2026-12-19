@@ -274,6 +274,10 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 # whose email bounced, and scout.tasks.send_daily_outreach, which emails
 # challenge organizers.
 CELERY_BEAT_SCHEDULE = {
+    "verify-new-worker-activations": {
+        "task": "jobs.tasks.verify_new_worker_activations",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Fails code-upload submissions stuck in a pending status, which would
     # otherwise keep their challenge's GPU node up, and alerts on challenges
     # with waiting submissions but no worker.
@@ -281,9 +285,21 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.fail_stale_code_upload_submissions",
         "schedule": datetime.timedelta(minutes=30),
     },
+    "retry-pending-challenge-updates": {
+        "task": "jobs.tasks.retry_pending_challenge_updates",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Recover interrupted dispatch of downloaded inputs and static predictions.
     "queue-pending-scoring-messages": {
         "task": "jobs.tasks.queue_pending_scoring_messages",
+        "schedule": datetime.timedelta(minutes=5),
+    },
+    # Alerts on Spot challenges whose Spot nodes fail to start, which
+    # otherwise only shows as submissions slowly moving to On-Demand, and
+    # records a Spot quota refusal for the worker, which then moves waiting
+    # submissions at once. Every 5 minutes, so that move follows soon.
+    "alert-on-failed-spot-launches": {
+        "task": "jobs.tasks.alert_on_failed_spot_launches",
         "schedule": datetime.timedelta(minutes=5),
     },
 }

@@ -4202,6 +4202,35 @@ class TestOnDemandMoveReason(unittest.TestCase):
         )
         self.assertIn("31 minutes", reason)
 
+    def test_job_moves_at_once_when_the_spot_quota_refuses_nodes(self):
+        reason = self._reason(
+            _fallback_job(created=FALLBACK_NOW - timedelta(minutes=1)),
+            pods=[_fallback_pod()],
+            watch=self._watch(timedelta(minutes=1)),
+            challenge=dict(
+                FALLBACK_CHALLENGE,
+                spot_quota_exceeded="MaxSpotInstanceCountExceeded - Max spot "
+                "instance count exceeded.",
+            ),
+        )
+        self.assertEqual(
+            reason,
+            "no Spot node can start: the AWS account's Spot vCPU quota is "
+            "too small",
+        )
+
+    def test_a_quota_refusal_does_not_move_a_job_while_a_spot_node_is_up(
+        self,
+    ):
+        # The quota was raised since EvalAI last looked: the node is up.
+        reason = self._reason(
+            _fallback_job(),
+            pods=[_fallback_pod()],
+            nodes=[_spot_node()],
+            challenge=dict(FALLBACK_CHALLENGE, spot_quota_exceeded="refused"),
+        )
+        self.assertIsNone(reason)
+
     def test_job_does_not_move_before_the_wait_is_over(self):
         reason = self._reason(
             _fallback_job(),
@@ -4439,6 +4468,19 @@ class TestMoveToOnDemand(unittest.TestCase):
         )
         self.delete_job.assert_called_once_with(
             self.api_instance, "submission-42"
+        )
+
+    def test_a_move_is_logged_as_a_warning(self):
+        with patch(WORKER_MODULE + ".logger") as mock_logger:
+            self.assertTrue(self._move())
+
+        warnings = [
+            call.args[0] for call in mock_logger.warning.call_args_list
+        ]
+        self.assertIn(
+            "Moved submission 42 from Spot Job submission-42 to On-Demand "
+            "Job submission-42-on-demand: a reason.",
+            warnings,
         )
 
     def test_reuses_an_on_demand_job_left_by_an_earlier_attempt(self):

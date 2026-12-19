@@ -1,12 +1,22 @@
 import logging
+from datetime import timedelta
 
 from base.utils import send_slack_notification
 from celery.exceptions import SoftTimeLimitExceeded
-from challenges.aws_utils import trigger_eks_node_autoscale
+from challenges.aws_utils import (
+    SPOT_QUOTA_ERROR_CODE,
+    get_fallback_nodegroup_state,
+    get_spot_quota_exceeded,
+    is_on_demand_fallback_enabled,
+    read_spot_launch_failures,
+    record_spot_launch_failures,
+    trigger_eks_node_autoscale,
+)
 from challenges.models import Challenge, ChallengePhase
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.base import ContentFile
+from django.core.management import CommandError, call_command
 from django.db import transaction
 from django.http import HttpRequest
 from django.utils import timezone
@@ -100,13 +110,29 @@ def download_file_and_publish_submission_message(
                     ]
                 )
 
-        queue_downloaded_submission(submission, pending_since)
-        logger.info("Message published to submission worker successfully!")
+        if queue_downloaded_submission(submission, pending_since):
+            logger.info("Message published to submission worker successfully!")
     except SoftTimeLimitExceeded:
         raise
     except Exception as exc:
         # HTTP exceptions and tracebacks can include a signed URL.
         logger.error("URL submission failed (%s)", type(exc).__name__)
+
+
+@app.task
+def verify_new_worker_activations():
+    """Verify workers first activated between releases, using this build."""
+    import os
+
+    revision = os.environ.get("EVALAI_GIT_REVISION")
+    if not revision or revision == "unknown":
+        return
+    try:
+        call_command("worker_rollout", "activate", commit_id=revision)
+    except CommandError:
+        logger.warning(
+            "Worker activation deferred. Check worker_rollout status."
+        )
 
 
 @app.task
@@ -132,6 +158,40 @@ STALE_SUBMISSION_STDERR = (
 # How often the "submissions waiting but no worker" alert may repeat for one
 # challenge.
 NO_WORKER_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
+
+# How far back a Spot challenge's node launches are read. The code-upload
+# worker moves a submission to On-Demand once it has waited this long for a
+# node (its SPOT_CAPACITY_WAIT_SECONDS), so a failure older than this has
+# already cost each waiting submission that wait.
+SPOT_LAUNCH_LOOKBACK = timedelta(minutes=30)
+
+# How often the "Spot nodes cannot start" alert may repeat for one challenge.
+SPOT_LAUNCH_ALERT_INTERVAL_SECONDS = 6 * 60 * 60
+
+# How long a check of a challenge's Spot launches holds off another: just
+# under the task's 5-minute interval, so the next scheduled run is not
+# skipped. The lock is left to expire, never released, so a check cannot
+# release one that another run took after its own expired.
+SPOT_LAUNCH_CHECK_LOCK_SECONDS = 4 * 60
+
+SPOT_QUOTA_ADVICE = (
+    "MaxSpotInstanceCountExceeded means the AWS account's Spot vCPU quota "
+    "for this instance family is too small for one node: raise it in "
+    "Service Quotas, or set the challenge to On-Demand. "
+)
+SPOT_QUOTA_MOVES = (
+    "Until then, the worker moves each submission to On-Demand as soon as it "
+    "waits for a node."
+)
+SPOT_CAPACITY_WAITS = (
+    "Until a Spot node starts, each submission waits for one and moves to "
+    "On-Demand after the worker's SPOT_CAPACITY_WAIT_SECONDS (30 minutes by "
+    "default)."
+)
+SPOT_NO_FALLBACK = (
+    "This challenge has no ready On-Demand fallback nodegroup, so its "
+    "submissions wait until a Spot node starts."
+)
 
 
 def _stage_stale_stderr(submission, previous_status):
@@ -282,6 +342,26 @@ def _alert_if_waiting_without_worker(challenge, now):
 
 
 @app.task
+def apply_pending_challenge_update(pk):
+    from .challenge_updates import process_update
+
+    try:
+        process_update(pk)
+    except Exception:
+        # The pending row remains available on an interrupted delivery.
+        logger.warning(
+            "Could not apply challenge update %s. Retrying later.", pk
+        )
+
+
+@app.task
+def retry_pending_challenge_updates():
+    from .challenge_updates import retry_updates
+
+    retry_updates()
+
+
+@app.task
 def queue_pending_scoring_messages():
     """
     Retry interrupted handoffs for URL inputs and static predictions.
@@ -351,3 +431,167 @@ def fail_stale_code_upload_submissions():
                 challenge.pk,
             )
     return total_failed
+
+
+def _has_on_demand_fallback(challenge):
+    """
+    Return whether the worker may move the challenge's submissions to
+    On-Demand: what the challenge API tells it as on_demand_fallback.
+    """
+    name, ready = get_fallback_nodegroup_state(challenge.pk)
+    return bool(name and ready and is_on_demand_fallback_enabled(challenge))
+
+
+def _spot_launch_alert_text(challenge, failures):
+    """Return the alert's text for failures from get_failed_spot_launches."""
+    return (
+        "{} Spot node launch(es) failed since {:%H:%M} UTC. The latest: {} "
+        "{}{}".format(
+            failures["count"],
+            failures["first_failed_at"],
+            failures["reason"],
+            SPOT_QUOTA_ADVICE
+            if SPOT_QUOTA_ERROR_CODE in failures["error_codes"]
+            else "",
+            # What the worker is told (the recorded refusal), not these
+            # failures alone: ambiguous ones keep an earlier refusal, and a
+            # resent alert's failures may predate a launch that succeeded.
+            (
+                SPOT_NO_FALLBACK
+                if not _has_on_demand_fallback(challenge)
+                else SPOT_QUOTA_MOVES
+                if get_spot_quota_exceeded(challenge.pk)
+                else SPOT_CAPACITY_WAITS
+            ),
+        )
+    )
+
+
+def _alert_if_spot_cannot_start(challenge):
+    """
+    Alert when a Spot challenge's Spot nodes fail to start.
+
+    Its submissions then each wait for a node and move to On-Demand one by
+    one, which nothing else reports: when an AWS account's Spot GPU quota
+    was 0, submissions were delayed this way for hours before anyone
+    noticed. Whether the quota refuses them is also recorded, for the
+    worker (see record_spot_launch_failures).
+
+    The failures of an alert Slack did not take are kept, and the alert is
+    sent again on the next runs, even once they are older than
+    SPOT_LAUNCH_LOOKBACK: Auto Scaling retries a failing launch less often
+    as the failures go on (up to 32 minutes apart on that challenge), so the
+    next run may see none. They are kept for SPOT_LAUNCH_ALERT_INTERVAL_SECONDS
+    from when they were last seen, which a failed resend does not extend, so
+    an alert Slack refuses for that long is dropped rather than sent hours
+    late. Its text is written again for each attempt, so that what it says
+    about the fallback is current.
+    """
+    # One check of a challenge at a time. A check that outlives the lock is
+    # still kept from writing over a later one's reading: see
+    # record_spot_launch_failures.
+    lock_key = "spot-launch-check-{}".format(challenge.pk)
+    if not cache.add(lock_key, True, SPOT_LAUNCH_CHECK_LOCK_SECONDS):
+        return False
+    return _check_spot_launches(challenge)
+
+
+def _check_spot_launches(challenge):
+    """The body of _alert_if_spot_cannot_start, run under its lock."""
+    # The lookback is counted from this check, not from the start of the
+    # run, which may have spent minutes on other challenges.
+    observed_at = timezone.now()
+    conclusive, failures = read_spot_launch_failures(
+        challenge, observed_at - SPOT_LAUNCH_LOOKBACK
+    )
+    if conclusive:
+        # Launches that settle nothing (unreadable, none attempted lately, or
+        # one in progress) leave what was recorded until it expires.
+        try:
+            record_spot_launch_failures(challenge.pk, failures, observed_at)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # The record only lets the worker skip the Spot wait: the alert
+            # does not depend on it.
+            logger.exception(
+                "Could not record the Spot quota state of challenge %s.",
+                challenge.pk,
+            )
+    undelivered_key = "spot-launch-failure-alert-undelivered-{}".format(
+        challenge.pk
+    )
+    resending = not failures
+    if resending:
+        failures = cache.get(undelivered_key)
+        if failures is None:
+            return False
+    # Written before the slot is taken: if writing it fails (it reads the
+    # fallback state), the next run tries again rather than being held off
+    # for the interval, with the failures kept, as it may no longer see them.
+    try:
+        text = _spot_launch_alert_text(challenge, failures)
+    except Exception:
+        _keep_undelivered_spot_alert(undelivered_key, failures, resending)
+        raise
+    # As for the no-worker alert: at most once per interval, and two runs at
+    # once cannot both send it.
+    alert_key = "spot-launch-failure-alert-{}".format(challenge.pk)
+    if not cache.add(alert_key, True, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS):
+        return False
+    delivered = _send_code_upload_alert(
+        challenge, "Spot nodes cannot start", text
+    )
+    if delivered:
+        cache.delete(undelivered_key)
+    else:
+        # Free the slot for the next run, and keep what it has to report.
+        cache.delete(alert_key)
+        _keep_undelivered_spot_alert(undelivered_key, failures, resending)
+    return delivered
+
+
+def _keep_undelivered_spot_alert(key, failures, resending):
+    """
+    Keep the failures of a Spot alert that was not sent, for the next runs.
+
+    Failures this run saw are kept for SPOT_LAUNCH_ALERT_INTERVAL_SECONDS.
+    Kept failures it failed to resend are left as they are, to expire when
+    they were due to.
+    """
+    if not resending:
+        cache.set(key, failures, SPOT_LAUNCH_ALERT_INTERVAL_SECONDS)
+
+
+@app.task
+def alert_on_failed_spot_launches():
+    """
+    Alert on Spot challenges whose Spot nodes fail to start.
+
+    Runs on a schedule (see ``CELERY_BEAT_SCHEDULE``) over the docker-based,
+    non-remote challenges on Spot that have pending submissions, the only
+    ones a failed launch delays.
+
+    Returns:
+        int: the number of alerts sent
+    """
+    challenge_pks = (
+        Submission.objects.filter(
+            status__in=PENDING_STATUSES,
+            challenge_phase__challenge__is_docker_based=True,
+            challenge_phase__challenge__remote_evaluation=False,
+            challenge_phase__challenge__worker_capacity_type="SPOT",
+        )
+        .values_list("challenge_phase__challenge", flat=True)
+        .distinct()
+    )
+    sent = 0
+    for challenge in Challenge.objects.filter(pk__in=list(challenge_pks)):
+        try:
+            if _alert_if_spot_cannot_start(challenge):
+                sent += 1
+        except Exception:  # pylint: disable=broad-exception-caught
+            # One challenge must not stop the others from being checked.
+            logger.exception(
+                "Failed to check the Spot node launches of challenge %s.",
+                challenge.pk,
+            )
+    return sent

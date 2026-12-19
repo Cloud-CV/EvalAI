@@ -4,7 +4,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from allauth.account.models import EmailAddress
-from challenges.models import Challenge, ChallengePhase
+from challenges.models import Challenge, ChallengePhase, PendingWorkerRollout
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -125,6 +125,22 @@ class SubmissionAdminTest(BaseAPITestClass):
     def setUp(self):
         super(SubmissionAdminTest, self).setUp()
         self.app_admin = SubmissionAdmin(Submission, AdminSite())
+
+    def test_admin_skips_retries_during_rollout(self):
+        PendingWorkerRollout.objects.create(
+            challenge=self.challenge, commit_id="a" * 40
+        )
+        with patch.object(self.app_admin, "message_user") as notify, patch(
+            "jobs.admin.ensure_workers_for_submission"
+        ) as ensure, patch("jobs.admin.publish_submission_message") as publish:
+            self.app_admin.submit_job_to_worker(
+                request, Submission.objects.all()
+            )
+        self.submission.refresh_from_db()
+        self.assertEqual(self.submission.status, Submission.SUBMITTED)
+        notify.assert_called_once()
+        ensure.assert_not_called()
+        publish.assert_not_called()
 
     def test_submit_job_to_worker(self):
         Submission.objects.filter(status=self.submission.status).update(

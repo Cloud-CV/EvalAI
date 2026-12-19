@@ -14,9 +14,11 @@ import logging
 from datetime import timedelta
 
 from challenges.aws_utils import trigger_eks_node_autoscale
+from challenges.models import PendingWorkerRollout
 from django.utils import timezone
 
 from .models import Submission
+from .publication import submission_publication
 from .sender import publish_submission_message
 
 logger = logging.getLogger(__name__)
@@ -35,22 +37,30 @@ SCORABLE_STATUSES = (
 
 def queue_downloaded_submission(submission, pending_since):
     """Dispatch an existing URL input without a second download."""
-    queue_for_scoring(submission, pending_since)
+    if not queue_for_scoring(submission, pending_since):
+        return False
     trigger_eks_node_autoscale(
         submission.challenge_phase.challenge_id,
         trigger_source="submission_created",
         submission_pk=submission.pk,
         submission_status=Submission.SUBMITTED,
     )
+    return True
 
 
+@submission_publication()
 def queue_for_scoring(submission, pending_since):
     """Queue a scoring message for the saved file.
 
     Clears the submission's pending mark afterwards, if the mark is still
     ``pending_since``: a resumed run sets a mark of its own. Raises whatever
     publishing raises, and the mark then stays for queue_pending_scoring.
+    Returns False when a rollout defers publication to the next run.
     """
+    if PendingWorkerRollout.blocks(
+        submission.challenge_phase.challenge_id, accepted=True
+    ):
+        return False
     message = {
         "challenge_pk": submission.challenge_phase.challenge_id,
         "phase_pk": submission.challenge_phase_id,
@@ -63,6 +73,7 @@ def queue_for_scoring(submission, pending_since):
     Submission.objects.filter(
         pk=submission.pk, scoring_publish_pending_since=pending_since
     ).update(scoring_publish_pending_since=None)
+    return True
 
 
 def queue_pending_scoring(now=None):
@@ -72,10 +83,18 @@ def queue_pending_scoring(now=None):
         list of the pks of the submissions queued
     """
     now = now or timezone.now()
-    pending = Submission.objects.filter(
-        status__in=SCORABLE_STATUSES,
-        scoring_publish_pending_since__lte=now - SCORING_PUBLISH_GRACE,
-    ).select_related("challenge_phase")
+    pending = (
+        Submission.objects.filter(
+            status__in=SCORABLE_STATUSES,
+            scoring_publish_pending_since__lte=now - SCORING_PUBLISH_GRACE,
+        )
+        .exclude(
+            challenge_phase__challenge_id__in=PendingWorkerRollout.objects.values(
+                "challenge_id"
+            )
+        )
+        .select_related("challenge_phase")
+    )
     queued = []
     for submission in pending:
         # A URL submission already queued or running has been dispatched.
@@ -99,10 +118,13 @@ def queue_pending_scoring(now=None):
         if not claimed:
             continue
         try:
-            if predictions:
-                queue_for_scoring(submission, now)
-            else:
-                queue_downloaded_submission(submission, now)
+            dispatch = (
+                queue_for_scoring
+                if predictions
+                else queue_downloaded_submission
+            )
+            if not dispatch(submission, now):
+                continue
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception(
                 "Could not queue submission %s for scoring; trying again "

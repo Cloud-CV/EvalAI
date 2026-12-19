@@ -1676,9 +1676,11 @@ def get_on_demand_move_reason(
     """Return why a submission's Spot Job should move to On-Demand, or None.
 
     It moves when the Job used up its disruptions, or when it has waited for
-    a node for SPOT_CAPACITY_WAIT_SECONDS while no Spot node was ready. A Job
-    waiting while a Spot node is up is waiting for its turn, not for Spot
-    capacity, and stays.
+    a node for SPOT_CAPACITY_WAIT_SECONDS while no Spot node was ready, or at
+    once while no Spot node is ready and EvalAI reports that the AWS
+    account's Spot quota refuses them (spot_quota_exceeded). A Job waiting
+    while a Spot node is up is waiting for its turn, not for Spot capacity,
+    and stays.
     """
     if not is_spot_job(challenge, job_name):
         return None
@@ -1706,6 +1708,13 @@ def get_on_demand_move_reason(
         return None
     if unavailable_since is None:
         return None
+    if challenge.get("spot_quota_exceeded"):
+        # EvalAI saw the AWS account's Spot quota refuse this challenge's
+        # Spot nodes, which waiting does not change.
+        return (
+            "no Spot node can start: the AWS account's Spot vCPU quota is "
+            "too small"
+        )
     # The watch is only checked while some Job waits, so it can miss a
     # Spot node that came and went. Counting from the start of this Job's
     # current wait keeps time it spent running from counting as waiting.
@@ -2074,7 +2083,9 @@ def move_to_on_demand(
         release_moved_job(core_v1_api_instance, job_name)
     jobs_left_by_moves_deleted.discard(job_name)
     delete_jobs_left_by_moves(api_instance, job_name)
-    logger.info(
+    # A move costs On-Demand rates and, when Spot nodes cannot start, a wait
+    # for every submission: worth noticing in the logs.
+    logger.warning(
         "Moved submission {} from Spot Job {} to On-Demand Job {}: {}.".format(
             submission_pk, spot_job_name, job_name, reason
         )
