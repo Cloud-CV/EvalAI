@@ -1404,6 +1404,43 @@ class TestStartOfNextMonth(unittest.TestCase):
             - datetime(2027, 1, 1, 12, tzinfo=timezone.utc),
         )
 
+    @patch("jobs.utils.timezone.now")
+    @patch("jobs.utils.Submission")
+    @patch("jobs.utils.get_participant_team_id_of_user_for_a_challenge")
+    @patch("jobs.utils.get_challenge_phase_model")
+    def test_a_request_that_crosses_into_a_new_month_keeps_the_month_it_counted(
+        self,
+        mock_get_challenge_phase_model,
+        mock_get_team_id,
+        mock_Submission,
+        mock_now,
+    ):
+        mock_get_challenge_phase_model.return_value = MagicMock(
+            max_submissions=10,
+            max_submissions_per_month=2,
+            max_submissions_per_day=1,
+        )
+        mock_get_team_id.return_value = 123
+        mock_qs = MagicMock()
+        mock_Submission.objects.filter.return_value.exclude.return_value = (
+            mock_qs
+        )
+        mock_qs.filter.return_value = mock_qs
+        mock_qs.count.side_effect = [1, 2, 0]
+        # The clock passes midnight on February 1 while the counts run.
+        readings = iter(
+            [datetime(2027, 1, 31, 23, 59, 59, 900000, tzinfo=timezone.utc)]
+        )
+        mock_now.side_effect = lambda: next(
+            readings,
+            datetime(2027, 2, 1, 0, 0, 0, 100000, tzinfo=timezone.utc),
+        )
+
+        response, _ = get_remaining_submission_for_a_phase(MagicMock(), 1, 1)
+
+        # January's limit, which was counted, ends in a tenth of a second.
+        self.assertEqual(response["remaining_time"].total_seconds(), 0.1)
+
 
 class TestResponseIfSubmissionsPaused(unittest.TestCase):
     @patch("jobs.utils.PendingWorkerRollout.blocks", return_value=False)

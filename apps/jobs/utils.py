@@ -113,15 +113,18 @@ def get_remaining_submission_for_a_phase(
         participant_team=participant_team_pk,
     ).exclude(status__in=submission_status_to_exclude)
 
+    # One reading of the clock for the counts and the time left, so a
+    # request that crosses midnight doesn't mix two days or months.
+    date_time_now = timezone.now()
     submissions_done_this_month = submissions_done.filter(
-        submitted_at__gte=timezone.now().replace(
+        submitted_at__gte=date_time_now.replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         )
     )
 
     # Get the submissions_done_today by midnight time of the day
     submissions_done_today = submissions_done.filter(
-        submitted_at__gte=timezone.now().replace(
+        submitted_at__gte=date_time_now.replace(
             hour=0, minute=0, second=0, microsecond=0
         )
     )
@@ -140,7 +143,6 @@ def get_remaining_submission_for_a_phase(
 
     # Check for monthy submission limit
     elif submissions_done_this_month_count >= max_submissions_per_month_count:
-        date_time_now = timezone.now()
         remaining_time = start_of_next_month(date_time_now) - date_time_now
 
         if submissions_done_today_count >= max_submissions_per_day_count:
@@ -158,7 +160,6 @@ def get_remaining_submission_for_a_phase(
     # Checks if #today's successful submission is greater than or equal to max
     # submission per day
     elif submissions_done_today_count >= max_submissions_per_day_count:
-        date_time_now = timezone.now()
         date_time_tomorrow = date_time_now + datetime.timedelta(1)
         # Get the midnight time of the day i.e. 12:00 AM of next day.
         midnight = date_time_tomorrow.replace(hour=0, minute=0, second=0)

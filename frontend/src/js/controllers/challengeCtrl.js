@@ -314,8 +314,11 @@
         // to an earlier pick is ignored.
         var selectedPhaseRequests = 0;
         // Set once the page has closed: limits that arrive later start no
-        // countdown.
+        // countdown, and touch nothing.
         var countdownsStopped = false;
+        // Whether the table's limits are being fetched again because a
+        // phase's time ran out. Phases that run out together ask once.
+        var phaseLimitsRefreshing = false;
 
         function stopPhaseCountdowns() {
             phaseCountdowns.forEach(function (countdown) {
@@ -377,6 +380,11 @@
                 parameters.data = {};
                 parameters.callback = {
                     onSuccess: function (response) {
+                        phaseLimitsRefreshing = false;
+                        if (countdownsStopped) {
+                            // The page closed; the loader is another page's.
+                            return;
+                        }
                         vm.phaseRemainingSubmissions = response.data;
                         stopPhaseCountdowns();
                         vm.phaseRemainingSubmissions.phases.forEach(function (phase) {
@@ -394,7 +402,10 @@
                                     function () {
                                         // The phase takes submissions again:
                                         // get its new limits.
-                                        vm.displayDockerSubmissionInstructions(isDockerBased, isParticipated);
+                                        if (!phaseLimitsRefreshing) {
+                                            phaseLimitsRefreshing = true;
+                                            vm.displayDockerSubmissionInstructions(isDockerBased, isParticipated);
+                                        }
                                     }
                                 ));
                             }
@@ -402,6 +413,10 @@
                         utilities.hideLoader();
                     },
                     onError: function (response) {
+                        phaseLimitsRefreshing = false;
+                        if (countdownsStopped) {
+                            return;
+                        }
                         utilities.handlePermissionDeniedError($state, response);
                     }
                 };
@@ -2179,8 +2194,8 @@
             parameters.method = 'GET';
             parameters.callback = {
                 onSuccess: function(response) {
-                    if (request !== selectedPhaseRequests) {
-                        // Another phase was picked since.
+                    if (request !== selectedPhaseRequests || countdownsStopped) {
+                        // Another phase was picked since, or the page closed.
                         return;
                     }
                     var status = response.status;
@@ -2213,14 +2228,22 @@
                                 },
                                 function() {
                                     // The phase takes submissions again: get
-                                    // its new limits.
-                                    vm.showRemainingSubmissions(phaseID);
+                                    // its new limits, unless another tab
+                                    // (My Submissions, say) changed the
+                                    // phase since. They share vm.phaseId,
+                                    // which the radio button sets as text.
+                                    if (vm.phaseId == phaseID) {
+                                        vm.showRemainingSubmissions(phaseID);
+                                    }
                                 }
                             );
                         }
                     }
                 },
                 onError: function(response) {
+                    if (request !== selectedPhaseRequests || countdownsStopped) {
+                        return;
+                    }
                     var details = response.data;
                     vm.stopLoader();
                     $rootScope.notify("error", details.error);

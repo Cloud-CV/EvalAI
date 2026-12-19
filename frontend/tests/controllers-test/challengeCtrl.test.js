@@ -839,6 +839,43 @@ describe('Unit tests for challenge controller', function () {
                 expect(requests).toBe(1);
             });
 
+            // Requests answered later, as the network does.
+            function answerLater() {
+                var answers = [];
+                utilities.sendRequest = function (parameters) {
+                    requests++;
+                    answers.push(parameters.callback);
+                };
+                return answers;
+            }
+
+            it('asks once when several phases run out together', function () {
+                var answers = answerLater();
+                successResponse = limitsUsedUp('1.5', '1.5');
+                vm.displayDockerSubmissionInstructions(true, true);
+                answers[0].onSuccess({ data: angular.copy(successResponse) });
+
+                wait(1);
+                wait(1);
+
+                expect(requests).toBe(2);
+            });
+
+            it('leaves the page alone when limits arrive after it closed', function () {
+                var answers = answerLater();
+                successResponse = limitsUsedUp('3661.5', '90061.0');
+                vm.displayDockerSubmissionInstructions(true, true);
+                vm.displayDockerSubmissionInstructions(true, true);
+
+                $scope.$destroy();
+                answers[0].onSuccess({ data: angular.copy(successResponse) });
+                answers[1].onError({ data: { detail: 'Permission denied' }, status: 403 });
+
+                // The loader on screen is the next page's.
+                expect(utilities.hideLoader).not.toHaveBeenCalled();
+                expect(utilities.handlePermissionDeniedError).not.toHaveBeenCalled();
+            });
+
             it('stops when the page closes', function () {
                 successResponse = limitsUsedUp('3661.5', '1.5');
                 vm.displayDockerSubmissionInstructions(true, true);
@@ -2311,6 +2348,29 @@ describe('Unit tests for challenge controller', function () {
                 expect(requests).toBe(2);
                 expect(vm.message.remaining_time).toBe('36000.0');
                 expect([vm.hours, vm.minutes, vm.remainingSeconds]).toEqual([9, 59, 58]);
+            });
+
+            it('gets the picked phase\'s new limits when its time runs out', function () {
+                // As the radio button sets it: as text.
+                vm.phaseId = '1';
+                vm.showRemainingSubmissions(1);
+                answers[0].onSuccess(limitsFor(1, '1.5'));
+
+                waitSeconds(2);
+
+                expect(requests).toBe(2);
+            });
+
+            it('leaves the limits alone once another tab changed the phase', function () {
+                vm.phaseId = '1';
+                vm.showRemainingSubmissions(1);
+                answers[0].onSuccess(limitsFor(1, '1.5'));
+
+                // As getResults does on My Submissions.
+                vm.phaseId = 2;
+                waitSeconds(2);
+
+                expect(requests).toBe(1);
             });
 
             it('starts no countdown once the page has closed', function () {
