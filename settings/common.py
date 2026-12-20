@@ -60,7 +60,6 @@ OUR_APPS = [
     "jobs",
     "participants",
     "web",
-    "scout",
 ]
 
 THIRD_PARTY_APPS = [
@@ -267,12 +266,11 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 # Celery Beat schedule: periodic tasks. Beat runs inside the celery worker
 # (docker/prod/celery/container-start.sh), which also runs them.
 #
-# Beat did not run in production until this schedule was first loaded, so two
-# tasks written for it never ran, and each would act on everything since on its
-# first run. They are left out until someone reviews them:
+# Beat did not run in production until this schedule was first loaded, so a
+# task written for it never ran, and it would act on everything since on its
+# first run. It is left out until someone reviews it:
 # accounts.tasks.deactivate_stale_bounced_accounts, which deactivates users
-# whose email bounced, and scout.tasks.send_daily_outreach, which emails
-# challenge organizers.
+# whose email bounced.
 CELERY_BEAT_SCHEDULE = {
     "verify-new-worker-activations": {
         "task": "jobs.tasks.verify_new_worker_activations",
@@ -450,20 +448,6 @@ DJANGO_SERVER_PORT = os.environ.get("DJANGO_SERVER_PORT")
 HOSTNAME = os.environ.get("HOSTNAME")
 FRONTEND_ORIGIN = os.environ.get("EVALAI_FRONTEND_ORIGIN")
 
-# Yutori scout integration
-YUTORI_API_KEY = os.environ.get("YUTORI_API_KEY", "")
-YUTORI_API_BASE = os.environ.get("YUTORI_API_BASE", "https://api.yutori.com")
-DEFAULT_TIMEOUT_SECONDS = int(os.environ.get("DEFAULT_TIMEOUT_SECONDS", "30"))
-# Webhook URL base for Yutori callbacks. Defaults to EVALAI_API_SERVER;
-# set SCOUT_PUBLIC_BASE_URL only when it must differ (e.g. ngrok in local dev).
-SCOUT_PUBLIC_BASE_URL = (
-    os.environ.get("SCOUT_PUBLIC_BASE_URL") or EVALAI_API_SERVER
-)
-OUTREACH_FROM_EMAIL = os.environ.get(
-    "OUTREACH_FROM_EMAIL",
-    "EvalAI Team <team@eval.ai>",
-)
-
 SENDGRID_SETTINGS = {
     "TEMPLATES": {
         "CHALLENGE_INVITATION": os.environ.get(
@@ -483,9 +467,6 @@ SENDGRID_SETTINGS = {
         ),
         "SUBSCRIPTION_PLANS_EMAIL": os.environ.get(
             "SENDGRID_SUBSCRIPTION_PLANS_TEMPLATE_ID"
-        ),
-        "OUTREACH_BENCHMARK_HOSTING": os.environ.get(
-            "SENDGRID_OUTREACH_BENCHMARK_HOSTING_TEMPLATE_ID"
         ),
     }
 }
