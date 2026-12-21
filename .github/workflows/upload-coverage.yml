@@ -13,12 +13,13 @@ permissions:
   statuses: write  # required to post commit status back to the triggering PR commit
 
 jobs:
-  check_staging_failure:
-    name: Check whether only the staging request failed
+  check_release_failure:
+    name: Check whether only the release request failed
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'staging' &&
+      (github.event.workflow_run.head_branch == 'staging' ||
+      github.event.workflow_run.head_branch == 'production') &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.path == '.github/workflows/ci-cd.yml'
     runs-on: ubuntu-24.04
@@ -35,34 +36,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           ready="$(
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" |
-              jq -r --arg sha "$HEAD_SHA" --argjson run "$RUN_ID" '
-                .total_count == 4 and (.jobs | length) == 4 and
+              jq -r --arg sha "$HEAD_SHA" --argjson run "$RUN_ID" --arg branch "$BRANCH" '
+                .total_count == 5 and (.jobs | length) == 5 and
                 all(.jobs[]; .run_id == $run and .head_sha == $sha and .status == "completed") and
                 ([.jobs[] | [.name, .conclusion]] | sort) == ([
                   ["Code quality and migrations", "success"],
                   ["Tests (backend)", "success"],
                   ["Tests (frontend)", "success"],
-                  ["Request staging release", "failure"]
+                  ["Request staging release", (if $branch == "staging" then "failure" else "skipped" end)],
+                  ["Request production release", (if $branch == "production" then "failure" else "skipped" end)]
                 ] | sort)
               '
           )"
           echo "ready=$ready" >> "$GITHUB_OUTPUT"
 
   upload_coverage:
-    needs: check_staging_failure
+    needs: check_release_failure
     name: Upload coverage to Codecov
     runs-on: ubuntu-latest
     # The metadata check is skipped for green runs. Preserve their original upload.
     if: >-
       ${{ !cancelled() &&
           (github.event.workflow_run.conclusion == 'success' ||
-           (needs.check_staging_failure.result == 'success' &&
-            needs.check_staging_failure.outputs.ready == 'true')) }}
+           (needs.check_release_failure.result == 'success' &&
+            needs.check_release_failure.outputs.ready == 'true')) }}
 
     steps:
       - name: Checkout repository (Codecov CLI reads codecov.yml from default branch)
