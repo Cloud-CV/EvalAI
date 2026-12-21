@@ -39,7 +39,6 @@ psycopg2==2.8.4
 pycurl==7.45.7; python_version >= "3.9"
 pycurl==7.43.0.6; python_version < "3.9"
 PyJWT==2.15.1
-jsonschema==3.2.0
 PyYaml==5.4.1
 rstr==2.2.6
 sendgrid==6.4.8
