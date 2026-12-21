@@ -3,14 +3,14 @@ name: ci-cd
 # Keep all PRs eligible for validation and downstream coverage.
 'on':
   push:
-    branches: [staging]
+    branches: [staging, production]
   pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: staging-validation-${{ github.ref }}
+  group: evalai-validation-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -176,6 +176,8 @@ jobs:
             fi
             echo "=== Building frontend (staging) ==="
             gulp staging
+            echo "=== Building frontend (production) ==="
+            gulp production
             if [ ! -f coverage/frontend/lcov.info ]; then
               echo "=== Missing coverage/frontend/lcov.info after build (required for Codecov) ==="
               ls -laR coverage 2>/dev/null || true
@@ -282,4 +284,91 @@ jobs:
             --region us-east-1 --name="$STAGING_PIPELINE_NAME" \
             --source-revisions "actionName=Source,revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" \
             --client-request-token "staging-${GITHUB_SHA}" \
+            --query pipelineExecutionId --output text --no-cli-pager
+
+  start_production:
+    name: Request production release
+    needs: [code_quality, test_backend, test_frontend]
+    if: >-
+      success() &&
+      needs.code_quality.result == 'success' &&
+      needs.test_backend.result == 'success' &&
+      needs.test_frontend.result == 'success' &&
+      github.repository == 'Cloud-CV/EvalAI' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/production' &&
+      github.ref_protected &&
+      !github.event.deleted &&
+      vars.PRODUCTION_PIPELINE_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PRODUCTION_PIPELINE_NAME: ${{ secrets.PRODUCTION_PIPELINE_NAME }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Never check out code or consume artifacts in this privileged job.
+      - name: Verify the role and the current production commit
+        id: guard
+        shell: bash
+        env:
+          ROLE_ARN: ${{ vars.PRODUCTION_PIPELINE_ROLE_ARN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PRODUCTION_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$ ]] || {
+            echo "::error::Missing or invalid production pipeline name."
+            exit 1
+          }
+          [[ "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/evalai-production-github-start$ ]] || {
+            echo "::error::Invalid production role ARN."
+            exit 1
+          }
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Invalid commit SHA."
+            exit 1
+          }
+          head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/production --jq .object.sha)"
+          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Invalid branch revision."
+            exit 1
+          }
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "Skipping a superseded production revision."
+            exit 0
+          fi
+          echo "current=true" >> "$GITHUB_OUTPUT"
+
+      - name: Assume the production pipeline starter role
+        if: steps.guard.outputs.current == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.PRODUCTION_PIPELINE_ROLE_ARN }}
+          role-session-name: evalai-production-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - name: Start the pipeline for the tested commit
+        if: steps.guard.outputs.current == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/production --jq .object.sha)"
+          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Invalid branch revision."
+            exit 1
+          }
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "Production advanced before dispatch. Skipping this revision."
+            exit 0
+          fi
+          aws codepipeline start-pipeline-execution \
+            --region us-east-1 --name="$PRODUCTION_PIPELINE_NAME" \
+            --source-revisions "actionName=Source,revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" \
+            --client-request-token "production-${GITHUB_SHA}" \
             --query pipelineExecutionId --output text --no-cli-pager
