@@ -1,7 +1,9 @@
 """Guard the validation workflow and its separate coverage handoff."""
 
 import re
+import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 
@@ -52,22 +54,50 @@ def test_validation_jobs_have_no_deployment_access():
 
 
 def _assert_superseded_revision_exits(guard, dispatch, branch):
-    for step, action in (
-        (guard, 'echo "current=true" >> "$GITHUB_OUTPUT"'),
-        (dispatch, "aws codepipeline start-pipeline-execution"),
-    ):
+    # Run with synthetic inputs and no inherited credentials or CLI binaries.
+    stubs = """
+gh() {
+    [[ "$*" == "api repos/Cloud-CV/EvalAI/git/ref/heads/$BRANCH --jq .object.sha" ]] || return 1
+    echo "$FAKE_HEAD"
+}
+aws() {
+    echo "dispatched" >> "$GITHUB_OUTPUT"
+}
+readonly -f gh aws
+"""
+    revision = "a" * 40
+    for step, effect in ((guard, "current=true"), (dispatch, "dispatched")):
         assert "uses" not in step
-        script = step["run"]
-        lookup = f"gh api repos/Cloud-CV/EvalAI/git/ref/heads/{branch} "
-        assert script.count(lookup) == 1
-        assert script.count(action) == 1
-        before = script.partition(action)[0]
-        prefix, check, body = before.partition(
-            'if [[ "$head_sha" != "$GITHUB_SHA" ]]; then'
-        )
-        assert check and lookup in prefix
-        block, end, _ = body.partition("\nfi\n")
-        assert end and block.rpartition("\n")[2].strip() == "exit 0"
+        for head in (revision, "b" * 40):
+            with TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                output.touch()
+                subprocess.run(
+                    [
+                        "/bin/bash",
+                        "--noprofile",
+                        "--norc",
+                        "-c",
+                        stubs + step["run"],
+                    ],
+                    cwd=tmp,
+                    env={
+                        "PATH": "/nonexistent",
+                        "BRANCH": branch,
+                        "FAKE_HEAD": head,
+                        "GITHUB_SHA": revision,
+                        "GITHUB_OUTPUT": str(output),
+                        "ROLE_ARN": (
+                            "arn:aws:iam::000000000000:role/"
+                            f"evalai-{branch}-github-start"
+                        ),
+                        f"{branch.upper()}_PIPELINE_NAME": f"evalai-{branch}",
+                    },
+                    check=True,
+                    timeout=5,
+                )
+                expected = [effect] if head == revision else []
+                assert output.read_text().splitlines() == expected
 
 
 def test_only_a_successful_staging_push_can_request_a_release():
@@ -184,6 +214,8 @@ def test_coverage_survives_only_a_release_request_failure():
     assert ".head_sha == $sha" in script
     assert ".run_id == $run" in script
     assert ".total_count == 5" in script
+    outputs = [line for line in script.splitlines() if "GITHUB_OUTPUT" in line]
+    assert outputs == ['echo "ready=$ready" >> "$GITHUB_OUTPUT"']
     for key, job in yaml.safe_load(WORKFLOW.read_text())["jobs"].items():
         if key.startswith("start_"):
             branch = key.split("_")[1]
