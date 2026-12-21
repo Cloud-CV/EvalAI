@@ -51,6 +51,25 @@ def test_validation_jobs_have_no_deployment_access():
     assert "scripts/deployment/" not in workflow
 
 
+def _assert_superseded_revision_exits(guard, dispatch, branch):
+    for step, action in (
+        (guard, 'echo "current=true" >> "$GITHUB_OUTPUT"'),
+        (dispatch, "aws codepipeline start-pipeline-execution"),
+    ):
+        assert "uses" not in step
+        script = step["run"]
+        lookup = f"gh api repos/Cloud-CV/EvalAI/git/ref/heads/{branch} "
+        assert script.count(lookup) == 1
+        assert script.count(action) == 1
+        before = script.partition(action)[0]
+        prefix, check, body = before.partition(
+            'if [[ "$head_sha" != "$GITHUB_SHA" ]]; then'
+        )
+        assert check and lookup in prefix
+        block, end, _ = body.partition("\nfi\n")
+        assert end and block.rpartition("\n")[2].strip() == "exit 0"
+
+
 def test_only_a_successful_staging_push_can_request_a_release():
     workflow = WORKFLOW.read_text()
     job = yaml.safe_load(workflow)["jobs"]["start_staging"]
@@ -73,10 +92,7 @@ def test_only_a_successful_staging_push_can_request_a_release():
         '"$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$' in guard["run"]
     )
     assert "role/evalai-staging-github-start$" in guard["run"]
-    for step in (guard, dispatch):
-        assert "uses" not in step
-        assert "git/ref/heads/staging" in step["run"]
-        assert 'if [[ "$head_sha" != "$GITHUB_SHA" ]]' in step["run"]
+    _assert_superseded_revision_exits(guard, dispatch, "staging")
     for step in (auth, dispatch):
         assert step["if"] == "steps.guard.outputs.current == 'true'"
     assert re.fullmatch(
@@ -116,10 +132,7 @@ def test_only_a_successful_production_push_can_request_a_release():
         in guard["run"]
     )
     assert "role/evalai-production-github-start$" in guard["run"]
-    for step in (guard, dispatch):
-        assert "uses" not in step
-        assert "git/ref/heads/production" in step["run"]
-        assert 'if [[ "$head_sha" != "$GITHUB_SHA" ]]' in step["run"]
+    _assert_superseded_revision_exits(guard, dispatch, "production")
     for step in (auth, dispatch):
         assert step["if"] == "steps.guard.outputs.current == 'true'"
     assert re.fullmatch(
