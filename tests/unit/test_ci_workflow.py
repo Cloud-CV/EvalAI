@@ -112,7 +112,8 @@ def test_only_a_successful_production_push_can_request_a_release():
     guard, auth, dispatch = job["steps"]
     assert guard["id"] == "guard"
     assert (
-        '"$PRODUCTION_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$' in guard["run"]
+        '"$PRODUCTION_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$'
+        in guard["run"]
     )
     assert "role/evalai-production-github-start$" in guard["run"]
     for step in (guard, dispatch):
@@ -173,7 +174,9 @@ def test_coverage_survives_only_a_release_request_failure():
     for key, job in yaml.safe_load(WORKFLOW.read_text())["jobs"].items():
         if key.startswith("start_"):
             branch = key.split("_")[1]
-            expected = f'(if $branch == "{branch}" then "failure" else "skipped" end)'
+            expected = (
+                f'(if $branch == "{branch}" then "failure" else "skipped" end)'
+            )
         else:
             expected = '"success"'
         assert f'["{job["name"]}", {expected}]' in script
