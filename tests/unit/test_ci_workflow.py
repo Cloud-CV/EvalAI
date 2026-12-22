@@ -53,51 +53,86 @@ def test_validation_jobs_have_no_deployment_access():
     assert "scripts/deployment/" not in workflow
 
 
-def _assert_superseded_revision_exits(guard, dispatch, branch):
+def _assert_dispatch_behavior(guard, dispatch, record, branch):
     # Run with synthetic inputs and no inherited credentials or CLI binaries.
+    assert dispatch["id"] == "dispatch"
+    assert record["if"] == "steps.dispatch.outputs.execution_id != ''"
+    assert record["env"] == {
+        "EXECUTION_ID": "${{ steps.dispatch.outputs.execution_id }}"
+    }
     stubs = """
 gh() {
     [[ "$*" == "api repos/Cloud-CV/EvalAI/git/ref/heads/$BRANCH --jq .object.sha" ]] || return 1
     echo "$FAKE_HEAD"
 }
 aws() {
-    echo "dispatched" >> "$GITHUB_OUTPUT"
+    echo called >> "$CALLS"
+    echo "$FAKE_ID"
+    return "$FAKE_STATUS"
 }
 readonly -f gh aws
 """
     revision = "a" * 40
-    for step, effect in ((guard, "current=true"), (dispatch, "dispatched")):
+    moved = "b" * 40
+    valid = "00000000-1234-4321-9876-123456789abc"
+
+    def run(step, head, execution=valid, status=0, fails=False):
         assert "uses" not in step
-        for head in (revision, "b" * 40):
-            with TemporaryDirectory() as tmp:
-                output = Path(tmp) / "output"
-                output.touch()
-                subprocess.run(
-                    [
-                        "/bin/bash",
-                        "--noprofile",
-                        "--norc",
-                        "-c",
-                        stubs + step["run"],
-                    ],
-                    cwd=tmp,
-                    env={
-                        "PATH": "/nonexistent",
-                        "BRANCH": branch,
-                        "FAKE_HEAD": head,
-                        "GITHUB_SHA": revision,
-                        "GITHUB_OUTPUT": str(output),
-                        "ROLE_ARN": (
-                            "arn:aws:iam::000000000000:role/"
-                            f"evalai-{branch}-github-start"
-                        ),
-                        f"{branch.upper()}_PIPELINE_NAME": f"evalai-{branch}",
-                    },
-                    check=True,
-                    timeout=5,
-                )
-                expected = [effect] if head == revision else []
-                assert output.read_text().splitlines() == expected
+        with TemporaryDirectory() as tmp:
+            output, calls, summary = [
+                Path(tmp) / name for name in ("output", "calls", "summary")
+            ]
+            for path in (output, calls, summary):
+                path.touch()
+            result = subprocess.run(
+                [
+                    "/bin/bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    stubs + step["run"],
+                ],
+                cwd=tmp,
+                env={
+                    "PATH": "/nonexistent",
+                    "BRANCH": branch,
+                    "FAKE_HEAD": head,
+                    "FAKE_ID": execution,
+                    "FAKE_STATUS": str(status),
+                    "CALLS": str(calls),
+                    "EXECUTION_ID": execution,
+                    "GITHUB_SHA": revision,
+                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                    "ROLE_ARN": (
+                        "arn:aws:iam::000000000000:role/"
+                        f"evalai-{branch}-github-start"
+                    ),
+                    f"{branch.upper()}_PIPELINE_NAME": f"evalai-{branch}",
+                },
+                capture_output=True,
+                timeout=5,
+            )
+            assert (result.returncode != 0) == fails
+            called = step is dispatch and head == revision
+            assert calls.read_text().splitlines() == (
+                ["called"] if called else []
+            )
+            if step is record:
+                assert execution in summary.read_text()
+                assert revision in summary.read_text()
+            else:
+                assert not summary.read_text()
+            return output.read_text().splitlines()
+
+    assert run(guard, revision) == ["current=true"]
+    assert run(guard, moved) == []
+    assert run(dispatch, moved) == []
+    assert run(dispatch, revision) == [f"execution_id={valid}"]
+    assert run(dispatch, revision, status=1, fails=True) == []
+    for malformed in ("", "None", "garbage", valid + "\nother=bad"):
+        assert run(dispatch, revision, malformed, fails=True) == []
+    assert run(record, revision) == []
 
 
 def test_only_a_successful_staging_push_can_request_a_release():
@@ -116,13 +151,13 @@ def test_only_a_successful_staging_push_can_request_a_release():
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
     assert "environment" not in job
     assert job["runs-on"] == "ubuntu-24.04"
-    guard, auth, dispatch = job["steps"]
+    guard, auth, dispatch, record = job["steps"]
     assert guard["id"] == "guard"
     assert (
         '"$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$' in guard["run"]
     )
     assert "role/evalai-staging-github-start$" in guard["run"]
-    _assert_superseded_revision_exits(guard, dispatch, "staging")
+    _assert_dispatch_behavior(guard, dispatch, record, "staging")
     for step in (auth, dispatch):
         assert step["if"] == "steps.guard.outputs.current == 'true'"
     assert re.fullmatch(
@@ -155,14 +190,14 @@ def test_only_a_successful_production_push_can_request_a_release():
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
     assert "environment" not in job
     assert job["runs-on"] == "ubuntu-24.04"
-    guard, auth, dispatch = job["steps"]
+    guard, auth, dispatch, record = job["steps"]
     assert guard["id"] == "guard"
     assert (
         '"$PRODUCTION_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$'
         in guard["run"]
     )
     assert "role/evalai-production-github-start$" in guard["run"]
-    _assert_superseded_revision_exits(guard, dispatch, "production")
+    _assert_dispatch_behavior(guard, dispatch, record, "production")
     for step in (auth, dispatch):
         assert step["if"] == "steps.guard.outputs.current == 'true'"
     assert re.fullmatch(
