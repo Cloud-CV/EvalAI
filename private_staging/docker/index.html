@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EvalAI · Private sign-in</title>
+  <link rel="stylesheet" href="/access.css">
+  <script defer src="/access.js"></script>
+</head>
+<body>
+  <main>
+    <header>Eval<span>AI</span> <small>Private staging</small></header>
+    <h1>Sign in</h1>
+    <p role="status" id="status">Checking your session…</p>
+    <form hidden id="login" method="post">
+      <label>Username
+        <input name="username" autocomplete="username" required maxlength="150">
+      </label>
+      <label>Password
+        <input name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button>Sign in</button>
+    </form>
+    <form hidden id="logout" method="post">
+      <input type="hidden" name="intent" value="logout">
+      <button>Sign out</button>
+    </form>
+  </main>
+</body>
+</html>

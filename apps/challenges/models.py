@@ -1341,8 +1341,9 @@ def post_save_connect(field_name, sender):
     )
 
 
-post_save_connect("evaluation_script", Challenge)
-post_save_connect("test_annotation", ChallengePhase)
+if getattr(settings, "ENABLE_WORKER_RESTART_SIGNALS", True):
+    post_save_connect("evaluation_script", Challenge)
+    post_save_connect("test_annotation", ChallengePhase)
 
 
 class Leaderboard(TimeStampedModel):
