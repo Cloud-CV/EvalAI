@@ -15,7 +15,7 @@ def stage_only():
         settings.SETTINGS_MODULE != "private_staging.settings"
         or settings.ENVIRONMENT != "staging"
         or settings.DEBUG
-        or settings.PRIVATE_AUTHORITY != "staging.evalai.test:8443"
+        or settings.PRIVATE_AUTHORITY != "staging.eval.ai"
         or settings.SESSION_COOKIE_NAME != "__Host-evalai-staging"
         or not settings.SESSION_COOKIE_SECURE
         or not settings.SESSION_COOKIE_HTTPONLY

@@ -12,7 +12,7 @@ from django.core.cache import cache
 from django.test import Client, TestCase, override_settings
 from rest_framework_expiring_authtoken.models import ExpiringToken
 
-HOST = "staging.evalai.test:8443"
+HOST = "staging.eval.ai"
 ORIGIN = "https://" + HOST
 
 
@@ -34,7 +34,7 @@ def test_private_startup():
     SETTINGS_MODULE="private_staging.settings",
     ROOT_URLCONF="private_staging.urls",
     ENVIRONMENT="staging",
-    ALLOWED_HOSTS=["staging.evalai.test"],
+    ALLOWED_HOSTS=["staging.eval.ai"],
     PRIVATE_AUTHORITY=HOST,
     DEBUG=False,
     SESSION_ENGINE="django.contrib.sessions.backends.cache",

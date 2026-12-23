@@ -29,9 +29,9 @@ services:
     environment:
       <<: *app
       EVALAI_PROCESS: web
-      EVALAI_API_SERVER: https://staging.evalai.test:8443
-      DJANGO_SERVER: staging.evalai.test
-      HOSTNAME: staging.evalai.test
+      EVALAI_API_SERVER: https://staging.eval.ai
+      DJANGO_SERVER: staging.eval.ai
+      HOSTNAME: staging.eval.ai
       MEMCACHED_LOCATION: memcached:11211
     volumes:
       - type: bind
@@ -98,7 +98,7 @@ services:
     ports:
       - "127.0.0.1:18080:8080"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header=Host: staging.evalai.test", "http://127.0.0.1:8080/api/health/"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header=Host: staging.eval.ai", "http://127.0.0.1:8080/api/health/"]
       interval: 15s
       timeout: 5s
       retries: 5

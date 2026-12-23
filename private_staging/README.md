@@ -17,9 +17,19 @@ or new schema is required. Public routes, workers, uploads and mail stay off.
 The migration planner is optional when the database already matches the
 application schema. Keep migration credentials off the web host.
 
+## Database access for web
+
+Use a staging-only login with `CONNECT` on the database and `USAGE` on the
+application schema. Django reads the user model columns of `auth_user` and
+updates `last_login`. EvalAI also updates the `password` column when Django
+upgrades an older hash after successful authentication. Review that column
+grant separately before allowing accounts with older hashes. Session data
+lives in Memcached. The web login needs no schema or token-table writes.
+
 ## Prepare the hosts
 
-Use separate private EC2 instances in `us-east-1` for planning and serving.
+Use a private EC2 instance in `us-east-1` for web. If planning is required,
+use a separate private host for it.
 Require IMDSv2. Limit metadata access to the host reader, including blocking
 container and rootless proxy paths. Allow the reader regional STS and Secrets
 Manager access. Permit application traffic only to its service peers, internal
@@ -100,8 +110,8 @@ application reads the resulting process directory read-only at startup.
    database backup, ownership and grants. This command applies no changes.
 4. Run `bash private_staging/deploy.sh web` on the web host only. Verify
    service DNS, isolation and the sole published socket `127.0.0.1:18080`.
-   Use a trusted private TLS gateway for `https://staging.evalai.test:8443`
-   forwarding that host and port to the loopback listener. Check certificate
+   Use a trusted private TLS gateway for `https://staging.eval.ai`
+   forwarding the original host to the loopback listener. Check certificate
    validation, GET `/api/health/` (liveness only), anonymous
    `/access/session`, blocked API routes, successful sign-in with a test
    account, rejection of incorrect passwords and sign-out. Keep the gateway closed if any check fails.
