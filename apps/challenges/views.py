@@ -188,8 +188,11 @@ from .utils import (
     extract_team_member_info,
     get_aws_credentials_for_submission,
     get_challenge_template_data,
+    get_dataset_split_modification_error,
     get_file_content,
     get_missing_keys_from_dict,
+    get_phase_split_links_error,
+    get_phase_splits_modification_error,
     get_submissions_csv_filename,
     send_subscription_plans_email,
 )
@@ -802,6 +805,10 @@ def add_participant_team_to_approved_list(
         response_data = {"error": "Challenge does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
+    host_error = get_challenge_modification_error(request, challenge.pk)
+    if host_error:
+        return host_error
+
     try:
         participant_team = ParticipantTeam.objects.get(pk=participant_team_pk)
     except ParticipantTeam.DoesNotExist:
@@ -848,6 +855,10 @@ def remove_participant_team_from_approved_list(
     except Challenge.DoesNotExist:
         response_data = {"error": "Challenge does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+
+    host_error = get_challenge_modification_error(request, challenge.pk)
+    if host_error:
+        return host_error
 
     try:
         participant_team = ParticipantTeam.objects.get(pk=participant_team_pk)
@@ -932,7 +943,7 @@ def pause_challenge_submissions(request, challenge_pk):
 
     serializer = ChallengeSerializer(
         challenge,
-        data=request.data,
+        data={"is_submission_paused": request.data["is_submission_paused"]},
         partial=True,
     )
     if serializer.is_valid():
@@ -964,13 +975,19 @@ def pause_challenge_phase_submissions(
         }
         return Response(response_data, status=status.HTTP_403_FORBIDDEN)
 
+    if challenge_phase.challenge_id != int(challenge_pk):
+        response_data = {
+            "error": "Challenge phase does not belong to this challenge"
+        }
+        return Response(response_data, status=status.HTTP_403_FORBIDDEN)
+
     if "is_submission_paused" not in request.data:
         response_data = {"error": "is_submission_paused field is required"}
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
     serializer = ChallengePhaseSerializer(
         challenge_phase,
-        data=request.data,
+        data={"is_submission_paused": request.data["is_submission_paused"]},
         partial=True,
     )
     if serializer.is_valid():
@@ -3066,7 +3083,9 @@ def get_or_update_dataset_split(request, dataset_split_pk):
     """
     dataset_split = get_dataset_split_model(dataset_split_pk)
     if request.method == "PATCH":
-        host_error = get_challenge_host_required_error(request)
+        host_error = get_dataset_split_modification_error(
+            request, dataset_split_pk
+        )
         if host_error:
             return host_error
 
@@ -3103,6 +3122,10 @@ def create_challenge_phase_split(request):
         data=request.data, many=True, allow_empty=False
     )
     if serializer.is_valid():
+        for validated_data in serializer.validated_data:
+            host_error = get_phase_split_links_error(request, validated_data)
+            if host_error:
+                return host_error
         serializer.save()
         response_data = serializer.data
         return Response(response_data, status=status.HTTP_201_CREATED)
@@ -3124,7 +3147,9 @@ def get_or_update_challenge_phase_split(request, challenge_phase_split_pk):
     )
 
     if request.method == "PATCH":
-        host_error = get_challenge_host_required_error(request)
+        host_error = get_phase_splits_modification_error(
+            request, pk=challenge_phase_split.pk
+        )
         if host_error:
             return host_error
 
@@ -3132,6 +3157,11 @@ def get_or_update_challenge_phase_split(request, challenge_phase_split_pk):
             challenge_phase_split, data=request.data, partial=True
         )
         if serializer.is_valid():
+            host_error = get_phase_split_links_error(
+                request, serializer.validated_data
+            )
+            if host_error:
+                return host_error
             serializer.save()
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
