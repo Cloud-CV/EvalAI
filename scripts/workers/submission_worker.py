@@ -46,6 +46,10 @@ from challenges.models import (  # noqa:E402
 from django.conf import settings  # noqa:E402
 from django.core.files.base import ContentFile  # noqa:E402
 from django.utils import timezone  # noqa:E402
+from jobs.annotations import (  # noqa:E402
+    worker_annotation_url,
+    worker_file_url,
+)
 from jobs.evaluation import (  # noqa:E402
     begin_remote_handoff,
     check_evaluation_owner,
@@ -101,6 +105,17 @@ EVALUATION_SCRIPTS = {}
 # Use: On arrival of submission message, lookup here to fetch phase file name
 # this saves db query just to fetch phase annotation file name
 PHASE_ANNOTATION_FILE_NAME_MAP = {}
+# Secrets that hosts store with a challenge. A worker with its own database
+# login cannot read them (deploy/scoring/database.sql), so its queries must not
+# ask for them. Other workers need them for challenges on their host's queue.
+HOST_SECRETS = (
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "slack_webhook_url",
+)
+UNREADABLE_FIELDS = (
+    HOST_SECRETS if os.environ.get("WORKER_HAS_OWN_ROLE") else ()
+)
 WORKER_LOGS_PREFIX = "WORKER_LOG"
 SUBMISSION_LOGS_PREFIX = "SUBMISSION_LOG"
 INPUT_DOWNLOAD_TIMEOUT = 15 * 60
@@ -582,8 +597,6 @@ def configure_challenge_pip_environment(
 
 
 def _download_phase_annotation(challenge_id, phase):
-    from jobs.annotations import worker_annotation_url
-
     phase_data_directory = PHASE_DATA_DIR.format(
         challenge_id=challenge_id, phase_id=phase.id
     )
@@ -616,7 +629,7 @@ def extract_challenge_data(challenge, phases):
     # create challenge directory as package
     create_dir_as_python_package(challenge_data_directory)
 
-    evaluation_script_url = challenge.evaluation_script.url
+    evaluation_script_url = worker_file_url(challenge.evaluation_script)
     evaluation_script_url = return_file_url_per_environment(
         evaluation_script_url
     )
@@ -676,7 +689,9 @@ def extract_challenge_data(challenge, phases):
             is_current=evaluation_is_current,
         )
         challenge.evaluation_module_error = None
-        challenge.save()
+        challenge.save(
+            update_fields=["evaluation_module_error", "modified_at"]
+        )
     except Exception as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             details = (exc.output or b"").decode("utf-8", errors="replace")
@@ -684,7 +699,9 @@ def extract_challenge_data(challenge, phases):
         else:
             message = traceback.format_exc()
         challenge.evaluation_module_error = WorkerLogRedactor()(message)
-        challenge.save()
+        challenge.save(
+            update_fields=["evaluation_module_error", "modified_at"]
+        )
         logger.error(
             "%s Failed to load challenge %s", WORKER_LOGS_PREFIX, challenge.id
         )
@@ -714,6 +731,12 @@ def extract_submission_data(submission_id, evaluation_attempt=None):
         submission = Submission.objects.select_related(
             "challenge_phase",
             "challenge_phase__challenge",
+        )
+        submission = submission.defer(
+            *(
+                f"challenge_phase__challenge__{name}"
+                for name in UNREADABLE_FIELDS
+            )
         ).get(id=submission_id)
     except Submission.DoesNotExist:
         logger.critical(
@@ -1311,7 +1334,9 @@ def process_add_challenge_message(message):
     challenge_id = message.get("challenge_id")
 
     try:
-        challenge = Challenge.objects.get(id=challenge_id)
+        challenge = Challenge.objects.defer(*UNREADABLE_FIELDS).get(
+            id=challenge_id
+        )
     except Challenge.DoesNotExist:
         logger.exception(
             "{} Challenge {} does not exist".format(
@@ -1348,7 +1373,7 @@ def process_submission_callback(body, *, limited_challenge_id=None):
 
 def load_challenge_and_return_max_submissions(q_params):
     try:
-        challenge = Challenge.objects.get(**q_params)
+        challenge = Challenge.objects.defer(*UNREADABLE_FIELDS).get(**q_params)
     except Challenge.DoesNotExist:
         logger.exception(
             "{} Challenge with pk {} doesn't exist".format(
@@ -1393,7 +1418,9 @@ def main():
             sys.exit(1)
         _, challenge = load_challenge_and_return_max_submissions(q_params)
     else:
-        challenges = Challenge.objects.filter(**q_params)
+        challenges = Challenge.objects.defer(*UNREADABLE_FIELDS).filter(
+            **q_params
+        )
         for challenge in challenges:
             load_challenge(challenge)
 

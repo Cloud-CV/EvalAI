@@ -4,7 +4,7 @@ from unittest.mock import patch
 from django.core.files.storage import FileSystemStorage, default_storage
 from django.core.signing import BadSignature
 from django.test import SimpleTestCase, override_settings
-from jobs.annotations import worker_annotation_url
+from jobs.annotations import worker_annotation_url, worker_file_url
 from jobs.artifacts import multipart_signer
 from jobs.models import Submission
 from jobs.s3_retention import SUBMISSION_ARTIFACT_FIELDS
@@ -42,6 +42,14 @@ class ArtifactStorageTests(SimpleTestCase):
             url.assert_called_once_with("phase/labels.txt")
             phase.test_annotation = None
             self.assertIsNone(worker_annotation_url(phase))
+
+    def test_worker_reads_evaluation_scripts_from_private_storage(self):
+        script = SimpleNamespace(name="scripts/a.zip", url="public")
+        self.assertEqual(worker_file_url(script), "public")
+        with override_settings(
+            SUBMISSION_FILE_STORAGE=__name__ + ".TestPrivateStorage"
+        ), patch.object(TestPrivateStorage, "url", return_value="signed"):
+            self.assertEqual(worker_file_url(script), "signed")
 
     @override_settings(
         SUBMISSION_FILE_STORAGE=__name__ + ".TestPrivateStorage"

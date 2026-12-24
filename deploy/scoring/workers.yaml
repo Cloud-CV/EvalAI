@@ -1,0 +1,300 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  What EvalAI needs to score prediction files on Fargate. The website creates
+  and scales each challenge's worker itself, so this starts nothing.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [staging, production]
+    Description: The website's ENVIRONMENT. Queues, logs and images carry this name.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  DatabaseGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The database's security group, which gets a rule that admits workers.
+  EndpointGroupId:
+    Type: String
+    Default: ""
+    Description: Security group of the VPC's private AWS endpoints, if it has any.
+  MediaBucket:
+    Type: String
+  WorkerSecretArn:
+    Type: String
+    AllowedPattern: ^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[^*?]+-[A-Za-z0-9]{6}$
+    Description: Full ARN of the secret with RDS_USERNAME, RDS_PASSWORD and SECRET_KEY.
+  ServerRoleName:
+    Type: String
+    Description: Existing role of the web servers, which gets permission to run workers.
+  AlertEmail:
+    Type: String
+    AllowedPattern: ^[^@\s]+@[^@\s]+$
+    Description: Told when someone lets connections in to workers. AWS asks it to confirm first.
+
+Conditions:
+  HasEndpoints: !Not [!Equals [!Ref EndpointGroupId, ""]]
+
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub evalai-${Environment}-scoring
+      CapacityProviders: [FARGATE, FARGATE_SPOT]
+
+  WorkerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EvalAI scoring workers, which nothing can connect to
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: AWS, and the packages a challenge installs
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          DestinationSecurityGroupId: !Ref DatabaseGroupId
+          Description: The database
+
+  # Workers have public addresses, so WorkerGroup having no inbound rules is all
+  # that keeps the internet out. Every such rule is added by this one call. It is
+  # only seen while a CloudTrail trail records management events.
+  WorkerGroupOpened:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Someone added an inbound rule to EvalAI's scoring workers
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName: [AuthorizeSecurityGroupIngress]
+          errorCode: [exists: false]
+          requestParameters:
+            groupId: [!GetAtt WorkerGroup.GroupId]
+      Targets:
+        - Id: email
+          Arn: !Ref Alerts
+          InputTransformer:
+            InputPathsMap:
+              group: $.detail.requestParameters.groupId
+              time: $.detail.eventTime
+              who: $.detail.userIdentity.arn
+            InputTemplate: !Sub >-
+              "EvalAI ${Environment}: at <time>, <who> added an inbound rule to the
+              scoring workers' security group <group>. Workers have public addresses
+              and need no inbound rules. If you did not expect this, delete the rule now."
+
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  AlertsPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref Alerts]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref Alerts
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt WorkerGroupOpened.Arn
+
+  DatabaseIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DatabaseGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref WorkerGroup
+      Description: EvalAI scoring workers
+
+  EndpointIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasEndpoints
+    Properties:
+      GroupId: !Ref EndpointGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref WorkerGroup
+      Description: EvalAI scoring workers
+
+  # What the worker itself can do. The evaluation script runs as another user
+  # in a process that never sees these credentials.
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*
+      Policies:
+        - PolicyName: score-submissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: TakeSubmissions
+                Effect: Allow
+                Action:
+                  - sqs:CreateQueue
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueUrl
+                  - sqs:ReceiveMessage
+                Resource: !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:*-${Environment}-*
+              - Sid: ReadInputs
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/media/evaluation_scripts/*
+                  - !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/media/test_annotations/*
+                  - !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/media/submission_files/*
+              - Sid: SaveResults
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectTagging
+                Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/media/submission_files/*
+
+  # What Fargate can do to start a worker. The worker never has this role.
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: start-workers
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SignInToRegistry
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+              - Sid: ReadWorkerSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref WorkerSecretArn
+              - Sid: WriteLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:challenge-pk-*-${Environment}-workers*
+
+  # What the website can do to run workers.
+  ServerPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref ServerRoleName
+      PolicyName: !Sub evalai-${Environment}-run-scoring-workers
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # AWS does not support limiting all of these to named definitions.
+          - Sid: DefineWorkers
+            Effect: Allow
+            Action:
+              - ecs:DeregisterTaskDefinition
+              - ecs:DescribeTaskDefinition
+              - ecs:RegisterTaskDefinition
+            Resource: "*"
+          - Sid: RunWorkers
+            Effect: Allow
+            Action:
+              - ecs:CreateService
+              - ecs:DeleteService
+              - ecs:DescribeServices
+              - ecs:TagResource
+              - ecs:UpdateService
+            Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/*
+          - Sid: CheckWorkers
+            Effect: Allow
+            Action:
+              - ecs:DescribeTasks
+              - ecs:ListTasks
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                ecs:cluster: !GetAtt Cluster.Arn
+          - Sid: GiveWorkersTheirRoles
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !GetAtt WorkerRole.Arn
+              - !GetAtt ExecutionRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: ecs-tasks.amazonaws.com
+          - Sid: ScaleWorkers
+            Effect: Allow
+            Action:
+              - application-autoscaling:DeregisterScalableTarget
+              - application-autoscaling:PutScalingPolicy
+              - application-autoscaling:RegisterScalableTarget
+            Resource: !Sub arn:${AWS::Partition}:application-autoscaling:${AWS::Region}:${AWS::AccountId}:scalable-target/*
+          - Sid: WatchQueues
+            Effect: Allow
+            Action:
+              - cloudwatch:DeleteAlarms
+              - cloudwatch:DescribeAlarms
+              - cloudwatch:PutMetricAlarm
+            Resource: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*-${Environment}-*
+          - Sid: ManageWorkerLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:DeleteLogGroup
+              - logs:FilterLogEvents
+              - logs:PutRetentionPolicy
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:challenge-pk-*-${Environment}-workers*
+          - Sid: PinWorkerImages
+            Effect: Allow
+            Action: ecr:BatchGetImage
+            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+
+Outputs:
+  ClusterName:
+    Description: CLUSTER
+    Value: !Ref Cluster
+  WorkerRoleArn:
+    Description: WORKER_TASK_ROLE_ARN
+    Value: !GetAtt WorkerRole.Arn
+  ExecutionRoleArn:
+    Description: EXECUTION_ROLE_ARN
+    Value: !GetAtt ExecutionRole.Arn
+  WorkerGroupId:
+    Description: SUBNET_SECURITY_GROUP
+    Value: !GetAtt WorkerGroup.GroupId
