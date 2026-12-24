@@ -1069,6 +1069,56 @@ class DeleteParticipantFromTeamTest(BaseAPITestClass):
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
 
+    def test_others_cannot_tell_who_is_in_a_team(self):
+        EmailAddress.objects.create(
+            user=self.user2,
+            email=self.user2.email,
+            primary=True,
+            verified=True,
+        )
+        self.client.force_authenticate(user=self.user2)
+        outsider = Participant.objects.create(
+            user=self.invite_user,
+            status=Participant.ACCEPTED,
+            team=ParticipantTeam.objects.create(
+                team_name="Another Team", created_by=self.user
+            ),
+        )
+        for pk in (self.participant2.pk, outsider.pk, outsider.pk + 1000):
+            with self.subTest(pk=pk):
+                url = reverse_lazy(
+                    "participants:delete_participant_from_team",
+                    kwargs={
+                        "participant_team_pk": self.participant_team.pk,
+                        "participant_pk": pk,
+                    },
+                )
+                response = self.client.delete(url, {})
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+
+    def test_cannot_remove_a_member_of_another_team(self):
+        other_team = ParticipantTeam.objects.create(
+            team_name="Another Team", created_by=self.user2
+        )
+        member = Participant.objects.create(
+            user=self.invite_user, status=Participant.ACCEPTED, team=other_team
+        )
+        url = reverse_lazy(
+            "participants:delete_participant_from_team",
+            kwargs={
+                "participant_team_pk": self.participant_team.pk,
+                "participant_pk": member.pk,
+            },
+        )
+        response = self.client.delete(url, {})
+        self.assertEqual(
+            response.data, {"error": "Participant does not exist"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
+        self.assertTrue(Participant.objects.filter(pk=member.pk).exists())
+
     def test_when_participant_team_does_not_exist(self):
         self.url = reverse_lazy(
             "participants:delete_participant_from_team",
