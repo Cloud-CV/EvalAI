@@ -1,8 +1,9 @@
 #!/bin/bash
 # Let the containers reach only the private AWS endpoints that they use. They
 # share the server's role, which can read every secret, and only Django may have
-# the recovery token. Secrets Manager is not in the list, so any private address
-# it ever gets is closed. The role cannot read secrets through a public one.
+# the recovery token. Every other address in this network is closed, so Secrets
+# Manager is too, whatever address its endpoint gets. The role cannot read
+# secrets through an address outside this network.
 # The containers' traffic leaves the server as evalai-run.
 #
 # start-server.sh runs this before any website container starts, then every
@@ -22,8 +23,19 @@ for name in "${names[@]}"; do
         rules+=("-A EVALAI-CONTAINERS -d $address -j RETURN")
     done
 done
-for private in 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16; do
-    rules+=("-A EVALAI-CONTAINERS -d $private -j REJECT")
+
+metadata=http://169.254.169.254/latest
+token="$(curl -sSf -m 5 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+    "$metadata/api/token")"
+describe() {
+    curl -sSf -m 5 -H "X-aws-ec2-metadata-token: $token" \
+        "$metadata/meta-data/network/interfaces/macs/$1"
+}
+mac="$(describe "" | head -n 1)"
+ranges="$(describe "${mac%/}/vpc-ipv4-cidr-blocks")"
+[[ -n $ranges ]]
+for range in $ranges; do
+    rules+=("-A EVALAI-CONTAINERS -d $range -j REJECT")
 done
 
 # This replaces the whole list in one step, so it is never open in between.
