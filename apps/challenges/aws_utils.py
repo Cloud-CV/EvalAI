@@ -224,6 +224,15 @@ WORKER_ASSIGN_PUBLIC_IP = os.environ.get("WORKER_ASSIGN_PUBLIC_IP", "ENABLED")
 WORKER_TASK_ROLE_ARN = os.environ.get("WORKER_TASK_ROLE_ARN", "")
 WORKER_SECRET_ARN = os.environ.get("WORKER_SECRET_ARN", "")
 WORKER_SECRET_FIELDS = ("RDS_USERNAME", "RDS_PASSWORD", "SECRET_KEY")
+# This server's own values, which such a worker is never given.
+WORKER_WITHHELD_FIELDS = (
+    *WORKER_SECRET_FIELDS,
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "CELERY_QUEUE_NAME",
+    "EMAIL_HOST_USER",
+    "EMAIL_HOST_PASSWORD",
+)
 
 
 def get_evalai_submission_worker_ecr_image(
@@ -449,22 +458,22 @@ WORKER_ROLE_UNUSABLE = (
 )
 
 
-def _use_worker_role(definition):
-    """Take this server's credentials out of a prediction worker's definition."""
-    copied = {
-        *WORKER_SECRET_FIELDS,
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "CELERY_QUEUE_NAME",
-        "EMAIL_HOST_USER",
-        "EMAIL_HOST_PASSWORD",
+def _without_credentials(values):
+    """Blank this server's credentials before they are put in a definition."""
+    return {
+        name: "" if name in WORKER_WITHHELD_FIELDS else value
+        for name, value in values.items()
     }
+
+
+def _use_worker_role(definition):
+    """Give a prediction worker its own role and secret."""
     definition["taskRoleArn"] = WORKER_TASK_ROLE_ARN
     for container in definition["containerDefinitions"]:
         container["environment"] = [
             variable
             for variable in container["environment"]
-            if variable["name"] not in copied
+            if variable["name"] not in WORKER_WITHHELD_FIELDS
         ]
         # The worker tags result files itself instead of asking the website.
         container["environment"].append(
@@ -559,6 +568,8 @@ def build_task_definition_dict(
             or challenge.use_host_credentials
         ):
             problem = WORKER_ROLE_UNUSABLE
+        updated_settings = _without_credentials(updated_settings)
+        challenge_aws_keys = _without_credentials(challenge_aws_keys)
     elif not _has_permanent_keys(*worker_key_sets):
         problem = WORKER_KEYS_MISSING
     if problem:

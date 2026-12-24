@@ -16,8 +16,9 @@ when its queue has a message and stops when the queue is empty.
 ## Set up
 
 1. **Database login.** Run [`database.sql`](database.sql) as the owner of the
-   tables, then set the password. Run it again after a release that changes what
-   workers read or write.
+   tables, then set the password. Run it again after every release's migrations,
+   before its workers start. Workers cannot read a new `challenge` column until
+   then.
 2. **Secret.** Create one in Secrets Manager with exactly these keys:
    `RDS_USERNAME` (`evalai_worker`), `RDS_PASSWORD` and `SECRET_KEY`. Generate a
    new `SECRET_KEY`. Workers sign nothing, so they must not have the website's.
@@ -34,7 +35,9 @@ when its queue has a message and stops when the queue is empty.
    | `SUBNET_1`, `SUBNET_2` | See [Network](#network) |
    | `WORKER_ASSIGN_PUBLIC_IP` | See [Network](#network) |
 
-   Without `CLUSTER`, the website uses `evalai-prod-cluster`.
+   Without `CLUSTER`, the website uses `evalai-prod-cluster`. On staging, set
+   `DJANGO_SETTINGS_MODULE` to `settings.staging`: the website picks worker images
+   by it, and the stack's roles can only read their own environment's images.
 5. **Try it.** Start one challenge's worker and make a submission.
 
 ## Network
@@ -46,8 +49,11 @@ inbound rules.
 | Subnets | `WORKER_ASSIGN_PUBLIC_IP` | Cost |
 | --- | --- | --- |
 | Public | `ENABLED` | A public address for each worker, only while it runs |
-| Private, with a NAT gateway | `DISABLED` | The gateway, all the time |
+| Private, with a NAT gateway | `DISABLED` | The gateway, all the time, and every gigabyte that workers download |
 | Private, with AWS endpoints only | `DISABLED` | The endpoints, all the time. Challenges cannot install packages |
+
+Workers stop when their queue is empty, and each new one installs its challenge's
+packages again. On public subnets those downloads are free.
 
 The third needs endpoints for SQS, ECR, CloudWatch Logs and Secrets Manager, and
 an S3 gateway.

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -9,6 +10,7 @@ import zipfile
 from datetime import timedelta
 from io import BytesIO
 from os.path import join
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs
@@ -29,7 +31,8 @@ from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.storage import Storage
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError
+from django.db import IntegrityError, connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from hosts.models import ChallengeHostTeam
 from jobs.models import Submission
@@ -39,6 +42,7 @@ from participants.models import ParticipantTeam
 from rest_framework.test import APITestCase
 
 from scripts.workers.submission_worker import (
+    HOST_SECRETS,
     PHASE_ANNOTATION_FILE_NAME_MAP,
     SUBMISSION_DATA_DIR,
     ExecutionTimeLimitExceeded,
@@ -67,6 +71,8 @@ from scripts.workers.submission_worker import (
     serialize_submission_artifact,
 )
 from settings.common import SQS_RETENTION_PERIOD
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class BaseAPITestClass(APITestCase):
@@ -1262,9 +1268,37 @@ class RunSubmissionLeaderboardDataReevalTest(BaseAPITestClass):
         self.assertEqual(leaderboard_data.result["key1"], 99)
 
 
+class WorkerDatabaseLoginTest(BaseAPITestClass):
+    """The worker's login may not read what a query must not ask for."""
+
+    def test_the_grant_leaves_out_the_same_columns(self):
+        sql = (REPO_ROOT / "deploy/scoring/database.sql").read_text()
+        excluded = sql.split("AND attname NOT IN (")[1].split(")")[0]
+        self.assertEqual(
+            sorted(re.findall(r"'(\w+)'", excluded)), sorted(HOST_SECRETS)
+        )
+
+    def test_challenge_queries_leave_the_secrets_out(self):
+        with patch("scripts.workers.submission_worker.load_challenge"), patch(
+            "scripts.workers.submission_worker.extract_challenge_data"
+        ), patch(
+            "scripts.workers.submission_worker.download_and_extract_file"
+        ), CaptureQueriesContext(connection) as queries:
+            load_challenge_and_return_max_submissions(
+                {"pk": self.challenge.pk}
+            )
+            process_add_challenge_message({"challenge_id": self.challenge.pk})
+            extract_submission_data(self.submission.pk)
+
+        asked = " ".join(query["sql"] for query in queries)
+        self.assertIn('"challenge"."max_concurrent_submission_', asked)
+        for name in HOST_SECRETS:
+            self.assertNotIn(name, asked)
+
+
 class ProcessAddChallengeMessageTest(BaseAPITestClass):
     @patch("scripts.workers.submission_worker.extract_challenge_data")
-    @patch("scripts.workers.submission_worker.Challenge.objects.get")
+    @patch("django.db.models.query.QuerySet.get")
     def test_process_add_challenge_message_success(
         self, mock_challenge_get, mock_extract_challenge_data
     ):
@@ -1281,7 +1315,7 @@ class ProcessAddChallengeMessageTest(BaseAPITestClass):
         )
 
     @patch("scripts.workers.submission_worker.logger.exception")
-    @patch("scripts.workers.submission_worker.Challenge.objects.get")
+    @patch("django.db.models.query.QuerySet.get")
     def test_process_add_challenge_message_challenge_does_not_exist(
         self, mock_challenge_get, mock_logger_exception
     ):
@@ -1549,7 +1583,8 @@ class MainFunctionTest(BaseAPITestClass):
             killer_instance.kill_now = True
             mock_GracefulKiller.return_value = killer_instance
             mock_challenge = MagicMock()
-            mock_Challenge.objects.filter.return_value = [mock_challenge]
+            find = mock_Challenge.objects.defer.return_value.filter
+            find.return_value = [mock_challenge]
             mock_queue = MagicMock()
             mock_message = MagicMock()
             mock_message.body = (
@@ -1563,7 +1598,7 @@ class MainFunctionTest(BaseAPITestClass):
             # Without a CHALLENGE_PK, this stays the multi-challenge
             # dev/test loader and must keep excluding expired
             # challenges - unlike the CHALLENGE_PK-pinned case above.
-            filter_call_kwargs = mock_Challenge.objects.filter.call_args.kwargs
+            filter_call_kwargs = find.call_args.kwargs
             mock_load_challenge.assert_called_once_with(mock_challenge)
             self.assertIn("end_date__gte", filter_call_kwargs)
             self.assertNotIn("pk", filter_call_kwargs)
@@ -1779,7 +1814,7 @@ class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
         mock_submission = MagicMock()
         mock_submission.status = Submission.CANCELLED
         queryset = MagicMock()
-        queryset.get.return_value = mock_submission
+        queryset.defer.return_value.get.return_value = mock_submission
         mock_submission_objects.select_related.return_value = queryset
 
         result = extract_submission_data(123)
@@ -1788,7 +1823,7 @@ class ExtractSubmissionDataCancelledTest(BaseAPITestClass):
             "challenge_phase",
             "challenge_phase__challenge",
         )
-        queryset.get.assert_called_once_with(id=123)
+        queryset.defer.return_value.get.assert_called_once_with(id=123)
         mock_logger_info.assert_called_with(
             "{} Submission {} was cancelled by the user".format(
                 "SUBMISSION_LOG", 123

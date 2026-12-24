@@ -11177,7 +11177,8 @@ class TestWorkersWithoutPermanentKeys(TestCase):
         ), patch.dict(
             aws_utils.COMMON_SETTINGS_DICT,
             RDS_USERNAME="site-login",
-            RDS_PASSWORD="site-password",
+            # A quote would end the string in the definition's template.
+            RDS_PASSWORD='site-"password',
             SECRET_KEY="site-signing-key",
             EMAIL_HOST_USER="site-mail-user",
             EMAIL_HOST_PASSWORD="site-mail-password",
