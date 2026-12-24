@@ -46,6 +46,10 @@ from challenges.models import (  # noqa:E402
 from django.conf import settings  # noqa:E402
 from django.core.files.base import ContentFile  # noqa:E402
 from django.utils import timezone  # noqa:E402
+from jobs.annotations import (  # noqa:E402
+    worker_annotation_url,
+    worker_file_url,
+)
 from jobs.evaluation import (  # noqa:E402
     begin_remote_handoff,
     check_evaluation_owner,
@@ -582,8 +586,6 @@ def configure_challenge_pip_environment(
 
 
 def _download_phase_annotation(challenge_id, phase):
-    from jobs.annotations import worker_annotation_url
-
     phase_data_directory = PHASE_DATA_DIR.format(
         challenge_id=challenge_id, phase_id=phase.id
     )
@@ -616,7 +618,7 @@ def extract_challenge_data(challenge, phases):
     # create challenge directory as package
     create_dir_as_python_package(challenge_data_directory)
 
-    evaluation_script_url = challenge.evaluation_script.url
+    evaluation_script_url = worker_file_url(challenge.evaluation_script)
     evaluation_script_url = return_file_url_per_environment(
         evaluation_script_url
     )
@@ -676,7 +678,9 @@ def extract_challenge_data(challenge, phases):
             is_current=evaluation_is_current,
         )
         challenge.evaluation_module_error = None
-        challenge.save()
+        challenge.save(
+            update_fields=["evaluation_module_error", "modified_at"]
+        )
     except Exception as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             details = (exc.output or b"").decode("utf-8", errors="replace")
@@ -684,7 +688,9 @@ def extract_challenge_data(challenge, phases):
         else:
             message = traceback.format_exc()
         challenge.evaluation_module_error = WorkerLogRedactor()(message)
-        challenge.save()
+        challenge.save(
+            update_fields=["evaluation_module_error", "modified_at"]
+        )
         logger.error(
             "%s Failed to load challenge %s", WORKER_LOGS_PREFIX, challenge.id
         )

@@ -234,6 +234,31 @@ class TestCreateServiceByChallengePk:
         mock_auto_scaling.assert_called_once_with(mock_challenge)
         mock_schedule.assert_called_once_with(mock_challenge)
 
+    @pytest.mark.parametrize("spot", [False, True])
+    def test_workers_can_stay_off_public_addresses(
+        self, mock_client, mock_challenge, client_token, spot
+    ):
+        mock_challenge.workers = None
+        mock_challenge.task_def_arn = "valid_task_def_arn"
+        mock_challenge.use_fargate_spot = spot
+        mock_challenge.fargate_spot_weight = 1
+        mock_challenge.fargate_weight = 0
+
+        with patch.multiple(
+            aws_utils,
+            WORKER_ASSIGN_PUBLIC_IP="DISABLED",
+            setup_auto_scaling_for_service=MagicMock(),
+            schedule_challenge_cleanup=MagicMock(),
+        ):
+            create_service_by_challenge_pk(
+                mock_client, mock_challenge, client_token
+            )
+
+        network = mock_client.create_service.call_args.kwargs[
+            "networkConfiguration"
+        ]["awsvpcConfiguration"]
+        assert network["assignPublicIp"] == "DISABLED"
+
     def test_create_service_client_error(
         self, mock_client, mock_challenge, client_token
     ):
@@ -11145,6 +11170,68 @@ class TestWorkersWithoutPermanentKeys(TestCase):
         )
 
         self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def build_with_role(self, role="role-arn", secret="secret-arn", **fields):
+        with patch.multiple(
+            aws_utils, WORKER_TASK_ROLE_ARN=role, WORKER_SECRET_ARN=secret
+        ), patch.dict(
+            aws_utils.COMMON_SETTINGS_DICT,
+            RDS_USERNAME="site-login",
+            RDS_PASSWORD="site-password",
+            SECRET_KEY="site-signing-key",
+            EMAIL_HOST_USER="site-mail-user",
+            EMAIL_HOST_PASSWORD="site-mail-password",
+        ):
+            fields.setdefault("use_host_credentials", False)
+            return self.build(
+                {**aws_utils.aws_keys, **PERMANENT_KEYS},
+                self.NO_KEYS,
+                is_docker_based=False,
+                worker_cpu_cores=512,
+                worker_memory=1024,
+                ephemeral_storage=21,
+                **fields,
+            )
+
+    def test_worker_with_a_role_gets_no_copied_credentials(self):
+        definition, error = self.build_with_role()
+
+        self.assertIsNone(error)
+        self.assertEqual(definition["taskRoleArn"], "role-arn")
+        (container,) = definition["containerDefinitions"]
+        self.assertEqual(
+            container["secrets"],
+            [
+                {"name": name, "valueFrom": f"secret-arn:{name}::"}
+                for name in ("RDS_USERNAME", "RDS_PASSWORD", "SECRET_KEY")
+            ],
+        )
+        environment = {v["name"]: v["value"] for v in container["environment"]}
+        # ECS rejects a name that is in both lists.
+        self.assertFalse(
+            set(environment) & {v["name"] for v in container["secrets"]}
+        )
+        self.assertNotIn("AWS_ACCESS_KEY_ID", environment)
+        # Nor can it queue work for the website.
+        self.assertNotIn("CELERY_QUEUE_NAME", environment)
+        self.assertEqual(environment["TAG_ARTIFACTS_INLINE"], "1")
+        self.assertNotIn("site-", json.dumps(definition))
+        self.assertNotIn(
+            PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"], json.dumps(definition)
+        )
+
+    def test_incomplete_role_settings_are_refused(self):
+        for settings_ in (
+            {"role": ""},
+            {"secret": ""},
+            {"use_host_credentials": True},
+        ):
+            with self.subTest(settings_):
+                definition, error = self.build_with_role(**settings_)
+                self.assertIsNone(definition)
+                self.assertEqual(
+                    error["Error"], aws_utils.WORKER_ROLE_UNUSABLE
+                )
 
     @patch("challenges.aws_utils.get_boto3_client")
     def test_no_ec2_worker_is_started(self, mock_client):
