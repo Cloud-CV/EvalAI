@@ -4,11 +4,13 @@ import secrets
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 from accounts.models import JwtToken
+from django.conf import settings
 from django.contrib.auth.models import User
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.test import Client, TestCase, override_settings
 from rest_framework_expiring_authtoken.models import ExpiringToken
 
@@ -67,6 +69,7 @@ class PrivateAccessTests(TestCase):
         ).json()
 
     def post(self, operation, fields, *, csrf=True, origin=ORIGIN):
+        token = self.state()["csrf"] if csrf is True else csrf or ""
         return self.client.post(
             "/access/" + operation,
             urlencode(fields),
@@ -75,7 +78,7 @@ class PrivateAccessTests(TestCase):
             HTTP_HOST=HOST,
             HTTP_ORIGIN=origin,
             HTTP_REFERER=ORIGIN + "/",
-            HTTP_X_CSRFTOKEN=self.state()["csrf"] if csrf else "",
+            HTTP_X_CSRFTOKEN=token,
         ).status_code
 
     def credentials(self):
@@ -105,6 +108,44 @@ class PrivateAccessTests(TestCase):
         self.assertEqual(self.user.password, previous)
         self.assertTrue(ExpiringToken.objects.filter(pk=token.pk).exists())
         self.assertTrue(JwtToken.objects.filter(pk=jwt.pk).exists())
+
+    def test_logout_checks_revocation_and_keeps_cookie_for_retry(self):
+        self.assertEqual(self.post("login", self.credentials()), 204)
+        token = self.state()["csrf"]
+        name = settings.SESSION_COOKIE_NAME
+        original = self.client.cookies[name].value
+        second = Client()
+        second.cookies[name] = original
+        fields = {"intent": "logout"}
+        backend = caches["default"]
+        with patch.object(backend, "delete", return_value=None):
+            self.assertEqual(self.post("logout", fields, csrf=token), 503)
+        self.assertEqual(self.client.cookies[name].value, original)
+        self.assertTrue(self.state()["signedIn"])
+        self.assertEqual(self.post("logout", fields), 204)
+        replay = second.get("/access/session", secure=True, HTTP_HOST=HOST)
+        self.assertFalse(replay.json()["signedIn"])
+
+    def test_cache_outage_does_not_discard_the_only_logout_handle(self):
+        self.assertEqual(self.post("login", self.credentials()), 204)
+        token = self.state()["csrf"]
+        name = settings.SESSION_COOKIE_NAME
+        original = self.client.cookies[name].value
+        backend = caches["default"]
+        with patch.object(backend, "get", return_value=None), patch.object(
+            backend, "delete", return_value=None
+        ), patch.object(backend, "add", return_value=0):
+            response = self.client.get(
+                "/access/session", secure=True, HTTP_HOST=HOST
+            )
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn(name, response.cookies)
+            self.assertEqual(
+                self.post("logout", {"intent": "logout"}, csrf=token), 503
+            )
+        self.assertEqual(self.client.cookies[name].value, original)
+        self.assertTrue(self.state()["signedIn"])
+        self.assertEqual(self.post("logout", {"intent": "logout"}), 204)
 
     def test_uses_usual_account_rules_without_new_api_tokens(self):
         self.user.is_staff = True

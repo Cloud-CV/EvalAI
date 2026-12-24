@@ -3,6 +3,8 @@
 const statusLine = document.getElementById('status');
 const titles = { login: 'Sign in', logout: 'Signed in' };
 
+let csrf;
+
 async function session() {
   const response = await fetch('/access/session', { cache: 'no-store', redirect: 'error' });
   if (!response.ok) throw new Error('Session unavailable');
@@ -15,6 +17,7 @@ function unavailable() {
 
 async function display() {
   const user = await session();
+  csrf = user.csrf;
   const operation = user.signedIn ? 'logout' : 'login';
   document.querySelector('h1').textContent = titles[operation];
   for (const form of document.forms) form.hidden = form.id !== operation;
@@ -29,15 +32,16 @@ async function submit(event) {
   try {
     const body = new URLSearchParams(new FormData(form));
     form.reset();
-    const user = await session();
     const response = await fetch('/access/' + form.id, {
       method: 'POST',
-      headers: { 'X-CSRFToken': user.csrf },
+      headers: { 'X-CSRFToken': csrf },
       body,
       redirect: 'error',
     });
     if (response.status === 204) {
       await display();
+    } else if (form.id === 'logout' && response.status === 503) {
+      statusLine.textContent = 'Sign-out could not be confirmed. Please try again.';
     } else {
       statusLine.textContent = response.status === 429
         ? 'Please wait before trying again.'
