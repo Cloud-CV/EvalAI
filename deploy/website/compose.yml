@@ -1,0 +1,84 @@
+# The website on one server, for staging or production. start-server.sh runs
+# this file from the backend image of the release it describes. Every value below
+# that is not a secret comes from /etc/evalai/release.env.
+name: evalai-website
+
+x-hardened: &hardened
+  pull_policy: never
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges]
+  # Keep logs from filling the disk. They are lost with the server.
+  logging:
+    driver: json-file
+    options:
+      max-size: 50m
+      max-file: "3"
+
+x-app: &app
+  <<: *hardened
+  image: "${BACKEND_IMAGE:?}"
+  environment: &app-environment
+    AWS_ACCOUNT_ID: "${AWS_ACCOUNT_ID:?}"
+    AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:?}"
+    AWS_SES_REGION_ENDPOINT: "email.${AWS_DEFAULT_REGION:?}.amazonaws.com"
+    AWS_SES_REGION_NAME: "${AWS_DEFAULT_REGION:?}"
+    AWS_STORAGE_BUCKET_NAME: "${MEDIA_BUCKET:?}"
+    CELERY_QUEUE_NAME: "${CELERY_QUEUE_NAME:?}"
+    C_FORCE_ROOT: "true"
+    DEBUG: "False"
+    DJANGO_SERVER: django
+    DJANGO_SETTINGS_MODULE: "${DJANGO_SETTINGS_MODULE:?}"
+    ENVIRONMENT: "${ENVIRONMENT:?}"
+    EVALAI_API_SERVER: "https://${SITE_HOST:?}"
+    MEMCACHED_LOCATION: "${MEMCACHED_LOCATION:?}"
+    RDS_SSL_ROOT_CERT: /run/evalai/rds-ca.pem
+    TRUSTED_PROXY_COUNT: "${TRUSTED_PROXY_COUNT:?}"
+    # Without these, staging would get less than production.
+    CELERY_CONCURRENCY: "2"
+    CELERY_MAX_MEMORY_PER_CHILD: "600000"
+    CELERY_MAX_TASKS_PER_CHILD: "200"
+    CHALLENGE_WORKER_LOG_RETENTION_DAYS: "90"
+    UWSGI_PROCESSES: "3"
+    # Scoring workers, from deploy/scoring. Without a role the website refuses
+    # to start any. Without CLUSTER it would use production's old cluster.
+    CLUSTER: "${CLUSTER:?}"
+    EXECUTION_ROLE_ARN: "${EXECUTION_ROLE_ARN-}"
+    SUBNET_1: "${SUBNET_1-}"
+    SUBNET_2: "${SUBNET_2-}"
+    SUBNET_SECURITY_GROUP: "${SUBNET_SECURITY_GROUP-}"
+    # A waking worker installs its challenge's packages again. Through a NAT
+    # gateway, each of those downloads would be charged.
+    WORKER_ASSIGN_PUBLIC_IP: ENABLED
+    WORKER_SECRET_ARN: "${WORKER_SECRET_ARN-}"
+    WORKER_TASK_ROLE_ARN: "${WORKER_TASK_ROLE_ARN-}"
+  volumes:
+    - /etc/evalai/rds-ca.pem:/run/evalai/rds-ca.pem:ro
+
+services:
+  memcached:
+    <<: *hardened
+    image: "${CACHE_IMAGE:?}"
+    user: "11211:11211"
+    command: ["memcached", "-m", "64", "-U", "0"]
+
+  django:
+    <<: *app
+    # Only Django gets the recovery token, which is in its own file.
+    env_file: [/run/evalai/app.env, /run/evalai/django.env]
+    depends_on: [memcached]
+
+  celery:
+    <<: *app
+    command: ["sh", "/code/docker/prod/celery/container-start.sh"]
+    env_file: [/run/evalai/app.env]
+    mem_limit: 1200m
+    depends_on: [memcached]
+
+  nodejs:
+    <<: *hardened
+    image: "${FRONTEND_IMAGE:?}"
+    # nginx starts as root and gives its workers the nginx user.
+    cap_add: [CHOWN, SETGID, SETUID]
+    ports: ["8080:8080"]
+    depends_on: [django]

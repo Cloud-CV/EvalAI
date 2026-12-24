@@ -18,7 +18,7 @@ OPTIONAL = (
 )
 
 
-class TestProductionServerSettings(SimpleTestCase):
+class _ReloadsSettings(SimpleTestCase):
     @contextmanager
     def _environment(self, **overrides):
         # settings.prod refuses to import without a real SECRET_KEY.
@@ -32,18 +32,31 @@ class TestProductionServerSettings(SimpleTestCase):
 
     def _reload_prod(self, **overrides):
         # `from .common import *` does not re-execute common, so common is
-        # rebuilt first; see test_storage_domain.py.
+        # rebuilt first; see test_storage_domain.py. A first import also runs
+        # prod, which adds to common's lists, so common is rebuilt after it too.
         with self._environment(**overrides):
-            importlib.reload(importlib.import_module("settings.common"))
-            return importlib.reload(importlib.import_module("settings.prod"))
+            common = importlib.reload(
+                importlib.import_module("settings.common")
+            )
+            prod = importlib.import_module("settings.prod")
+            importlib.reload(common)
+            return importlib.reload(prod)
+
+    def _reload_staging(self, **overrides):
+        # Staging copies what settings.prod holds at the time.
+        self._reload_prod(**overrides)
+        with self._environment(**overrides):
+            return importlib.reload(
+                importlib.import_module("settings.staging")
+            )
 
     def tearDown(self):
         # The reloads mutate module state that outlives the test.
-        self._reload_prod()
-        with self._environment():
-            importlib.reload(importlib.import_module("settings.staging"))
+        self._reload_staging()
         importlib.reload(importlib.import_module("settings.common"))
 
+
+class TestProductionServerSettings(_ReloadsSettings):
     def test_without_keys_every_client_uses_the_server_role(self):
         for keys in (
             {},
@@ -81,6 +94,65 @@ class TestProductionServerSettings(SimpleTestCase):
             with self.subTest(value=value):
                 prod = self._reload_prod(TRUSTED_PROXY_COUNT=value)
                 self.assertEqual(prod.REST_FRAMEWORK["NUM_PROXIES"], expected)
+
+
+class TestStagingMatchesProduction(_ReloadsSettings):
+    """What works on staging must be what production will run."""
+
+    NAMES = (
+        (
+            "staging-evalai.cloudcv.org evalai-staging.cloudcv.org",
+            "evalapi.cloudcv.org evalai.cloudcv.org",
+        ),
+        ("staging.eval.ai", "eval.ai"),
+        ("STAGING_", "PRODUCTION_"),
+        ("staging", "production"),
+    )
+
+    def test_files_differ_only_in_names(self):
+        for path in (
+            "docker-compose-{}.yml",
+            "docker/prod/nodejs/nginx_{}.conf",
+        ):
+            with self.subTest(path=path):
+                staging = (ROOT / path.format("staging")).read_text()
+                for name, production_name in self.NAMES:
+                    staging = staging.replace(name, production_name)
+                self.assertEqual(
+                    staging, (ROOT / path.format("production")).read_text()
+                )
+
+    def test_settings_differ_only_in_names(self):
+        compose = yaml.safe_load(
+            (ROOT / "deploy/website/compose.yml").read_text()
+        )
+        shared = {
+            name: value
+            for name, value in compose["x-app"]["environment"].items()
+            if "$" not in value
+        }
+
+        def values(module):
+            return {
+                name: getattr(module, name)
+                for name in dir(module)
+                if name.isupper() and name[0] != "_"
+            }
+
+        prod = values(self._reload_prod(ENVIRONMENT="production", **shared))
+        staging = values(self._reload_staging(ENVIRONMENT="staging", **shared))
+        self.assertEqual(set(prod), set(staging))
+        self.assertLessEqual(
+            {name for name in prod if staging[name] != prod[name]},
+            {
+                "ALLOWED_HOSTS",
+                "AWS_SES_MESSAGE_TAGS",
+                "CORS_ORIGIN_WHITELIST",
+                "ENVIRONMENT",
+                # Staging has little traffic, so Sentry sees all of it.
+                "SENTRY_TRACES_SAMPLE_RATE",
+            },
+        )
 
 
 class TestProductionContainers(SimpleTestCase):
