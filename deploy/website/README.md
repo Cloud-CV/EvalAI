@@ -56,7 +56,8 @@ after a change like that.
 - **Logs** stay on the server and are lost with it. Send them to CloudWatch before
   launch. Startup results are in the EC2 console output, as `EVALAI_SERVER_...`.
 - **Scoring workers** come from their own stack, `deploy/scoring`. Put its outputs
-  in the `Worker...` parameters. Until then the website refuses to start any. A
+  in the `Worker...` parameters, with two public subnets. These servers stay in
+  private ones. Until then the website refuses to start any worker. A
   stack update does not hold submissions or verify the workers, as
   `deploy.sh auto_deploy` does. Do not release this way while challenges are being
   scored.

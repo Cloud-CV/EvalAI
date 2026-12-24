@@ -90,13 +90,11 @@ Parameters:
   WorkerSubnetA:
     Type: String
     Default: ""
+    Description: A public subnet. Workers get public addresses, so they cannot run in a private one.
   WorkerSubnetB:
     Type: String
     Default: ""
-  WorkerPublicAddress:
-    Type: String
-    Default: DISABLED
-    AllowedValues: [DISABLED, ENABLED]
+    Description: A public subnet in another zone.
 
 Resources:
   ServerGroup:
@@ -329,7 +327,6 @@ Resources:
               SUBNET_SECURITY_GROUP=${WorkerGroupId}
               SUBNET_1=${WorkerSubnetA}
               SUBNET_2=${WorkerSubnetB}
-              WORKER_ASSIGN_PUBLIC_IP=${WorkerPublicAddress}
               RELEASE
               chmod 0644 /etc/evalai/release.env
               source /etc/evalai/release.env

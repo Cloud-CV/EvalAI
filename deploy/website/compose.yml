@@ -43,7 +43,9 @@ x-app: &app
     SUBNET_1: "${SUBNET_1-}"
     SUBNET_2: "${SUBNET_2-}"
     SUBNET_SECURITY_GROUP: "${SUBNET_SECURITY_GROUP-}"
-    WORKER_ASSIGN_PUBLIC_IP: "${WORKER_ASSIGN_PUBLIC_IP:?}"
+    # A waking worker installs its challenge's packages again. Through a NAT
+    # gateway, each of those downloads would be charged.
+    WORKER_ASSIGN_PUBLIC_IP: ENABLED
     WORKER_SECRET_ARN: "${WORKER_SECRET_ARN-}"
     WORKER_TASK_ROLE_ARN: "${WORKER_TASK_ROLE_ARN-}"
   volumes:
