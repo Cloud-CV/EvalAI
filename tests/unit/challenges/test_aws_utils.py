@@ -11184,6 +11184,7 @@ class TestWorkersWithoutPermanentKeys(TestCase):
             EMAIL_HOST_PASSWORD="site-mail-password",
         ):
             fields.setdefault("use_host_credentials", False)
+            fields.setdefault("use_host_sqs", False)
             return self.build(
                 {**aws_utils.aws_keys, **PERMANENT_KEYS},
                 self.NO_KEYS,
@@ -11215,7 +11216,7 @@ class TestWorkersWithoutPermanentKeys(TestCase):
         self.assertNotIn("AWS_ACCESS_KEY_ID", environment)
         # Nor can it queue work for the website.
         self.assertNotIn("CELERY_QUEUE_NAME", environment)
-        self.assertEqual(environment["TAG_ARTIFACTS_INLINE"], "1")
+        self.assertEqual(environment["WORKER_HAS_OWN_ROLE"], "1")
         self.assertNotIn("site-", json.dumps(definition))
         self.assertNotIn(
             PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"], json.dumps(definition)
@@ -11226,6 +11227,7 @@ class TestWorkersWithoutPermanentKeys(TestCase):
             {"role": ""},
             {"secret": ""},
             {"use_host_credentials": True},
+            {"use_host_sqs": True},
         ):
             with self.subTest(settings_):
                 definition, error = self.build_with_role(**settings_)

@@ -1278,8 +1278,30 @@ class WorkerDatabaseLoginTest(BaseAPITestClass):
             sorted(re.findall(r"'(\w+)'", excluded)), sorted(HOST_SECRETS)
         )
 
+    def test_other_workers_still_reach_their_hosts_own_queue(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            use_host_sqs=True,
+            aws_access_key_id="host-id",
+            aws_secret_access_key="host-secret",
+        )
+        with patch("scripts.workers.submission_worker.load_challenge"):
+            _, challenge = load_challenge_and_return_max_submissions(
+                {"pk": self.challenge.pk}
+            )
+        with self.settings(DEBUG=False, TEST=False), patch(
+            "base.utils.boto3.resource"
+        ) as resource:
+            get_or_create_sqs_queue("queue", challenge)
+
+        keys = resource.call_args.kwargs
+        self.assertEqual(keys["aws_access_key_id"], "host-id")
+        self.assertEqual(keys["aws_secret_access_key"], "host-secret")
+
     def test_challenge_queries_leave_the_secrets_out(self):
-        with patch("scripts.workers.submission_worker.load_challenge"), patch(
+        with patch(
+            "scripts.workers.submission_worker.UNREADABLE_FIELDS",
+            HOST_SECRETS,
+        ), patch("scripts.workers.submission_worker.load_challenge"), patch(
             "scripts.workers.submission_worker.extract_challenge_data"
         ), patch(
             "scripts.workers.submission_worker.download_and_extract_file"

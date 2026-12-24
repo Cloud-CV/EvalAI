@@ -23,6 +23,8 @@ when its queue has a message and stops when the queue is empty.
    `RDS_USERNAME` (`evalai_worker`), `RDS_PASSWORD` and `SECRET_KEY`. Generate a
    new `SECRET_KEY`. Workers sign nothing, so they must not have the website's.
 3. **AWS.** Create a stack from [`workers.yaml`](workers.yaml). It starts nothing.
+   Confirm the email that AWS sends to `AlertEmail`, then
+   [test the alert](#network).
 4. **Website settings.** Take the first four from the stack's outputs:
 
    | Setting | Value |
@@ -32,8 +34,8 @@ when its queue has a message and stops when the queue is empty.
    | `EXECUTION_ROLE_ARN` | `ExecutionRoleArn` |
    | `SUBNET_SECURITY_GROUP` | `WorkerGroupId` |
    | `WORKER_SECRET_ARN` | The secret's full ARN |
-   | `SUBNET_1`, `SUBNET_2` | See [Network](#network) |
-   | `WORKER_ASSIGN_PUBLIC_IP` | See [Network](#network) |
+   | `SUBNET_1`, `SUBNET_2` | Two public subnets. See [Network](#network) |
+   | `WORKER_ASSIGN_PUBLIC_IP` | `ENABLED` |
 
    Without `CLUSTER`, the website uses `evalai-prod-cluster`. On staging, set
    `DJANGO_SETTINGS_MODULE` to `settings.staging`: the website picks worker images
@@ -42,21 +44,43 @@ when its queue has a message and stops when the queue is empty.
 
 ## Network
 
-Many challenges install Python packages, so their workers must reach the
-internet. Nothing can connect to a worker either way: its security group has no
-inbound rules.
-
-| Subnets | `WORKER_ASSIGN_PUBLIC_IP` | Cost |
-| --- | --- | --- |
-| Public | `ENABLED` | A public address for each worker, only while it runs |
-| Private, with a NAT gateway | `DISABLED` | The gateway, all the time, and every gigabyte that workers download |
-| Private, with AWS endpoints only | `DISABLED` | The endpoints, all the time. Challenges cannot install packages |
+Put workers in two **public** subnets, on staging and production alike. The
+website and the database stay in private ones.
 
 Workers stop when their queue is empty, and each new one installs its challenge's
-packages again. On public subnets those downloads are free.
+packages again. In a public subnet those downloads are free, and a worker's public
+address costs money only while it runs. In a private subnet every download goes
+through a NAT gateway, which charges for each gigabyte.
 
-The third needs endpoints for SQS, ECR, CloudWatch Logs and Secrets Manager, and
-an S3 gateway.
+| Good to know | |
+| --- | --- |
+| Incoming | Nothing can connect to a worker, because `WorkerGroupId` has no inbound rules. Nothing else keeps the internet out, so never add one |
+| Address | Each worker gets a new one. A service that only admits known addresses cannot admit them |
+| Room | Each worker uses one address in its subnet, next to the load balancer |
+
+**The alert.** `AlertEmail` gets an email when someone adds an inbound rule to
+`WorkerGroupId`. It needs a CloudTrail trail that records management events in this
+region. Confirm the subscription AWS sends, then test it with a rule that only lets
+workers reach each other on an unused port:
+
+```sh
+rule="--group-id $WORKER_GROUP --protocol tcp --port 1 --source-group $WORKER_GROUP"
+aws ec2 authorize-security-group-ingress $rule
+aws ec2 revoke-security-group-ingress $rule
+```
+
+No email within 15 minutes means that the alert does not work.
+
+**Private endpoints.** If the VPC has endpoints with private DNS, workers use them
+in public subnets too, and cannot start if one refuses them. Set `EndpointGroupId`,
+and let these through in the endpoints' policies:
+
+| Endpoint | Who | What |
+| --- | --- | --- |
+| `ecr.api`, `ecr.dkr` | `ExecutionRoleArn` | Sign in, and pull `evalai-<environment>-worker-py*` |
+| `secretsmanager` | `ExecutionRoleArn` | Read the worker secret |
+| `logs` | `ExecutionRoleArn` | Write to `challenge-pk-*` log groups |
+| `s3`, if the public subnets route to it | `WorkerRoleArn` | The media bucket, and ECR's image layers for everyone |
 
 ## Good to know
 

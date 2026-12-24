@@ -158,7 +158,7 @@ class S3RetentionTestCase(TestCase):
         )
 
     def test_a_worker_without_queue_access_tags_files_itself(self):
-        with patch.dict("os.environ", {"TAG_ARTIFACTS_INLINE": "1"}):
+        with patch.dict("os.environ", {"WORKER_HAS_OWN_ROLE": "1"}):
             self.assertIsNone(get_celery_queue_for_retention_tagging())
 
     @patch.dict("os.environ", {}, clear=True)

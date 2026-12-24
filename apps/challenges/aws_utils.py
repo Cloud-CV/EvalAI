@@ -475,9 +475,10 @@ def _use_worker_role(definition):
             for variable in container["environment"]
             if variable["name"] not in WORKER_WITHHELD_FIELDS
         ]
-        # The worker tags result files itself instead of asking the website.
+        # The worker then tags result files itself instead of asking the
+        # website, and leaves out what its database login cannot read.
         container["environment"].append(
-            {"name": "TAG_ARTIFACTS_INLINE", "value": "1"}
+            {"name": "WORKER_HAS_OWN_ROLE", "value": "1"}
         )
         container["secrets"] = [
             {"name": name, "valueFrom": f"{WORKER_SECRET_ARN}:{name}::"}
@@ -566,6 +567,7 @@ def build_task_definition_dict(
         if (
             not (WORKER_TASK_ROLE_ARN and WORKER_SECRET_ARN)
             or challenge.use_host_credentials
+            or challenge.use_host_sqs
         ):
             problem = WORKER_ROLE_UNUSABLE
         updated_settings = _without_credentials(updated_settings)

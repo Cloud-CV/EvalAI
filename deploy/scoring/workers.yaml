@@ -26,6 +26,10 @@ Parameters:
   ServerRoleName:
     Type: String
     Description: Existing role of the web servers, which gets permission to run workers.
+  AlertEmail:
+    Type: String
+    AllowedPattern: ^[^@\s]+@[^@\s]+$
+    Description: Told when someone lets connections in to workers. AWS asks it to confirm first.
 
 Conditions:
   HasEndpoints: !Not [!Equals [!Ref EndpointGroupId, ""]]
@@ -53,6 +57,58 @@ Resources:
           ToPort: 5432
           DestinationSecurityGroupId: !Ref DatabaseGroupId
           Description: The database
+
+  # Workers have public addresses, so WorkerGroup having no inbound rules is all
+  # that keeps the internet out. Every such rule is added by this one call. It is
+  # only seen while a CloudTrail trail records management events.
+  WorkerGroupOpened:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Someone added an inbound rule to EvalAI's scoring workers
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName: [AuthorizeSecurityGroupIngress]
+          errorCode: [exists: false]
+          requestParameters:
+            groupId: [!GetAtt WorkerGroup.GroupId]
+      Targets:
+        - Id: email
+          Arn: !Ref Alerts
+          InputTransformer:
+            InputPathsMap:
+              group: $.detail.requestParameters.groupId
+              time: $.detail.eventTime
+              who: $.detail.userIdentity.arn
+            InputTemplate: !Sub >-
+              "EvalAI ${Environment}: at <time>, <who> added an inbound rule to the
+              scoring workers' security group <group>. Workers have public addresses
+              and need no inbound rules. If you did not expect this, delete the rule now."
+
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  AlertsPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref Alerts]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref Alerts
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt WorkerGroupOpened.Arn
 
   DatabaseIngress:
     Type: AWS::EC2::SecurityGroupIngress

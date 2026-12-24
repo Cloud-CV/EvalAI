@@ -105,14 +105,17 @@ EVALUATION_SCRIPTS = {}
 # Use: On arrival of submission message, lookup here to fetch phase file name
 # this saves db query just to fetch phase annotation file name
 PHASE_ANNOTATION_FILE_NAME_MAP = {}
-# Secrets that hosts store with a challenge. The worker's database login cannot
-# read them (deploy/scoring/database.sql), so no query may ask for them.
+# Secrets that hosts store with a challenge. A worker with its own database
+# login cannot read them (deploy/scoring/database.sql), so its queries must not
+# ask for them. Other workers need them for challenges on their host's queue.
 HOST_SECRETS = (
     "aws_access_key_id",
     "aws_secret_access_key",
     "slack_webhook_url",
 )
-
+UNREADABLE_FIELDS = (
+    HOST_SECRETS if os.environ.get("WORKER_HAS_OWN_ROLE") else ()
+)
 WORKER_LOGS_PREFIX = "WORKER_LOG"
 SUBMISSION_LOGS_PREFIX = "SUBMISSION_LOG"
 INPUT_DOWNLOAD_TIMEOUT = 15 * 60
@@ -730,7 +733,10 @@ def extract_submission_data(submission_id, evaluation_attempt=None):
             "challenge_phase__challenge",
         )
         submission = submission.defer(
-            *(f"challenge_phase__challenge__{name}" for name in HOST_SECRETS)
+            *(
+                f"challenge_phase__challenge__{name}"
+                for name in UNREADABLE_FIELDS
+            )
         ).get(id=submission_id)
     except Submission.DoesNotExist:
         logger.critical(
@@ -1328,7 +1334,9 @@ def process_add_challenge_message(message):
     challenge_id = message.get("challenge_id")
 
     try:
-        challenge = Challenge.objects.defer(*HOST_SECRETS).get(id=challenge_id)
+        challenge = Challenge.objects.defer(*UNREADABLE_FIELDS).get(
+            id=challenge_id
+        )
     except Challenge.DoesNotExist:
         logger.exception(
             "{} Challenge {} does not exist".format(
@@ -1365,7 +1373,7 @@ def process_submission_callback(body, *, limited_challenge_id=None):
 
 def load_challenge_and_return_max_submissions(q_params):
     try:
-        challenge = Challenge.objects.defer(*HOST_SECRETS).get(**q_params)
+        challenge = Challenge.objects.defer(*UNREADABLE_FIELDS).get(**q_params)
     except Challenge.DoesNotExist:
         logger.exception(
             "{} Challenge with pk {} doesn't exist".format(
@@ -1410,7 +1418,9 @@ def main():
             sys.exit(1)
         _, challenge = load_challenge_and_return_max_submissions(q_params)
     else:
-        challenges = Challenge.objects.defer(*HOST_SECRETS).filter(**q_params)
+        challenges = Challenge.objects.defer(*UNREADABLE_FIELDS).filter(
+            **q_params
+        )
         for challenge in challenges:
             load_challenge(challenge)
 
