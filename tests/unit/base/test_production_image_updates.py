@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from unittest import TestCase
 
@@ -18,4 +19,10 @@ class ProductionImageUpdatesTest(TestCase):
                     if "alpine" in final_stage.splitlines()[0]
                     else "apt-get upgrade -y"
                 )
-                self.assertIn(command, final_stage)
+                # A commented-out step must not count as an update.
+                active = re.sub(r"^\s*#.*\n", "", final_stage, flags=re.M)
+                steps = re.findall(r"^RUN (?:.*\\\n)*.*", active, re.M)
+                self.assertTrue(
+                    any(command in step for step in steps),
+                    "%s is not run" % command,
+                )
