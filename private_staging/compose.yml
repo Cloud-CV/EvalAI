@@ -1,0 +1,117 @@
+# Release inputs are immutable image digests. No service starts by default.
+# TLS terminates at a separately approved local gateway. No public listener here.
+name: evalai-private-staging
+x-backend: &backend
+  image: "${AWS_ACCOUNT_ID:?missing account}.dkr.ecr.us-east-1.amazonaws.com/evalai-staging-backend@${STAGING_BACKEND_DIGEST:?missing approved digest}"
+  pull_policy: never
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ulimits:
+    core: 0
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+  restart: "no"
+
+x-app: &app
+  ENVIRONMENT: staging
+  DJANGO_SETTINGS_MODULE: private_staging.settings
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_DEFAULT_REGION: us-east-1
+  EVALAI_DB_HOST: "${STAGING_DB_HOST:?missing verified database endpoint}"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+services:
+  django:
+    <<: *backend
+    profiles: [web]
+    environment:
+      <<: *app
+      EVALAI_PROCESS: web
+      EVALAI_API_SERVER: https://staging.eval.ai
+      DJANGO_SERVER: staging.eval.ai
+      HOSTNAME: staging.eval.ai
+      MEMCACHED_LOCATION: memcached:11211
+    volumes:
+      - type: bind
+        source: /etc/evalai/rds-ca.pem
+        target: /run/evalai/rds-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/evalai/staging/web
+        target: /run/evalai/runtime
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [backend, web-db]
+    depends_on: [memcached]
+
+  migrate:
+    <<: *backend
+    profiles: [migration]
+    environment:
+      <<: *app
+      EVALAI_PROCESS: migrate
+    command: ["python", "manage.py", "migrate", "--plan", "--noinput"]
+    volumes:
+      - type: bind
+        source: /etc/evalai/rds-ca.pem
+        target: /run/evalai/rds-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/evalai/staging/migrate
+        target: /run/evalai/runtime
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [migration-db]
+
+  memcached:
+    profiles: [web]
+    image: "${AWS_ACCOUNT_ID:?missing account}.dkr.ecr.us-east-1.amazonaws.com/evalai-staging-cache@${STAGING_CACHE_DIGEST:?missing approved digest}"
+    pull_policy: never
+    user: "11211:11211"
+    command: ["memcached", "-m", "32", "-U", "0"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    networks: [backend]
+
+  nodejs:
+    profiles: [web]
+    image: "${AWS_ACCOUNT_ID:?missing account}.dkr.ecr.us-east-1.amazonaws.com/evalai-staging-frontend@${STAGING_FRONTEND_DIGEST:?missing approved digest}"
+    pull_policy: never
+    user: nginx
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777
+    depends_on: [django]
+    ports:
+      - "127.0.0.1:18080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header=Host: staging.eval.ai", "http://127.0.0.1:8080/api/health/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks: [backend]
+
+networks:
+  backend:
+    external: true
+    name: evalai-staging_backend
+  # Pre-provisioned on different hosts. Only the matching database is allowed.
+  web-db:
+    external: true
+    name: evalai-staging-web-db
+  migration-db:
+    external: true
+    name: evalai-staging-migration-db

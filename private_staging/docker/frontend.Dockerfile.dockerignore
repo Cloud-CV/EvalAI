@@ -1,0 +1,6 @@
+**
+!private_staging/docker/nginx.conf
+!private_staging/docker/proxy.conf
+!private_staging/docker/index.html
+!private_staging/docker/access.js
+!private_staging/docker/access.css
