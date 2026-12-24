@@ -1,0 +1,89 @@
+# Website servers
+
+Draft. Nothing here has run on AWS.
+
+Staging and production are the same: identical private servers behind a load
+balancer, started from the files in this folder. A release starts a new server,
+waits until it is healthy, then removes the old one. If the new server does not
+become healthy, the stack rolls back and the old one keeps serving. Nobody signs
+in to a server to change it.
+
+Create one stack for each, with `Environment` set to `staging` or `production`.
+That sets the site's address, its settings module and the names of its images and
+queues. Test each release on staging, then give production the same code.
+
+Only these differ: names and addresses, and each one's own network, database,
+bucket, secrets and accounts. Use the same `InstanceType`, `ServerCount` and
+`TrustedProxyCount` for both. If one needs a change to these files, both get it.
+Sentry records every request on staging and a tenth of them in production.
+
+| File | What it does |
+|---|---|
+| `server.yaml` | CloudFormation: server settings, Auto Scaling group, target group, firewall rules and permissions |
+| `start-server.sh` | Runs on a new server: reads the secrets, checks the database, starts the website |
+| `limit-containers.sh` | Lets the containers reach only the private AWS endpoints they use |
+| `compose.yml` | The four containers on a server |
+| `runtime_env.py` | Turns the secrets into settings for the containers |
+
+All but the first are read from the backend image, so they always match the release.
+
+## Before the first server
+
+1. **Load balancer** in two public subnets, with certificates and a listener for
+   the target group. Its security group must allow port 8080 to `ServerGroupId`.
+2. **Server image** with rootless containerd, nerdctl, slirp4netns, iptables, the
+   AWS CLI, an `evalai-run` user, and the RDS certificates at
+   `/etc/evalai/rds-ca.pem`.
+3. **Private endpoints**, with private DNS, for ECR (`ecr.api` and `ecr.dkr`),
+   Secrets Manager, SQS and email, and an S3 gateway. Their policies must allow
+   the three secrets, real messages, the media bucket, and the regional bucket
+   that holds ECR's image layers.
+4. **Secrets** under `SecretPrefix`: `db-web`, `django-signing`, and a new `app`
+   with `LAMBDA_AUTH_TOKEN` and `WORKER_RECOVERY_AUTH_TOKEN`, which must differ.
+   No value may contain a single quote or a backslash.
+5. **Database** that accepts `DatabaseClientGroupId`, with migrations applied and
+   a web login that can read `django_migrations`.
+
+Containers share the server's role, which can read the secrets. So each server lets
+them reach only the private endpoints listed in `limit-containers.sh`, and Secrets
+Manager is not one of them. If you add a private endpoint for another service that
+the website uses, add it to that list. When an endpoint's address changes, the
+containers can use the new one within a minute.
+
+## The first start on restored data
+
+Set `BackgroundTasks` to `disabled`. The website then works, but Celery does not
+start, so nothing is emailed, scored or changed by the scheduled jobs. Tasks that
+visitors cause wait in the queue. Check the site and the restored data, empty the
+queue if those tasks should not run, then update the stack with `enabled`.
+
+## Not covered yet
+
+- **Email templates.** `send_email` downloads each template from SendGrid. These
+  servers have no internet access, so those emails fail until the templates are
+  kept in this repository. Slack, Sentry and submissions by link also need the
+  internet.
+- **Logs** stay on the server and are lost with it. Send them to CloudWatch before
+  launch. Startup results are in the EC2 console output, as `EVALAI_SERVER_...`.
+- **Scoring workers** come from their own stack, `deploy/scoring`. Put its outputs
+  in the `Worker...` parameters, with two public subnets. These servers stay in
+  private ones. Until then the website refuses to start any worker. A
+  stack update does not hold submissions or verify the workers, as
+  `deploy.sh auto_deploy` does. Do not release this way while challenges are being
+  scored.
+- **Rate limits.** Each server has its own cache. Limits count per server while a
+  release has two running, and start again on the new one. Share one cache to
+  avoid this. Do that, and use two zones, before setting `ServerCount` to 2.
+
+## Release
+
+1. Build and push the images, and note their digests. Build the frontend with
+   `NODE_ENV` set to the `Environment`. Without it, staging's pages would call
+   production.
+2. Apply migrations and upload static files.
+3. Update the stack with the three new digests.
+
+To undo a finished release, update the stack with the previous digests, but only
+after both checks that `deploy.sh check-rollback` runs have passed and new work is
+paused. They show whether accepted work would be left half done. They run inside
+Django, and these servers do not offer a way to do that yet.
