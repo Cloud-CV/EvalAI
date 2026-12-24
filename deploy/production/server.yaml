@@ -1,0 +1,358 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  EvalAI production web servers. Identical private servers behind an existing
+  load balancer, replaced rather than repaired. Creates no servers until
+  ServerCount is raised.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets for the servers. Use two zones before keeping two servers.
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: Server image with rootless containerd, nerdctl, the AWS CLI and the RDS certificate bundle.
+  LoadBalancerGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The load balancer's security group, the only source allowed to reach the servers.
+  DatabaseClientGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Existing group that may connect to the production database.
+  ServiceClientGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Existing group that may connect to the private AWS endpoints.
+  ServerRoleName:
+    Type: String
+    Description: Existing role, with an instance profile of the same name.
+  ServerCount:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 2
+    Description: Servers to keep. Use 1 until the servers share one cache.
+  InstanceType:
+    Type: String
+    Default: t3a.medium
+  BackendImage:
+    Type: String
+    AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/evalai-production-backend@sha256:[0-9a-f]{64}$
+  FrontendImage:
+    Type: String
+    AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/evalai-production-frontend@sha256:[0-9a-f]{64}$
+  CacheImage:
+    Type: String
+    AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/evalai-production-cache@sha256:[0-9a-f]{64}$
+  MediaBucket:
+    Type: String
+  CeleryQueueName:
+    Type: String
+  SecretPrefix:
+    Type: String
+    Description: Folder of the db-web, django-signing and app secrets.
+  MemcachedLocation:
+    Type: String
+    Default: memcached:11211
+    Description: The default is a cache on each server.
+  TrustedProxyCount:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 3
+    Description: Use 3 only when the load balancer accepts traffic from CloudFront alone.
+
+Resources:
+  ServerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EvalAI production servers, reachable from the load balancer only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref LoadBalancerGroupId
+          Description: The load balancer
+      # Without a rule of its own a group may connect anywhere. The two client
+      # groups allow the database and the AWS endpoints.
+      SecurityGroupEgress:
+        - IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp: 127.0.0.1/32
+          Description: Nothing beyond the client groups
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: instance
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /api/health/
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 4
+      Matcher:
+        HttpCode: "200"
+      TargetGroupAttributes:
+        # Let requests finish before a server is removed. Django stops a
+        # request after 60 seconds.
+        - Key: deregistration_delay.timeout_seconds
+          Value: "70"
+
+  ServerPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref ServerRoleName
+      PolicyName: evalai-production-server
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Credentials taken from a server are useless outside this network.
+          - Sid: SignInToRegistry
+            Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+          - Sid: PullImages
+            Effect: Allow
+            Action:
+              - ecr:BatchCheckLayerAvailability
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-production-*
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+          - Sid: ReadSecrets
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource:
+              - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretPrefix}/db-web-??????
+              - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretPrefix}/django-signing-??????
+              - !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretPrefix}/app-??????
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+          - Sid: FindQueues
+            Effect: Allow
+            Action: sqs:ListQueues
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+          # One queue for background tasks, and one that Django creates for each
+          # challenge. get_queue_name puts the environment in their names.
+          - Sid: UseQueues
+            Effect: Allow
+            Action:
+              - sqs:ChangeMessageVisibility
+              - sqs:CreateQueue
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+              - sqs:GetQueueUrl
+              - sqs:ReceiveMessage
+              - sqs:SendMessage
+            Resource:
+              - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${CeleryQueueName}
+              - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:*-production-*
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+          - Sid: SendEmail
+            Effect: Allow
+            Action: ses:SendRawEmail
+            Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/eval.ai
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+          # No network condition: visitors upload and download files with links
+          # signed by this role, from their own networks.
+          - Sid: MediaFiles
+            Effect: Allow
+            Action:
+              - s3:AbortMultipartUpload
+              - s3:DeleteObject
+              - s3:GetObject
+              - s3:ListMultipartUploadParts
+              - s3:PutObject
+              - s3:PutObjectAcl
+              - s3:PutObjectTagging
+            Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/media/*
+          # Without this S3 reports a missing file as forbidden, and Django
+          # cannot tell that an upload was lost.
+          - Sid: NoticeMissingFiles
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    # A server needs the policy from its first second.
+    DependsOn: ServerPolicy
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !Ref ServerRoleName
+        # A new t3a server has no saved CPU credits, so in standard mode it
+        # would start at a fifth of its speed. Unlimited costs extra only when
+        # the average over a day stays above that.
+        CreditSpecification:
+          CpuCredits: unlimited
+        EbsOptimized: true
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          # Containers are one network hop further from the credentials.
+          HttpPutResponseHopLimit: 2
+          HttpProtocolIpv6: disabled
+          InstanceMetadataTags: disabled
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            DeleteOnTermination: true
+            Groups:
+              - !Ref ServerGroup
+              - !Ref DatabaseClientGroupId
+              - !Ref ServiceClientGroupId
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 30
+              Encrypted: true
+              # Servers hold nothing to keep, and each release replaces them.
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: evalai-production-web
+              - Key: Application
+                Value: EvalAI
+              - Key: Environment
+                Value: production
+          - ResourceType: volume
+            Tags:
+              - Key: Name
+                Value: evalai-production-web
+              - Key: Application
+                Value: EvalAI
+              - Key: Environment
+                Value: production
+        # Anyone who can describe the server can read this, so no secrets.
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            umask 077
+            export PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
+            export AWS_DEFAULT_REGION=${AWS::Region}
+            trap 'echo EVALAI_SERVER_FAILED_BOOTSTRAP | tee /dev/console' ERR
+
+            install -d -m 0755 /etc/evalai /opt/evalai
+            cat > /etc/evalai/release.env <<'RELEASE'
+            REGISTRY=${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+            BACKEND_IMAGE=${BackendImage}
+            FRONTEND_IMAGE=${FrontendImage}
+            CACHE_IMAGE=${CacheImage}
+            AWS_ACCOUNT_ID=${AWS::AccountId}
+            AWS_DEFAULT_REGION=${AWS::Region}
+            MEDIA_BUCKET=${MediaBucket}
+            CELERY_QUEUE_NAME=${CeleryQueueName}
+            MEMCACHED_LOCATION=${MemcachedLocation}
+            TRUSTED_PROXY_COUNT=${TrustedProxyCount}
+            SECRET_PREFIX=${SecretPrefix}
+            RELEASE
+            chmod 0644 /etc/evalai/release.env
+            source /etc/evalai/release.env
+
+            # Containers run as an ordinary user, not as root.
+            cat > /usr/local/sbin/evalai-user <<'WRAPPER'
+            #!/bin/bash
+            run="/run/user/$(id -u evalai-run)"
+            cd /
+            exec runuser -u evalai-run -- env -i HOME=/home/evalai-run \
+                USER=evalai-run LOGNAME=evalai-run PATH=/usr/local/bin:/usr/bin:/usr/sbin \
+                XDG_RUNTIME_DIR="$run" DBUS_SESSION_BUS_ADDRESS="unix:path=$run/bus" "$@"
+            WRAPPER
+            cat > /usr/local/sbin/evalai-ctl <<'WRAPPER'
+            #!/bin/bash
+            exec /usr/local/sbin/evalai-user nerdctl --cni-path /usr/local/libexec/cni "$@"
+            WRAPPER
+            chmod 0755 /usr/local/sbin/evalai-user /usr/local/sbin/evalai-ctl
+            export PATH="/usr/local/sbin:$PATH"
+
+            # The container runtime sees only what is in /run when it starts, so
+            # the folder for the secrets has to exist before it.
+            install -d -m 0700 -o evalai-run -g evalai-run /run/evalai
+            loginctl enable-linger evalai-run
+            systemctl start "user@$(id -u evalai-run).service"
+            evalai-user systemd-run --user --unit=evalai-containerd \
+                --property=Delegate=yes --property=LimitCORE=0 \
+                --setenv=PATH=/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin \
+                --setenv=CONTAINERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns \
+                /usr/local/bin/containerd-rootless.sh
+            for _ in {1..40}; do
+                if evalai-ctl info >/dev/null 2>&1; then break; fi
+                sleep 1
+            done
+            evalai-ctl info >/dev/null
+
+            aws ecr get-login-password |
+                evalai-ctl login --username AWS --password-stdin "$REGISTRY" >/dev/null
+            evalai-ctl pull --quiet "$BACKEND_IMAGE"
+            evalai-ctl run --rm --network none --entrypoint tar "$BACKEND_IMAGE" \
+                -C /code/deploy/production -cf - . | tar -xf - -C /opt/evalai --no-same-owner
+            chmod -R a+rX /opt/evalai
+            trap - ERR
+            exec bash /opt/evalai/start-server.sh
+
+  Servers:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # Each release changes the launch template, which starts this. The new
+    # server must pass the health check before the old one is removed. If it
+    # does not, the stack rolls back and the old server keeps serving.
+    UpdatePolicy:
+      AutoScalingInstanceRefresh:
+        Strategy: Rolling
+        Preferences:
+          MinHealthyPercentage: 100
+          MaxHealthyPercentage: 200
+    Properties:
+      VPCZoneIdentifier: !Ref SubnetIds
+      MinSize: !Ref ServerCount
+      DesiredCapacity: !Ref ServerCount
+      # Room for the new server that each release starts first.
+      MaxSize: "3"
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        # A number, not $Latest, so that a rollback has a version to return to.
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref TargetGroup
+      # Replace a server when the website on it stops, not only when the
+      # machine does.
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 900
+      DefaultInstanceWarmup: 120
+
+Outputs:
+  TargetGroupArn:
+    Description: Point the load balancer's HTTPS listener here before raising ServerCount.
+    Value: !Ref TargetGroup
+  ServersName:
+    Value: !Ref Servers
+  ServerGroupId:
+    Description: The load balancer's group must allow port 8080 to this group.
+    Value: !Ref ServerGroup

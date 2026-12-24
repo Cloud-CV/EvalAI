@@ -1,0 +1,133 @@
+"""The files in deploy/production that start a production server."""
+
+import importlib.util
+import json
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+FOLDER = Path(__file__).resolve().parents[3] / "deploy" / "production"
+DATABASE = {
+    "host": "db.example",
+    "port": 5432,
+    "dbname": "evalai",
+    "username": "web",
+    "password": "p$ss#word",
+}
+APP = {"LAMBDA_AUTH_TOKEN": "lambda", "WORKER_RECOVERY_AUTH_TOKEN": "recovery"}
+KEY = "k" * 64
+
+
+def _load_runtime_env():
+    spec = importlib.util.spec_from_file_location(
+        "runtime_env", FOLDER / "runtime_env.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _secrets(database=None, key=KEY, app=None):
+    return "\0".join(
+        [
+            json.dumps(DATABASE if database is None else database) + "\n",
+            key + "\n",
+            json.dumps(APP if app is None else app) + "\n",
+        ]
+    ).encode()
+
+
+class _Loader(yaml.SafeLoader):
+    """Reads !Ref, !Sub and !GetAtt as the text that follows them."""
+
+
+_Loader.add_multi_constructor(
+    "!", lambda loader, suffix, node: loader.construct_scalar(node)
+)
+
+
+def _template():
+    return yaml.load((FOLDER / "server.yaml").read_text(), _Loader)
+
+
+class TestRuntimeEnv(unittest.TestCase):
+    def setUp(self):
+        self.module = _load_runtime_env()
+
+    def test_only_django_gets_the_recovery_token(self):
+        shared, django = self.module.build(_secrets())
+
+        self.assertIn("RDS_PASSWORD='p$ss#word'\n", shared)
+        self.assertIn("RDS_PORT='5432'\n", shared)
+        self.assertIn("SECRET_KEY='%s'\n" % KEY, shared)
+        self.assertNotIn("RECOVERY", shared)
+        self.assertEqual(django, "WORKER_RECOVERY_AUTH_TOKEN='recovery'\n")
+
+    def test_unusable_secrets_are_refused_without_showing_them(self):
+        cases = {
+            "quote": _secrets(dict(DATABASE, password="hidden'")),
+            "backslash": _secrets(dict(DATABASE, password="hidden\\")),
+            "new line": _secrets(dict(DATABASE, password="hidden\nDEBUG=1")),
+            "empty": _secrets(dict(DATABASE, password="")),
+            "missing": _secrets(app={"LAMBDA_AUTH_TOKEN": "hidden"}),
+            "unexpected": _secrets(app=dict(APP, DEBUG="hidden")),
+            "short key": _secrets(key="hidden"),
+            "failed read": _secrets().rsplit(b"\0", 1)[0],
+        }
+        for name, raw in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(self.module.Unusable) as caught:
+                    self.module.build(raw)
+                self.assertNotIn("hidden", str(caught.exception))
+
+
+class TestServerTemplate(unittest.TestCase):
+    def setUp(self):
+        self.template = _template()
+        self.server = self.template["Resources"]["LaunchTemplate"][
+            "Properties"
+        ]["LaunchTemplateData"]
+        self.user_data = self.server["UserData"]["Fn::Base64"]
+
+    def test_release_settings_cover_everything_compose_needs(self):
+        release = self.user_data.split("<<'RELEASE'\n")[1].split("\nRELEASE")
+        provided = {line.split("=")[0] for line in release[0].splitlines()}
+        compose = (FOLDER / "compose.yml").read_text()
+
+        needed = set(re.findall(r"\$\{([A-Z_]+)", compose))
+        self.assertTrue(needed)
+        self.assertLessEqual(needed, provided)
+
+    def test_secrets_folder_exists_before_the_container_runtime(self):
+        # containerd does not see folders added to /run after it starts.
+        self.assertLess(
+            self.user_data.index("/run/evalai"),
+            self.user_data.index("containerd-rootless.sh"),
+        )
+
+    def test_a_failed_release_keeps_the_old_server(self):
+        servers = self.template["Resources"]["Servers"]
+        refresh = servers["UpdatePolicy"]["AutoScalingInstanceRefresh"]
+
+        self.assertEqual(refresh["Preferences"]["MinHealthyPercentage"], 100)
+        self.assertEqual(servers["Properties"]["HealthCheckType"], "ELB")
+        self.assertEqual(
+            servers["Properties"]["LaunchTemplate"]["Version"],
+            "LaunchTemplate.LatestVersionNumber",
+        )
+
+    def test_servers_are_private_and_need_metadata_tokens(self):
+        (network,) = self.server["NetworkInterfaces"]
+        self.assertFalse(network["AssociatePublicIpAddress"])
+        self.assertEqual(
+            self.server["MetadataOptions"]["HttpTokens"], "required"
+        )
+        (disk,) = self.server["BlockDeviceMappings"]
+        self.assertTrue(disk["Ebs"]["Encrypted"])
+        self.assertTrue(disk["Ebs"]["DeleteOnTermination"])
+
+
+if __name__ == "__main__":
+    unittest.main()
