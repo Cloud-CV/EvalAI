@@ -131,7 +131,9 @@ application reads the resulting process directory read-only at startup.
 
 Run offline checks with
 `python -m unittest private_staging.tests.test_runtime private_staging.tests.test_deployment`
-using Compose v2+ or PyYAML. Run `pytest -q private_staging/tests/test_access.py`
+using Compose v2+ or PyYAML. Check the sign-in form with
+`node --test private_staging/tests/test_access.js` on Node.js 18 or newer.
+Run `pytest -q private_staging/tests/test_access.py`
 only against the disposable Django test database.
 
 For rollback, close the gateway first. Stop and remove the private containers

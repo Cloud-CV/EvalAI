@@ -32,14 +32,24 @@ async function submit(event) {
   try {
     const body = new URLSearchParams(new FormData(form));
     form.reset();
+    // A prior successful POST may have rotated the token before display failed.
+    if (!csrf) {
+      await display();
+      if (form.hidden) return;
+    }
     const response = await fetch('/access/' + form.id, {
       method: 'POST',
       headers: { 'X-CSRFToken': csrf },
       body,
       redirect: 'error',
     });
-    if (response.status === 204) {
+    if (response.status === 204 || response.status === 403) {
+      // Another tab may have signed in. Never replay credentials automatically.
+      csrf = null;
       await display();
+      if (response.status === 403 && !form.hidden) {
+        statusLine.textContent = 'Unable to complete this request. Please try again.';
+      }
     } else if (form.id === 'logout' && response.status === 503) {
       statusLine.textContent = 'Sign-out could not be confirmed. Please try again.';
     } else {
