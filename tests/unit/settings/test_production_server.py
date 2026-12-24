@@ -122,6 +122,15 @@ class TestStagingMatchesProduction(_ReloadsSettings):
                     staging, (ROOT / path.format("production")).read_text()
                 )
 
+    def test_website_passes_the_background_task_mode_to_django(self):
+        compose = yaml.safe_load(
+            (ROOT / "deploy/website/compose.yml").read_text()
+        )
+        self.assertEqual(
+            compose["services"]["django"]["environment"]["BACKGROUND_TASKS"],
+            "${BACKGROUND_TASKS:?}",
+        )
+
     def test_settings_differ_only_in_names(self):
         compose = yaml.safe_load(
             (ROOT / "deploy/website/compose.yml").read_text()

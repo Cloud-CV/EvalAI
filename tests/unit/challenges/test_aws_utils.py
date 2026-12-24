@@ -11171,9 +11171,22 @@ class TestWorkersWithoutPermanentKeys(TestCase):
 
         self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
 
-    def build_with_role(self, role="role-arn", secret="secret-arn", **fields):
+    def build_with_role(
+        self,
+        role="role-arn",
+        secret="secret-arn",
+        module="settings.staging",
+        environment="staging",
+        **fields,
+    ):
         with patch.multiple(
-            aws_utils, WORKER_TASK_ROLE_ARN=role, WORKER_SECRET_ARN=secret
+            aws_utils,
+            DJANGO_SETTINGS_MODULE=module,
+            ENV=module.split(".")[-1],
+            WORKER_TASK_ROLE_ARN=role,
+            WORKER_SECRET_ARN=secret,
+        ), patch.object(
+            aws_utils.settings, "ENVIRONMENT", environment
         ), patch.dict(
             aws_utils.COMMON_SETTINGS_DICT,
             RDS_USERNAME="site-login",
@@ -11194,6 +11207,44 @@ class TestWorkersWithoutPermanentKeys(TestCase):
                 ephemeral_storage=21,
                 **fields,
             )
+
+    def test_role_worker_inherits_the_matching_environment(self):
+        for module, environment in (
+            ("settings.staging", "staging"),
+            ("settings.prod", "production"),
+        ):
+            with self.subTest(environment=environment):
+                definition, error = self.build_with_role(
+                    module=module, environment=environment
+                )
+                self.assertIsNone(error)
+                (container,) = definition["containerDefinitions"]
+                values = container["environment"]
+                variables = {v["name"]: v["value"] for v in values}
+                self.assertEqual(len(values), len(variables))
+                self.assertEqual(variables["ENVIRONMENT"], environment)
+                self.assertEqual(variables["DJANGO_SETTINGS_MODULE"], module)
+
+    def test_role_worker_rejects_mismatched_environments(self):
+        for module, environment in (
+            ("settings.prod", "staging"),
+            ("settings.staging", "production"),
+            ("settings.staging", "dev"),
+            ("settings.prod", ""),
+            ("settings.production", "production"),
+            ("other.staging", "staging"),
+        ):
+            with self.subTest(module=module, environment=environment):
+                definition, error = self.build_with_role(
+                    module=module, environment=environment
+                )
+                self.assertIsNone(definition)
+                self.assertEqual(
+                    error["Error"], aws_utils.WORKER_ENVIRONMENT_MISMATCH
+                )
+                self.assertEqual(
+                    error["ResponseMetadata"]["HTTPStatusCode"], 400
+                )
 
     def test_worker_with_a_role_gets_no_copied_credentials(self):
         definition, error = self.build_with_role()

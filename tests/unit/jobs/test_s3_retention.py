@@ -157,6 +157,35 @@ class S3RetentionTestCase(TestCase):
             queue="evalai-celery",
         )
 
+    def test_disabled_website_tags_input_without_publishing(self):
+        paths = [self.submission.input_file.name]
+        with patch.dict(
+            "os.environ",
+            {"BACKGROUND_TASKS": "disabled", "CELERY_QUEUE_NAME": "web"},
+            clear=True,
+        ), patch(
+            "jobs.s3_retention.should_tag_submission_artifacts",
+            return_value=True,
+        ), patch(
+            "jobs.tasks.tag_submission_artifact_retention_tags.apply_async"
+        ) as publish, patch(
+            "jobs.s3_retention.tag_submission_artifacts_for_retention"
+        ) as tag:
+            self.assertIsNone(get_celery_queue_for_retention_tagging())
+            enqueue_submission_artifact_retention_tagging(
+                self.submission, paths
+            )
+        publish.assert_not_called()
+        tag.assert_called_once_with(self.submission, paths)
+
+    def test_enabled_website_keeps_its_queue(self):
+        with patch.dict(
+            "os.environ",
+            {"BACKGROUND_TASKS": "enabled", "CELERY_QUEUE_NAME": "web"},
+            clear=True,
+        ):
+            self.assertEqual(get_celery_queue_for_retention_tagging(), "web")
+
     def test_a_worker_without_queue_access_tags_files_itself(self):
         with patch.dict("os.environ", {"WORKER_HAS_OWN_ROLE": "1"}):
             self.assertIsNone(get_celery_queue_for_retention_tagging())

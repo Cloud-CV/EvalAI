@@ -140,8 +140,12 @@ def attach_artifact_retention_tags(submission, field):
 
 def get_celery_queue_for_retention_tagging():
     """Return the Celery queue name when async tagging is available."""
-    # Set for scoring workers that may not queue work for the website.
-    if os.environ.get("WORKER_HAS_OWN_ROLE"):
+    # A website without a consumer and a worker with its own role both
+    # tag files directly, even when a broker queue has been configured.
+    if (
+        os.environ.get("BACKGROUND_TASKS") == "disabled"
+        or os.environ.get("WORKER_HAS_OWN_ROLE")
+    ):
         return None
     celery_queue = os.environ.get("CELERY_QUEUE_NAME")
     if celery_queue:

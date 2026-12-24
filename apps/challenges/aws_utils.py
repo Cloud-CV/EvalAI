@@ -452,6 +452,11 @@ WORKER_KEYS_MISSING = (
 )
 
 
+WORKER_ENVIRONMENT_MISMATCH = (
+    "Prediction workers require settings.staging with ENVIRONMENT=staging "
+    "or settings.prod with ENVIRONMENT=production."
+)
+
 WORKER_ROLE_UNUSABLE = (
     "WORKER_TASK_ROLE_ARN and WORKER_SECRET_ARN must be set together, and a "
     "challenge that uses its host's AWS keys cannot use them."
@@ -477,8 +482,11 @@ def _use_worker_role(definition):
         ]
         # The worker then tags result files itself instead of asking the
         # website, and leaves out what its database login cannot read.
-        container["environment"].append(
-            {"name": "WORKER_HAS_OWN_ROLE", "value": "1"}
+        container["environment"].extend(
+            [
+                {"name": "WORKER_HAS_OWN_ROLE", "value": "1"},
+                {"name": "ENVIRONMENT", "value": settings.ENVIRONMENT},
+            ]
         )
         container["secrets"] = [
             {"name": name, "valueFrom": f"{WORKER_SECRET_ARN}:{name}::"}
@@ -574,6 +582,11 @@ def build_task_definition_dict(
             or challenge.use_host_sqs
         ):
             problem = WORKER_ROLE_UNUSABLE
+        elif (DJANGO_SETTINGS_MODULE, settings.ENVIRONMENT) not in (
+            ("settings.staging", "staging"),
+            ("settings.prod", "production"),
+        ):
+            problem = WORKER_ENVIRONMENT_MISMATCH
         updated_settings = _without_credentials(updated_settings)
         challenge_aws_keys = _without_credentials(challenge_aws_keys)
     elif not _has_permanent_keys(*worker_key_sets):
