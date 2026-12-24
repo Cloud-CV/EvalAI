@@ -77,6 +77,9 @@ class TestRuntimeEnv(unittest.TestCase):
             "spaces in the recovery token": _secrets(
                 app=dict(APP, WORKER_RECOVERY_AUTH_TOKEN="hidden token")
             ),
+            "null shared token": _secrets(
+                app=dict(APP, LAMBDA_AUTH_TOKEN=None)
+            ),
             "blank shared token": _secrets(
                 app=dict(APP, LAMBDA_AUTH_TOKEN="  ")
             ),

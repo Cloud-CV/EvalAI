@@ -41,6 +41,8 @@ def build(raw):
         raise Unusable("db-web has missing or unexpected fields")
     if not REQUIRED <= set(app) or set(app) - REQUIRED - OPTIONAL:
         raise Unusable("app has missing or unexpected fields")
+    if None in [*database.values(), *app.values()]:
+        raise Unusable("a field is null")
     if len(signing) < 50:
         raise Unusable("django-signing is too short")
     values = {name: database[field] for field, name in DATABASE.items()}

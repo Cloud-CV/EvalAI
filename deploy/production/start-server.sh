@@ -99,8 +99,8 @@ done
 # Keep the port closed to everyone else until the website's own pages work too.
 stage=START
 closed=(INPUT -p tcp --dport 8080 ! -i lo -j REJECT)
-iptables -w 5 -I "${closed[@]}"
-compose up -d
+iptables -w 5 -C "${closed[@]}" 2>/dev/null || iptables -w 5 -I "${closed[@]}"
+compose up -d nodejs
 
 stage=WEBSITE
 website() {
@@ -112,5 +112,9 @@ until website /index.html && website /api/health/; do
     [[ $((++tries)) -lt 30 ]]
     sleep 1
 done
+
+# Only a server that works may take background tasks from the shared queue.
+stage=CELERY
+compose up -d celery
 iptables -w 5 -D "${closed[@]}"
 report READY
