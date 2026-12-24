@@ -484,6 +484,10 @@ def _use_worker_role(definition):
             {"name": name, "valueFrom": f"{WORKER_SECRET_ARN}:{name}::"}
             for name in WORKER_SECRET_FIELDS
         ]
+        # The roles in deploy/scoring allow logs only in EvalAI's own region.
+        container["logConfiguration"]["options"]["awslogs-region"] = aws_keys[
+            "AWS_REGION"
+        ]
     return definition
 
 

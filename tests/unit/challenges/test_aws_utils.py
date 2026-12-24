@@ -11222,6 +11222,16 @@ class TestWorkersWithoutPermanentKeys(TestCase):
             PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"], json.dumps(definition)
         )
 
+    def test_worker_with_a_role_logs_where_its_role_allows(self):
+        with patch.dict(aws_utils.aws_keys, AWS_REGION="eu-west-1"):
+            definition, _ = self.build_with_role()
+
+        (container,) = definition["containerDefinitions"]
+        self.assertEqual(
+            container["logConfiguration"]["options"]["awslogs-region"],
+            "eu-west-1",
+        )
+
     def test_incomplete_role_settings_are_refused(self):
         for settings_ in (
             {"role": ""},
