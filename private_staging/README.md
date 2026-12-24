@@ -101,6 +101,19 @@ application reads the resulting process directory read-only at startup.
    `evalai-staging-cache` (web only) before startup.
 2. Use a rootless nerdctl service account with a separate external CNI network
    per host, `evalai-staging-migration-db` or `evalai-staging-web-db`.
+   On the web host only, provision the backend bridge once under that same
+   account. Use the CNI plugins installed for the launcher.
+
+   ```sh
+   nerdctl --cni-path /usr/local/libexec/cni network create --internal evalai-staging_backend
+   ```
+
+   The launcher checks the native bridge, routes and firewall before starting
+   web services. Compose treats this bridge as external so it cannot silently
+   create a routable replacement. Confirm that a backend-only container can
+   reach its peers and has no outbound connectivity. Check the loopback
+   gateway separately. Keep the service closed if either check fails.
+
    Export the five non-secret Compose inputs on both hosts, `AWS_ACCOUNT_ID`,
    `STAGING_DB_HOST` matching the reader, `STAGING_BACKEND_DIGEST`,
    `STAGING_FRONTEND_DIGEST` and `STAGING_CACHE_DIGEST` (each digest is

@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from private_staging.check_network import isolated_backend
+
 ROOT = Path(__file__).resolve().parents[1]
+BACKEND = "evalai-staging_backend"
 INPUTS = {
     "AWS_ACCOUNT_ID": "111111111111",
     "STAGING_DB_HOST": "sample.abc123.us-east-1.rds.amazonaws.com",
@@ -23,13 +26,32 @@ class DeploymentTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
+        self.network_file = self.directory / "network.json"
+        self.bridge = {"type": "bridge", "ipam": {"type": "host-local"}}
+        self.network = {
+            "name": BACKEND,
+            "plugins": [
+                self.bridge,
+                {"type": "firewall", "ingressPolicy": "same-bridge"},
+                {"type": "tuning"},
+            ],
+        }
+        self.write_network()
         client = self.directory / "nerdctl"
         client.write_text(
             "#!/bin/sh\n"
             'test -z "$SECRET_KEY$AWS_ACCESS_KEY_ID$COMPOSE_PROFILES" || exit 21\n'
+            'if [ "$3 $4" = "network inspect" ]; then\n'
+            '  test "$5" = "--mode=native" && test "$6" = "evalai-staging_backend" || exit 22\n'
+            '  cat "$HOME/network.json" || exit 23\n'
+            "  exit 0\n"
+            "fi\n"
             'echo "$@"\n'
         )
         client.chmod(0o700)
+
+    def write_network(self):
+        self.network_file.write_text(json.dumps([{"CNI": self.network}]))
 
     def launch(self, *args, **overrides):
         return subprocess.run(
@@ -89,6 +111,36 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("up -d", web.stdout)
         self.assertNotIn("migrate", web.stdout)
 
+    def test_only_the_expected_internal_bridge_is_accepted(self):
+        record = {"CNI": self.network}
+        self.assertTrue(isolated_backend([record]))
+        for bad in ([], [{}], [record, record], [{"Internal": True}]):
+            self.assertFalse(isolated_backend(bad))
+        self.network["name"] = "different-bridge"
+        self.assertFalse(isolated_backend([record]))
+        self.network["name"] = BACKEND
+        self.network["plugins"].insert(1, {"type": "portmap"})
+        self.assertFalse(isolated_backend([record]))
+
+    @unittest.skipIf(os.geteuid() == 0, "requires a rootless operator")
+    def test_web_refuses_missing_or_routable_backend(self):
+        self.network_file.unlink()
+        self.assertEqual(self.launch("plan").returncode, 0)
+        missing = self.launch("web")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertNotIn("up -d", missing.stdout)
+        for field, value in [
+            ("isGateway", True),
+            ("ipMasq", True),
+            ("ipam", {"type": "host-local", "routes": [{"dst": "0.0.0.0/0"}]}),
+        ]:
+            with self.subTest(field=field):
+                self.network["plugins"][0] = {**self.bridge, field: value}
+                self.write_network()
+                result = self.launch("web")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("up -d", result.stdout)
+
     def test_profiles_keep_database_access_separate(self):
         # Prefer the real Compose renderer. The Django CI image only has
         # Compose v1, so check the merged YAML there without a Docker daemon.
@@ -134,7 +186,8 @@ class DeploymentTests(unittest.TestCase):
                         check=True,
                         timeout=10,
                     )
-                    services = json.loads(result.stdout)["services"]
+                    config = json.loads(result.stdout)
+                    services = config["services"]
                 else:
                     import yaml
 
@@ -145,6 +198,22 @@ class DeploymentTests(unittest.TestCase):
                         if profile in spec["profiles"]
                     }
                 self.assertEqual(set(services), expected)
+                if profile == "web":
+                    backend = config["networks"]["backend"]
+                    self.assertEqual(backend["name"], BACKEND)
+                    self.assertIs(backend["external"], True)
+                    self.assertEqual(
+                        set(services["django"]["networks"]),
+                        {"backend", "web-db"},
+                    )
+                    for peer in ("memcached", "nodejs"):
+                        self.assertEqual(
+                            set(services[peer]["networks"]), {"backend"}
+                        )
+                else:
+                    self.assertEqual(
+                        set(services["migrate"]["networks"]), {"migration-db"}
+                    )
                 for name, spec in services.items():
                     self.assertTrue(spec["read_only"])
                     self.assertEqual(spec["cap_drop"], ["ALL"])

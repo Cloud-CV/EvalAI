@@ -106,7 +106,8 @@ services:
 
 networks:
   backend:
-    internal: true
+    external: true
+    name: evalai-staging_backend
   # Pre-provisioned on different hosts. Only the matching database is allowed.
   web-db:
     external: true

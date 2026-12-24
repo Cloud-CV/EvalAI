@@ -30,6 +30,8 @@ compose=(compose --env-file /dev/null -f compose.yml)
 if [[ $1 == plan ]]; then
     client "${compose[@]}" --profile migration run --rm --no-deps migrate
 else
+    client network inspect --mode=native evalai-staging_backend | \
+        python3 -I -B check_network.py || fail 'Missing or non-internal staging backend network.'
     client image inspect "$registry-frontend@$STAGING_FRONTEND_DIGEST" >/dev/null
     client image inspect "$registry-cache@$STAGING_CACHE_DIGEST" >/dev/null
     client "${compose[@]}" --profile web up -d memcached django nodejs
