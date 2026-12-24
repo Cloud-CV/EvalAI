@@ -115,6 +115,7 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
+from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework_simplejwt.authentication import JWTAuthentication
@@ -185,6 +186,7 @@ from .serializers import (
     ZipChallengeSerializer,
 )
 from .utils import (
+    can_read_phase,
     extract_team_member_info,
     get_aws_credentials_for_submission,
     get_challenge_template_data,
@@ -1320,6 +1322,8 @@ def challenge_phase_detail(request, challenge_pk, pk):
         challenge_phase = ChallengePhase.objects.get(
             challenge=challenge, pk=pk
         )
+        if not can_read_phase(request.user, challenge_phase):
+            raise ChallengePhase.DoesNotExist
     except ChallengePhase.DoesNotExist:
         response_data = {
             "error": "Challenge phase {} does not exist for challenge "
@@ -3702,6 +3706,8 @@ def get_challenge_phase_by_pk(request, pk):
     Returns a particular challenge phase details by pk
     """
     challenge_phase = get_challenge_phase_model(pk)
+    if not can_read_phase(request.user, challenge_phase):
+        raise NotFound(f"ChallengePhase {pk} does not exist")
     serializer = ChallengePhaseSerializer(
         challenge_phase, context={"request": request}
     )
@@ -3717,6 +3723,8 @@ def get_challenge_phase_by_slug(request, slug):
     """
     try:
         challenge_phase = ChallengePhase.objects.get(slug=slug)
+        if not can_read_phase(request.user, challenge_phase):
+            raise ChallengePhase.DoesNotExist
     except ChallengePhase.DoesNotExist:
         response_data = {
             "error": "Challenge phase with slug {} does not exist".format(slug)

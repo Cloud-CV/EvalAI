@@ -7151,6 +7151,101 @@ class GetChallengePhaseByPkTest(BaseChallengePhaseClass):
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
 
+class HiddenPhaseReadersTest(BaseChallengePhaseClass):
+    """A phase that is not public does not exist for other readers."""
+
+    def setUp(self):
+        super().setUp()
+        self.staff_user = User.objects.create(
+            username="staffuser", email="staff@test.com", is_staff=True
+        )
+        self.other_host = User.objects.create(
+            username="otherhost", email="otherhost@test.com"
+        )
+        for user in (self.staff_user, self.other_host):
+            EmailAddress.objects.create(
+                user=user, email=user.email, primary=True, verified=True
+            )
+        ChallengeHost.objects.create(
+            user=self.other_host,
+            team_name=ChallengeHostTeam.objects.create(
+                team_name="Another Host Team", created_by=self.other_host
+            ),
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+
+    def responses(self, pk, slug):
+        """Read one phase through each page that returns a single phase."""
+        return {
+            name: self.client.get(
+                reverse_lazy(f"challenges:{name}", kwargs=kwargs)
+            )
+            for name, kwargs in (
+                ("get_challenge_phase_by_pk", {"pk": pk}),
+                ("get_challenge_phase_by_slug", {"slug": slug}),
+                (
+                    "get_challenge_phase_detail",
+                    {"challenge_pk": self.challenge.pk, "pk": pk},
+                ),
+            )
+        }
+
+    def test_others_get_the_answer_for_a_missing_phase(self):
+        hidden = self.private_challenge_phase
+        missing = str(hidden.pk + 1000)
+        for user in (None, self.participant_user, self.other_host):
+            self.client.force_authenticate(user=user)
+            for_hidden = self.responses(hidden.pk, hidden.slug)
+            for_missing = self.responses(missing, "missing-slug")
+            for name, response in for_hidden.items():
+                with self.subTest(user=user, page=name):
+                    self.assertEqual(
+                        response.status_code, for_missing[name].status_code
+                    )
+                    self.assertGreaterEqual(response.status_code, 400)
+                    self.assertEqual(
+                        response.content.decode()
+                        .replace(hidden.slug, "missing-slug")
+                        .replace(str(hidden.pk), missing),
+                        for_missing[name].content.decode(),
+                    )
+
+    def test_hosts_and_staff_read_a_hidden_phase(self):
+        hidden = self.private_challenge_phase
+        for user in (self.user, self.staff_user):
+            self.client.force_authenticate(user=user)
+            for name, response in self.responses(
+                hidden.pk, hidden.slug
+            ).items():
+                with self.subTest(user=user.username, page=name):
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual(response.data["name"], hidden.name)
+
+    def test_everyone_reads_a_public_phase(self):
+        phase = self.challenge_phase
+        for user in (None, self.participant_user, self.other_host):
+            self.client.force_authenticate(user=user)
+            for name, response in self.responses(phase.pk, phase.slug).items():
+                with self.subTest(user=user, page=name):
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual(response.data["name"], phase.name)
+
+    def test_host_can_change_and_delete_a_hidden_phase(self):
+        url = reverse_lazy(
+            "challenges:get_challenge_phase_detail",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "pk": self.private_challenge_phase.pk,
+            },
+        )
+        response = self.client.patch(url, {"name": "Renamed"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["name"], "Renamed")
+        response = self.client.delete(url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+
 class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
     def setUp(self):
         super().setUp()
