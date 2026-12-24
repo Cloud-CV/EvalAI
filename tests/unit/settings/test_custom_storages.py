@@ -1,12 +1,14 @@
 import importlib
 import io
 import os
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from botocore.credentials import Credentials
 from django.core.files.base import ContentFile
 from django.test import SimpleTestCase, override_settings
+from jobs.s3_retention import attach_artifact_retention_tags
 
 ROLE = Credentials("role-id", "role-secret", "role-session-token")
 
@@ -80,6 +82,34 @@ class CustomStoragesTest(SimpleTestCase):
         )
 
         self.assertNotIn("x-amz-acl", sent["Headers"])
+
+    def test_text_is_uploaded_as_utf8(self):
+        content = ContentFile('{"team": "Zoë"}')
+
+        sent = self.save(self.storages.SubmissionStorage(), content)
+
+        self.assertIn('{"team": "Zoë"}'.encode("utf-8"), sent["Body"])
+        content.seek(0)
+        self.assertEqual(content.read(), '{"team": "Zoë"}')
+
+    def test_retention_tags_are_part_of_the_upload(self):
+        shared = self.storages.SubmissionStorage()
+        field = SimpleNamespace(storage=shared)
+        with mock.patch.multiple(
+            "jobs.s3_retention",
+            should_tag_submission_artifacts=lambda submission: True,
+            build_submission_artifact_s3_tags=lambda submission: {
+                "retention-tier": "14_days"
+            },
+        ):
+            attach_artifact_retention_tags(None, field)
+
+        sent = self.save(field.storage, ContentFile(b"hello"))
+
+        self.assertEqual(
+            sent["Headers"]["x-amz-tagging"], "retention-tier=14_days"
+        )
+        self.assertEqual(shared.object_parameters, {})
 
     def test_an_uploaded_file_can_be_read_again(self):
         source = io.BytesIO(b"hello")

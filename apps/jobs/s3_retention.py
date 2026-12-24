@@ -126,12 +126,12 @@ def attach_artifact_retention_tags(submission, field):
     """Apply managed retention on the initial write, even if the worker stops."""
     if not should_tag_submission_artifacts(submission):
         return
-    # S3 reads per-upload headers from the storage instance. Never change
-    # the shared backend used by other users or phases.
+    # django-storages adds these to each upload. Never change the shared
+    # backend used by other users or phases.
     storage = copy(field.storage)
-    storage.headers = {
-        **storage.headers,
-        "x-amz-tagging": encode_s3_tagging(
+    storage.object_parameters = {
+        **storage.object_parameters,
+        "Tagging": encode_s3_tagging(
             build_submission_artifact_s3_tags(submission)
         ),
     }
