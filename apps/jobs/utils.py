@@ -61,6 +61,16 @@ def response_if_submissions_paused(challenge, challenge_phase):
     return response_if_workers_updating(challenge)
 
 
+def start_of_next_month(moment):
+    """Midnight on the first day of the month after moment's, in its time
+    zone. Adding 30 days instead stays in the month on the 1st of a 31-day
+    month, and skips one on the 30th or 31st of the month before a short one.
+    """
+    return (moment.replace(day=1) + datetime.timedelta(days=32)).replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+
+
 def get_remaining_submission_for_a_phase(
     user,
     challenge_phase_pk,
@@ -103,15 +113,18 @@ def get_remaining_submission_for_a_phase(
         participant_team=participant_team_pk,
     ).exclude(status__in=submission_status_to_exclude)
 
+    # One reading of the clock for the counts and the time left, so a
+    # request that crosses midnight doesn't mix two days or months.
+    date_time_now = timezone.now()
     submissions_done_this_month = submissions_done.filter(
-        submitted_at__gte=timezone.now().replace(
+        submitted_at__gte=date_time_now.replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         )
     )
 
     # Get the submissions_done_today by midnight time of the day
     submissions_done_today = submissions_done.filter(
-        submitted_at__gte=timezone.now().replace(
+        submitted_at__gte=date_time_now.replace(
             hour=0, minute=0, second=0, microsecond=0
         )
     )
@@ -130,14 +143,7 @@ def get_remaining_submission_for_a_phase(
 
     # Check for monthy submission limit
     elif submissions_done_this_month_count >= max_submissions_per_month_count:
-        date_time_now = timezone.now()
-        next_month_start_date_time = date_time_now + datetime.timedelta(
-            days=+30
-        )
-        next_month_start_date_time = next_month_start_date_time.replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-        remaining_time = next_month_start_date_time - date_time_now
+        remaining_time = start_of_next_month(date_time_now) - date_time_now
 
         if submissions_done_today_count >= max_submissions_per_day_count:
             response_data = {
@@ -154,7 +160,6 @@ def get_remaining_submission_for_a_phase(
     # Checks if #today's successful submission is greater than or equal to max
     # submission per day
     elif submissions_done_today_count >= max_submissions_per_day_count:
-        date_time_now = timezone.now()
         date_time_tomorrow = date_time_now + datetime.timedelta(1)
         # Get the midnight time of the day i.e. 12:00 AM of next day.
         midnight = date_time_tomorrow.replace(hour=0, minute=0, second=0)

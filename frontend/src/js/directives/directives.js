@@ -347,8 +347,12 @@ function dashboardFooterController($scope) {
           scope.$watch(attrs.mathjaxBind, function(texExpression) {
             element.html($sanitize(texExpression || ''));
             $timeout(function() {
-                /* eslint-disable no-undef */
-                MathJax.Hub.Queue(["Typeset", MathJax.Hub, element[0]]);
+                // MathJax comes from its CDN (base.html), which can fail to
+                // load or be blocked. The text then stays as written.
+                var MathJax = window.MathJax;
+                if (MathJax && MathJax.Hub) {
+                    MathJax.Hub.Queue(["Typeset", MathJax.Hub, element[0]]);
+                }
             }, 0);
           });
         }

@@ -305,6 +305,73 @@
             utilities.sendRequest(parameters);
         };
 
+        // The countdowns to when a phase takes submissions again: one per
+        // phase in the table of remaining submissions, and one for the phase
+        // picked to submit to.
+        var phaseCountdowns = [];
+        var selectedPhaseCountdown = null;
+        // Counts the requests for the picked phase's limits, so the answer
+        // to an earlier pick is ignored.
+        var selectedPhaseRequests = 0;
+        // Set once the page has closed: limits that arrive later start no
+        // countdown, and touch nothing.
+        var countdownsStopped = false;
+        // Whether the table's limits are being fetched again because a
+        // phase's time ran out. Phases that run out together ask once.
+        var phaseLimitsRefreshing = false;
+
+        function stopPhaseCountdowns() {
+            phaseCountdowns.forEach(function (countdown) {
+                $interval.cancel(countdown);
+            });
+            phaseCountdowns = [];
+        }
+
+        // Count down remainingTime, the seconds the API gives as a phase's
+        // limits.remaining_time (a number, or a string of one). Calls show
+        // with the time left now and then each second, and done once it has
+        // run out, a second or more after the start. It counts to a fixed
+        // end, so a background tab, whose timers the browser slows, still
+        // shows the right time. Returns the $interval to cancel, or null.
+        //
+        // A time already up shows as zero, with no countdown and no done:
+        // fetching the limits again would give the same answer, every second.
+        // Nor does a countdown start once the page has closed.
+        function startSubmissionCountdown(remainingTime, show, done) {
+            var seconds = Number(remainingTime) || 0;
+            if (seconds <= 0 || countdownsStopped) {
+                show(splitSeconds(0));
+                return null;
+            }
+            var endsAt = Date.now() + seconds * 1000;
+            var countdown = $interval(function () {
+                var secondsLeft = secondsUntil(endsAt);
+                show(splitSeconds(secondsLeft));
+                if (secondsLeft === 0) {
+                    $interval.cancel(countdown);
+                    done();
+                }
+            }, 1000);
+            show(splitSeconds(secondsUntil(endsAt)));
+            return countdown;
+        }
+
+        function secondsUntil(time) {
+            return Math.max(0, Math.ceil((time - Date.now()) / 1000));
+        }
+
+        // Whole seconds as the page shows them: days, hours, minutes, and
+        // seconds with two digits.
+        function splitSeconds(seconds) {
+            var secondsPart = seconds % 60;
+            return {
+                days: Math.floor(seconds / 86400),
+                hours: Math.floor(seconds % 86400 / 3600),
+                minutes: Math.floor(seconds % 3600 / 60),
+                seconds: secondsPart < 10 ? "0" + secondsPart : secondsPart
+            };
+        }
+
             vm.displayDockerSubmissionInstructions = function (isDockerBased, isParticipated) {
             // get remaining submission for docker based challenge
             if (isDockerBased && isParticipated == true && vm.eligible_to_submit) {
@@ -313,48 +380,53 @@
                 parameters.data = {};
                 parameters.callback = {
                     onSuccess: function (response) {
-                        vm.phaseRemainingSubmissions = response.data;
-                        var details = vm.phaseRemainingSubmissions.phases;
-                        for (var i = 0; i < details.length; i++) {
-                            if (details[i].limits.submission_limit_exceeded === true) {
-                                vm.phaseRemainingSubmissionsFlags[details[i].id] = "maxExceeded";
-                            } else if (details[i].limits.remaining_submissions_today_count > 0) {
-                                vm.phaseRemainingSubmissionsFlags[details[i].id] = "showSubmissionNumbers";
-                            } else {
-                                vm.eachPhase = details[i];
-                                vm.phaseRemainingSubmissionsFlags[details[i].id] = "showClock";
-                                vm.countDownTimer = function () {
-                                    vm.remainingTime = vm.eachPhase.limits.remaining_time;
-                                    vm.days = Math.floor(vm.remainingTime / 24 / 60 / 60);
-                                    vm.hoursLeft = Math.floor((vm.remainingTime) - (vm.days * 86400));
-                                    vm.hours = Math.floor(vm.hoursLeft / 3600);
-                                    vm.minutesLeft = Math.floor((vm.hoursLeft) - (vm.hours * 3600));
-                                    vm.minutes = Math.floor(vm.minutesLeft / 60);
-                                    vm.remainingSeconds = Math.floor(vm.remainingTime % 60);
-                                    if (vm.remainingSeconds < 10) {
-                                        vm.remainingSeconds = "0" + vm.remainingSeconds;
-                                    }
-                                    vm.phaseRemainingSubmissionsCountdown[details[i].id] = {
-                                        "days": vm.days,
-                                        "hours": vm.hours,
-                                        "minutes": vm.minutes,
-                                        "seconds": vm.remainingSeconds
-                                    };
-                                    if (vm.remainingTime === 0) {
-                                        vm.phaseRemainingSubmissionsFlags[details[i].id] = "showSubmissionNumbers";
-                                    } else {
-                                        vm.remainingSeconds--;
-                                    }
-                                };
-                                setInterval(function () {
-                                    $rootScope.$apply(vm.countDownTimer);
-                                }, 1000);
-                                vm.countDownTimer();
-                            }
+                        var refreshing = phaseLimitsRefreshing;
+                        phaseLimitsRefreshing = false;
+                        if (countdownsStopped) {
+                            // The page closed; the loader is another page's.
+                            return;
                         }
-                        utilities.hideLoader();
+                        vm.phaseRemainingSubmissions = response.data;
+                        stopPhaseCountdowns();
+                        vm.phaseRemainingSubmissions.phases.forEach(function (phase) {
+                            if (phase.limits.submission_limit_exceeded === true) {
+                                vm.phaseRemainingSubmissionsFlags[phase.id] = "maxExceeded";
+                            } else if (phase.limits.remaining_submissions_today_count > 0) {
+                                vm.phaseRemainingSubmissionsFlags[phase.id] = "showSubmissionNumbers";
+                            } else {
+                                vm.phaseRemainingSubmissionsFlags[phase.id] = "showClock";
+                                phaseCountdowns.push(startSubmissionCountdown(
+                                    phase.limits.remaining_time,
+                                    function (timeLeft) {
+                                        vm.phaseRemainingSubmissionsCountdown[phase.id] = timeLeft;
+                                    },
+                                    function () {
+                                        // The phase takes submissions again:
+                                        // get its new limits.
+                                        if (!phaseLimitsRefreshing) {
+                                            phaseLimitsRefreshing = true;
+                                            vm.displayDockerSubmissionInstructions(isDockerBased, isParticipated);
+                                        }
+                                    }
+                                ));
+                            }
+                        });
+                        // A refresh started no loader: one on screen is
+                        // another view's, such as a leaderboard loading.
+                        if (!refreshing) {
+                            utilities.hideLoader();
+                        }
                     },
                     onError: function (response) {
+                        var refreshing = phaseLimitsRefreshing;
+                        phaseLimitsRefreshing = false;
+                        // A refresh runs in the background, perhaps while
+                        // another tab of the challenge is open: it is no
+                        // reason to leave the page. The table keeps the
+                        // countdown at zero.
+                        if (countdownsStopped || refreshing) {
+                            return;
+                        }
                         utilities.handlePermissionDeniedError($state, response);
                     }
                 };
@@ -2120,7 +2192,10 @@
             utilities.sendRequest(parameters);
         };
 
-        vm.showRemainingSubmissions = function(phaseID) {
+        // refreshing: the countdown ran out, and the page didn't ask.
+        vm.showRemainingSubmissions = function(phaseID, refreshing) {
+            $interval.cancel(selectedPhaseCountdown);
+            var request = ++selectedPhaseRequests;
             vm.remainingSubmissions = {};
             vm.remainingTime = {};
             vm.showClock = false;
@@ -2130,6 +2205,10 @@
             parameters.method = 'GET';
             parameters.callback = {
                 onSuccess: function(response) {
+                    if (request !== selectedPhaseRequests || countdownsStopped) {
+                        // Another phase was picked since, or the page closed.
+                        return;
+                    }
                     var status = response.status;
                     for (var phase in response.data.phases) {
                         if (response.data.phases[phase].id == phaseID) {
@@ -2150,31 +2229,35 @@
                             vm.message = details;
                             vm.showClock = true;
                             vm.disableSubmit = true;
-                            vm.countDownTimer = function() {
-                                vm.remainingTime = vm.message.remaining_time;
-                                vm.days = Math.floor(vm.remainingTime / 24 / 60 / 60);
-                                vm.hoursLeft = Math.floor((vm.remainingTime) - (vm.days * 86400));
-                                vm.hours = Math.floor(vm.hoursLeft / 3600);
-                                vm.minutesLeft = Math.floor((vm.hoursLeft) - (vm.hours * 3600));
-                                vm.minutes = Math.floor(vm.minutesLeft / 60);
-                                vm.remainingSeconds = Math.floor(vm.remainingTime % 60);
-                                if (vm.remainingSeconds < 10) {
-                                    vm.remainingSeconds = "0" + vm.remainingSeconds;
+                            selectedPhaseCountdown = startSubmissionCountdown(
+                                details.remaining_time,
+                                function(timeLeft) {
+                                    vm.days = timeLeft.days;
+                                    vm.hours = timeLeft.hours;
+                                    vm.minutes = timeLeft.minutes;
+                                    vm.remainingSeconds = timeLeft.seconds;
+                                },
+                                function() {
+                                    // The phase takes submissions again: get
+                                    // its new limits, unless another tab
+                                    // (My Submissions, say) changed the
+                                    // phase since. They share vm.phaseId,
+                                    // which the radio button sets as text.
+                                    if (vm.phaseId == phaseID) {
+                                        vm.showRemainingSubmissions(phaseID, true);
+                                    }
                                 }
-                                if (vm.remainingTime === 0) {
-                                    vm.showSubmissionNumbers = true;
-                                } else {
-                                    vm.remainingSeconds--;
-                                }
-                            };
-                            setInterval(function() {
-                                $rootScope.$apply(vm.countDownTimer);
-                            }, 1000);
-                            vm.countDownTimer();
+                            );
                         }
                     }
                 },
                 onError: function(response) {
+                    // A refresh started no loader and has nothing to say:
+                    // the loader on screen may be another tab's, such as
+                    // My Submissions loading.
+                    if (request !== selectedPhaseRequests || countdownsStopped || refreshing) {
+                        return;
+                    }
                     var details = response.data;
                     vm.stopLoader();
                     $rootScope.notify("error", details.error);
@@ -3106,6 +3189,9 @@
         };
 
         $scope.$on('$destroy', function() {
+            countdownsStopped = true;
+            stopPhaseCountdowns();
+            $interval.cancel(selectedPhaseCountdown);
             vm.stopFetchingSubmissions();
             vm.stopLeaderboard();
             vm.stopLoadingLogs();
