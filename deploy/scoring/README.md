@@ -86,6 +86,8 @@ and let these through in the endpoints' policies:
 
 - **First submission after a quiet spell.** AWS can take up to 15 minutes to
   report a queue that was idle for six hours, and the worker starts after that.
+- **Database address.** Workers check the database's certificate, so `RDS_HOSTNAME`
+  must be the name RDS gave it in `us-east-1`, not an alias.
 - **Existing services** keep their old network and definition. Delete them and
   let the website create them again.
 - **Scaling role.** The first use of ECS scaling in an account needs the
