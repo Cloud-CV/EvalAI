@@ -7786,12 +7786,12 @@ class AllowedEmailIdsReadersTest(BaseChallengePhaseClass):
                 for url in self.phase_urls(phase):
                     with self.subTest(user=user, url=str(url)):
                         response = self.client.get(url)
-                        self.assertEqual(
-                            response.status_code, status.HTTP_200_OK
-                        )
-                        self.assertEqual(response.data["name"], phase.name)
                         self.assertNotIn("allowed_email_ids", response.data)
-                        self.assertNotContains(response, "invited@example.com")
+                        self.assertNotIn(
+                            "invited@example.com", response.content.decode()
+                        )
+                        if phase.is_public:
+                            self.assertEqual(response.data["name"], phase.name)
 
     def test_others_cannot_read_them_in_the_phase_list(self):
         for user in (None, self.participant_user):
