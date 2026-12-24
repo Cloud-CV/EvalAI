@@ -69,10 +69,12 @@ containers can use the new one within a minute.
 
 ## The first start on restored data
 
-Set `BackgroundTasks` to `disabled`. The website then works, but Celery does not
-start, so nothing is emailed, scored or changed by the scheduled jobs. Tasks that
-visitors cause wait in the queue. Check the site and the restored data, empty the
-queue if those tasks should not run, then update the stack with `enabled`.
+Set `BackgroundTasks` to `disabled` to leave Celery and its scheduler stopped.
+Django then tags uploaded submission files for retention during the request.
+A prediction file can still go straight to its challenge queue and some account
+actions can still send mail. Keep those routes closed until they are ready.
+Other background jobs can still queue up. Review any pending work before
+switching to `enabled`.
 
 ## Not covered yet
 
