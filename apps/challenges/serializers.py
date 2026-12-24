@@ -231,6 +231,14 @@ class ChallengePhaseSerializer(serializers.ModelSerializer):
             if challenge:
                 kwargs["data"]["challenge"] = challenge.pk
 
+    def to_representation(self, instance):
+        data = super(ChallengePhaseSerializer, self).to_representation(
+            instance
+        )
+        if not self.context.get("is_host"):
+            data.pop("allowed_email_ids", None)
+        return data
+
     class Meta:
         model = ChallengePhase
         fields = (
@@ -553,6 +561,14 @@ class ChallengePhaseCreateSerializer(serializers.ModelSerializer):
         return super(ChallengePhaseCreateSerializer, self).create(
             validated_data
         )
+
+    def to_representation(self, instance):
+        data = super(ChallengePhaseCreateSerializer, self).to_representation(
+            instance
+        )
+        if not self.context.get("is_host"):
+            data.pop("allowed_email_ids", None)
+        return data
 
     class Meta:
         model = ChallengePhase

@@ -338,7 +338,9 @@ class ChallengePhaseCreateSerializerTest(BaseTestCase):
                 "allowed_email_ids": self.challenge_phase.allowed_email_ids,
             }
             self.challenge_phase_create_serializer = (
-                ChallengePhaseCreateSerializer(instance=self.challenge_phase)
+                ChallengePhaseCreateSerializer(
+                    instance=self.challenge_phase, context={"is_host": True}
+                )
             )
 
             self.serializer_data_wihout_max_submissions_per_month = {
@@ -371,7 +373,7 @@ class ChallengePhaseCreateSerializerTest(BaseTestCase):
                 "allowed_email_ids": self.challenge_phase.allowed_email_ids,
             }
             self.challenge_phase_create_serializer_without_max_submissions_per_month = ChallengePhaseCreateSerializer(
-                instance=self.challenge_phase
+                instance=self.challenge_phase, context={"is_host": True}
             )
 
             self.serializer_data_without_max_concurrent_submissions_allowed = {
@@ -403,7 +405,7 @@ class ChallengePhaseCreateSerializerTest(BaseTestCase):
                 "allowed_email_ids": self.challenge_phase.allowed_email_ids,
             }
             self.challenge_phase_create_serializer_without_max_concurrent_submissions_allowed = ChallengePhaseCreateSerializer(
-                instance=self.challenge_phase
+                instance=self.challenge_phase, context={"is_host": True}
             )
 
     def test_phase_retention_policy_in_serialized_data(self):
@@ -413,6 +415,27 @@ class ChallengePhaseCreateSerializerTest(BaseTestCase):
             ChallengePhase.KEEP_FOREVER,
             serializer.data["submission_artifact_retention_policy"],
         )
+
+    def test_allowed_email_ids_hidden_without_is_host_context(self):
+        self.challenge_phase.allowed_email_ids = ["allowed@test.com"]
+        self.challenge_phase.save()
+
+        for serializer_cls in (
+            ChallengePhaseSerializer,
+            ChallengePhaseCreateSerializer,
+        ):
+            default_data = serializer_cls(instance=self.challenge_phase).data
+            non_host_data = serializer_cls(
+                instance=self.challenge_phase, context={"is_host": False}
+            ).data
+            host_data = serializer_cls(
+                instance=self.challenge_phase, context={"is_host": True}
+            ).data
+            self.assertNotIn("allowed_email_ids", default_data)
+            self.assertNotIn("allowed_email_ids", non_host_data)
+            self.assertEqual(
+                host_data["allowed_email_ids"], ["allowed@test.com"]
+            )
 
     def test_internal_challenge_defaults_created_phase_to_days_14(self):
         self.challenge.challenge_usage_type = Challenge.INTERNAL
