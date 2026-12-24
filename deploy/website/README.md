@@ -15,12 +15,13 @@ queues. Test each release on staging, then give production the same code.
 Only these differ: names and addresses, and each one's own network, database,
 bucket, secrets and accounts. Use the same `InstanceType`, `ServerCount` and
 `TrustedProxyCount` for both. If one needs a change to these files, both get it.
+Sentry records every request on staging and a tenth of them in production.
 
 | File | What it does |
 |---|---|
 | `server.yaml` | CloudFormation: server settings, Auto Scaling group, target group, firewall rules and permissions |
 | `start-server.sh` | Runs on a new server: reads the secrets, checks the database, starts the website |
-| `block-secrets.sh` | Keeps the containers away from Secrets Manager |
+| `limit-containers.sh` | Lets the containers reach only the private AWS endpoints they use |
 | `compose.yml` | The four containers on a server |
 | `runtime_env.py` | Turns the secrets into settings for the containers |
 
@@ -43,10 +44,18 @@ All but the first are read from the backend image, so they always match the rele
 5. **Database** that accepts `DatabaseClientGroupId`, with migrations applied and
    a web login that can read `django_migrations`.
 
-Containers share the server's role, so each server blocks them from the addresses
-of Secrets Manager. It looks the addresses up again every minute, because adding a
-subnet to the endpoint or replacing it brings new ones. For up to a minute after a
-change like that, a container could reach a new address.
+Containers share the server's role, which can read the secrets. So each server lets
+them reach only the private endpoints listed in `limit-containers.sh`, and Secrets
+Manager is not one of them. If you add a private endpoint for another service that
+the website uses, add it to that list. When an endpoint's address changes, the
+containers can use the new one within a minute.
+
+## The first start on restored data
+
+Set `BackgroundTasks` to `disabled`. The website then works, but Celery does not
+start, so nothing is emailed, scored or changed by the scheduled jobs. Tasks that
+visitors cause wait in the queue. Check the site and the restored data, empty the
+queue if those tasks should not run, then update the stack with `enabled`.
 
 ## Not covered yet
 
@@ -68,7 +77,9 @@ change like that, a container could reach a new address.
 
 ## Release
 
-1. Push the images, and note their digests.
+1. Build and push the images, and note their digests. Build the frontend with
+   `NODE_ENV` set to the `Environment`. Without it, staging's pages would call
+   production.
 2. Apply migrations and upload static files.
 3. Update the stack with the three new digests.
 

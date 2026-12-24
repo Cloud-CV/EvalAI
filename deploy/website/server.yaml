@@ -45,6 +45,11 @@ Parameters:
     MinValue: 0
     MaxValue: 2
     Description: Servers to keep. Use 1 until the servers share one cache.
+  BackgroundTasks:
+    Type: String
+    AllowedValues: [enabled, disabled]
+    Default: enabled
+    Description: Use disabled to look at a restored site before it sends email, scores or runs scheduled jobs.
   InstanceType:
     Type: String
     Default: t3a.medium
@@ -315,6 +320,7 @@ Resources:
               MEDIA_BUCKET=${MediaBucket}
               CELERY_QUEUE_NAME=${CeleryQueueName}
               MEMCACHED_LOCATION=${MemcachedLocation}
+              BACKGROUND_TASKS=${BackgroundTasks}
               TRUSTED_PROXY_COUNT=${TrustedProxyCount}
               SECRET_PREFIX=${SecretPrefix}
               ENVIRONMENT=${Environment}

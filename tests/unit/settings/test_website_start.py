@@ -135,7 +135,7 @@ class TestServerTemplate(unittest.TestCase):
         for name in (
             "server.yaml",
             "start-server.sh",
-            "block-secrets.sh",
+            "limit-containers.sh",
             "compose.yml",
         ):
             text = (FOLDER / name).read_text().split("\nResources:\n")[-1]
@@ -161,6 +161,13 @@ class TestServerTemplate(unittest.TestCase):
             with self.subTest(service=service):
                 self.assertTrue(chosen)
                 self.assertLessEqual(chosen, set(environment))
+
+    def test_containers_cannot_reach_secrets_manager(self):
+        script = (FOLDER / "limit-containers.sh").read_text()
+        (services,) = re.findall(r"^for service in (.+); do$", script, re.M)
+
+        self.assertIn("sqs", services.split())
+        self.assertNotIn("secretsmanager", services)
 
     def test_secrets_folder_exists_before_the_container_runtime(self):
         # containerd does not see folders added to /run after it starts.

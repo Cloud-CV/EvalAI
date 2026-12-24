@@ -56,10 +56,11 @@ secret() {
 chown -R evalai-run: "$secrets"
 
 stage=ISOLATION
-bash "$here/block-secrets.sh"
-systemd-run --quiet --unit=evalai-block-secrets --on-active=60 --on-unit-active=60 \
-    --timer-property=AccuracySec=5 --setenv=AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
-    /bin/bash "$here/block-secrets.sh"
+bash "$here/limit-containers.sh"
+systemd-run --quiet --unit=evalai-limit-containers --on-active=60 --on-unit-active=60 \
+    --timer-property=AccuracySec=5 --setenv=REGISTRY="$REGISTRY" \
+    --setenv=AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
+    /bin/bash "$here/limit-containers.sh"
 
 stage=IMAGES
 for image in "$FRONTEND_IMAGE" "$CACHE_IMAGE"; do
@@ -111,6 +112,8 @@ done
 
 # Only a server that works may take background tasks from the shared queue.
 stage=CELERY
-compose up -d celery
+if [[ $BACKGROUND_TASKS == enabled ]]; then
+    compose up -d celery
+fi
 iptables -w 5 -D "${closed[@]}"
 report READY

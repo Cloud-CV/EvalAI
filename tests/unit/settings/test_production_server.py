@@ -32,21 +32,26 @@ class _ReloadsSettings(SimpleTestCase):
 
     def _reload_prod(self, **overrides):
         # `from .common import *` does not re-execute common, so common is
-        # rebuilt first; see test_storage_domain.py.
+        # rebuilt first; see test_storage_domain.py. A first import also runs
+        # prod, which adds to common's lists, so common is rebuilt after it too.
         with self._environment(**overrides):
-            importlib.reload(importlib.import_module("settings.common"))
-            return importlib.reload(importlib.import_module("settings.prod"))
+            common = importlib.reload(
+                importlib.import_module("settings.common")
+            )
+            prod = importlib.import_module("settings.prod")
+            importlib.reload(common)
+            return importlib.reload(prod)
 
-    def _reload_staging(self):
-        # Reload settings.prod first: staging copies what it holds.
-        with self._environment():
+    def _reload_staging(self, **overrides):
+        # Staging copies what settings.prod holds at the time.
+        self._reload_prod(**overrides)
+        with self._environment(**overrides):
             return importlib.reload(
                 importlib.import_module("settings.staging")
             )
 
     def tearDown(self):
         # The reloads mutate module state that outlives the test.
-        self._reload_prod()
         self._reload_staging()
         importlib.reload(importlib.import_module("settings.common"))
 
@@ -118,18 +123,35 @@ class TestStagingMatchesProduction(_ReloadsSettings):
                 )
 
     def test_settings_differ_only_in_names(self):
-        prod = self._reload_prod()
-        staging = self._reload_staging()
-        different = {
-            name
-            for name in dir(prod)
-            if name[0].isupper()
-            and name.isupper()
-            and getattr(staging, name) != getattr(prod, name)
+        compose = yaml.safe_load(
+            (ROOT / "deploy/website/compose.yml").read_text()
+        )
+        shared = {
+            name: value
+            for name, value in compose["x-app"]["environment"].items()
+            if "$" not in value
         }
+
+        def values(module):
+            return {
+                name: getattr(module, name)
+                for name in dir(module)
+                if name.isupper() and name[0] != "_"
+            }
+
+        prod = values(self._reload_prod(ENVIRONMENT="production", **shared))
+        staging = values(self._reload_staging(ENVIRONMENT="staging", **shared))
+        self.assertEqual(set(prod), set(staging))
         self.assertLessEqual(
-            different,
-            {"ALLOWED_HOSTS", "AWS_SES_MESSAGE_TAGS", "CORS_ORIGIN_WHITELIST"},
+            {name for name in prod if staging[name] != prod[name]},
+            {
+                "ALLOWED_HOSTS",
+                "AWS_SES_MESSAGE_TAGS",
+                "CORS_ORIGIN_WHITELIST",
+                "ENVIRONMENT",
+                # Staging has little traffic, so Sentry sees all of it.
+                "SENTRY_TRACES_SAMPLE_RATE",
+            },
         )
 
 
