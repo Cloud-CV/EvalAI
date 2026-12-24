@@ -1,3 +1,5 @@
+import io
+
 from storages.backends.s3boto3 import S3Boto3Storage
 
 from .prod import MEDIAFILES_LOCATION, STATICFILES_LOCATION
@@ -21,6 +23,10 @@ class _KeepOpen:
 
 class S3Storage(S3Boto3Storage):
     def _save_content(self, obj, content, parameters):
+        # boto3 uploads only bytes, but Django also stores text.
+        if isinstance(content, io.TextIOBase):
+            content.seek(0)
+            content = io.BytesIO(content.read().encode("utf-8"))
         # boto3 closes a file once it has uploaded it. The caller still owns
         # the file, and may read it again or save it a second time.
         super()._save_content(obj, _KeepOpen(content), parameters)

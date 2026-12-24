@@ -29,7 +29,6 @@ from challenges.models import (
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
-from django.core.files.storage import Storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connection
 from django.test.utils import CaptureQueriesContext
@@ -40,6 +39,7 @@ from jobs.utils import get_leaderboard_data_model
 from moto import mock_sqs
 from participants.models import ParticipantTeam
 from rest_framework.test import APITestCase
+from storages.backends.s3boto3 import S3Boto3Storage
 
 from scripts.workers.submission_worker import (
     HOST_SECRETS,
@@ -2225,15 +2225,12 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
         self.submission.challenge_phase.challenge.remote_evaluation = False
         writes = []
 
-        class CaptureStorage(Storage):
-            headers = {"existing": "preserved"}
+        class CaptureStorage(S3Boto3Storage):
+            object_parameters = {"CacheControl": "private"}
+            bucket = MagicMock()
 
-            def exists(self, name):
-                return False
-
-            def _save(self, name, content):
-                writes.append(self.headers)
-                return name
+            def _save_content(self, obj, content, parameters):
+                writes.append(parameters)
 
         storage = CaptureStorage()
         for field in (
@@ -2263,15 +2260,17 @@ class RunSubmissionArtifactPersistenceTest(BaseAPITestClass):
                 "example",
             )
         self.assertEqual(len(writes), 3)
-        for headers in writes:
-            tags = parse_qs(headers["x-amz-tagging"])
+        for parameters in writes:
+            tags = parse_qs(parameters["Tagging"])
             self.assertEqual(tags["submission-id"], [str(self.submission.pk)])
             self.assertEqual(
                 tags["retention-tier"],
                 [self.challenge_phase.submission_artifact_retention_policy],
             )
-            self.assertEqual(headers["existing"], "preserved")
-        self.assertEqual(storage.headers, {"existing": "preserved"})
+            self.assertEqual(parameters["CacheControl"], "private")
+        self.assertEqual(
+            storage.object_parameters, {"CacheControl": "private"}
+        )
 
     @patch("scripts.workers.submission_worker.EVALUATION_SCRIPTS")
     def test_replaced_run_cannot_publish_a_late_result(self, scripts):
