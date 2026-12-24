@@ -47,11 +47,13 @@ def build(raw):
     values["SECRET_KEY"] = signing
     values.update(app)
     token = str(values.pop(RECOVERY))
+    shared = str(app["LAMBDA_AUTH_TOKEN"]).strip()
     # Django refuses to start with these: see check_worker_recovery.py.
     if (
         not token.isascii()
         or any(char.isspace() for char in token)
-        or token == str(app["LAMBDA_AUTH_TOKEN"]).strip()
+        or not shared
+        or token == shared
     ):
         raise Unusable("%s has spaces or is not separate" % RECOVERY)
     return lines(values), lines({RECOVERY: token})

@@ -29,9 +29,14 @@ The last three are read from the backend image, so they always match the release
    that holds ECR's image layers.
 4. **Secrets** under `SecretPrefix`: `db-web`, `django-signing`, and a new `app`
    with `LAMBDA_AUTH_TOKEN` and `WORKER_RECOVERY_AUTH_TOKEN`, which must differ.
-   Containers cannot reach Secrets Manager, because they share the server's role.
+   No value may contain a single quote or a backslash.
 5. **Database** that accepts `DatabaseClientGroupId`, with migrations applied and
    a web login that can read `django_migrations`.
+
+Containers share the server's role, so each server blocks them from the Secrets
+Manager addresses it finds at startup. An endpoint keeps its addresses, but adding
+a subnet or replacing the endpoint brings new ones. Replace the servers right
+after a change like that.
 
 ## Not covered yet
 

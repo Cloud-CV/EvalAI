@@ -19,8 +19,7 @@ finish() {
     local result=$?
     if [[ $result != 0 ]]; then
         report "FAILED_$stage"
-        # The load balancer checks only Django, so take the server out here,
-        # and leave the background tasks to the release that still runs.
+        # Leave visitors and background tasks to the release that still runs.
         evalai-ctl stop evalai-production-{nodejs,celery}-1 >/dev/null 2>&1 || true
     fi
     # The registry password lasts 12 hours and is not needed again.
@@ -96,22 +95,22 @@ until compose exec -T django python -c "$check" 2>/dev/null; do
     sleep 2
 done
 
+# One good answer from Django is enough for the load balancer to send visitors.
+# Keep the port closed to everyone else until the website's own pages work too.
 stage=START
+closed=(INPUT -p tcp --dport 8080 ! -i lo -j REJECT)
+iptables -w 5 -I "${closed[@]}"
 compose up -d
 
-# Finish before the load balancer has made the two checks it needs, 15 seconds
-# apart, so that a website without its pages never gets visitors.
 stage=WEBSITE
 website() {
-    [[ $(curl --silent --max-time 2 --output /dev/null --write-out '%{http_code}' \
+    [[ $(curl --silent --max-time 4 --output /dev/null --write-out '%{http_code}' \
         --header 'Host: eval.ai' "http://127.0.0.1:8080$1") == 200 ]]
 }
-deadline=$((SECONDS + 10))
-while ((SECONDS < deadline)); do
-    if website /index.html && website /api/health/; then
-        report READY
-        exit 0
-    fi
+tries=0
+until website /index.html && website /api/health/; do
+    [[ $((++tries)) -lt 30 ]]
     sleep 1
 done
-exit 1
+iptables -w 5 -D "${closed[@]}"
+report READY
