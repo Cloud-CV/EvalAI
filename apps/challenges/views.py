@@ -1267,7 +1267,8 @@ def challenge_phase_list(request, challenge_pk):
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     if request.method == "GET":
-        if is_user_a_host_of_challenge(request.user, challenge_pk):
+        is_host = is_user_a_host_of_challenge(request.user, challenge_pk)
+        if is_host:
             challenge_phase = ChallengePhase.objects.filter(
                 challenge=challenge
             ).order_by("pk")
@@ -1276,7 +1277,11 @@ def challenge_phase_list(request, challenge_pk):
                 challenge=challenge, is_public=True
             ).order_by("pk")
         paginator, result_page = paginated_queryset(challenge_phase, request)
-        serializer = ChallengePhaseSerializer(result_page, many=True)
+        serializer = ChallengePhaseSerializer(
+            result_page,
+            many=True,
+            context={"request": request, "is_host": is_host},
+        )
         response_data = serializer.data
         return paginator.get_paginated_response(response_data)
 
@@ -1287,7 +1292,10 @@ def challenge_phase_list(request, challenge_pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase,
+                context={"request": request, "is_host": True},
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -1323,12 +1331,21 @@ def challenge_phase_detail(request, challenge_pk, pk):
 
     if request.method == "GET":
         if not is_user_a_host_of_challenge(request.user, challenge.id):
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            if not challenge_phase.is_public:
+                response_data = {"error": "Challenge phase does not exist"}
+                return Response(
+                    response_data, status=status.HTTP_404_NOT_FOUND
+                )
+            serializer = ChallengePhaseSerializer(
+                challenge_phase,
+                context={"request": request, "is_host": False},
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
         else:
             serializer = ChallengePhaseCreateSerializer(
-                challenge_phase, context={"request": request}
+                challenge_phase,
+                context={"request": request, "is_host": True},
             )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
@@ -1377,7 +1394,10 @@ def challenge_phase_detail(request, challenge_pk, pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase,
+                context={"request": request, "is_host": True},
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
         else:
@@ -3668,7 +3688,9 @@ def get_challenge_phases_by_challenge_pk(request, challenge_pk):
             headers={"Cache-Control": "private, no-store"},
         )
     serializer = ChallengePhaseCreateSerializer(
-        challenge_phases, context={"request": request}, many=True
+        challenge_phases,
+        context={"request": request, "is_host": True},
+        many=True,
     )
     response_data = serializer.data
     # CLI multipart uploads share the private storage policy. The ordinary
@@ -3686,21 +3708,33 @@ def get_challenge_phases_by_challenge_pk(request, challenge_pk):
 
 
 @api_view(["GET"])
-@throttle_classes([AnonRateThrottle])
+@throttle_classes([UserRateThrottle])
+@permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
+@authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_challenge_phase_by_pk(request, pk):
     """
     Returns a particular challenge phase details by pk
     """
     challenge_phase = get_challenge_phase_model(pk)
+    is_host = is_user_a_host_of_challenge(
+        request.user, challenge_phase.challenge.pk
+    )
+    if not is_host and not challenge_phase.is_public:
+        return Response(
+            {"error": "Challenge phase does not exist"},
+            status=status.HTTP_404_NOT_FOUND,
+        )
     serializer = ChallengePhaseSerializer(
-        challenge_phase, context={"request": request}
+        challenge_phase, context={"request": request, "is_host": is_host}
     )
     response_data = serializer.data
     return Response(response_data, status=status.HTTP_200_OK)
 
 
 @api_view(["GET"])
-@throttle_classes([AnonRateThrottle])
+@throttle_classes([UserRateThrottle])
+@permission_classes((permissions.IsAuthenticated, HasVerifiedEmail))
+@authentication_classes((JWTAuthentication, ExpiringTokenAuthentication))
 def get_challenge_phase_by_slug(request, slug):
     """
     Returns a particular challenge phase details by pk
@@ -3712,7 +3746,17 @@ def get_challenge_phase_by_slug(request, slug):
             "error": "Challenge phase with slug {} does not exist".format(slug)
         }
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-    serializer = ChallengePhaseSerializer(challenge_phase)
+    is_host = is_user_a_host_of_challenge(
+        request.user, challenge_phase.challenge.pk
+    )
+    if not is_host and not challenge_phase.is_public:
+        return Response(
+            {"error": "Challenge phase does not exist"},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+    serializer = ChallengePhaseSerializer(
+        challenge_phase, context={"request": request, "is_host": is_host}
+    )
     response_data = serializer.data
     return Response(response_data, status=status.HTTP_200_OK)
 
@@ -5445,7 +5489,7 @@ def update_allowed_email_ids(request, challenge_pk, phase_pk):
 
     if request.method == "GET":
         serializer = ChallengePhaseCreateSerializer(
-            challenge_phase, context={"request": request}
+            challenge_phase, context={"request": request, "is_host": True}
         )
         response_data = {
             "allowed_email_ids": serializer.data["allowed_email_ids"],
@@ -5465,7 +5509,10 @@ def update_allowed_email_ids(request, challenge_pk, phase_pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase,
+                context={"request": request, "is_host": True},
+            )
             response_data = {
                 "allowed_email_ids": serializer.data["allowed_email_ids"],
             }
@@ -5491,7 +5538,10 @@ def update_allowed_email_ids(request, challenge_pk, phase_pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase,
+                context={"request": request, "is_host": True},
+            )
             response_data = {
                 "allowed_email_ids": serializer.data["allowed_email_ids"],
             }

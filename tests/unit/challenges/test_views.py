@@ -4256,7 +4256,6 @@ class GetChallengePhaseTest(BaseChallengePhaseClass):
                 "is_partial_submission_evaluation_enabled": self.challenge_phase.is_partial_submission_evaluation_enabled,  # noqa: C0301
                 "allowed_submission_file_types": self.challenge_phase.allowed_submission_file_types,  # noqa: C0301
                 "default_submission_meta_attributes": self.challenge_phase.default_submission_meta_attributes,  # noqa: C0301
-                "allowed_email_ids": self.challenge_phase.allowed_email_ids,
                 "is_submission_public": self.challenge_phase.is_submission_public,  # noqa: C0301
                 "disable_logs": self.challenge_phase.disable_logs,
                 "submission_artifact_retention_policy": self.challenge_phase.submission_artifact_retention_policy,
@@ -4702,7 +4701,6 @@ class GetParticularChallengePhase(BaseChallengePhaseClass):  # pylint: disable=t
             "is_partial_submission_evaluation_enabled": self.challenge_phase.is_partial_submission_evaluation_enabled,  # noqa: C0301
             "allowed_submission_file_types": self.challenge_phase.allowed_submission_file_types,  # noqa: C0301
             "default_submission_meta_attributes": self.challenge_phase.default_submission_meta_attributes,  # noqa: C0301
-            "allowed_email_ids": self.challenge_phase.allowed_email_ids,
             "is_submission_public": self.challenge_phase.is_submission_public,
             "disable_logs": self.challenge_phase.disable_logs,
             "submission_artifact_retention_policy": self.challenge_phase.submission_artifact_retention_policy,
@@ -4711,7 +4709,43 @@ class GetParticularChallengePhase(BaseChallengePhaseClass):  # pylint: disable=t
         self.client.force_authenticate(user=self.participant_user)
         response = self.client.get(self.url, {})
         self.assertEqual(response.data, expected)
+        self.assertNotIn("allowed_email_ids", response.data)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_get_private_challenge_phase_if_user_is_participant_returns_404(
+        self,
+    ):
+        url = reverse_lazy(
+            "challenges:get_challenge_phase_detail",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "pk": self.private_challenge_phase.pk,
+            },
+        )
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(url, {})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            response.data, {"error": "Challenge phase does not exist"}
+        )
+
+    def test_get_private_challenge_phase_if_user_is_challenge_host(self):
+        self.private_challenge_phase.allowed_email_ids = ["allowed@test.com"]
+        self.private_challenge_phase.save()
+        url = reverse_lazy(
+            "challenges:get_challenge_phase_detail",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "pk": self.private_challenge_phase.pk,
+            },
+        )
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(url, {})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("allowed_email_ids", response.data)
+        self.assertEqual(
+            response.data["allowed_email_ids"], ["allowed@test.com"]
+        )
 
     def test_get_particular_challenge_phase_if_user_is_challenge_host(self):
         expected = {
@@ -7151,6 +7185,104 @@ class GetChallengePhaseByPkTest(BaseChallengePhaseClass):
         response = self.client.get(self.url, {})
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_get_challenge_phase_by_pk_when_unauthenticated(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.get(self.url, {})
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_get_challenge_phase_by_pk_private_phase_non_host_returns_404(
+        self,
+    ):
+        url = reverse_lazy(
+            "challenges:get_challenge_phase_by_pk",
+            kwargs={"pk": self.private_challenge_phase.pk},
+        )
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(url, {})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            response.data, {"error": "Challenge phase does not exist"}
+        )
+
+    def test_get_challenge_phase_by_pk_public_phase_non_host(self):
+        self.challenge_phase.allowed_email_ids = ["allowed@test.com"]
+        self.challenge_phase.save()
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(self.url, {})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("allowed_email_ids", response.data)
+
+    def test_get_challenge_phase_by_pk_private_phase_host_returns_200(self):
+        self.private_challenge_phase.allowed_email_ids = ["allowed@test.com"]
+        self.private_challenge_phase.save()
+        url = reverse_lazy(
+            "challenges:get_challenge_phase_by_pk",
+            kwargs={"pk": self.private_challenge_phase.pk},
+        )
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(url, {})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("allowed_email_ids", response.data)
+        self.assertEqual(
+            response.data["allowed_email_ids"], ["allowed@test.com"]
+        )
+
+
+class GetChallengePhaseBySlugTest(BaseChallengePhaseClass):
+    def setUp(self):
+        super().setUp()
+        self.challenge_phase.allowed_email_ids = ["public@test.com"]
+        self.challenge_phase.save()
+        self.private_challenge_phase.allowed_email_ids = ["private@test.com"]
+        self.private_challenge_phase.save()
+        self.url = reverse_lazy(
+            "challenges:get_challenge_phase_by_slug",
+            kwargs={"slug": self.challenge_phase.slug},
+        )
+        self.private_url = reverse_lazy(
+            "challenges:get_challenge_phase_by_slug",
+            kwargs={"slug": self.private_challenge_phase.slug},
+        )
+
+    def test_get_challenge_phase_by_slug_when_unauthenticated(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.get(self.url, {})
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_get_challenge_phase_by_slug_private_phase_non_host_returns_404(
+        self,
+    ):
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(self.private_url, {})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            response.data, {"error": "Challenge phase does not exist"}
+        )
+
+    def test_get_challenge_phase_by_slug_public_phase_non_host(self):
+        self.client.force_authenticate(user=self.participant_user)
+        response = self.client.get(self.url, {})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("allowed_email_ids", response.data)
+
+    def test_get_challenge_phase_by_slug_public_phase_host_returns_200(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(self.url, {})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("allowed_email_ids", response.data)
+        self.assertEqual(
+            response.data["allowed_email_ids"], ["public@test.com"]
+        )
+
+    def test_get_challenge_phase_by_slug_private_phase_host_returns_200(self):
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(self.private_url, {})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("allowed_email_ids", response.data)
+        self.assertEqual(
+            response.data["allowed_email_ids"], ["private@test.com"]
+        )
 
 
 class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
