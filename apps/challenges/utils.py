@@ -211,6 +211,19 @@ get_challenge_phase_split_model = get_model_object(ChallengePhaseSplit)
 get_participant_model = get_model_object(ParticipantTeam)
 
 
+def can_read_phase(user, challenge_phase):
+    """
+    Return whether the user may read the phase. A phase that is not public is
+    only for the challenge's hosts and EvalAI staff, so views answer everyone
+    else as if it did not exist.
+    """
+    from hosts.utils import is_user_a_staff_or_host
+
+    return challenge_phase.is_public or is_user_a_staff_or_host(
+        user, challenge_phase.challenge_id
+    )
+
+
 def get_missing_keys_from_dict(dictionary, keys):
     """
     Function to get a list of missing keys from a python dict.

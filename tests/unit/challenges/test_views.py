@@ -4276,7 +4276,6 @@ class GetChallengePhaseTest(BaseChallengePhaseClass):
                 "is_partial_submission_evaluation_enabled": self.challenge_phase.is_partial_submission_evaluation_enabled,  # noqa: C0301
                 "allowed_submission_file_types": self.challenge_phase.allowed_submission_file_types,  # noqa: C0301
                 "default_submission_meta_attributes": self.challenge_phase.default_submission_meta_attributes,  # noqa: C0301
-                "allowed_email_ids": self.challenge_phase.allowed_email_ids,
                 "is_submission_public": self.challenge_phase.is_submission_public,  # noqa: C0301
                 "disable_logs": self.challenge_phase.disable_logs,
                 "submission_artifact_retention_policy": self.challenge_phase.submission_artifact_retention_policy,
@@ -4722,7 +4721,6 @@ class GetParticularChallengePhase(BaseChallengePhaseClass):  # pylint: disable=t
             "is_partial_submission_evaluation_enabled": self.challenge_phase.is_partial_submission_evaluation_enabled,  # noqa: C0301
             "allowed_submission_file_types": self.challenge_phase.allowed_submission_file_types,  # noqa: C0301
             "default_submission_meta_attributes": self.challenge_phase.default_submission_meta_attributes,  # noqa: C0301
-            "allowed_email_ids": self.challenge_phase.allowed_email_ids,
             "is_submission_public": self.challenge_phase.is_submission_public,
             "disable_logs": self.challenge_phase.disable_logs,
             "submission_artifact_retention_policy": self.challenge_phase.submission_artifact_retention_policy,
@@ -7406,6 +7404,101 @@ class GetChallengePhaseByPkTest(BaseChallengePhaseClass):
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
 
+class HiddenPhaseReadersTest(BaseChallengePhaseClass):
+    """A phase that is not public does not exist for other readers."""
+
+    def setUp(self):
+        super().setUp()
+        self.staff_user = User.objects.create(
+            username="staffuser", email="staff@test.com", is_staff=True
+        )
+        self.other_host = User.objects.create(
+            username="otherhost", email="otherhost@test.com"
+        )
+        for user in (self.staff_user, self.other_host):
+            EmailAddress.objects.create(
+                user=user, email=user.email, primary=True, verified=True
+            )
+        ChallengeHost.objects.create(
+            user=self.other_host,
+            team_name=ChallengeHostTeam.objects.create(
+                team_name="Another Host Team", created_by=self.other_host
+            ),
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+
+    def responses(self, pk, slug):
+        """Read one phase through each page that returns a single phase."""
+        return {
+            name: self.client.get(
+                reverse_lazy(f"challenges:{name}", kwargs=kwargs)
+            )
+            for name, kwargs in (
+                ("get_challenge_phase_by_pk", {"pk": pk}),
+                ("get_challenge_phase_by_slug", {"slug": slug}),
+                (
+                    "get_challenge_phase_detail",
+                    {"challenge_pk": self.challenge.pk, "pk": pk},
+                ),
+            )
+        }
+
+    def test_others_get_the_answer_for_a_missing_phase(self):
+        hidden = self.private_challenge_phase
+        missing = str(hidden.pk + 1000)
+        for user in (None, self.participant_user, self.other_host):
+            self.client.force_authenticate(user=user)
+            for_hidden = self.responses(hidden.pk, hidden.slug)
+            for_missing = self.responses(missing, "missing-slug")
+            for name, response in for_hidden.items():
+                with self.subTest(user=user, page=name):
+                    self.assertEqual(
+                        response.status_code, for_missing[name].status_code
+                    )
+                    self.assertGreaterEqual(response.status_code, 400)
+                    self.assertEqual(
+                        response.content.decode()
+                        .replace(hidden.slug, "missing-slug")
+                        .replace(str(hidden.pk), missing),
+                        for_missing[name].content.decode(),
+                    )
+
+    def test_hosts_and_staff_read_a_hidden_phase(self):
+        hidden = self.private_challenge_phase
+        for user in (self.user, self.staff_user):
+            self.client.force_authenticate(user=user)
+            for name, response in self.responses(
+                hidden.pk, hidden.slug
+            ).items():
+                with self.subTest(user=user.username, page=name):
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual(response.data["name"], hidden.name)
+
+    def test_everyone_reads_a_public_phase(self):
+        phase = self.challenge_phase
+        for user in (None, self.participant_user, self.other_host):
+            self.client.force_authenticate(user=user)
+            for name, response in self.responses(phase.pk, phase.slug).items():
+                with self.subTest(user=user, page=name):
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual(response.data["name"], phase.name)
+
+    def test_host_can_change_and_delete_a_hidden_phase(self):
+        url = reverse_lazy(
+            "challenges:get_challenge_phase_detail",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "pk": self.private_challenge_phase.pk,
+            },
+        )
+        response = self.client.patch(url, {"name": "Renamed"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["name"], "Renamed")
+        response = self.client.delete(url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+
+
 class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
     def setUp(self):
         super().setUp()
@@ -7986,6 +8079,142 @@ class TestAllowedEmailIds(BaseChallengePhaseClass):
         )
         response = self.client.get(self.url, {}, json)
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class AllowedEmailIdsReadersTest(BaseChallengePhaseClass):
+    """Only a challenge's hosts and staff may read who is allowed to submit."""
+
+    def setUp(self):
+        super().setUp()
+        self.staff_user = User.objects.create(
+            username="staffuser", email="staff@test.com", is_staff=True
+        )
+        EmailAddress.objects.create(
+            user=self.staff_user,
+            email="staff@test.com",
+            primary=True,
+            verified=True,
+        )
+        self.phases = [self.challenge_phase, self.private_challenge_phase]
+        for phase in self.phases:
+            phase.allowed_email_ids = ["invited@example.com"]
+            phase.save()
+
+    def phase_urls(self, phase):
+        return [
+            reverse_lazy(
+                "challenges:get_challenge_phase_by_pk", kwargs={"pk": phase.pk}
+            ),
+            reverse_lazy(
+                "challenges:get_challenge_phase_by_slug",
+                kwargs={"slug": phase.slug},
+            ),
+            reverse_lazy(
+                "challenges:get_challenge_phase_detail",
+                kwargs={"challenge_pk": self.challenge.pk, "pk": phase.pk},
+            ),
+        ]
+
+    def list_url(self):
+        return reverse_lazy(
+            "challenges:get_challenge_phase_list",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+    def emails_url(self, phase):
+        return reverse_lazy(
+            "challenges:get_or_update_allowed_email_ids",
+            kwargs={"challenge_pk": self.challenge.pk, "phase_pk": phase.pk},
+        )
+
+    def test_others_cannot_read_them_on_phase_pages(self):
+        for user in (None, self.participant_user):
+            self.client.force_authenticate(user=user)
+            for phase in self.phases:
+                for url in self.phase_urls(phase):
+                    with self.subTest(user=user, url=str(url)):
+                        response = self.client.get(url)
+                        self.assertNotIn("allowed_email_ids", response.data)
+                        self.assertNotIn(
+                            "invited@example.com", response.content.decode()
+                        )
+                        if phase.is_public:
+                            self.assertEqual(response.data["name"], phase.name)
+
+    def test_others_cannot_read_them_in_the_phase_list(self):
+        for user in (None, self.participant_user):
+            with self.subTest(user=user):
+                self.client.force_authenticate(user=user)
+                response = self.client.get(self.list_url())
+                self.assertEqual(len(response.data["results"]), 1)
+                self.assertNotContains(response, "invited@example.com")
+
+    def test_others_cannot_read_the_emails_page(self):
+        for user, expected in (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.participant_user, status.HTTP_403_FORBIDDEN),
+        ):
+            for phase in self.phases:
+                with self.subTest(user=user, phase=phase.name):
+                    self.client.force_authenticate(user=user)
+                    response = self.client.get(self.emails_url(phase))
+                    self.assertNotIn(
+                        "invited@example.com", response.content.decode()
+                    )
+                    self.assertEqual(response.status_code, expected)
+
+    def test_hosts_and_staff_can_read_them(self):
+        for user in (self.user, self.staff_user):
+            self.client.force_authenticate(user=user)
+            for phase in self.phases:
+                urls = self.phase_urls(phase) + [self.emails_url(phase)]
+                for url in urls:
+                    with self.subTest(user=user.username, url=str(url)):
+                        response = self.client.get(url)
+                        self.assertEqual(
+                            response.data["allowed_email_ids"],
+                            ["invited@example.com"],
+                        )
+            response = self.client.get(self.list_url())
+            for row in response.data["results"]:
+                self.assertEqual(
+                    row["allowed_email_ids"], ["invited@example.com"]
+                )
+
+    def test_host_of_another_challenge_cannot_read_them(self):
+        team = ChallengeHostTeam.objects.create(
+            team_name="Another Host Team", created_by=self.participant_user
+        )
+        ChallengeHost.objects.create(
+            user=self.participant_user,
+            team_name=team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        self.client.force_authenticate(user=self.participant_user)
+        for url in self.phase_urls(self.challenge_phase):
+            self.assertNotContains(self.client.get(url), "invited@example.com")
+        response = self.client.get(self.emails_url(self.challenge_phase))
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_list_makes_no_extra_query_per_phase(self):
+        def queries():
+            with CaptureQueriesContext(connection) as captured:
+                self.client.get(self.list_url())
+            return len(captured)
+
+        before = queries()
+        for number in range(3):
+            ChallengePhase.objects.create(
+                name=f"Phase {number}",
+                challenge=self.challenge,
+                is_public=True,
+                codename=f"extra-{number}",
+                slug=f"extra-{number}",
+                start_date=timezone.now() - timedelta(days=2),
+                end_date=timezone.now() + timedelta(days=1),
+            )
+        self.assertEqual(queries(), before)
 
 
 class ChallengeSendApprovalRequestTest(BaseAPITestClass):
