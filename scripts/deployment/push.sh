@@ -25,13 +25,17 @@ build_and_push_images() {
     aws ecr get-login-password --region "${aws_region}" | \
         docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID}.dkr.ecr.${aws_region}.amazonaws.com"
 
-    echo "Pulling SSL certificates and nginx configuration..."
-    aws s3 cp s3://cloudcv-secrets/eval.ai/ssl/ ./ssl/ --recursive
-    aws s3 cp s3://cloudcv-secrets/ssl/ ./ssl/ --recursive
-    aws s3 cp \
-        "s3://cloudcv-secrets/evalai/${deployment_environment_name}/nginx_${deployment_environment_name}.conf" \
-        "./docker/prod/nodejs/nginx_${deployment_environment_name}.conf"
-    echo "Pulled SSL certificates and nginx configuration successfully."
+    # Production's certificate stays in the load balancer, so its image holds no
+    # private keys, and it uses the nginx configuration in this repository.
+    if [[ "${deployment_environment_name}" != "production" ]]; then
+        echo "Pulling SSL certificates and nginx configuration..."
+        aws s3 cp s3://cloudcv-secrets/eval.ai/ssl/ ./ssl/ --recursive
+        aws s3 cp s3://cloudcv-secrets/ssl/ ./ssl/ --recursive
+        aws s3 cp \
+            "s3://cloudcv-secrets/evalai/${deployment_environment_name}/nginx_${deployment_environment_name}.conf" \
+            "./docker/prod/nodejs/nginx_${deployment_environment_name}.conf"
+        echo "Pulled SSL certificates and nginx configuration successfully."
+    fi
 
     # Real secrets are pulled on the deployment instance (deploy.sh auto_deploy).
     # CI only needs a placeholder so docker compose config/build can resolve env_file.

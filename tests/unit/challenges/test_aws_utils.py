@@ -105,6 +105,11 @@ from django.db import DatabaseError
 from django.test import override_settings
 from hosts.models import ChallengeHostTeam
 
+PERMANENT_KEYS = {
+    "AWS_ACCESS_KEY_ID": "access_key",
+    "AWS_SECRET_ACCESS_KEY": "secret_key",
+}
+
 
 class AWSUtilsTestCase(TestCase):
     @mock.patch("challenges.models.ChallengeEvaluationCluster.objects.get")
@@ -4780,7 +4785,7 @@ class TestRegisterTaskDefByChallengePk:
             "{'family': 'test'}"
         )
 
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4829,7 +4834,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4860,7 +4865,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_challenge.ephemeral_storage = 21
 
         mock_cluster_get.side_effect = ChallengeEvaluationCluster.DoesNotExist
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         response = register_task_def_by_challenge_pk(
             mock_client, "queue", mock_challenge
@@ -4920,7 +4925,7 @@ class TestRegisterTaskDefByChallengePk:
             "{'family': 'test'}"
         )
 
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4977,7 +4982,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -5042,7 +5047,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7526,7 +7531,7 @@ class TestWorkerImageHelpers(TestCase):
             worker_memory=2048,
             ephemeral_storage=21,
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'queue'}"
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7567,7 +7572,7 @@ class TestWorkerImageHelpers(TestCase):
             efs_id="efs",
         )
         mock_jwt_get.return_value = MagicMock(refresh_token="token")
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'queue'}"
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7611,7 +7616,7 @@ class TestWorkerImageHelpers(TestCase):
             efs_id="efs",
         )
         mock_jwt_get.return_value = MagicMock(refresh_token="token")
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_code_upload_container.format.return_value = "{}"
         mock_submission_container.format.return_value = "{}"
         mock_task_definition.format.return_value = "{'family': 'queue'}"
@@ -7972,7 +7977,7 @@ class TestWorkerImageHelpers(TestCase):
             worker_memory=2048,
             ephemeral_storage=21,
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'ecs-safe'}"
 
         with patch(
@@ -11104,3 +11109,47 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         self.assertEqual(kwargs["configured_instance_types"], ["g4dn.xlarge"])
         # Spot submissions still run without the fallback.
         mock_request_start.assert_called_once_with(self.challenge.pk)
+
+
+class TestWorkersWithoutPermanentKeys(TestCase):
+    """A server that uses its IAM role has no keys to copy into a worker."""
+
+    NO_KEYS = {"AWS_ACCESS_KEY_ID": None, "AWS_SECRET_ACCESS_KEY": None}
+
+    def build(self, challenge_keys, evalai_keys, **fields):
+        challenge = MagicMock(pk=1, **fields)
+        with patch.dict(
+            "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}
+        ), patch.dict(aws_utils.aws_keys, evalai_keys), patch(
+            "challenges.utils.get_aws_credentials_for_challenge",
+            return_value=challenge_keys,
+        ):
+            return build_task_definition_dict(
+                challenge, "queue", image_settings={}
+            )
+
+    def test_no_worker_definition_is_built(self):
+        task_def, error = self.build(
+            self.NO_KEYS, self.NO_KEYS, is_docker_based=False
+        )
+
+        self.assertIsNone(task_def)
+        self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def test_host_keys_do_not_stand_in_for_evalai_keys(self):
+        _, error = self.build(
+            PERMANENT_KEYS,
+            self.NO_KEYS,
+            is_docker_based=True,
+            is_static_dataset_code_upload=True,
+        )
+
+        self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_no_ec2_worker_is_started(self, mock_client):
+        with patch.dict(aws_utils.aws_keys, self.NO_KEYS):
+            result = create_ec2_instance(MagicMock(ec2_instance_id=""))
+
+        self.assertEqual(result, {"error": aws_utils.WORKER_KEYS_MISSING})
+        mock_client.assert_not_called()

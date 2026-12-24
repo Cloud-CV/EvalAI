@@ -1,6 +1,5 @@
 
 -r common.txt
-boto==2.49.0
 django-storages==1.7.1
 python-memcached==1.59
 uWSGI==2.0.28

@@ -35,11 +35,12 @@ fi
 # --beat also runs beat, which sends the periodic tasks in
 # CELERY_BEAT_SCHEDULE, inside this worker. Forked from the worker it adds
 # about 160 MB; a separate beat container would load Django again, about
-# 400 MB. Each worker started with --beat sends every task, so run one celery
-# container per environment, or move beat to a service of its own.
+# 400 MB. Every server runs this container, and OneServerScheduler lets only
+# one of them send the tasks.
 cd /code && \
 celery -A evalai worker \
     --beat \
+    --scheduler=evalai.scheduler:OneServerScheduler \
     --schedule=/tmp/celerybeat-schedule \
     --loglevel=INFO \
     --concurrency=${CELERY_CONCURRENCY} \

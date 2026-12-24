@@ -6,8 +6,6 @@ services:
     # server does not leave the site down. The deploy starts django,
     # nodejs, celery and memcached; nothing else would restart them.
     restart: unless-stopped
-    ports:
-      - "11211:11211"
 
   django:
     image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/evalai-production-backend:${COMMIT_ID}
@@ -17,11 +15,18 @@ services:
     # Keep the recovery identity out of the shared worker environment file.
     environment:
       WORKER_RECOVERY_AUTH_TOKEN: ${PRODUCTION_WORKER_RECOVERY_AUTH_TOKEN:-}
+      RDS_SSL_ROOT_CERT: /run/evalai/rds-ca.pem
+    volumes:
+      # Amazon's certificate bundle, placed on the server before it starts.
+      - type: bind
+        source: /etc/evalai/rds-ca.pem
+        target: /run/evalai/rds-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
     build:
       context: ./
       dockerfile: docker/prod/django/Dockerfile
-    ports:
-      - "8000:8000"
     logging:
       driver: awslogs
       options:
@@ -34,6 +39,16 @@ services:
     restart: unless-stopped
     env_file:
       - docker/prod/docker_production.env
+    environment:
+      RDS_SSL_ROOT_CERT: /run/evalai/rds-ca.pem
+    volumes:
+      # Amazon's certificate bundle, placed on the server before it starts.
+      - type: bind
+        source: /etc/evalai/rds-ca.pem
+        target: /run/evalai/rds-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
     build:
       context: ./
       dockerfile: docker/prod/celery/Dockerfile
@@ -90,16 +105,17 @@ services:
         - CMD-SHELL
         - >-
           code=$$(curl --silent --show-error --max-time 4 --noproxy '*'
-          --resolve eval.ai:443:127.0.0.1 --output /dev/null
-          --write-out '%{http_code}' https://eval.ai/index.html)
+          --resolve eval.ai:8080:127.0.0.1 --output /dev/null
+          --write-out '%{http_code}' http://eval.ai:8080/index.html)
           && test "$$code" = 200
       interval: 5s
       timeout: 5s
       retries: 8
       start_period: 10s
+    # The only published port. Django and memcached are reachable from the
+    # other containers alone.
     ports:
-      - "80:80"
-      - "443:443"
+      - "8080:8080"
     volumes:
       - /code/node_modules
       - /code/bower_components
