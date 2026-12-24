@@ -86,13 +86,13 @@ class ScoringOutboxTest(CodeUploadPendingTestCase):
         writes = []
 
         class InterruptedStorage(Storage):
-            headers = {"existing": "preserved"}
+            object_parameters = {"CacheControl": "private"}
 
             def exists(self, name):
                 return False
 
             def _save(self, name, content):
-                writes.append((name, self.headers))
+                writes.append((name, self.object_parameters))
                 raise SoftTimeLimitExceeded
 
         storage = InterruptedStorage()
@@ -106,16 +106,18 @@ class ScoringOutboxTest(CodeUploadPendingTestCase):
             Submission.objects.filter(challenge_phase=self.phase).exists()
         )
         self.assertEqual(len(writes), 1)
-        name, headers = writes[0]
-        tags = parse_qs(headers["x-amz-tagging"])
+        name, parameters = writes[0]
+        tags = parse_qs(parameters["Tagging"])
         self.assertEqual(tags["challenge-phase-id"], [str(self.phase.pk)])
         self.assertEqual(
             tags["retention-tier"],
             [self.phase.submission_artifact_retention_policy],
         )
         self.assertIn("submission_" + tags["submission-id"][0] + "/", name)
-        self.assertEqual(headers["existing"], "preserved")
-        self.assertEqual(storage.headers, {"existing": "preserved"})
+        self.assertEqual(parameters["CacheControl"], "private")
+        self.assertEqual(
+            storage.object_parameters, {"CacheControl": "private"}
+        )
 
     @mock.patch(PUBLISH)
     def test_url_dispatch_that_times_out_replays_only_the_saved_submission(
