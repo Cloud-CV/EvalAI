@@ -74,6 +74,12 @@ class TestRuntimeEnv(unittest.TestCase):
             "missing": _secrets(app={"LAMBDA_AUTH_TOKEN": "hidden"}),
             "unexpected": _secrets(app=dict(APP, DEBUG="hidden")),
             "short key": _secrets(key="hidden"),
+            "spaces in the recovery token": _secrets(
+                app=dict(APP, WORKER_RECOVERY_AUTH_TOKEN="hidden token")
+            ),
+            "one token for both": _secrets(
+                app=dict.fromkeys(APP, "hidden-token")
+            ),
             "failed read": _secrets().rsplit(b"\0", 1)[0],
         }
         for name, raw in cases.items():
@@ -106,6 +112,16 @@ class TestServerTemplate(unittest.TestCase):
             self.user_data.index("/run/evalai"),
             self.user_data.index("containerd-rootless.sh"),
         )
+
+    def test_only_signed_links_work_outside_the_network(self):
+        policy = self.template["Resources"]["ServerPolicy"]["Properties"]
+        outside = [
+            statement["Action"]
+            for statement in policy["PolicyDocument"]["Statement"]
+            if "aws:SourceVpc"
+            not in statement.get("Condition", {}).get("StringEquals", {})
+        ]
+        self.assertEqual(outside, [["s3:GetObject", "s3:PutObject"]])
 
     def test_a_failed_release_keeps_the_old_server(self):
         servers = self.template["Resources"]["Servers"]

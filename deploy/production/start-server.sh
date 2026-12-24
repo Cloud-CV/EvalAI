@@ -17,7 +17,12 @@ report() { echo "EVALAI_SERVER_$1" | tee /dev/console; }
 # shellcheck disable=SC2317
 finish() {
     local result=$?
-    [[ $result == 0 ]] || report "FAILED_$stage"
+    if [[ $result != 0 ]]; then
+        report "FAILED_$stage"
+        # The load balancer checks only Django, so take the server out here,
+        # and leave the background tasks to the release that still runs.
+        evalai-ctl stop evalai-production-{nodejs,celery}-1 >/dev/null 2>&1 || true
+    fi
     # The registry password lasts 12 hours and is not needed again.
     evalai-ctl logout "${REGISTRY:-}" >/dev/null 2>&1 || true
 }
@@ -51,6 +56,17 @@ secret() {
 } | python3 -I "$here/runtime_env.py" "$secrets"
 chown -R evalai-run: "$secrets"
 
+# Containers use the server's role, which can read every secret above. Keep them
+# away from Secrets Manager, so that only Django has the recovery token. Their
+# traffic leaves the server as evalai-run.
+stage=ISOLATION
+mapfile -t addresses < <(getent ahostsv4 \
+    "secretsmanager.$AWS_DEFAULT_REGION.amazonaws.com" | awk '{print $1}' | sort -u)
+[[ ${#addresses[@]} -gt 0 ]]
+for address in "${addresses[@]}"; do
+    iptables -w 5 -I OUTPUT -d "$address" -m owner --uid-owner evalai-run -j REJECT
+done
+
 stage=IMAGES
 for image in "$FRONTEND_IMAGE" "$CACHE_IMAGE"; do
     evalai-ctl pull --quiet "$image"
@@ -61,24 +77,41 @@ compose() {
         -f "$here/compose.yml" "$@"
 }
 
-# The health check only shows that Django runs. Also refuse to serve when the
-# database cannot be reached or lacks a migration that this release needs.
-# Nothing reaches Django until nginx starts, after this check.
+# The load balancer's check only shows that Django runs. Also refuse to serve
+# when the database cannot be reached or lacks a migration that this release
+# needs. Nothing reaches Django until nginx starts, after these checks.
 stage=DATABASE
 compose up -d memcached django
 plan="$(compose exec -T django python manage.py migrate --plan)"
 grep -q "No planned migration operations" <<<"$plan"
 
+stage=DJANGO
+check='import urllib.request as r
+headers = {"Host": "eval.ai", "X-Forwarded-Proto": "https"}
+url = "http://127.0.0.1:8000/api/health/"
+r.urlopen(r.Request(url, headers=headers), timeout=4)'
+tries=0
+until compose exec -T django python -c "$check" 2>/dev/null; do
+    [[ $((++tries)) -lt 60 ]]
+    sleep 2
+done
+
 stage=START
 compose up -d
 
-stage=HEALTH
-for _ in {1..60}; do
-    if curl --silent --fail --max-time 4 --output /dev/null \
-        http://127.0.0.1:8080/api/health/; then
+# Finish before the load balancer has made the two checks it needs, 15 seconds
+# apart, so that a website without its pages never gets visitors.
+stage=WEBSITE
+website() {
+    [[ $(curl --silent --max-time 2 --output /dev/null --write-out '%{http_code}' \
+        --header 'Host: eval.ai' "http://127.0.0.1:8080$1") == 200 ]]
+}
+deadline=$((SECONDS + 10))
+while ((SECONDS < deadline)); do
+    if website /index.html && website /api/health/; then
         report READY
         exit 0
     fi
-    sleep 5
+    sleep 1
 done
 exit 1

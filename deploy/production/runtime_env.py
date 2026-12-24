@@ -46,8 +46,15 @@ def build(raw):
     values = {name: database[field] for field, name in DATABASE.items()}
     values["SECRET_KEY"] = signing
     values.update(app)
-    recovery = {RECOVERY: values.pop(RECOVERY)}
-    return lines(values), lines(recovery)
+    token = str(values.pop(RECOVERY))
+    # Django refuses to start with these: see check_worker_recovery.py.
+    if (
+        not token.isascii()
+        or any(char.isspace() for char in token)
+        or token == str(app["LAMBDA_AUTH_TOKEN"]).strip()
+    ):
+        raise Unusable("%s has spaces or is not separate" % RECOVERY)
+    return lines(values), lines({RECOVERY: token})
 
 
 def lines(values):

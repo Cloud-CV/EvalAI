@@ -157,6 +157,7 @@ Resources:
               - sqs:GetQueueUrl
               - sqs:ReceiveMessage
               - sqs:SendMessage
+              - sqs:SetQueueAttributes
             Resource:
               - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${CeleryQueueName}
               - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:*-production-*
@@ -172,17 +173,24 @@ Resources:
                 aws:SourceVpc: !Ref VpcId
           # No network condition: visitors upload and download files with links
           # signed by this role, from their own networks.
-          - Sid: MediaFiles
+          - Sid: SignMediaLinks
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/media/*
+          - Sid: ManageMediaFiles
             Effect: Allow
             Action:
               - s3:AbortMultipartUpload
               - s3:DeleteObject
-              - s3:GetObject
               - s3:ListMultipartUploadParts
-              - s3:PutObject
               - s3:PutObjectAcl
               - s3:PutObjectTagging
             Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/media/*
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
           # Without this S3 reports a missing file as forbidden, and Django
           # cannot tell that an upload was lost.
           - Sid: NoticeMissingFiles

@@ -23,10 +23,13 @@ The last three are read from the backend image, so they always match the release
 2. **Server image** with rootless containerd, nerdctl, slirp4netns, iptables, the
    AWS CLI, an `evalai-run` user, and the RDS certificates at
    `/etc/evalai/rds-ca.pem`.
-3. **Private endpoints.** Add SQS. Let the S3 endpoint reach the media bucket, the
-   email endpoint send real messages, and the Secrets Manager endpoint read `app`.
+3. **Private endpoints**, with private DNS, for ECR (`ecr.api` and `ecr.dkr`),
+   Secrets Manager, SQS and email, and an S3 gateway. Their policies must allow
+   the three secrets, real messages, the media bucket, and the regional bucket
+   that holds ECR's image layers.
 4. **Secrets** under `SecretPrefix`: `db-web`, `django-signing`, and a new `app`
    with `LAMBDA_AUTH_TOKEN` and `WORKER_RECOVERY_AUTH_TOKEN`, which must differ.
+   Containers cannot reach Secrets Manager, because they share the server's role.
 5. **Database** that accepts `DatabaseClientGroupId`, with migrations applied and
    a web login that can read `django_migrations`.
 
@@ -38,13 +41,20 @@ The last three are read from the backend image, so they always match the release
   internet.
 - **Logs** stay on the server and are lost with it. Send them to CloudWatch before
   launch. Startup results are in the EC2 console output, as `EVALAI_SERVER_...`.
-- **Scoring workers.** The role cannot start them.
-- **Two servers.** Each has its own cache, so rate limits count per server. Share
-  one cache, and use two zones, before setting `ServerCount` to 2.
+- **Scoring workers.** The role cannot start them, and a stack update does not
+  hold submissions or verify the workers, as `deploy.sh auto_deploy` does. Do not
+  release this way while challenges are being scored.
+- **Rate limits.** Each server has its own cache. Limits count per server while a
+  release has two running, and start again on the new one. Share one cache to
+  avoid this. Do that, and use two zones, before setting `ServerCount` to 2.
 
 ## Release
 
 1. Push the images, and note their digests.
 2. Apply migrations and upload static files.
-3. Update the stack with the three new digests. To undo a finished release, update
-   it again with the previous digests.
+3. Update the stack with the three new digests.
+
+To undo a finished release, update the stack with the previous digests, but only
+after both checks that `deploy.sh check-rollback` runs have passed and new work is
+paused. They show whether accepted work would be left half done. They run inside
+Django, and these servers do not offer a way to do that yet.
