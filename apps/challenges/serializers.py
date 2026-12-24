@@ -59,8 +59,29 @@ HOST_ONLY_CHALLENGE_FIELDS = (
     "github_branch",
 )
 
+# The same for phases, whose endpoints are public too: the emails of the
+# participants allowed to submit.
+HOST_ONLY_PHASE_FIELDS = ("allowed_email_ids",)
 
-class ChallengeSerializer(serializers.ModelSerializer):
+
+class HostOnlyFieldsMixin:
+    def _can_read_host_only_fields(self, challenge):
+        # Without a request there is no reader to check, so show the fields
+        # to no one: a caller that needs them passes the request.
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user is None or user.is_anonymous:
+            return False
+        if user.is_staff:
+            return True
+        # Look the user's host teams up once per response, not per challenge.
+        root = self.root
+        if not hasattr(root, "_host_team_ids"):
+            root._host_team_ids = set(get_challenge_host_teams_for_user(user))
+        return challenge.creator_id in root._host_team_ids
+
+
+class ChallengeSerializer(HostOnlyFieldsMixin, serializers.ModelSerializer):
     is_active = serializers.ReadOnlyField()
     domain_name = serializers.SerializerMethodField()
 
@@ -80,21 +101,6 @@ class ChallengeSerializer(serializers.ModelSerializer):
                 data["evaluation_module_error"]
             )
         return data
-
-    def _can_read_host_only_fields(self, challenge):
-        # Without a request there is no reader to check, so show the fields
-        # to no one: a caller that needs them passes the request.
-        request = self.context.get("request")
-        user = getattr(request, "user", None)
-        if user is None or user.is_anonymous:
-            return False
-        if user.is_staff:
-            return True
-        # Look the user's host teams up once per response, not per challenge.
-        root = self.root
-        if not hasattr(root, "_host_team_ids"):
-            root._host_team_ids = set(get_challenge_host_teams_for_user(user))
-        return challenge.creator_id in root._host_team_ids
 
     def validate_worker_python_version(self, value):
         if value in (None, ""):
@@ -220,7 +226,9 @@ class ChallengeSerializer(serializers.ModelSerializer):
         )
 
 
-class ChallengePhaseSerializer(serializers.ModelSerializer):
+class ChallengePhaseSerializer(
+    HostOnlyFieldsMixin, serializers.ModelSerializer
+):
     is_active = serializers.ReadOnlyField()
 
     def __init__(self, *args, **kwargs):
@@ -230,6 +238,13 @@ class ChallengePhaseSerializer(serializers.ModelSerializer):
             challenge = context.get("challenge")
             if challenge:
                 kwargs["data"]["challenge"] = challenge.pk
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not self._can_read_host_only_fields(instance.challenge):
+            for field in HOST_ONLY_PHASE_FIELDS:
+                data.pop(field, None)
+        return data
 
     class Meta:
         model = ChallengePhase

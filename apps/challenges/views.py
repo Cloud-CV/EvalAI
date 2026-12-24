@@ -1275,8 +1275,12 @@ def challenge_phase_list(request, challenge_pk):
             challenge_phase = ChallengePhase.objects.filter(
                 challenge=challenge, is_public=True
             ).order_by("pk")
-        paginator, result_page = paginated_queryset(challenge_phase, request)
-        serializer = ChallengePhaseSerializer(result_page, many=True)
+        paginator, result_page = paginated_queryset(
+            challenge_phase.select_related("challenge"), request
+        )
+        serializer = ChallengePhaseSerializer(
+            result_page, many=True, context={"request": request}
+        )
         response_data = serializer.data
         return paginator.get_paginated_response(response_data)
 
@@ -1287,7 +1291,9 @@ def challenge_phase_list(request, challenge_pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase, context={"request": request}
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -1323,7 +1329,9 @@ def challenge_phase_detail(request, challenge_pk, pk):
 
     if request.method == "GET":
         if not is_user_a_host_of_challenge(request.user, challenge.id):
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase, context={"request": request}
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
         else:
@@ -1377,7 +1385,9 @@ def challenge_phase_detail(request, challenge_pk, pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase, context={"request": request}
+            )
             response_data = serializer.data
             return Response(response_data, status=status.HTTP_200_OK)
         else:
@@ -3712,7 +3722,9 @@ def get_challenge_phase_by_slug(request, slug):
             "error": "Challenge phase with slug {} does not exist".format(slug)
         }
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
-    serializer = ChallengePhaseSerializer(challenge_phase)
+    serializer = ChallengePhaseSerializer(
+        challenge_phase, context={"request": request}
+    )
     response_data = serializer.data
     return Response(response_data, status=status.HTTP_200_OK)
 
@@ -5411,6 +5423,13 @@ def update_allowed_email_ids(request, challenge_pk, phase_pk):
     """
     challenge = get_challenge_model(challenge_pk)
 
+    # IsChallengeCreator checks only the methods that make changes.
+    if not is_user_a_staff_or_host(request.user, challenge.pk):
+        response_data = {
+            "error": "Sorry, you are not authorized to access these email ids."
+        }
+        return Response(response_data, status=status.HTTP_403_FORBIDDEN)
+
     try:
         challenge_phase = ChallengePhase.objects.get(
             challenge=challenge, pk=phase_pk
@@ -5465,7 +5484,9 @@ def update_allowed_email_ids(request, challenge_pk, phase_pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase, context={"request": request}
+            )
             response_data = {
                 "allowed_email_ids": serializer.data["allowed_email_ids"],
             }
@@ -5491,7 +5512,9 @@ def update_allowed_email_ids(request, challenge_pk, phase_pk):
         if serializer.is_valid():
             serializer.save()
             challenge_phase = get_challenge_phase_model(serializer.instance.pk)
-            serializer = ChallengePhaseSerializer(challenge_phase)
+            serializer = ChallengePhaseSerializer(
+                challenge_phase, context={"request": request}
+            )
             response_data = {
                 "allowed_email_ids": serializer.data["allowed_email_ids"],
             }
