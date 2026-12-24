@@ -1907,6 +1907,26 @@ class PauseChallengeSubmissionsTest(BaseAPITestClass):
         self.challenge.refresh_from_db()
         self.assertFalse(self.challenge.is_submission_paused)
 
+    def test_pause_page_changes_only_the_pause_setting(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            approved_by_admin=False
+        )
+        title = self.challenge.title
+        response = self.client.post(
+            self.url,
+            {
+                "is_submission_paused": True,
+                "approved_by_admin": True,
+                "title": "Changed",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.challenge.refresh_from_db()
+        self.assertTrue(self.challenge.is_submission_paused)
+        self.assertFalse(self.challenge.approved_by_admin)
+        self.assertEqual(self.challenge.title, title)
+
     def test_pause_challenge_submissions_missing_field(self):
         response = self.client.post(self.url, {}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
@@ -6790,6 +6810,239 @@ class GetOrUpdateChallengePhaseSplitTest(BaseChallengePhaseSplitClass):
         del self.data["leaderboard"]
         response = self.client.patch(self.url, self.data)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+
+class OtherChallengeHostTest(BaseChallengePhaseSplitClass):
+    """Hosting one challenge gives no rights over another challenge."""
+
+    def setUp(self):
+        super().setUp()
+        self.other_host = User.objects.create(
+            username="otherhost", email="otherhost@test.com"
+        )
+        EmailAddress.objects.create(
+            user=self.other_host,
+            email=self.other_host.email,
+            primary=True,
+            verified=True,
+        )
+        team = ChallengeHostTeam.objects.create(
+            team_name="Another Host Team", created_by=self.other_host
+        )
+        ChallengeHost.objects.create(
+            user=self.other_host,
+            team_name=team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        dates = {
+            "start_date": timezone.now() - timedelta(days=2),
+            "end_date": timezone.now() + timedelta(days=1),
+        }
+        self.other_phase = ChallengePhase.objects.create(
+            name="Other Phase",
+            challenge=Challenge.objects.create(
+                title="Other Challenge", creator=team, **dates
+            ),
+            **dates,
+        )
+        self.other_split = ChallengePhaseSplit.objects.create(
+            challenge_phase=self.other_phase,
+            dataset_split=DatasetSplit.objects.create(
+                name="Other Split", codename="other-split"
+            ),
+            leaderboard=Leaderboard.objects.create(schema={"labels": ["a"]}),
+        )
+        self.client.force_authenticate(user=self.other_host)
+
+    def patch(self, name, pk, data):
+        kwarg = name.replace("get_or_update_", "") + "_pk"
+        return self.client.patch(
+            reverse_lazy(f"challenges:{name}", kwargs={kwarg: pk}),
+            data,
+            format="json",
+        )
+
+    def patch_split(self, split, data):
+        return self.patch(
+            "get_or_update_challenge_phase_split", split.pk, data
+        )
+
+    def test_cannot_change_a_split_of_another_challenge(self):
+        split = self.challenge_phase_split_host
+        response = self.patch_split(
+            split, {"visibility": ChallengePhaseSplit.PUBLIC}
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        split.refresh_from_db()
+        self.assertEqual(split.visibility, ChallengePhaseSplit.HOST)
+
+    def test_cannot_change_a_dataset_split_of_another_challenge(self):
+        response = self.patch(
+            "get_or_update_dataset_split",
+            self.dataset_split.pk,
+            {"name": "Changed"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.dataset_split.refresh_from_db()
+        self.assertEqual(self.dataset_split.name, "Test Dataset Split")
+
+    def test_cannot_link_own_split_to_another_challenge(self):
+        for field in ("challenge_phase", "leaderboard", "dataset_split"):
+            with self.subTest(field=field):
+                before = getattr(self.other_split, field)
+                response = self.patch_split(
+                    self.other_split, {field: getattr(self, field).pk}
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+                self.other_split.refresh_from_db()
+                self.assertEqual(getattr(self.other_split, field), before)
+
+    def test_cannot_create_a_split_linked_to_another_challenge(self):
+        own = {
+            "challenge_phase": self.other_phase.pk,
+            "leaderboard": self.other_split.leaderboard.pk,
+            "dataset_split": self.other_split.dataset_split.pk,
+        }
+        url = reverse_lazy("challenges:create_challenge_phase_split")
+        count = ChallengePhaseSplit.objects.count()
+        for field in own:
+            with self.subTest(field=field):
+                data = [own, {**own, field: getattr(self, field).pk}]
+                response = self.client.post(url, data, format="json")
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+                self.assertEqual(ChallengePhaseSplit.objects.count(), count)
+
+    def test_cannot_change_a_phase_through_own_pause_page(self):
+        response = self.client.post(
+            reverse_lazy(
+                "challenges:pause_challenge_phase_submissions",
+                kwargs={
+                    "challenge_pk": self.other_phase.challenge_id,
+                    "challenge_phase_pk": self.challenge_phase.pk,
+                },
+            ),
+            {"is_submission_paused": True, "is_public": True},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.challenge_phase.refresh_from_db()
+        self.assertFalse(self.challenge_phase.is_submission_paused)
+        self.assertFalse(self.challenge_phase.is_public)
+
+    def test_pause_page_changes_only_the_pause_setting(self):
+        response = self.client.post(
+            reverse_lazy(
+                "challenges:pause_challenge_phase_submissions",
+                kwargs={
+                    "challenge_pk": self.other_phase.challenge_id,
+                    "challenge_phase_pk": self.other_phase.pk,
+                },
+            ),
+            {"is_submission_paused": True, "name": "Changed"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.other_phase.refresh_from_db()
+        self.assertTrue(self.other_phase.is_submission_paused)
+        self.assertEqual(self.other_phase.name, "Other Phase")
+
+    def test_cannot_approve_or_disapprove_teams(self):
+        approved = self.challenge.approved_participant_teams
+        own_team = ParticipantTeam.objects.create(
+            team_name="Own Team", created_by=self.other_host
+        )
+        self.challenge.participant_teams.add(own_team, self.participant_team)
+        approved.add(self.participant_team)
+        for name, team in (
+            ("add_participant_team_to_approved_list", own_team),
+            (
+                "remove_participant_team_from_approved_list",
+                self.participant_team,
+            ),
+        ):
+            with self.subTest(name=name):
+                response = self.client.post(
+                    reverse_lazy(
+                        f"challenges:{name}",
+                        kwargs={
+                            "challenge_pk": self.challenge.pk,
+                            "participant_team_pk": team.pk,
+                        },
+                    )
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+        self.assertEqual(list(approved.all()), [self.participant_team])
+
+    def test_shared_items_need_a_host_of_every_challenge(self):
+        ChallengePhaseSplit.objects.create(
+            challenge_phase=self.other_phase,
+            dataset_split=self.dataset_split,
+            leaderboard=self.leaderboard,
+        )
+        for name, pk, data in (
+            (
+                "get_or_update_leaderboard",
+                self.leaderboard.pk,
+                {"schema": json.dumps({"labels": ["changed"]})},
+            ),
+            (
+                "get_or_update_dataset_split",
+                self.dataset_split.pk,
+                {"name": "Changed"},
+            ),
+        ):
+            with self.subTest(name=name):
+                response = self.patch(name, pk, data)
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+
+    def test_host_can_change_and_create_own_splits(self):
+        leaderboard = Leaderboard.objects.create(schema={"labels": ["b"]})
+        response = self.patch_split(
+            self.other_split,
+            {
+                "visibility": ChallengePhaseSplit.HOST,
+                "leaderboard": leaderboard.pk,
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["leaderboard"], leaderboard.pk)
+        for name, pk, data in (
+            (
+                "get_or_update_leaderboard",
+                leaderboard.pk,
+                {"schema": json.dumps({"labels": ["c"]})},
+            ),
+            (
+                "get_or_update_dataset_split",
+                self.other_split.dataset_split.pk,
+                {"name": "Changed"},
+            ),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.patch(name, pk, data).status_code, status.HTTP_200_OK
+                )
+        response = self.client.post(
+            reverse_lazy("challenges:create_challenge_phase_split"),
+            [
+                {
+                    "challenge_phase": self.other_phase.pk,
+                    "leaderboard": leaderboard.pk,
+                    "dataset_split": self.other_split.dataset_split.pk,
+                }
+            ],
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
 
 
 class StarChallengesTest(BaseAPITestClass):

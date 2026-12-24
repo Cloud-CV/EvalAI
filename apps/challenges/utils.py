@@ -146,39 +146,56 @@ def get_leaderboard_modification_error(request, leaderboard_pk):
     """
     Return a 401 Response if the user cannot modify the given leaderboard.
     """
-    from hosts.models import ChallengeHost
-    from hosts.utils import is_user_a_host_of_challenge
-    from rest_framework import status
-    from rest_framework.response import Response
+    return get_challenge_host_required_error(
+        request
+    ) or get_phase_splits_modification_error(
+        request, leaderboard_id=leaderboard_pk
+    )
 
-    if not ChallengeHost.objects.filter(
-        user=request.user,
-        status__in=[ChallengeHost.ACCEPTED, ChallengeHost.SELF],
-    ).exists():
-        return Response(
-            {
-                "error": "Sorry, you are not authorized to perform this operation!"
-            },
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
 
+def get_dataset_split_modification_error(request, dataset_split_pk):
+    """
+    Return a 401 Response if the user cannot modify the given dataset split.
+    """
+    return get_challenge_host_required_error(
+        request
+    ) or get_phase_splits_modification_error(
+        request, dataset_split_id=dataset_split_pk
+    )
+
+
+def get_phase_splits_modification_error(request, **filters):
+    """
+    Return a 401 Response unless the user is a host of every challenge that
+    has a phase split matching the filters.
+    """
     challenge_ids = (
-        ChallengePhaseSplit.objects.filter(leaderboard_id=leaderboard_pk)
+        ChallengePhaseSplit.objects.filter(**filters)
         .values_list("challenge_phase__challenge_id", flat=True)
         .distinct()
     )
-
-    if not challenge_ids:
-        return None
-
     for challenge_id in challenge_ids:
-        if is_user_a_host_of_challenge(request.user, challenge_id):
-            return None
+        host_error = get_challenge_modification_error(request, challenge_id)
+        if host_error:
+            return host_error
+    return None
 
-    return Response(
-        {"error": "Sorry, you are not authorized to perform this operation!"},
-        status=status.HTTP_401_UNAUTHORIZED,
+
+def get_phase_split_links_error(request, validated_data):
+    """
+    Return a 401 Response if a phase split would link to another host's
+    challenge phase, leaderboard or dataset split.
+    """
+    phase = validated_data.get("challenge_phase")
+    host_error = phase and get_challenge_modification_error(
+        request, phase.challenge_id
     )
+    for field in ("leaderboard", "dataset_split"):
+        if not host_error and field in validated_data:
+            host_error = get_phase_splits_modification_error(
+                request, **{field: validated_data[field]}
+            )
+    return host_error
 
 
 get_challenge_model = get_model_object(Challenge)
