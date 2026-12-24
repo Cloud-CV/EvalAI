@@ -113,6 +113,12 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
 
+# The base image is a fixed release, so its system packages age. Install Debian's
+# security updates for them on every build.
+RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/*
+
 # Install runtime dependencies (apt-get handles multi-arch automatically)
 # Note: We copy OpenCV libs from builder to avoid python3-opencv dependency issues
 # Add retry logic and --fix-missing to handle transient network issues

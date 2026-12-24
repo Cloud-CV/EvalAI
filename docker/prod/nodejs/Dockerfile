@@ -112,6 +112,10 @@ RUN rm -rf /root/.npm && \
 # Stage 2: Nginx
 FROM nginx:1.30.8-alpine
 
+# The base image is a fixed release, so its system packages age. Install Alpine's
+# security updates for them on every build. nginx itself stays at the version above.
+RUN apk upgrade --no-cache && nginx -t
+
 ARG NODE_ENV=production
 
 # Copy nginx configuration
