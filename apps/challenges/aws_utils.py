@@ -206,7 +206,8 @@ COMMON_SETTINGS_DICT = {
     "RDS_USERNAME": settings.DATABASES["default"]["USER"],
     "RDS_PORT": settings.DATABASES["default"]["PORT"],
     "SECRET_KEY": settings.SECRET_KEY,
-    "SENTRY_URL": os.environ.get("SENTRY_URL"),
+    # Formatted into the definition, None would become an address Sentry rejects.
+    "SENTRY_URL": os.environ.get("SENTRY_URL") or "",
 }
 
 VPC_DICT = {
@@ -214,6 +215,24 @@ VPC_DICT = {
     "SUBNET_2": os.environ.get("SUBNET_2", "subnet2"),
     "SUBNET_SECURITY_GROUP": os.environ.get("SUBNET_SECURITY_GROUP", "sg"),
 }
+# DISABLED needs private subnets with a NAT gateway or AWS endpoints.
+WORKER_ASSIGN_PUBLIC_IP = os.environ.get("WORKER_ASSIGN_PUBLIC_IP", "ENABLED")
+
+# With both set, a worker that scores prediction files gets AWS access from
+# its own IAM role, and its database login from its own Secrets Manager
+# secret, instead of copies of this server's. See deploy/scoring/README.md.
+WORKER_TASK_ROLE_ARN = os.environ.get("WORKER_TASK_ROLE_ARN", "")
+WORKER_SECRET_ARN = os.environ.get("WORKER_SECRET_ARN", "")
+WORKER_SECRET_FIELDS = ("RDS_USERNAME", "RDS_PASSWORD", "SECRET_KEY")
+# This server's own values, which such a worker is never given.
+WORKER_WITHHELD_FIELDS = (
+    *WORKER_SECRET_FIELDS,
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "CELERY_QUEUE_NAME",
+    "EMAIL_HOST_USER",
+    "EMAIL_HOST_PASSWORD",
+)
 
 
 def get_evalai_submission_worker_ecr_image(
@@ -433,6 +452,45 @@ WORKER_KEYS_MISSING = (
 )
 
 
+WORKER_ROLE_UNUSABLE = (
+    "WORKER_TASK_ROLE_ARN and WORKER_SECRET_ARN must be set together, and a "
+    "challenge that uses its host's AWS keys cannot use them."
+)
+
+
+def _without_credentials(values):
+    """Blank this server's credentials before they are put in a definition."""
+    return {
+        name: "" if name in WORKER_WITHHELD_FIELDS else value
+        for name, value in values.items()
+    }
+
+
+def _use_worker_role(definition):
+    """Give a prediction worker its own role and secret."""
+    definition["taskRoleArn"] = WORKER_TASK_ROLE_ARN
+    for container in definition["containerDefinitions"]:
+        container["environment"] = [
+            variable
+            for variable in container["environment"]
+            if variable["name"] not in WORKER_WITHHELD_FIELDS
+        ]
+        # The worker then tags result files itself instead of asking the
+        # website, and leaves out what its database login cannot read.
+        container["environment"].append(
+            {"name": "WORKER_HAS_OWN_ROLE", "value": "1"}
+        )
+        container["secrets"] = [
+            {"name": name, "valueFrom": f"{WORKER_SECRET_ARN}:{name}::"}
+            for name in WORKER_SECRET_FIELDS
+        ]
+        # The roles in deploy/scoring allow logs only in EvalAI's own region.
+        container["logConfiguration"]["options"]["awslogs-region"] = aws_keys[
+            "AWS_REGION"
+        ]
+    return definition
+
+
 def _has_permanent_keys(*key_sets):
     """
     Whether every set has the keys a worker definition copies into itself.
@@ -505,9 +563,24 @@ def build_task_definition_dict(
     if challenge.is_docker_based and challenge.is_static_dataset_code_upload:
         # Its submission container gets EvalAI's keys, not the challenge's.
         worker_key_sets.append(aws_keys)
-    if not _has_permanent_keys(*worker_key_sets):
+    use_worker_role = not challenge.is_docker_based and bool(
+        WORKER_TASK_ROLE_ARN or WORKER_SECRET_ARN
+    )
+    problem = None
+    if use_worker_role:
+        if (
+            not (WORKER_TASK_ROLE_ARN and WORKER_SECRET_ARN)
+            or challenge.use_host_credentials
+            or challenge.use_host_sqs
+        ):
+            problem = WORKER_ROLE_UNUSABLE
+        updated_settings = _without_credentials(updated_settings)
+        challenge_aws_keys = _without_credentials(challenge_aws_keys)
+    elif not _has_permanent_keys(*worker_key_sets):
+        problem = WORKER_KEYS_MISSING
+    if problem:
         return None, {
-            "Error": WORKER_KEYS_MISSING,
+            "Error": problem,
             "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.BAD_REQUEST},
         }
 
@@ -611,7 +684,10 @@ def build_task_definition_dict(
             **challenge_aws_keys,
         )
 
-    return load_aws_api_kwargs(definition), None
+    definition = load_aws_api_kwargs(definition)
+    if use_worker_role:
+        definition = _use_worker_role(definition)
+    return definition, None
 
 
 def get_capacity_provider_strategy(challenge):
@@ -1539,7 +1615,7 @@ def create_service_by_challenge_pk(
                             VPC_DICT["SUBNET_2"],
                         ],
                         "securityGroups": [VPC_DICT["SUBNET_SECURITY_GROUP"]],
-                        "assignPublicIp": "ENABLED",
+                        "assignPublicIp": WORKER_ASSIGN_PUBLIC_IP,
                     }
                 },
                 "schedulingStrategy": "REPLICA",
@@ -1563,6 +1639,7 @@ def create_service_by_challenge_pk(
                 task_def_arn=task_def_arn,
                 client_token=client_token,
                 challenge_pk=str(challenge.pk),
+                assign_public_ip=WORKER_ASSIGN_PUBLIC_IP,
                 **VPC_DICT,
             )
             definition = load_aws_api_kwargs(definition)

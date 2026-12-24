@@ -157,6 +157,10 @@ class S3RetentionTestCase(TestCase):
             queue="evalai-celery",
         )
 
+    def test_a_worker_without_queue_access_tags_files_itself(self):
+        with patch.dict("os.environ", {"WORKER_HAS_OWN_ROLE": "1"}):
+            self.assertIsNone(get_celery_queue_for_retention_tagging())
+
     @patch.dict("os.environ", {}, clear=True)
     @patch("jobs.s3_retention.tag_submission_artifacts_for_retention")
     def test_enqueue_submission_artifact_retention_tagging_falls_back_to_sync(
