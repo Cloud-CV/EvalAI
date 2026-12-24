@@ -1,4 +1,4 @@
-"""Turn the production secrets into the env files that compose.yml reads.
+"""Turn the website's secrets into the env files that compose.yml reads.
 
 Reads the SecretString of db-web, django-signing and app from standard input,
 separated by NUL bytes. Messages never include a value.
@@ -77,10 +77,10 @@ def main(folder):
     try:
         contents = build(sys.stdin.buffer.read())
     except Unusable as error:
-        sys.exit("Unusable production secrets: %s" % error)
+        sys.exit("Unusable secrets: %s" % error)
     except (ValueError, TypeError, AttributeError) as error:
         # Python's own message can quote the document it failed on.
-        sys.exit("Unusable production secrets: %s" % type(error).__name__)
+        sys.exit("Unusable secrets: %s" % type(error).__name__)
     for name, content in zip(("app.env", "django.env"), contents):
         path = os.path.join(folder, name)
         with open(

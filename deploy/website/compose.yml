@@ -1,7 +1,7 @@
-# The website on one production server. start-server.sh runs this file from the
-# backend image of the release it describes. Every value below that is not a
-# secret comes from /etc/evalai/release.env.
-name: evalai-production
+# The website on one server, for staging or production. start-server.sh runs
+# this file from the backend image of the release it describes. Every value below
+# that is not a secret comes from /etc/evalai/release.env.
+name: evalai-website
 
 x-hardened: &hardened
   pull_policy: never
@@ -28,13 +28,22 @@ x-app: &app
     C_FORCE_ROOT: "true"
     DEBUG: "False"
     DJANGO_SERVER: django
-    DJANGO_SETTINGS_MODULE: settings.prod
-    ENVIRONMENT: production
-    EVALAI_API_SERVER: https://eval.ai
-    HOSTNAME: eval.ai
+    DJANGO_SETTINGS_MODULE: "${DJANGO_SETTINGS_MODULE:?}"
+    ENVIRONMENT: "${ENVIRONMENT:?}"
+    EVALAI_API_SERVER: "https://${SITE_HOST:?}"
     MEMCACHED_LOCATION: "${MEMCACHED_LOCATION:?}"
     RDS_SSL_ROOT_CERT: /run/evalai/rds-ca.pem
     TRUSTED_PROXY_COUNT: "${TRUSTED_PROXY_COUNT:?}"
+    # Scoring workers, from deploy/scoring. Without a role the website refuses
+    # to start any. Without CLUSTER it would use production's old cluster.
+    CLUSTER: "${CLUSTER:?}"
+    EXECUTION_ROLE_ARN: "${EXECUTION_ROLE_ARN-}"
+    SUBNET_1: "${SUBNET_1-}"
+    SUBNET_2: "${SUBNET_2-}"
+    SUBNET_SECURITY_GROUP: "${SUBNET_SECURITY_GROUP-}"
+    WORKER_ASSIGN_PUBLIC_IP: "${WORKER_ASSIGN_PUBLIC_IP:?}"
+    WORKER_SECRET_ARN: "${WORKER_SECRET_ARN-}"
+    WORKER_TASK_ROLE_ARN: "${WORKER_TASK_ROLE_ARN-}"
   volumes:
     - /etc/evalai/rds-ca.pem:/run/evalai/rds-ca.pem:ro
 

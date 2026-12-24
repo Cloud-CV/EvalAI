@@ -1,7 +1,7 @@
 #!/bin/bash
-# Start the website on a new production server. The launch template's user data
-# starts the container runtime, copies this folder out of the backend image and
-# runs this script as root.
+# Start the website on a new server, for staging or production. The launch
+# template's user data starts the container runtime, copies this folder out of
+# the backend image and runs this script as root.
 #
 # Nothing here repairs a server. If a step fails, the health check never passes
 # and Auto Scaling replaces the server, or rolls the release back.
@@ -20,7 +20,7 @@ finish() {
     if [[ $result != 0 ]]; then
         report "FAILED_$stage"
         # Leave visitors and background tasks to the release that still runs.
-        evalai-ctl stop evalai-production-{nodejs,celery}-1 >/dev/null 2>&1 || true
+        evalai-ctl stop evalai-website-{nodejs,celery}-1 >/dev/null 2>&1 || true
     fi
     # The registry password lasts 12 hours and is not needed again.
     evalai-ctl logout "${REGISTRY:-}" >/dev/null 2>&1 || true
@@ -32,7 +32,7 @@ set -a
 source /etc/evalai/release.env
 set +a
 for image in "$BACKEND_IMAGE" "$FRONTEND_IMAGE" "$CACHE_IMAGE"; do
-    [[ $image == "$REGISTRY"/evalai-production-*@sha256:* ]]
+    [[ $image == "$REGISTRY/evalai-$ENVIRONMENT"-*@sha256:* ]]
 done
 [[ -s /etc/evalai/rds-ca.pem ]]
 # A public certificate, which the containers' user must be able to read.
@@ -85,8 +85,9 @@ plan="$(compose exec -T django python manage.py migrate --plan)"
 grep -q "No planned migration operations" <<<"$plan"
 
 stage=DJANGO
-check='import urllib.request as r
-headers = {"Host": "eval.ai", "X-Forwarded-Proto": "https"}
+check='import os, urllib.request as r
+site = os.environ["EVALAI_API_SERVER"].split("//")[1]
+headers = {"Host": site, "X-Forwarded-Proto": "https"}
 url = "http://127.0.0.1:8000/api/health/"
 r.urlopen(r.Request(url, headers=headers), timeout=4)'
 tries=0
@@ -105,7 +106,7 @@ compose up -d nodejs
 stage=WEBSITE
 website() {
     [[ $(curl --silent --max-time 4 --output /dev/null --write-out '%{http_code}' \
-        --header 'Host: eval.ai' "http://127.0.0.1:8080$1") == 200 ]]
+        --header "Host: $SITE_HOST" "http://127.0.0.1:8080$1") == 200 ]]
 }
 tries=0
 until website /index.html && website /api/health/; do

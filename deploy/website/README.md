@@ -1,11 +1,20 @@
-# Production servers
+# Website servers
 
 Draft. Nothing here has run on AWS.
 
-Production runs on identical private servers behind a load balancer. A release
-starts a new server, waits until it is healthy, then removes the old one. If the
-new server does not become healthy, the stack rolls back and the old one keeps
-serving. Nobody signs in to a server to change it.
+Staging and production are the same: identical private servers behind a load
+balancer, started from the files in this folder. A release starts a new server,
+waits until it is healthy, then removes the old one. If the new server does not
+become healthy, the stack rolls back and the old one keeps serving. Nobody signs
+in to a server to change it.
+
+Create one stack for each, with `Environment` set to `staging` or `production`.
+That sets the site's address, its settings module and the names of its images and
+queues. Test each release on staging, then give production the same code.
+
+Only these differ: names and addresses, and each one's own network, database,
+bucket, secrets and accounts. Use the same `InstanceType`, `ServerCount` and
+`TrustedProxyCount` for both. If one needs a change to these files, both get it.
 
 | File | What it does |
 |---|---|
@@ -46,9 +55,11 @@ after a change like that.
   internet.
 - **Logs** stay on the server and are lost with it. Send them to CloudWatch before
   launch. Startup results are in the EC2 console output, as `EVALAI_SERVER_...`.
-- **Scoring workers.** The role cannot start them, and a stack update does not
-  hold submissions or verify the workers, as `deploy.sh auto_deploy` does. Do not
-  release this way while challenges are being scored.
+- **Scoring workers** come from their own stack, `deploy/scoring`. Put its outputs
+  in the `Worker...` parameters. Until then the website refuses to start any. A
+  stack update does not hold submissions or verify the workers, as
+  `deploy.sh auto_deploy` does. Do not release this way while challenges are being
+  scored.
 - **Rate limits.** Each server has its own cache. Limits count per server while a
   release has two running, and start again on the new one. Share one cache to
   avoid this. Do that, and use two zones, before setting `ServerCount` to 2.

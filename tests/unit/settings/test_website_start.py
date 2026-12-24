@@ -1,4 +1,4 @@
-"""The files in deploy/production that start a production server."""
+"""The files in deploy/website that start a web server."""
 
 import importlib.util
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-FOLDER = Path(__file__).resolve().parents[3] / "deploy" / "production"
+FOLDER = Path(__file__).resolve().parents[3] / "deploy" / "website"
 DATABASE = {
     "host": "db.example",
     "port": 5432,
@@ -43,9 +43,13 @@ class _Loader(yaml.SafeLoader):
     """Reads !Ref, !Sub and !GetAtt as the text that follows them."""
 
 
-_Loader.add_multi_constructor(
-    "!", lambda loader, suffix, node: loader.construct_scalar(node)
-)
+def _follow(loader, suffix, node):
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    return loader.construct_scalar(node)
+
+
+_Loader.add_multi_constructor("!", _follow)
 
 
 def _template():
@@ -101,16 +105,41 @@ class TestServerTemplate(unittest.TestCase):
         self.server = self.template["Resources"]["LaunchTemplate"][
             "Properties"
         ]["LaunchTemplateData"]
-        self.user_data = self.server["UserData"]["Fn::Base64"]
+        self.user_data, _ = self.server["UserData"]["Fn::Base64"]
 
     def test_release_settings_cover_everything_compose_needs(self):
         release = self.user_data.split("<<'RELEASE'\n")[1].split("\nRELEASE")
         provided = {line.split("=")[0] for line in release[0].splitlines()}
         compose = (FOLDER / "compose.yml").read_text()
 
-        needed = set(re.findall(r"\$\{([A-Z_]+)", compose))
+        needed = set(re.findall(r"\$\{([A-Z0-9_]+)", compose))
         self.assertTrue(needed)
         self.assertLessEqual(needed, provided)
+
+    def test_staging_and_production_differ_only_in_name(self):
+        self.assertEqual(
+            self.template["Mappings"]["Site"],
+            {
+                "staging": {
+                    "Host": "staging.eval.ai",
+                    "Settings": "settings.staging",
+                },
+                "production": {
+                    "Host": "eval.ai",
+                    "Settings": "settings.prod",
+                },
+            },
+        )
+        # Nothing else may depend on which of the two it is.
+        self.assertNotIn("Conditions", self.template)
+        for name in ("server.yaml", "start-server.sh", "compose.yml"):
+            text = (FOLDER / name).read_text().split("\nResources:\n")[-1]
+            code = "\n".join(
+                line
+                for line in text.splitlines()
+                if not line.lstrip().startswith("#")
+            )
+            self.assertNotRegex(code, r"staging|production|(?<!/)eval\.ai\b")
 
     def test_secrets_folder_exists_before_the_container_runtime(self):
         # containerd does not see folders added to /run after it starts.

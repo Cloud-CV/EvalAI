@@ -83,6 +83,48 @@ class TestProductionServerSettings(SimpleTestCase):
                 self.assertEqual(prod.REST_FRAMEWORK["NUM_PROXIES"], expected)
 
 
+class TestStagingMatchesProduction(SimpleTestCase):
+    """What works on staging must be what production will run."""
+
+    NAMES = (
+        (
+            "staging-evalai.cloudcv.org evalai-staging.cloudcv.org",
+            "evalapi.cloudcv.org evalai.cloudcv.org",
+        ),
+        ("staging.eval.ai", "eval.ai"),
+        ("STAGING_", "PRODUCTION_"),
+        ("staging", "production"),
+    )
+
+    def test_files_differ_only_in_names(self):
+        for path in (
+            "docker-compose-{}.yml",
+            "docker/prod/nodejs/nginx_{}.conf",
+        ):
+            with self.subTest(path=path):
+                staging = (ROOT / path.format("staging")).read_text()
+                for name, production_name in self.NAMES:
+                    staging = staging.replace(name, production_name)
+                self.assertEqual(
+                    staging, (ROOT / path.format("production")).read_text()
+                )
+
+    def test_settings_differ_only_in_names(self):
+        prod = importlib.import_module("settings.prod")
+        staging = importlib.import_module("settings.staging")
+        different = {
+            name
+            for name in dir(prod)
+            if name[0].isupper()
+            and name.isupper()
+            and getattr(staging, name) != getattr(prod, name)
+        }
+        self.assertLessEqual(
+            different,
+            {"ALLOWED_HOSTS", "AWS_SES_MESSAGE_TAGS", "CORS_ORIGIN_WHITELIST"},
+        )
+
+
 class TestProductionContainers(SimpleTestCase):
     def setUp(self):
         self.services = yaml.safe_load(
