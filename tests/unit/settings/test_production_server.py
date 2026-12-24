@@ -18,7 +18,7 @@ OPTIONAL = (
 )
 
 
-class TestProductionServerSettings(SimpleTestCase):
+class _ReloadsSettings(SimpleTestCase):
     @contextmanager
     def _environment(self, **overrides):
         # settings.prod refuses to import without a real SECRET_KEY.
@@ -37,13 +37,21 @@ class TestProductionServerSettings(SimpleTestCase):
             importlib.reload(importlib.import_module("settings.common"))
             return importlib.reload(importlib.import_module("settings.prod"))
 
+    def _reload_staging(self):
+        # Reload settings.prod first: staging copies what it holds.
+        with self._environment():
+            return importlib.reload(
+                importlib.import_module("settings.staging")
+            )
+
     def tearDown(self):
         # The reloads mutate module state that outlives the test.
         self._reload_prod()
-        with self._environment():
-            importlib.reload(importlib.import_module("settings.staging"))
+        self._reload_staging()
         importlib.reload(importlib.import_module("settings.common"))
 
+
+class TestProductionServerSettings(_ReloadsSettings):
     def test_without_keys_every_client_uses_the_server_role(self):
         for keys in (
             {},
@@ -83,7 +91,7 @@ class TestProductionServerSettings(SimpleTestCase):
                 self.assertEqual(prod.REST_FRAMEWORK["NUM_PROXIES"], expected)
 
 
-class TestStagingMatchesProduction(SimpleTestCase):
+class TestStagingMatchesProduction(_ReloadsSettings):
     """What works on staging must be what production will run."""
 
     NAMES = (
@@ -110,8 +118,8 @@ class TestStagingMatchesProduction(SimpleTestCase):
                 )
 
     def test_settings_differ_only_in_names(self):
-        prod = importlib.import_module("settings.prod")
-        staging = importlib.import_module("settings.staging")
+        prod = self._reload_prod()
+        staging = self._reload_staging()
         different = {
             name
             for name in dir(prod)

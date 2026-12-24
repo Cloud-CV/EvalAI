@@ -132,7 +132,12 @@ class TestServerTemplate(unittest.TestCase):
         )
         # Nothing else may depend on which of the two it is.
         self.assertNotIn("Conditions", self.template)
-        for name in ("server.yaml", "start-server.sh", "compose.yml"):
+        for name in (
+            "server.yaml",
+            "start-server.sh",
+            "block-secrets.sh",
+            "compose.yml",
+        ):
             text = (FOLDER / name).read_text().split("\nResources:\n")[-1]
             code = "\n".join(
                 line
@@ -140,6 +145,22 @@ class TestServerTemplate(unittest.TestCase):
                 if not line.lstrip().startswith("#")
             )
             self.assertNotRegex(code, r"staging|production|(?<!/)eval\.ai\b")
+
+    def test_start_scripts_choose_nothing_by_environment(self):
+        # Each script falls back to smaller values on staging. compose.yml must
+        # set every one of them.
+        compose = yaml.safe_load((FOLDER / "compose.yml").read_text())
+        for service in ("django", "celery"):
+            script = FOLDER.parents[1] / (
+                "docker/prod/%s/container-start.sh" % service
+            )
+            chosen = set(
+                re.findall(r'if \[ -z "\$(\w+)" \]', script.read_text())
+            )
+            environment = compose["services"][service]["environment"]
+            with self.subTest(service=service):
+                self.assertTrue(chosen)
+                self.assertLessEqual(chosen, set(environment))
 
     def test_secrets_folder_exists_before_the_container_runtime(self):
         # containerd does not see folders added to /run after it starts.

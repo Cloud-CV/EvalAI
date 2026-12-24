@@ -55,16 +55,11 @@ secret() {
 } | python3 -I "$here/runtime_env.py" "$secrets"
 chown -R evalai-run: "$secrets"
 
-# Containers use the server's role, which can read every secret above. Keep them
-# away from Secrets Manager, so that only Django has the recovery token. Their
-# traffic leaves the server as evalai-run.
 stage=ISOLATION
-mapfile -t addresses < <(getent ahostsv4 \
-    "secretsmanager.$AWS_DEFAULT_REGION.amazonaws.com" | awk '{print $1}' | sort -u)
-[[ ${#addresses[@]} -gt 0 ]]
-for address in "${addresses[@]}"; do
-    iptables -w 5 -I OUTPUT -d "$address" -m owner --uid-owner evalai-run -j REJECT
-done
+bash "$here/block-secrets.sh"
+systemd-run --quiet --unit=evalai-block-secrets --on-active=60 --on-unit-active=60 \
+    --timer-property=AccuracySec=5 --setenv=AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
+    /bin/bash "$here/block-secrets.sh"
 
 stage=IMAGES
 for image in "$FRONTEND_IMAGE" "$CACHE_IMAGE"; do

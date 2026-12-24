@@ -20,10 +20,11 @@ bucket, secrets and accounts. Use the same `InstanceType`, `ServerCount` and
 |---|---|
 | `server.yaml` | CloudFormation: server settings, Auto Scaling group, target group, firewall rules and permissions |
 | `start-server.sh` | Runs on a new server: reads the secrets, checks the database, starts the website |
+| `block-secrets.sh` | Keeps the containers away from Secrets Manager |
 | `compose.yml` | The four containers on a server |
 | `runtime_env.py` | Turns the secrets into settings for the containers |
 
-The last three are read from the backend image, so they always match the release.
+All but the first are read from the backend image, so they always match the release.
 
 ## Before the first server
 
@@ -42,10 +43,10 @@ The last three are read from the backend image, so they always match the release
 5. **Database** that accepts `DatabaseClientGroupId`, with migrations applied and
    a web login that can read `django_migrations`.
 
-Containers share the server's role, so each server blocks them from the Secrets
-Manager addresses it finds at startup. An endpoint keeps its addresses, but adding
-a subnet or replacing the endpoint brings new ones. Replace the servers right
-after a change like that.
+Containers share the server's role, so each server blocks them from the addresses
+of Secrets Manager. It looks the addresses up again every minute, because adding a
+subnet to the endpoint or replacing it brings new ones. For up to a minute after a
+change like that, a container could reach a new address.
 
 ## Not covered yet
 

@@ -34,7 +34,11 @@ x-app: &app
     MEMCACHED_LOCATION: "${MEMCACHED_LOCATION:?}"
     RDS_SSL_ROOT_CERT: /run/evalai/rds-ca.pem
     TRUSTED_PROXY_COUNT: "${TRUSTED_PROXY_COUNT:?}"
-    # Otherwise staging runs one process and production three.
+    # Without these, the containers' start scripts give staging less than
+    # production.
+    CELERY_CONCURRENCY: "2"
+    CELERY_MAX_MEMORY_PER_CHILD: "600000"
+    CELERY_MAX_TASKS_PER_CHILD: "200"
     UWSGI_PROCESSES: "3"
     # Scoring workers, from deploy/scoring. Without a role the website refuses
     # to start any. Without CLUSTER it would use production's old cluster.
