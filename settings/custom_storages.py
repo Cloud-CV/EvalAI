@@ -1,4 +1,6 @@
-from storages.backends.s3boto import S3BotoStorage
+import io
+
+from storages.backends.s3boto3 import S3Boto3Storage
 
 from .prod import MEDIAFILES_LOCATION, STATICFILES_LOCATION
 
@@ -6,11 +8,35 @@ from .prod import MEDIAFILES_LOCATION, STATICFILES_LOCATION
 # different directories
 
 
-class StaticStorage(S3BotoStorage):
+class _KeepOpen:
+    """Pass a file to boto3 without letting it close the file."""
+
+    def __init__(self, content):
+        self._content = content
+
+    def __getattr__(self, name):
+        return getattr(self._content, name)
+
+    def close(self):
+        pass
+
+
+class S3Storage(S3Boto3Storage):
+    def _save_content(self, obj, content, parameters):
+        # boto3 uploads only bytes, but Django also stores text.
+        if isinstance(content, io.TextIOBase):
+            content.seek(0)
+            content = io.BytesIO(content.read().encode("utf-8"))
+        # boto3 closes a file once it has uploaded it. The caller still owns
+        # the file, and may read it again or save it a second time.
+        super()._save_content(obj, _KeepOpen(content), parameters)
+
+
+class StaticStorage(S3Storage):
     location = STATICFILES_LOCATION
 
 
-class MediaStorage(S3BotoStorage):
+class MediaStorage(S3Storage):
     location = MEDIAFILES_LOCATION
 
 
@@ -25,9 +51,9 @@ class SubmissionStorage(MediaStorage):
     def url(self, name):
         return super().url(
             name,
-            response_headers={
-                "response-content-disposition": "attachment",
-                "response-content-type": "application/octet-stream",
-                "response-cache-control": "private, no-store",
+            parameters={
+                "ResponseContentDisposition": "attachment",
+                "ResponseContentType": "application/octet-stream",
+                "ResponseCacheControl": "private, no-store",
             },
         )

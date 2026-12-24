@@ -163,3 +163,6 @@ static/
 # Note: ssl/ is needed for production builds (copied from S3 in push.sh before building)
 # Commented out to allow SSL files in production builds
 # ssl/
+
+# The dedicated private staging builds use Dockerfile-specific allowlists.
+private_staging/

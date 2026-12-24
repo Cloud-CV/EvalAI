@@ -467,7 +467,7 @@ service_definition = """
             'securityGroups': [
                 "{SUBNET_SECURITY_GROUP}",
             ],
-            "assignPublicIp": "ENABLED"
+            "assignPublicIp": "{assign_public_ip}"
         }}
     }},
     "schedulingStrategy":"REPLICA",

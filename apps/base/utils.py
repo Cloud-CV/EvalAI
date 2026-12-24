@@ -398,8 +398,10 @@ def _get_sqs_resource_and_queue_name(queue_name, challenge=None):
             sqs = boto3.resource(
                 "sqs",
                 region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
-                aws_secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY"),
-                aws_access_key_id=os.environ.get("AWS_ACCESS_KEY_ID"),
+                # Without keys, boto3 uses the server's IAM role.
+                aws_secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY")
+                or None,
+                aws_access_key_id=os.environ.get("AWS_ACCESS_KEY_ID") or None,
             )
 
     if queue_name == "":

@@ -105,6 +105,11 @@ from django.db import DatabaseError
 from django.test import override_settings
 from hosts.models import ChallengeHostTeam
 
+PERMANENT_KEYS = {
+    "AWS_ACCESS_KEY_ID": "access_key",
+    "AWS_SECRET_ACCESS_KEY": "secret_key",
+}
+
 
 class AWSUtilsTestCase(TestCase):
     @mock.patch("challenges.models.ChallengeEvaluationCluster.objects.get")
@@ -228,6 +233,31 @@ class TestCreateServiceByChallengePk:
         assert mock_challenge.workers == 1
         mock_auto_scaling.assert_called_once_with(mock_challenge)
         mock_schedule.assert_called_once_with(mock_challenge)
+
+    @pytest.mark.parametrize("spot", [False, True])
+    def test_workers_can_stay_off_public_addresses(
+        self, mock_client, mock_challenge, client_token, spot
+    ):
+        mock_challenge.workers = None
+        mock_challenge.task_def_arn = "valid_task_def_arn"
+        mock_challenge.use_fargate_spot = spot
+        mock_challenge.fargate_spot_weight = 1
+        mock_challenge.fargate_weight = 0
+
+        with patch.multiple(
+            aws_utils,
+            WORKER_ASSIGN_PUBLIC_IP="DISABLED",
+            setup_auto_scaling_for_service=MagicMock(),
+            schedule_challenge_cleanup=MagicMock(),
+        ):
+            create_service_by_challenge_pk(
+                mock_client, mock_challenge, client_token
+            )
+
+        network = mock_client.create_service.call_args.kwargs[
+            "networkConfiguration"
+        ]["awsvpcConfiguration"]
+        assert network["assignPublicIp"] == "DISABLED"
 
     def test_create_service_client_error(
         self, mock_client, mock_challenge, client_token
@@ -4780,7 +4810,7 @@ class TestRegisterTaskDefByChallengePk:
             "{'family': 'test'}"
         )
 
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4829,7 +4859,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4860,7 +4890,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_challenge.ephemeral_storage = 21
 
         mock_cluster_get.side_effect = ChallengeEvaluationCluster.DoesNotExist
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         response = register_task_def_by_challenge_pk(
             mock_client, "queue", mock_challenge
@@ -4920,7 +4950,7 @@ class TestRegisterTaskDefByChallengePk:
             "{'family': 'test'}"
         )
 
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4977,7 +5007,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -5042,7 +5072,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7526,7 +7556,7 @@ class TestWorkerImageHelpers(TestCase):
             worker_memory=2048,
             ephemeral_storage=21,
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'queue'}"
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7567,7 +7597,7 @@ class TestWorkerImageHelpers(TestCase):
             efs_id="efs",
         )
         mock_jwt_get.return_value = MagicMock(refresh_token="token")
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'queue'}"
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7611,7 +7641,7 @@ class TestWorkerImageHelpers(TestCase):
             efs_id="efs",
         )
         mock_jwt_get.return_value = MagicMock(refresh_token="token")
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_code_upload_container.format.return_value = "{}"
         mock_submission_container.format.return_value = "{}"
         mock_task_definition.format.return_value = "{'family': 'queue'}"
@@ -7972,7 +8002,7 @@ class TestWorkerImageHelpers(TestCase):
             worker_memory=2048,
             ephemeral_storage=21,
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'ecs-safe'}"
 
         with patch(
@@ -11104,3 +11134,122 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         self.assertEqual(kwargs["configured_instance_types"], ["g4dn.xlarge"])
         # Spot submissions still run without the fallback.
         mock_request_start.assert_called_once_with(self.challenge.pk)
+
+
+class TestWorkersWithoutPermanentKeys(TestCase):
+    """A server that uses its IAM role has no keys to copy into a worker."""
+
+    NO_KEYS = {"AWS_ACCESS_KEY_ID": None, "AWS_SECRET_ACCESS_KEY": None}
+
+    def build(self, challenge_keys, evalai_keys, **fields):
+        challenge = MagicMock(pk=1, **fields)
+        with patch.dict(
+            "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}
+        ), patch.dict(aws_utils.aws_keys, evalai_keys), patch(
+            "challenges.utils.get_aws_credentials_for_challenge",
+            return_value=challenge_keys,
+        ):
+            return build_task_definition_dict(
+                challenge, "queue", image_settings={}
+            )
+
+    def test_no_worker_definition_is_built(self):
+        task_def, error = self.build(
+            self.NO_KEYS, self.NO_KEYS, is_docker_based=False
+        )
+
+        self.assertIsNone(task_def)
+        self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def test_host_keys_do_not_stand_in_for_evalai_keys(self):
+        _, error = self.build(
+            PERMANENT_KEYS,
+            self.NO_KEYS,
+            is_docker_based=True,
+            is_static_dataset_code_upload=True,
+        )
+
+        self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def build_with_role(self, role="role-arn", secret="secret-arn", **fields):
+        with patch.multiple(
+            aws_utils, WORKER_TASK_ROLE_ARN=role, WORKER_SECRET_ARN=secret
+        ), patch.dict(
+            aws_utils.COMMON_SETTINGS_DICT,
+            RDS_USERNAME="site-login",
+            # A quote would end the string in the definition's template.
+            RDS_PASSWORD='site-"password',
+            SECRET_KEY="site-signing-key",
+            EMAIL_HOST_USER="site-mail-user",
+            EMAIL_HOST_PASSWORD="site-mail-password",
+        ):
+            fields.setdefault("use_host_credentials", False)
+            fields.setdefault("use_host_sqs", False)
+            return self.build(
+                {**aws_utils.aws_keys, **PERMANENT_KEYS},
+                self.NO_KEYS,
+                is_docker_based=False,
+                worker_cpu_cores=512,
+                worker_memory=1024,
+                ephemeral_storage=21,
+                **fields,
+            )
+
+    def test_worker_with_a_role_gets_no_copied_credentials(self):
+        definition, error = self.build_with_role()
+
+        self.assertIsNone(error)
+        self.assertEqual(definition["taskRoleArn"], "role-arn")
+        (container,) = definition["containerDefinitions"]
+        self.assertEqual(
+            container["secrets"],
+            [
+                {"name": name, "valueFrom": f"secret-arn:{name}::"}
+                for name in ("RDS_USERNAME", "RDS_PASSWORD", "SECRET_KEY")
+            ],
+        )
+        environment = {v["name"]: v["value"] for v in container["environment"]}
+        # ECS rejects a name that is in both lists.
+        self.assertFalse(
+            set(environment) & {v["name"] for v in container["secrets"]}
+        )
+        self.assertNotIn("AWS_ACCESS_KEY_ID", environment)
+        # Nor can it queue work for the website.
+        self.assertNotIn("CELERY_QUEUE_NAME", environment)
+        self.assertEqual(environment["WORKER_HAS_OWN_ROLE"], "1")
+        self.assertNotIn("site-", json.dumps(definition))
+        self.assertNotIn(
+            PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"], json.dumps(definition)
+        )
+
+    def test_worker_with_a_role_logs_where_its_role_allows(self):
+        with patch.dict(aws_utils.aws_keys, AWS_REGION="eu-west-1"):
+            definition, _ = self.build_with_role()
+
+        (container,) = definition["containerDefinitions"]
+        self.assertEqual(
+            container["logConfiguration"]["options"]["awslogs-region"],
+            "eu-west-1",
+        )
+
+    def test_incomplete_role_settings_are_refused(self):
+        for settings_ in (
+            {"role": ""},
+            {"secret": ""},
+            {"use_host_credentials": True},
+            {"use_host_sqs": True},
+        ):
+            with self.subTest(settings_):
+                definition, error = self.build_with_role(**settings_)
+                self.assertIsNone(definition)
+                self.assertEqual(
+                    error["Error"], aws_utils.WORKER_ROLE_UNUSABLE
+                )
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_no_ec2_worker_is_started(self, mock_client):
+        with patch.dict(aws_utils.aws_keys, self.NO_KEYS):
+            result = create_ec2_instance(MagicMock(ec2_instance_id=""))
+
+        self.assertEqual(result, {"error": aws_utils.WORKER_KEYS_MISSING})
+        mock_client.assert_not_called()
