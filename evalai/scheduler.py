@@ -21,6 +21,15 @@ class OneServerScheduler(PersistentScheduler):
     would send every task. The one holding a PostgreSQL advisory lock sends
     them and the others wait. PostgreSQL drops the lock when its holder's
     connection ends, so when a server stops, another takes over.
+
+    A periodic task must tolerate running twice, or early:
+
+    - Celery sends at most one task per tick, so the lock is checked before
+      each. A server that loses it between the check and the send can still
+      repeat that one task.
+    - A server that takes over does not know when the last one sent a task,
+      so it sends each overdue task at once. Waiting a full interval instead
+      could skip a task that was never sent.
     """
 
     _lock_connection = None

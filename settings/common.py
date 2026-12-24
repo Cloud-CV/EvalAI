@@ -264,7 +264,8 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 }
 
 # Celery Beat schedule: periodic tasks. Beat runs inside the celery worker
-# (docker/prod/celery/container-start.sh), which also runs them.
+# (docker/prod/celery/container-start.sh), which also runs them. A task here
+# must be safe to run twice, or early: see evalai/scheduler.py.
 #
 # Beat did not run in production until this schedule was first loaded, so a
 # task written for it never ran, and it would act on everything since on its

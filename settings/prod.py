@@ -261,9 +261,9 @@ CACHES["default"]["LOCATION"] = _memcached_location  # noqa: F405
 # appends to X-Forwarded-For. Use the address the load balancer saw, so a
 # client cannot choose its own identity for the per-IP rate limits by
 # sending an X-Forwarded-For header of its own.
-# Behind CloudFront there are three. The number must match the real path: too
-# low and every visitor shares CloudFront's address, too high and a client can
-# choose its own again.
+# Behind CloudFront there are three. The number must match every path a client
+# can take: too low and visitors share CloudFront's address, too high and a
+# client that reaches the load balancer directly can choose its own again.
 REST_FRAMEWORK = {
     **REST_FRAMEWORK,  # noqa: F405
     "NUM_PROXIES": int(os.environ.get("TRUSTED_PROXY_COUNT") or 2),
