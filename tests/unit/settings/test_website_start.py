@@ -176,6 +176,14 @@ class TestServerTemplate(unittest.TestCase):
             self.user_data.index("containerd-rootless.sh"),
         )
 
+    def test_servers_can_open_only_https_connections(self):
+        group = self.template["Resources"]["ServerGroup"]["Properties"]
+        (rule,) = group["SecurityGroupEgress"]
+        self.assertEqual(
+            (rule["IpProtocol"], rule["FromPort"], rule["ToPort"]),
+            ("tcp", 443, 443),
+        )
+
     def test_only_signed_links_work_outside_the_network(self):
         policy = self.template["Resources"]["ServerPolicy"]["Properties"]
         outside = [

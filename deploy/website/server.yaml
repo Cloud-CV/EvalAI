@@ -113,14 +113,14 @@ Resources:
           ToPort: 8080
           SourceSecurityGroupId: !Ref LoadBalancerGroupId
           Description: The load balancer
-      # Without a rule of its own a group may connect anywhere. The two client
-      # groups allow the database and the AWS endpoints.
+      # The two client groups allow the database and the AWS endpoints. This rule
+      # does nothing until the private subnets have a route to a NAT gateway.
       SecurityGroupEgress:
-        - IpProtocol: icmp
-          FromPort: -1
-          ToPort: -1
-          CidrIp: 127.0.0.1/32
-          Description: Nothing beyond the client groups
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to the internet, through a NAT gateway
 
   TargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup

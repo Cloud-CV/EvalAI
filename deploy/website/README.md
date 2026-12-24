@@ -44,6 +44,23 @@ All but the first are read from the backend image, so they always match the rele
 5. **Database** that accepts `DatabaseClientGroupId`, with migrations applied and
    a web login that can read `django_migrations`.
 
+### Internet access
+
+The servers have no public address. To reach the internet they need a NAT gateway
+in a public subnet, and a route to it from their private ones. Without it the
+website runs, but these do not work:
+
+- Starting scoring workers, which needs ECS, Application Auto Scaling and
+  CloudWatch. Private endpoints for `ecs`, `application-autoscaling` and
+  `monitoring` also do.
+- Slack, Sentry, emails whose template is in SendGrid, and submissions by link.
+
+Only HTTPS on port 443 can leave, so links that start with `http://` fail. The
+role's secrets stay closed to the containers, because it cannot read them through
+an address outside this network.
+
+### Containers
+
 Containers share the server's role, which can read the secrets. So each server lets
 them reach only the private endpoints listed in `limit-containers.sh`, and Secrets
 Manager is not one of them. If you add a private endpoint for another service that
@@ -59,10 +76,9 @@ queue if those tasks should not run, then update the stack with `enabled`.
 
 ## Not covered yet
 
-- **Email templates.** `send_email` downloads each template from SendGrid. These
-  servers have no internet access, so those emails fail until the templates are
-  kept in this repository. Slack, Sentry and submissions by link also need the
-  internet.
+- **Email templates.** `send_email` downloads each template from SendGrid, so
+  those emails need [internet access](#internet-access) until the templates are
+  kept in this repository.
 - **Logs** stay on the server and are lost with it. Send them to CloudWatch before
   launch. Startup results are in the EC2 console output, as `EVALAI_SERVER_...`.
 - **Scoring workers** come from their own stack, `deploy/scoring`. Put its outputs
