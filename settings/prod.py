@@ -175,11 +175,28 @@ DATABASES = {
     }
 }
 
+# With the RDS certificate bundle, only a server that proves it is the
+# database gets the password. Without it, libpq encrypts the connection when
+# the server offers to, but does not check who it is talking to.
+_rds_root_cert = os.environ.get("RDS_SSL_ROOT_CERT", "").strip()
+if _rds_root_cert:
+    DATABASES["default"]["OPTIONS"] = {
+        "sslmode": "verify-full",
+        "sslrootcert": _rds_root_cert,
+    }
+
 INSTALLED_APPS += ("storages",)  # noqa
 
 AWS_STORAGE_BUCKET_NAME = os.environ.get("AWS_STORAGE_BUCKET_NAME")
-AWS_ACCESS_KEY_ID = os.environ.get("AWS_ACCESS_KEY_ID")
-AWS_SECRET_ACCESS_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY")
+# Production servers have no permanent AWS keys. None makes boto3 look for
+# credentials itself, and it finds the temporary ones of the server's IAM role.
+# An empty value in an env file must count as unset, or it is sent as a key.
+AWS_ACCESS_KEY_ID = os.environ.get("AWS_ACCESS_KEY_ID") or None
+AWS_SECRET_ACCESS_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY") or None
+if not (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY):
+    # common.py puts the keys in this URL. kombu also uses boto3's own lookup
+    # when the URL has none.
+    CELERY_BROKER_URL = "sqs://"
 AWS_SES_REGION_NAME = os.environ.get("AWS_SES_REGION_NAME")
 AWS_SES_REGION_ENDPOINT = os.environ.get("AWS_SES_REGION_ENDPOINT")
 AWS_SES_CONFIGURATION_SET = os.environ.get("AWS_SES_CONFIGURATION_SET")
@@ -199,6 +216,11 @@ AWS_S3_CUSTOM_DOMAIN = (
     os.environ.get("AWS_S3_CUSTOM_DOMAIN", "").strip()
     or "%s.s3.amazonaws.com" % AWS_STORAGE_BUCKET_NAME
 )
+
+# Temporary credentials need the current signing method, which is tied to a
+# region. django-storages would otherwise sign download links the old way.
+AWS_S3_REGION_NAME = AWS_REGION  # noqa: F405
+AWS_S3_SIGNATURE_VERSION = "s3v4"
 
 # static files configuration on S3
 STATICFILES_LOCATION = "static"
@@ -239,7 +261,13 @@ CACHES["default"]["LOCATION"] = _memcached_location  # noqa: F405
 # appends to X-Forwarded-For. Use the address the load balancer saw, so a
 # client cannot choose its own identity for the per-IP rate limits by
 # sending an X-Forwarded-For header of its own.
-REST_FRAMEWORK = {**REST_FRAMEWORK, "NUM_PROXIES": 2}  # noqa: F405
+# Behind CloudFront there are three. The number must match every path a client
+# can take: too low and visitors share CloudFront's address, too high and a
+# client that reaches the load balancer directly can choose its own again.
+REST_FRAMEWORK = {
+    **REST_FRAMEWORK,  # noqa: F405
+    "NUM_PROXIES": int(os.environ.get("TRUSTED_PROXY_COUNT") or 2),
+}
 
 
 def _sentry_release():

@@ -115,8 +115,9 @@ def get_evalai_submission_worker_ecr_prefixes():
 
 aws_keys = {
     "AWS_ACCOUNT_ID": os.environ.get("AWS_ACCOUNT_ID", "x"),
-    "AWS_ACCESS_KEY_ID": os.environ.get("AWS_ACCESS_KEY_ID", "x"),
-    "AWS_SECRET_ACCESS_KEY": os.environ.get("AWS_SECRET_ACCESS_KEY", "x"),
+    # None makes boto3 use the server's IAM role.
+    "AWS_ACCESS_KEY_ID": os.environ.get("AWS_ACCESS_KEY_ID") or None,
+    "AWS_SECRET_ACCESS_KEY": os.environ.get("AWS_SECRET_ACCESS_KEY") or None,
     "AWS_REGION": os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
     "AWS_STORAGE_BUCKET_NAME": os.environ.get(
         "AWS_STORAGE_BUCKET_NAME", "evalai-s3-bucket"
@@ -426,6 +427,25 @@ def _guard_worker_change(change):
     return guarded
 
 
+WORKER_KEYS_MISSING = (
+    "This server has no permanent AWS keys to give to a scoring worker. "
+    "Workers need an IAM role of their own before they can be started here."
+)
+
+
+def _has_permanent_keys(*key_sets):
+    """
+    Whether every set has the keys a worker definition copies into itself.
+
+    A server that uses its IAM role has none, and formatting them anyway
+    would start a worker whose key is the word "None".
+    """
+    return all(
+        keys["AWS_ACCESS_KEY_ID"] and keys["AWS_SECRET_ACCESS_KEY"]
+        for keys in key_sets
+    )
+
+
 def build_task_definition_dict(
     challenge,
     queue_name,
@@ -481,6 +501,15 @@ def build_task_definition_dict(
         "CELERY_QUEUE_NAME": celery_queue_name,
     }
     challenge_aws_keys = get_aws_credentials_for_challenge(challenge.pk)
+    worker_key_sets = [challenge_aws_keys]
+    if challenge.is_docker_based and challenge.is_static_dataset_code_upload:
+        # Its submission container gets EvalAI's keys, not the challenge's.
+        worker_key_sets.append(aws_keys)
+    if not _has_permanent_keys(*worker_key_sets):
+        return None, {
+            "Error": WORKER_KEYS_MISSING,
+            "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.BAD_REQUEST},
+        }
 
     if challenge.is_docker_based:
         from .models import ChallengeEvaluationCluster
@@ -2431,6 +2460,8 @@ def create_ec2_instance(
             "error": f"Challenge {challenge.pk} has existing EC2 instance ID. "
             "Please ensure there is no existing associated instance before trying to create one."
         }
+    if not _has_permanent_keys(aws_keys):
+        return {"error": WORKER_KEYS_MISSING}
 
     ec2 = get_boto3_client("ec2", aws_keys)
 
