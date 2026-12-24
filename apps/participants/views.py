@@ -391,6 +391,12 @@ def delete_participant_from_team(request, participant_team_pk, participant_pk):
         response_data = {"error": "ParticipantTeam does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
+    if participant_team.created_by != request.user:
+        response_data = {
+            "error": "Sorry, you do not have permissions to remove this participant"
+        }
+        return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
+
     try:
         participant = Participant.objects.get(
             pk=participant_pk, team=participant_team
@@ -399,24 +405,14 @@ def delete_participant_from_team(request, participant_team_pk, participant_pk):
         response_data = {"error": "Participant does not exist"}
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
-    if participant_team.created_by == request.user:
-        if (
-            participant.user == request.user
-        ):  # when the user tries to remove himself
-            response_data = {
-                "error": "You are not allowed to remove yourself since you are admin. Please delete the team if you want to do so!"
-            }
-            return Response(
-                response_data, status=status.HTTP_406_NOT_ACCEPTABLE
-            )
-        else:
-            participant.delete()
-            return Response(status=status.HTTP_204_NO_CONTENT)
-    else:
+    if participant.user == request.user:
         response_data = {
-            "error": "Sorry, you do not have permissions to remove this participant"
+            "error": "You are not allowed to remove yourself since you are admin. Please delete the team if you want to do so!"
         }
-        return Response(response_data, status=status.HTTP_401_UNAUTHORIZED)
+        return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
+
+    participant.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @api_view(["GET"])
