@@ -13,8 +13,9 @@ That sets the site's address, its settings module and the names of its images an
 queues. Test each release on staging, then give production the same code.
 
 Only these differ: names and addresses, and each one's own network, database,
-bucket, secrets and accounts. Use the same `InstanceType`, `ServerCount` and
-`TrustedProxyCount` for both. If one needs a change to these files, both get it.
+bucket, secrets and accounts, and [the server they pay for](#server-size-and-price).
+Use the same `ServerCount` and `TrustedProxyCount` for both. If one needs a change
+to these files, both get it.
 Sentry records every request on staging and a tenth of them in production.
 
 | File | What it does |
@@ -26,6 +27,25 @@ Sentry records every request on staging and a tenth of them in production.
 | `runtime_env.py` | Turns the secrets into settings for the containers |
 
 All but the first are read from the backend image, so they always match the release.
+
+## Server size and price
+
+| | `InstanceType` | `ServerPricing` |
+|---|---|---|
+| Staging | `t3a.small`, 2 GB | `spot` |
+| Production | `t3a.medium`, 4 GB | `on-demand` |
+
+The template runs fewer web and background processes on the small server, so that
+they fit. Staging therefore shows whether a release works, but not whether
+production has enough memory for it.
+
+AWS can take a Spot server back at two minutes' notice. Auto Scaling starts a new
+one, and the site can be down until that one is ready. A background task that was
+running starts again on the new server, up to two hours later. Do not use `spot`
+for production.
+
+Before the first change to `t3a.small`, release images that include this section.
+Older ones ignore the smaller settings.
 
 ## Before the first server
 

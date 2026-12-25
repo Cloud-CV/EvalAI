@@ -34,12 +34,14 @@ x-app: &app
     MEMCACHED_LOCATION: "${MEMCACHED_LOCATION:?}"
     RDS_SSL_ROOT_CERT: /run/evalai/rds-ca.pem
     TRUSTED_PROXY_COUNT: "${TRUSTED_PROXY_COUNT:?}"
-    # Without these, staging would get less than production.
-    CELERY_CONCURRENCY: "2"
-    CELERY_MAX_MEMORY_PER_CHILD: "600000"
+    # server.yaml sets these to fit the server's memory. The values here are for
+    # t3a.medium, and keep a release working with a template from before that.
+    # Without them the start scripts would choose by environment.
+    CELERY_CONCURRENCY: "${CELERY_CONCURRENCY:-2}"
+    CELERY_MAX_MEMORY_PER_CHILD: "${CELERY_MAX_MEMORY_PER_CHILD:-600000}"
     CELERY_MAX_TASKS_PER_CHILD: "200"
     CHALLENGE_WORKER_LOG_RETENTION_DAYS: "90"
-    UWSGI_PROCESSES: "3"
+    UWSGI_PROCESSES: "${UWSGI_PROCESSES:-3}"
     # Scoring workers, from deploy/scoring. Without a role the website refuses
     # to start any. Without CLUSTER it would use production's old cluster.
     CLUSTER: "${CLUSTER:?}"
@@ -72,7 +74,7 @@ services:
     <<: *app
     command: ["sh", "/code/docker/prod/celery/container-start.sh"]
     env_file: [/run/evalai/app.env]
-    mem_limit: 1200m
+    mem_limit: "${CELERY_MEMORY_LIMIT:-1200m}"
     depends_on: [memcached]
 
   nodejs:

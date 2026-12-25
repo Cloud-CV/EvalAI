@@ -202,10 +202,51 @@ class TestServerTemplate(unittest.TestCase):
 
         self.assertEqual(refresh["Preferences"]["MinHealthyPercentage"], 100)
         self.assertEqual(servers["Properties"]["HealthCheckType"], "ELB")
+        policy = servers["Properties"]["MixedInstancesPolicy"]
         self.assertEqual(
-            servers["Properties"]["LaunchTemplate"]["Version"],
+            policy["LaunchTemplate"]["LaunchTemplateSpecification"]["Version"],
             "LaunchTemplate.LatestVersionNumber",
         )
+
+    def test_every_size_and_price_has_its_settings(self):
+        for name, parameter in (
+            ("Size", "InstanceType"),
+            ("Pricing", "ServerPricing"),
+        ):
+            with self.subTest(name):
+                choices = self.template["Mappings"][name]
+                self.assertEqual(
+                    set(choices),
+                    set(
+                        self.template["Parameters"][parameter]["AllowedValues"]
+                    ),
+                )
+                (_,) = {frozenset(values) for values in choices.values()}
+
+    def test_the_default_server_is_what_compose_assumes(self):
+        # A release may start with a template that does not set these yet.
+        parameters = self.template["Parameters"]
+        self.assertEqual(parameters["ServerPricing"]["Default"], "on-demand")
+        size = self.template["Mappings"]["Size"][
+            parameters["InstanceType"]["Default"]
+        ]
+        compose = (FOLDER / "compose.yml").read_text()
+        assumed = dict(re.findall(r"\$\{([A-Z_]+):-(\w+)\}", compose))
+        _, values = self.server["UserData"]["Fn::Base64"]
+        for variable, default in assumed.items():
+            with self.subTest(variable):
+                (name,) = re.findall(
+                    r"^%s=\$\{(\w+)\}$" % variable, self.user_data, re.M
+                )
+                self.assertEqual(values[name][0], "Size")
+                self.assertEqual(size[values[name][2]], default)
+        self.assertEqual(len(assumed), 4)
+
+    def test_a_new_price_replaces_the_server(self):
+        servers = self.template["Resources"]["Servers"]
+        refresh = servers["UpdatePolicy"]["AutoScalingInstanceRefresh"]
+
+        self.assertFalse(refresh["Preferences"]["SkipMatching"])
 
     def test_servers_are_private_and_need_metadata_tokens(self):
         (network,) = self.server["NetworkInterfaces"]
