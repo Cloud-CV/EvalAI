@@ -54,6 +54,11 @@
                     $rootScope.previousStateParams = requestedFile;
                     return;
                 }
+                if (response.status === 410) {
+                    // The file was deleted from storage.
+                    vm.unavailable = response.data.error;
+                    return;
+                }
                 vm.data = response.data;
                 $state.go('error-404');
                 $rootScope.notify('error', vm.data.error);

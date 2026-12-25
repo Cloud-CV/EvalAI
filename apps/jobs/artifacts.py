@@ -3,6 +3,7 @@
 import re
 from urllib.parse import urlencode
 
+from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
 from django.core.signing import Signer
 from django.urls import reverse
@@ -157,6 +158,27 @@ def resolve_artifact(params):
             return None, None
         field = matches[0]
     return submission, field
+
+
+def stored_file_missing(file):
+    """Return True only when storage confirms that the file is gone.
+
+    The S3 backend's exists() also returns False when S3 is busy or refuses
+    the request. A file must not be reported as deleted for those reasons.
+    """
+    bucket = getattr(file.storage, "bucket_name", None)
+    if not bucket:
+        return not file.storage.exists(file.name)
+    try:
+        file.storage.connection.meta.client.head_object(
+            Bucket=bucket, Key=get_submission_artifact_s3_key(file.name)
+        )
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        return code in {"404", "NotFound", "NoSuchKey"}
+    except BotoCoreError:
+        pass
+    return False
 
 
 def filtered_log(submission, field):

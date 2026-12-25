@@ -595,6 +595,7 @@
             url: "/web/submission-files?bucket&key&submission&field",
             controller: "SubmissionFilesCtrl",
             controllerAs: "submission_files",
+            templateUrl: baseUrl + "/web/submission-file.html",
             authenticate: true
         };
 
