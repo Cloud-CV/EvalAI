@@ -97,6 +97,10 @@ and let these through in the endpoints' policies:
 
 ## Not covered
 
-Code-upload challenges, EC2 workers, and challenges that use their host's AWS
-keys. They still need permanent keys, and the website refuses to start them
-without any.
+EC2 workers, prediction challenges that use their host's AWS keys, and
+code-upload challenges whose cluster is in EvalAI's own account. They still need
+permanent keys, and the website refuses to start them without any.
+
+A code-upload challenge with its host's AWS keys works. The container that starts
+Jobs signs in to the host's cluster with those keys. If the challenge also has a
+static dataset, a second container scores the predictions with `WorkerRole`.

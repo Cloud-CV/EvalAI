@@ -15,7 +15,7 @@ from inspect import signature
 
 import botocore
 import yaml
-from accounts.models import JwtToken
+from accounts.saved_token import get_working_token
 from base.utils import get_boto3_client
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
@@ -453,8 +453,9 @@ WORKER_KEYS_MISSING = (
 
 
 WORKER_ROLE_UNUSABLE = (
-    "WORKER_TASK_ROLE_ARN and WORKER_SECRET_ARN must be set together, and a "
-    "challenge that uses its host's AWS keys cannot use them."
+    "WORKER_TASK_ROLE_ARN and WORKER_SECRET_ARN must be set together. They "
+    "cannot be used with a queue in the host's AWS account, or by a prediction "
+    "challenge that uses its host's AWS keys."
 )
 
 
@@ -466,10 +467,14 @@ def _without_credentials(values):
     }
 
 
-def _use_worker_role(definition):
-    """Give a prediction worker its own role and secret."""
+def _use_worker_role(definition, scoring_container):
+    """Give the container that scores predictions its own role and secret."""
     definition["taskRoleArn"] = WORKER_TASK_ROLE_ARN
     for container in definition["containerDefinitions"]:
+        # A static code-upload worker also has a container that starts Jobs. It
+        # signs in to the challenge's cluster with the challenge's own keys.
+        if container["name"] != scoring_container:
+            continue
         container["environment"] = [
             variable
             for variable in container["environment"]
@@ -559,24 +564,37 @@ def build_task_definition_dict(
         "CELERY_QUEUE_NAME": celery_queue_name,
     }
     challenge_aws_keys = get_aws_credentials_for_challenge(challenge.pk)
-    worker_key_sets = [challenge_aws_keys]
-    if challenge.is_docker_based and challenge.is_static_dataset_code_upload:
-        # Its submission container gets EvalAI's keys, not the challenge's.
-        worker_key_sets.append(aws_keys)
-    use_worker_role = not challenge.is_docker_based and bool(
-        WORKER_TASK_ROLE_ARN or WORKER_SECRET_ARN
+    # A static code-upload worker has two containers. One starts Jobs with the
+    # challenge's keys, and the other scores with EvalAI's.
+    scoring_aws_keys = (
+        aws_keys if challenge.is_docker_based else challenge_aws_keys
     )
+    scores_predictions = (
+        not challenge.is_docker_based
+        or challenge.is_static_dataset_code_upload
+    )
+    use_worker_role = bool(
+        scores_predictions and (WORKER_TASK_ROLE_ARN or WORKER_SECRET_ARN)
+    )
+    worker_key_sets = []
+    if challenge.is_docker_based:
+        worker_key_sets.append(challenge_aws_keys)
+    if scores_predictions and not use_worker_role:
+        worker_key_sets.append(scoring_aws_keys)
     problem = None
     if use_worker_role:
         if (
             not (WORKER_TASK_ROLE_ARN and WORKER_SECRET_ARN)
-            or challenge.use_host_credentials
             or challenge.use_host_sqs
+            or (
+                challenge.use_host_credentials
+                and not challenge.is_docker_based
+            )
         ):
             problem = WORKER_ROLE_UNUSABLE
         updated_settings = _without_credentials(updated_settings)
-        challenge_aws_keys = _without_credentials(challenge_aws_keys)
-    elif not _has_permanent_keys(*worker_key_sets):
+        scoring_aws_keys = _without_credentials(scoring_aws_keys)
+    if not problem and not _has_permanent_keys(*worker_key_sets):
         problem = WORKER_KEYS_MISSING
     if problem:
         return None, {
@@ -605,7 +623,7 @@ def build_task_definition_dict(
         cluster_endpoint = cluster_details.cluster_endpoint
         cluster_certificate = cluster_details.cluster_ssl
         efs_id = cluster_details.efs_id
-        token = JwtToken.objects.get(user=challenge.creator.created_by)
+        token = get_working_token(challenge.creator.created_by)
 
         if challenge.is_static_dataset_code_upload:
             code_upload_container = (
@@ -635,7 +653,7 @@ def build_task_definition_dict(
                     AWS_SES_REGION_NAME=AWS_SES_REGION_NAME,
                     AWS_SES_REGION_ENDPOINT=AWS_SES_REGION_ENDPOINT,
                     **updated_settings,
-                    **aws_keys,
+                    **scoring_aws_keys,
                 )
             )
             definition = task_definition_static_code_upload_worker.format(
@@ -681,12 +699,12 @@ def build_task_definition_dict(
             AWS_SES_REGION_NAME=AWS_SES_REGION_NAME,
             AWS_SES_REGION_ENDPOINT=AWS_SES_REGION_ENDPOINT,
             **updated_settings,
-            **challenge_aws_keys,
+            **scoring_aws_keys,
         )
 
     definition = load_aws_api_kwargs(definition)
     if use_worker_role:
-        definition = _use_worker_role(definition)
+        definition = _use_worker_role(definition, container_name)
     return definition, None
 
 

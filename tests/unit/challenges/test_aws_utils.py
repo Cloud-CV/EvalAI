@@ -4760,7 +4760,7 @@ class TestRegisterTaskDefByChallengePk:
 
         mock_set_log_group_retention.assert_not_called()
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -4822,7 +4822,7 @@ class TestRegisterTaskDefByChallengePk:
 
         assert "family" in response or "Error" in response
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.task_definition_code_upload_worker")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
@@ -4900,7 +4900,7 @@ class TestRegisterTaskDefByChallengePk:
             "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.BAD_REQUEST},
         }
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -4962,7 +4962,7 @@ class TestRegisterTaskDefByChallengePk:
 
         assert "family" in response or "Error" in response
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -5028,7 +5028,7 @@ class TestRegisterTaskDefByChallengePk:
         assert mock_challenge.task_def_arn == "arn:aws:ecs:task-def"
         mock_challenge.save.assert_called_once()
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -7538,7 +7538,7 @@ class TestWorkerImageHelpers(TestCase):
     @patch.dict(
         "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}, clear=False
     )
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
     @patch("challenges.aws_utils.task_definition")
@@ -7570,7 +7570,7 @@ class TestWorkerImageHelpers(TestCase):
     @patch.dict(
         "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}, clear=False
     )
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
     @patch("challenges.aws_utils.task_definition_code_upload_worker")
@@ -7610,7 +7610,7 @@ class TestWorkerImageHelpers(TestCase):
     @patch.dict(
         "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}, clear=False
     )
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
     @patch("challenges.aws_utils.task_definition_static_code_upload_worker")
@@ -11171,7 +11171,13 @@ class TestWorkersWithoutPermanentKeys(TestCase):
 
         self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
 
-    def build_with_role(self, role="role-arn", secret="secret-arn", **fields):
+    def build_with_role(
+        self,
+        role="role-arn",
+        secret="secret-arn",
+        challenge_keys=None,
+        **fields,
+    ):
         with patch.multiple(
             aws_utils, WORKER_TASK_ROLE_ARN=role, WORKER_SECRET_ARN=secret
         ), patch.dict(
@@ -11185,10 +11191,10 @@ class TestWorkersWithoutPermanentKeys(TestCase):
         ):
             fields.setdefault("use_host_credentials", False)
             fields.setdefault("use_host_sqs", False)
+            fields.setdefault("is_docker_based", False)
             return self.build(
-                {**aws_utils.aws_keys, **PERMANENT_KEYS},
+                challenge_keys or {**aws_utils.aws_keys, **PERMANENT_KEYS},
                 self.NO_KEYS,
-                is_docker_based=False,
                 worker_cpu_cores=512,
                 worker_memory=1024,
                 ephemeral_storage=21,
@@ -11245,6 +11251,90 @@ class TestWorkersWithoutPermanentKeys(TestCase):
                 self.assertEqual(
                     error["Error"], aws_utils.WORKER_ROLE_UNUSABLE
                 )
+
+    def build_code_upload(self, challenge_keys, static=True, **fields):
+        """Build it on a server whose scoring workers have their own role."""
+        cluster = MagicMock(
+            cluster_endpoint="endpoint", cluster_ssl="ssl", efs_id="efs"
+        )
+        cluster.name = "cluster"
+        with patch(
+            "challenges.models.ChallengeEvaluationCluster.objects.get",
+            return_value=cluster,
+        ), patch(
+            "challenges.aws_utils.get_working_token",
+            return_value=MagicMock(refresh_token="host-token"),
+        ):
+            return self.build_with_role(
+                challenge_keys=challenge_keys,
+                is_docker_based=True,
+                is_static_dataset_code_upload=static,
+                **fields,
+            )
+
+    def test_static_code_upload_scores_with_the_worker_role(self):
+        host_keys = {**aws_utils.aws_keys, **PERMANENT_KEYS}
+        definition, error = self.build_code_upload(
+            host_keys, use_host_credentials=True
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(definition["taskRoleArn"], "role-arn")
+        launcher, scorer = definition["containerDefinitions"]
+        self.assertEqual(launcher["name"], "code_upload_worker_queue")
+        self.assertEqual(scorer["name"], "worker_queue")
+
+        # Only the container that starts Jobs can use the cluster.
+        environment = {v["name"]: v["value"] for v in launcher["environment"]}
+        self.assertEqual(
+            environment["AWS_SECRET_ACCESS_KEY"],
+            PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"],
+        )
+        self.assertNotIn("secrets", launcher)
+        self.assertNotIn(
+            PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"], json.dumps(scorer)
+        )
+        self.assertNotIn("host-token", json.dumps(scorer))
+
+        environment = {v["name"]: v["value"] for v in scorer["environment"]}
+        self.assertNotIn("AWS_ACCESS_KEY_ID", environment)
+        self.assertNotIn("CELERY_QUEUE_NAME", environment)
+        self.assertEqual(environment["WORKER_HAS_OWN_ROLE"], "1")
+        self.assertEqual(
+            [v["name"] for v in scorer["secrets"]],
+            ["RDS_USERNAME", "RDS_PASSWORD", "SECRET_KEY"],
+        )
+        self.assertNotIn("site-", json.dumps(definition))
+
+    def test_code_upload_still_needs_keys_for_its_cluster(self):
+        for static in (True, False):
+            with self.subTest(static=static):
+                definition, error = self.build_code_upload(
+                    self.NO_KEYS, static=static
+                )
+                self.assertIsNone(definition)
+                self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def test_code_upload_without_scoring_gets_no_role(self):
+        definition, error = self.build_code_upload(
+            {**aws_utils.aws_keys, **PERMANENT_KEYS},
+            static=False,
+            use_host_credentials=True,
+        )
+
+        self.assertIsNone(error)
+        self.assertNotIn("taskRoleArn", definition)
+        (launcher,) = definition["containerDefinitions"]
+        self.assertNotIn("secrets", launcher)
+        self.assertNotIn("site-", json.dumps(definition))
+
+    def test_static_code_upload_with_a_host_queue_is_refused(self):
+        definition, error = self.build_code_upload(
+            {**aws_utils.aws_keys, **PERMANENT_KEYS}, use_host_sqs=True
+        )
+
+        self.assertIsNone(definition)
+        self.assertEqual(error["Error"], aws_utils.WORKER_ROLE_UNUSABLE)
 
     @patch("challenges.aws_utils.get_boto3_client")
     def test_no_ec2_worker_is_started(self, mock_client):
