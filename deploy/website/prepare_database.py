@@ -27,10 +27,10 @@ def manage(*arguments):
     )
 
 
-def let_website_use_tables(cursor, login):
+def let_website_use_tables(cursor, name):
     """The website reads and writes rows. It cannot change tables, or the
     record of which migrations ran."""
-    login = sql.Identifier(login)
+    login = sql.Identifier(name)
     for statement in (
         "GRANT SELECT, INSERT, UPDATE, DELETE"
         " ON ALL TABLES IN SCHEMA public TO {}",
@@ -39,6 +39,13 @@ def let_website_use_tables(cursor, login):
         "REVOKE ALL ON SEQUENCE django_migrations_id_seq FROM {}",
     ):
         cursor.execute(sql.SQL(statement).format(login))
+    # Taking it back does nothing for a login that owns the tables.
+    cursor.execute(
+        "SELECT has_table_privilege(%s, 'django_migrations', 'UPDATE')",
+        [name],
+    )
+    if cursor.fetchone()[0]:
+        raise SystemExit("%s must not own the tables." % name)
 
 
 def let_workers_use_tables(cursor):
@@ -56,12 +63,21 @@ def let_workers_use_tables(cursor):
 
 
 def forget_workers(cursor):
-    """Without this the website looks for workers that no longer exist. It
-    creates new ones when a challenge's workers are started."""
+    """Start as a site that never had workers. Without this the website looks for
+    workers that no longer exist, and starts new ones from the images that the
+    last release was checked with, or not at all."""
     cursor.execute(
         "UPDATE challenge SET workers = NULL, task_def_arn = ''"
         " WHERE workers IS NOT NULL OR coalesce(task_def_arn, '') <> ''"
     )
+    for table in (
+        "challenges_verifiedworker",
+        "challenges_workerdeployment",
+        "challenges_pendingworkerrollout",
+        "challenges_pendingworkerstart",
+        "challenges_workerrecovery",
+    ):
+        cursor.execute("DELETE FROM " + table)
 
 
 def main():

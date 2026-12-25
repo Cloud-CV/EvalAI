@@ -17,8 +17,8 @@ jobs:
     name: Set the timer
     if: >-
       github.repository == 'Cloud-CV/EvalAI' &&
-      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/staging') &&
-      vars.STAGING_RELEASE_ROLE_ARN != ''
+      github.ref == 'refs/heads/master' &&
+      vars.STAGING_TIMER_ROLE_ARN != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -27,7 +27,7 @@ jobs:
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ vars.STAGING_RELEASE_ROLE_ARN }}
+          role-to-assume: ${{ vars.STAGING_TIMER_ROLE_ARN }}
           role-session-name: evalai-staging-timer-${{ github.run_id }}
           role-duration-seconds: 900
           aws-region: us-east-1
@@ -63,5 +63,5 @@ jobs:
             fi
             break
           done
-          echo "::error::Staging is not on. Push to the staging branch to turn it on."
+          echo "::error::Staging is not on, or is still starting. A push to the staging branch turns it on."
           exit 1

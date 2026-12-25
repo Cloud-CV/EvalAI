@@ -144,22 +144,18 @@ class TestStagingSwitch(SimpleTestCase):
             ]
             self.assertEqual(set(used), set(given), name)
 
-    def test_the_off_time_is_set_before_anything_is_created(self):
+    def test_the_off_time_is_set_before_anything_changes(self):
         states = self.switch["States"]
-        (on,) = states["OnOrOff"]["Choices"]
-        self.assertIn("turn = 'on'", on["Condition"])
-        self.assertEqual(on["Next"], "SetOffTime")
-        self.assertEqual(on["Assign"]["then"], "begin")
+        self.assertEqual(states["StopOlderRuns"]["Next"], "Begin")
+        self.assertEqual(states["Begin"]["Next"], "SetOffTime")
+        self.assertEqual(states["Begin"]["Assign"]["then"], "begin")
         begin = states["AfterOffTime"]["Choices"][0]
         self.assertIn("'begin'", begin["Condition"])
         # Everything that creates or deletes comes after this one.
         self.assertEqual(begin["Next"], "StopServer")
-        before = {"Which", "StopOlderRuns", "OnOrOff"}
         for name, state in states.items():
             if "StopServer" in next_states(state):
-                self.assertIn(name, {"OnOrOff", "AfterOffTime"})
-            if name in before:
-                self.assertNotIn("TurnOn", next_states(state))
+                self.assertEqual(name, "AfterOffTime")
 
     def test_it_turns_off_after_half_an_hour_even_when_it_failed(self):
         state = self.switch["States"]["TurnOn"]
@@ -175,8 +171,26 @@ class TestStagingSwitch(SimpleTestCase):
         timer = self.resources["Timer"]["Properties"]
         moved = self.switch["States"]["SetOffTime"]["Arguments"]
         self.assertEqual(timer["Name"], moved["Name"])
-        self.assertEqual(json.loads(timer["Target"]["Input"]), {"turn": "off"})
         self.assertEqual(timer["Target"]["Input"], moved["Target"]["Input"])
+        turn = json.loads(timer["Target"]["Input"])["turn"]
+        used = self.switch["States"]["Which"]["Choices"][0]["Condition"]
+        self.assertIn(f"'{turn}'", used)
+
+    def test_someone_is_told_when_it_fails_or_hangs(self):
+        metrics = {
+            alarm["Properties"]["MetricName"]
+            for alarm in self.resources.values()
+            if alarm["Type"] == "AWS::CloudWatch::Alarm"
+            and alarm["Properties"]["AlarmActions"] == ["AlertTopicArn"]
+        }
+        self.assertLess({"ExecutionsFailed", "ExecutionsTimedOut"}, metrics)
+
+    def test_the_database_job_may_upload_public_files(self):
+        (policy,) = self.resources["JobRole"]["Properties"]["Policies"]
+        (files, _) = policy["PolicyDocument"]["Statement"]
+        # settings.custom_storages.StaticStorage sends an ACL with each file.
+        self.assertIn("s3:PutObjectAcl", files["Action"])
+        self.assertTrue(files["Resource"].endswith("/static/*"))
 
     def test_it_sets_only_parameters_that_the_stacks_have(self):
         known = {
@@ -213,16 +227,28 @@ class TestStagingSwitch(SimpleTestCase):
         self.assertFalse({a for a in actions if a.endswith(":*")})
 
     def test_only_this_repository_can_release(self):
-        role = self.resources["GitHubRole"]["Properties"]
-        (trust,) = role["AssumeRolePolicyDocument"]["Statement"]
         github = "token.actions.githubusercontent.com:"
+        for name, subjects in (
+            ("GitHubRole", "GitHubReleaseSubjects"),
+            ("GitHubTimerRole", "GitHubTimerSubjects"),
+        ):
+            role = self.resources[name]["Properties"]
+            (trust,) = role["AssumeRolePolicyDocument"]["Statement"]
+            self.assertEqual(
+                trust["Condition"],
+                {
+                    "StringEquals": {
+                        github + "aud": "sts.amazonaws.com",
+                        github + "sub": subjects,
+                        github + "repository_id": "GitHubRepositoryId",
+                    }
+                },
+            )
+
+    def test_the_button_cannot_upload_images(self):
+        role = self.resources["GitHubTimerRole"]["Properties"]
+        (policy,) = role["Policies"]
         self.assertEqual(
-            trust["Condition"],
-            {
-                "StringEquals": {
-                    github + "aud": "sts.amazonaws.com",
-                    github + "sub": "GitHubSubjects",
-                    github + "repository_id": "GitHubRepositoryId",
-                }
-            },
+            [s["Action"] for s in policy["PolicyDocument"]["Statement"]],
+            ["states:StartExecution", "states:DescribeExecution"],
         )

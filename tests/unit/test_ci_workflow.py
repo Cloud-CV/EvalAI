@@ -294,7 +294,9 @@ def test_the_staging_timer():
     assert "github.ref == 'refs/heads/master'" in job["if"]
     sign_in, tell = job["steps"]
     assert sign_in["uses"] == SIGN_IN
-    assert sign_in["with"]["role-to-assume"] == ROLE
+    assert sign_in["with"]["role-to-assume"] == (
+        "${{ vars.STAGING_TIMER_ROLE_ARN }}"
+    )
     longer, off = config["on"]["workflow_dispatch"]["inputs"]["action"][
         "options"
     ]

@@ -117,7 +117,8 @@ Staging does all of this by itself: see [`deploy/staging`](../staging).
 1. Build and push the images, and note their digests. Build the frontend with
    `NODE_ENV` set to the `Environment`. Without it, staging's pages would call
    production.
-2. Run `prepare_database.py` in the new backend image, as the owner of the tables.
+2. In the new backend image, and signed in as the owner of the tables, run
+   `prepare_database.py --web-login <username>` with the username in `db-web`.
 3. Update the stack with the three new digests.
 
 To undo a finished release, update the stack with the previous digests, but only

@@ -2,10 +2,19 @@
 
 import importlib.util
 import sys
+import uuid
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import DEFAULT, call, patch
 
-from challenges.models import Challenge
+from challenges.models import (
+    Challenge,
+    PendingWorkerRollout,
+    PendingWorkerStart,
+    VerifiedWorker,
+    WorkerDeployment,
+    WorkerRecovery,
+)
 from django.contrib.auth.models import User
 from django.db import connection
 from django.test import SimpleTestCase, TestCase
@@ -60,6 +69,14 @@ class TestLogins(TestCase):
             )
             self.assertEqual(cursor.fetchone(), (True, False))
 
+    def test_stops_when_the_website_owns_the_tables(self):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            (owner,) = cursor.fetchone()
+            cursor.execute('GRANT "%s" TO %s' % (owner, WEB))
+            with self.assertRaises(SystemExit):
+                prepare.let_website_use_tables(cursor, WEB)
+
     def test_workers_get_the_access_in_the_scoring_file(self):
         with connection.cursor() as cursor:
             prepare.let_workers_use_tables(cursor)
@@ -90,8 +107,25 @@ class TestLogins(TestCase):
         Challenge.objects.filter(pk=challenge.pk).update(
             workers=1, task_def_arn="arn:old", queue="kept-queue"
         )
+        deployment = WorkerDeployment.objects.create(commit_id="a" * 40)
+        records = {
+            VerifiedWorker: {"deployment": deployment, "fingerprint": "old"},
+            PendingWorkerRollout: {"commit_id": "a" * 40},
+            PendingWorkerStart: {},
+            WorkerRecovery: {
+                "recovery_id": uuid.uuid4(),
+                "source_task_def_arn": "arn:old",
+                "expires_at": timezone.now() + timedelta(hours=1),
+            },
+        }
+        for model, values in records.items():
+            model.objects.create(challenge=challenge, **values)
+        self.assertTrue(PendingWorkerRollout.blocks(challenge.pk))
         with connection.cursor() as cursor:
             prepare.forget_workers(cursor)
+        for model in (*records, WorkerDeployment):
+            self.assertFalse(model.objects.exists(), model)
+        self.assertFalse(PendingWorkerRollout.blocks(challenge.pk))
         challenge.refresh_from_db()
         self.assertIsNone(challenge.workers)
         self.assertEqual(challenge.task_def_arn, "")

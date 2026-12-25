@@ -56,11 +56,14 @@ Parameters:
     Description: Gets a message when staging could not be turned on or off, or has been on for hours.
   GitHubProviderArn:
     Type: String
-  GitHubSubjects:
+  GitHubReleaseSubjects:
     Type: CommaDelimitedList
     Description: >-
-      The staging branch, whose pushes release, and master, where the button to
-      stay on longer runs. As GitHub writes them: repo:<owner>/<name>:ref:refs/heads/<branch>.
+      The staging branch, whose pushes release. As GitHub writes it:
+      repo:<owner>/<name>:ref:refs/heads/<branch>.
+  GitHubTimerSubjects:
+    Type: CommaDelimitedList
+    Description: The master branch, where the button to stay on longer runs.
   GitHubRepositoryId:
     Type: String
     AllowedPattern: ^\d+$
@@ -90,7 +93,8 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
-                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                # With PutObjectAcl, because Django uploads them readable by everyone.
+                Action: [s3:GetObject, s3:PutObject, s3:PutObjectAcl, s3:DeleteObject]
                 Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/static/*
               - Effect: Allow
                 Action: s3:ListBucket
@@ -496,7 +500,7 @@ Resources:
           Which:
             Type: Choice
             Choices:
-              - Condition: "{% $states.input.turn = 'later' %}"
+              - Condition: "{% $states.input.turn in ['later', 'time-up'] %}"
                 Next: ReadOffTime
               - Condition: "{% $states.input.turn = 'off' %}"
                 Next: StopOlderRuns
@@ -509,7 +513,7 @@ Resources:
           BadInput:
             Type: Fail
             Error: BadInput
-            Cause: Expected turn on with two image digests, turn off, or turn later.
+            Cause: Expected turn on with two image digests, turn off, later or time-up.
 
           ReadOffTime:
             Type: Task
@@ -518,17 +522,24 @@ Resources:
               Name: evalai-staging-off
             Assign:
               # at(2026-01-31T12:00:00), always in UTC.
-              offAt: "{% $toMillis($substring($states.result.ScheduleExpression, 3, 19) & 'Z') + 3600000 %}"
-              then: later
-            Next: StillOn
-          StillOn:
+              offAt: "{% $toMillis($substring($states.result.ScheduleExpression, 3, 19) & 'Z') %}"
+              isOn: "{% $states.result.Description = 'On' %}"
+            Next: WhatTime
+          WhatTime:
             Type: Choice
             Choices:
-              - Condition: "{% $offAt - 3600000 > $millis() %}"
+              - Condition: "{% $states.context.Execution.Input.turn = 'later' and $isOn and $offAt > $millis() %}"
+                Assign:
+                  offAt: "{% $offAt + 3600000 %}"
+                  then: later
                 Next: SetOffTime
-            Default: AlreadyOff
+              # The timer can be late. A push or the button may have moved the
+              # time since, and this run must not turn that off.
+              - Condition: "{% $states.context.Execution.Input.turn = 'time-up' and $offAt < $millis() + 60000 %}"
+                Next: StopOlderRuns
+            Default: NothingToDo
           # Not a failure, which would send an alert.
-          AlreadyOff:
+          NothingToDo:
             Type: Succeed
             Output: {}
 
@@ -537,12 +548,15 @@ Resources:
             Resource: arn:aws:states:::aws-sdk:scheduler:updateSchedule
             Arguments:
               Name: evalai-staging-off
+              # ReadOffTime reads this back: only a site that is on can stay longer.
+              Description: "{% $then in ['begin', 'done'] ? 'Off, or changing' : 'On' %}"
+              State: "{% $then = 'done' ? 'DISABLED' : 'ENABLED' %}"
               ScheduleExpression: "{% 'at(' & $fromMillis($offAt, '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]') & ')' %}"
               FlexibleTimeWindow: {Mode: "OFF"}
               Target:
                 Arn: "${SwitchArn}"
                 RoleArn: "${TimerRoleArn}"
-                Input: '{"turn": "off"}'
+                Input: '{"turn": "time-up"}'
             Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
             Next: AfterOffTime
           AfterOffTime:
@@ -550,6 +564,8 @@ Resources:
             Choices:
               - Condition: "{% $then = 'begin' %}"
                 Next: StopServer
+              - Condition: "{% $then = 'done' %}"
+                Next: "Off"
               - Condition: "{% $then = 'failed' %}"
                 Next: Failed
             Default: "On"
@@ -595,18 +611,15 @@ Resources:
                         Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
                         End: true
                   End: true
-            Next: OnOrOff
-          OnOrOff:
-            Type: Choice
-            Choices:
-              - Condition: "{% $states.context.Execution.Input.turn = 'on' %}"
-                # Before anything is created, so that whatever goes wrong
-                # later, staging is still turned off.
-                Assign:
-                  offAt: "{% $millis() + 2 * 3600000 %}"
-                  then: begin
-                Next: SetOffTime
-            Default: StopServer
+            Next: Begin
+          # Before anything is created or deleted, so that whatever goes wrong
+          # later, turning off is tried again.
+          Begin:
+            Type: Pass
+            Assign:
+              offAt: "{% $millis() + 2 * 3600000 %}"
+              then: begin
+            Next: SetOffTime
 
           # A push while staging is on goes through all of this too, so every
           # release starts from the saved copy.
@@ -629,6 +642,8 @@ Resources:
               Cluster: "${Cluster}"
               MaxResults: 100
             Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Assign:
+              moreWorkers: "{% $exists($states.result.NextToken) %}"
             Output: "{% [$states.result.ServiceArns.($split($, '/')[-1])] %}"
             Next: StopWorkers
           StopWorkers:
@@ -665,7 +680,14 @@ Resources:
                   Arguments:
                     AlarmNames: "{% [$states.input & '_scale_up', $states.input & '_scale_down'] %}"
                   End: true
-            Next: RemoveSite
+            Next: AllStopped
+          # Deleted services are no longer listed, so the next page is now the first.
+          AllStopped:
+            Type: Choice
+            Choices:
+              - Condition: "{% $moreWorkers %}"
+                Next: FindWorkers
+            Default: RemoveSite
           RemoveSite:
             Type: Task
             Resource: arn:aws:states:::states:startExecution.sync:2
@@ -696,7 +718,9 @@ Resources:
               - Condition: "{% $count($leftovers) = 0 and $states.context.Execution.Input.turn = 'on' %}"
                 Next: TurnOn
               - Condition: "{% $count($leftovers) = 0 %}"
-                Next: "Off"
+                Assign:
+                  then: done
+                Next: SetOffTime
               - Condition: "{% $millis() > $giveUpAt %}"
                 Next: StillRunning
             Default: WaitForLeftovers
@@ -846,12 +870,14 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: evalai-staging-off
-      ScheduleExpression: at(2026-01-01T00:00:00)
+      # The workflow sets both of these.
+      ScheduleExpression: at(2030-01-01T00:00:00)
+      State: DISABLED
       FlexibleTimeWindow: {Mode: "OFF"}
       Target:
         Arn: !GetAtt Switch.Arn
         RoleArn: !GetAtt TimerRole.Arn
-        Input: '{"turn": "off"}'
+        Input: '{"turn": "time-up"}'
 
   SwitchFailed:
     Type: AWS::CloudWatch::Alarm
@@ -863,6 +889,25 @@ Resources:
       AlarmActions: [!Ref AlertTopicArn]
       Namespace: AWS/States
       MetricName: ExecutionsFailed
+      Dimensions: [{Name: StateMachineArn, Value: !GetAtt Switch.Arn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # AWS counts these apart from failures.
+  SwitchTimedOut:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        Staging was still being turned on or off after two hours. Look at the last run of the
+        evalai-staging-switch state machine. Until it is off, staging costs
+        about $0.21 an hour.
+      AlarmActions: [!Ref AlertTopicArn]
+      Namespace: AWS/States
+      MetricName: ExecutionsTimedOut
       Dimensions: [{Name: StateMachineArn, Value: !GetAtt Switch.Arn}]
       Statistic: Sum
       Period: 300
@@ -905,7 +950,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Ref GitHubSubjects
+                token.actions.githubusercontent.com:sub: !Ref GitHubReleaseSubjects
                 token.actions.githubusercontent.com:repository_id: !Ref GitHubRepositoryId
       Policies:
         - PolicyName: release-to-staging
@@ -937,10 +982,42 @@ Resources:
                 Action: states:DescribeExecution
                 Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-staging-switch:*
 
+  # The button cannot upload images.
+  GitHubTimerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: evalai-staging-github-timer
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Federated: !Ref GitHubProviderArn}
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubTimerSubjects
+                token.actions.githubusercontent.com:repository_id: !Ref GitHubRepositoryId
+      Policies:
+        - PolicyName: set-staging-timer
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !GetAtt Switch.Arn
+              - Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-staging-switch:*
+
 Outputs:
   GitHubRoleArn:
     Description: Set this as the repository variable STAGING_RELEASE_ROLE_ARN.
     Value: !GetAtt GitHubRole.Arn
+  GitHubTimerRoleArn:
+    Description: Set this as the repository variable STAGING_TIMER_ROLE_ARN.
+    Value: !GetAtt GitHubTimerRole.Arn
   JobRoleArn:
     Value: !GetAtt JobRole.Arn
   JobExecutionRoleArn:

@@ -27,20 +27,24 @@ is off, the first has no servers and the second no workers.
 
 Files uploaded to staging's bucket stay. So do submission queues.
 
-Before it creates anything, AWS sets the timer to two hours. If a step hangs,
-staging still turns off. If a step fails, what was created stays for 30 minutes,
-so that someone can look.
+Before it changes anything, AWS sets the timer to two hours. So if a step hangs, or
+turning off fails, it tries again. If a step of turning on fails, what was created
+stays for 30 minutes, so that someone can look.
+
+The copy forgets which workers and worker images the saved site had. Start a
+challenge's workers to score with the new release.
 
 A push while staging is on starts again from step 1, and the newest push wins.
 
 ## Stay on longer, or turn off now
 
-On GitHub, open Actions, then **Staging timer**, then Run workflow. Choose one hour
-longer, as often as needed, or turn off now.
+On GitHub, open Actions, then **Staging timer**, then Run workflow on master. Choose
+one hour longer, as often as needed, or turn off now.
 
 ## When something goes wrong
 
-Two alarms send an email: a run failed, or the database has existed for four hours.
+Alarms send an email when a run fails or takes two hours, and when the database has
+existed for four hours.
 
 - **Why it failed:** the run on GitHub shows the reason. The last run of the
   `evalai-staging-switch` state machine shows the step.
@@ -64,8 +68,9 @@ staging's network, secrets, certificate, image repositories and bucket.
    Give both stacks the tags `Environment=staging` and `Application=EvalAI`, so
    that the bill shows what staging costs. Keep the stacks' names: the workflow may
    change only stacks with those names.
-4. In the GitHub repository, set the variable `STAGING_RELEASE_ROLE_ARN` to the
-   first stack's `GitHubRoleArn`. Until then, a push only runs the tests.
+4. In the GitHub repository, set two variables from the first stack's outputs:
+   `STAGING_RELEASE_ROLE_ARN` to `GitHubRoleArn`, and `STAGING_TIMER_ROLE_ARN` to
+   `GitHubTimerRoleArn`. Until then, a push only runs the tests.
 5. Let ECR delete old images. Keep the newest release of each repository and
    whatever `latest` points to.
 
