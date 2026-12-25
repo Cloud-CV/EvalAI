@@ -774,11 +774,19 @@ class TestHandler(unittest.TestCase):
                 result = self.module.handler(_make_oom_event(), self.context)
 
                 self.assertEqual(result["statusCode"], 500)
-                error = self.module.notify_evalai_api.call_args.args[1][
-                    "evaluation_module_error"
+                reserved, final = [
+                    call.args
+                    for call in self.module.notify_evalai_api.call_args_list
                 ]
+                self.assertEqual(reserved[0], final[0])
                 self.assertEqual(
-                    error.startswith("Worker stopped:"), not stop_error
+                    reserved[1]["recovery_id"], final[1]["recovery_id"]
+                )
+                self.assertEqual(
+                    final[1]["evaluation_module_error"].startswith(
+                        "Worker stopped:"
+                    ),
+                    not stop_error,
                 )
 
     @patch("boto3.client")
