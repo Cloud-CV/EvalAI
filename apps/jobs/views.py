@@ -88,6 +88,7 @@ from .artifacts import (
     multipart_signer,
     requests_code_upload_metadata,
     resolve_artifact,
+    stored_file_missing,
     supports_private_files,
 )
 from .aws_utils import generate_aws_eks_bearer_token
@@ -2951,7 +2952,14 @@ def get_signed_url_for_submission_related_file(request):
         request, submission, field
     )
     headers = {"Cache-Control": "private, no-store"}
+    deleted = Response(
+        {"error": "This file is no longer available."},
+        status=status.HTTP_410_GONE,
+        headers=headers,
+    )
     if url and field not in LOG_FIELDS:
+        if stored_file_missing(getattr(submission, field)):
+            return deleted
         return Response({"signed_url": url}, headers=headers)
     if url:
         if (
@@ -2982,6 +2990,8 @@ def get_signed_url_for_submission_related_file(request):
             response["Cache-Control"] = headers["Cache-Control"]
             response["X-Content-Type-Options"] = "nosniff"
             return response
+        if stored_file_missing(getattr(submission, field)):
+            return deleted
     return Response(
         {"error": "Submission file unavailable."},
         status=status.HTTP_404_NOT_FOUND,

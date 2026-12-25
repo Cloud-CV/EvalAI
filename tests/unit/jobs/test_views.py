@@ -21,6 +21,7 @@ from challenges.models import (
 )
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.db.models.query import QuerySet
@@ -2753,6 +2754,10 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
         self.download_url = reverse_lazy(
             "jobs:get_signed_url_for_submission_related_file"
         )
+        for name in ("example.txt", "metadata.json"):
+            default_storage.save(
+                f"submission_files/{name}", SimpleUploadedFile(name, b"{}")
+            )
         self.submission = Submission.objects.create(
             participant_team=self.participant_team,
             challenge_phase=self.challenge_phase,
@@ -2996,6 +3001,37 @@ class SubmissionDownloadTest(SubmissionAPIFixtures):
             self.assertEqual(
                 self.client.get(self.download_url, query).status_code, 404
             )
+
+    def test_deleted_files_are_reported_instead_of_linked(self):
+        self.client.force_authenticate(user=self.user1)
+        self.submission.input_file.storage.delete(
+            "submission_files/example.txt"
+        )
+        # setUp never stored the log that this submission refers to.
+        for field in ("input_file", "stdout_file"):
+            with self.subTest(field=field):
+                response = self.client.get(
+                    self.download_url,
+                    {"submission": self.submission.pk, "field": field},
+                )
+                self.assertEqual(response.status_code, status.HTTP_410_GONE)
+                self.assertEqual(
+                    response.data,
+                    {"error": "This file is no longer available."},
+                )
+                self.assertIn("no-store", response["Cache-Control"])
+
+    def test_only_people_with_access_learn_that_a_file_was_deleted(self):
+        self.submission.input_file.storage.delete(
+            "submission_files/example.txt"
+        )
+        self.challenge_host.delete()
+        self.client.force_authenticate(user=self.user)
+        response = self.client.get(
+            self.download_url,
+            {"submission": self.submission.pk, "field": "input_file"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_legacy_download_references_must_match_a_stored_file(self):
         self.client.force_authenticate(user=self.user1)

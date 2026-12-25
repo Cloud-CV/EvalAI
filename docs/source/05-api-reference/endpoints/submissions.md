@@ -60,6 +60,8 @@ GET /api/jobs/submission_files/
 
 Query parameters specify submission-related files for secure download.
 
+Returns `410 Gone` if the file has been removed from storage.
+
 ## See also
 
 - [Leaderboards API](leaderboards.html)

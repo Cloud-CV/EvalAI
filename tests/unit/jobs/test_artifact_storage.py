@@ -1,11 +1,12 @@
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from botocore.exceptions import ClientError, EndpointConnectionError
 from django.core.files.storage import FileSystemStorage, default_storage
 from django.core.signing import BadSignature
 from django.test import SimpleTestCase, override_settings
 from jobs.annotations import worker_annotation_url, worker_file_url
-from jobs.artifacts import multipart_signer
+from jobs.artifacts import multipart_signer, stored_file_missing
 from jobs.models import Submission
 from jobs.s3_retention import SUBMISSION_ARTIFACT_FIELDS
 
@@ -62,3 +63,37 @@ class ArtifactStorageTests(SimpleTestCase):
                 self.assertIsInstance(field.storage, TestPrivateStorage)
                 self.assertNotIn("storage", field.deconstruct()[3])
         self.assertNotIsInstance(default_storage, TestPrivateStorage)
+
+    def test_only_a_confirmed_absence_counts_as_a_deleted_file(self):
+        def refused(code):
+            return ClientError({"Error": {"Code": code}}, "HeadObject")
+
+        for outcome, missing in (
+            ({"ContentLength": 1}, False),
+            (refused("404"), True),
+            (refused("403"), False),
+            (refused("SlowDown"), False),
+            (EndpointConnectionError(endpoint_url="https://s3"), False),
+        ):
+            with self.subTest(outcome=outcome):
+                storage = MagicMock(bucket_name="files")
+                head = storage.connection.meta.client.head_object
+                head.side_effect = [outcome]
+                file = SimpleNamespace(
+                    name="submission_files/a.json", storage=storage
+                )
+                self.assertIs(stored_file_missing(file), missing)
+                head.assert_called_once_with(
+                    Bucket="files", Key="media/submission_files/a.json"
+                )
+
+    def test_an_unreadable_local_file_is_not_reported_as_deleted(self):
+        file = SimpleNamespace(name="a.json", storage=TestPrivateStorage())
+        for error, missing in (
+            (FileNotFoundError(), True),
+            (PermissionError(), False),
+        ):
+            with self.subTest(error=error), patch(
+                "os.path.getsize", side_effect=error
+            ):
+                self.assertIs(stored_file_missing(file), missing)

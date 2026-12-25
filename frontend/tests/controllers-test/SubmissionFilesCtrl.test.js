@@ -120,6 +120,15 @@ describe('Unit tests for submission files controller', function () {
             expect($rootScope.notify).not.toHaveBeenCalled();
         });
 
+        it('stays on the page and explains when the file was deleted', function () {
+            success = false;
+            status = 410;
+            vm = createController();
+            expect(vm.unavailable).toBe(errorResponse.error);
+            expect($state.go).not.toHaveBeenCalled();
+            expect($rootScope.notify).not.toHaveBeenCalled();
+        });
+
         it('backend error `jobs/submission_files/?bucket=<bucket>&key=<key>`', function () {
             success = false;
             status = 404;
