@@ -199,8 +199,10 @@ jobs:
             coverage/frontend/lcov.info
           if-no-files-found: error
 
-  start_staging:
-    name: Request staging release
+  # Each image on its own machine, so that they build at the same time. The build
+  # runs before the job signs in to AWS, so nothing it downloads can use that.
+  staging_images:
+    name: Staging image (${{ matrix.image }})
     needs: [code_quality, test_backend, test_frontend]
     if: >-
       success() &&
@@ -212,94 +214,155 @@ jobs:
       github.ref == 'refs/heads/staging' &&
       github.ref_protected &&
       !github.event.deleted &&
-      vars.STAGING_PIPELINE_ROLE_ARN != ''
+      vars.STAGING_RELEASE_ROLE_ARN != ''
+    strategy:
+      matrix:
+        include:
+          - {image: backend, folder: django}
+          - {image: frontend, folder: nodejs}
+          - {image: worker-py3.7, folder: worker_py3_7}
+          - {image: worker-py3.8, folder: worker_py3_8}
+          - {image: worker-py3.9, folder: worker_py3_9}
+          - {image: code-upload-worker, folder: code-upload-worker}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    env:
-      STAGING_PIPELINE_NAME: ${{ secrets.STAGING_PIPELINE_NAME }}
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
     steps:
-      # Never check out code or consume artifacts in this privileged job.
-      - name: Verify the role and the current staging commit
-        id: guard
-        shell: bash
-        env:
-          ROLE_ARN: ${{ vars.STAGING_PIPELINE_ROLE_ARN }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$STAGING_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$ ]] || {
-            echo "::error::Missing or invalid staging pipeline name."
-            exit 1
-          }
-          [[ "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/evalai-staging-github-start$ ]] || {
-            echo "::error::Invalid staging role ARN."
-            exit 1
-          }
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Invalid commit SHA."
-            exit 1
-          }
-          head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/staging --jq .object.sha)"
-          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Invalid branch revision."
-            exit 1
-          }
-          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "Skipping a superseded staging revision."
-            exit 0
-          fi
-          echo "current=true" >> "$GITHUB_OUTPUT"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Assume the staging pipeline starter role
-        if: steps.guard.outputs.current == 'true'
+      - name: Build
+        env:
+          FOLDER: ${{ matrix.folder }}
+        run: |
+          docker build --file "docker/prod/$FOLDER/Dockerfile" --tag release \
+            --build-arg NODE_ENV=staging --build-arg "EVALAI_GIT_REVISION=$GITHUB_SHA" .
+
+      - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ vars.STAGING_PIPELINE_ROLE_ARN }}
-          role-session-name: evalai-staging-${{ github.run_id }}-${{ github.run_attempt }}
+          role-to-assume: ${{ vars.STAGING_RELEASE_ROLE_ARN }}
+          role-session-name: evalai-staging-image-${{ github.run_id }}
           role-duration-seconds: 900
           aws-region: us-east-1
           mask-aws-account-id: true
           unset-current-credentials: true
 
-      - name: Start the pipeline for the tested commit
-        id: dispatch
-        if: steps.guard.outputs.current == 'true'
+      - name: Upload
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          repository="evalai-staging-$IMAGE"
+          tag="release-${GITHUB_SHA:0:12}"
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.us-east-1.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          # A tag cannot be used twice. Running a commit again keeps its first image.
+          if ! aws ecr describe-images --repository-name "$repository" --image-ids "imageTag=$tag" >/dev/null 2>&1; then
+            docker tag release "$registry/$repository:$tag"
+            docker push --quiet "$registry/$repository:$tag"
+          fi
+          # The website starts workers from this one.
+          if [[ "$IMAGE" == *worker* ]]; then
+            docker tag release "$registry/$repository:latest"
+            docker push --quiet "$registry/$repository:latest"
+          fi
+
+  # AWS does the work and turns staging off again. This job only starts it and
+  # reports how it went: see deploy/staging.
+  start_staging:
+    name: Turn on staging
+    needs: [staging_images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.STAGING_RELEASE_ROLE_ARN }}
+          role-session-name: evalai-staging-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 3600
+          aws-region: us-east-1
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - name: Start
+        id: start
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/staging --jq .object.sha)"
-          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Invalid branch revision."
-            exit 1
-          }
           if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "Staging advanced before dispatch. Skipping this revision."
+            echo "::warning::The staging branch has moved on. Not starting this older commit."
             exit 0
           fi
-          execution_id="$(aws codepipeline start-pipeline-execution \
-            --region us-east-1 --name="$STAGING_PIPELINE_NAME" \
-            --source-revisions "actionName=Source,revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" \
-            --client-request-token "staging-${GITHUB_SHA}" \
-            --query pipelineExecutionId --output text --no-cli-pager)"
-          if [[ ! "$execution_id" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
-            echo "::error::Missing or invalid pipeline execution ID."
-            exit 1
-          fi
-          echo "execution_id=$execution_id" >> "$GITHUB_OUTPUT"
+          digest() {
+            aws ecr describe-images --repository-name "evalai-staging-$1" \
+              --image-ids "imageTag=release-${GITHUB_SHA:0:12}" \
+              --query 'imageDetails[0].imageDigest' --output text
+          }
+          backend="$(digest backend)"
+          frontend="$(digest frontend)"
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          run="$(aws stepfunctions start-execution \
+            --state-machine-arn "arn:aws:states:us-east-1:$account:stateMachine:evalai-staging-switch" \
+            --name "push-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --input "{\"turn\": \"on\", \"backend\": \"$backend\", \"frontend\": \"$frontend\"}" \
+            --query executionArn --output text)"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
-      - name: Record the accepted pipeline execution
-        if: steps.dispatch.outputs.execution_id != ''
+      - name: Wait until staging is on
+        id: wait
+        if: steps.start.outputs.run != ''
         shell: bash
         env:
-          EXECUTION_ID: ${{ steps.dispatch.outputs.execution_id }}
+          RUN: ${{ steps.start.outputs.run }}
         run: |
           set -euo pipefail
-          printf 'AWS accepted execution %s for commit %s.\n' "$EXECUTION_ID" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          show() {
+            aws stepfunctions describe-execution --execution-arn "$RUN" --query "$1" --output text
+          }
+          while true; do
+            case "$(show status)" in
+              RUNNING)
+                sleep 20
+                ;;
+              SUCCEEDED)
+                [[ "$(show output)" =~ T([0-9]{2}:[0-9]{2}) ]]
+                echo "Staging is on until ${BASH_REMATCH[1]} UTC: https://staging.eval.ai" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "To keep it longer, run the Staging timer workflow." >> "$GITHUB_STEP_SUMMARY"
+                echo "on=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              ABORTED)
+                echo "::warning::A newer push took over, or someone turned staging off."
+                exit 0
+                ;;
+              *)
+                echo "::error::Staging did not start. What was created stays for 30 minutes, so that you can look."
+                show '[error, cause]' | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Open it from outside
+        if: steps.wait.outputs.on == 'true'
+        run: |
+          for path in / /api/health/; do
+            curl --fail --silent --show-error --output /dev/null --max-time 20 \
+              --retry 8 --retry-delay 15 --retry-all-errors "https://staging.eval.ai$path"
+          done
 
   start_production:
     name: Request production release
