@@ -4,7 +4,7 @@ Description: >-
   servers behind an existing load balancer, replaced rather than repaired.
   Creates no servers until ServerCount is raised.
 
-# All that differs between the two, apart from the parameters.
+# Site is all that differs between the two, apart from the parameters.
 Mappings:
   Site:
     staging:
@@ -13,6 +13,26 @@ Mappings:
     production:
       Host: eval.ai
       Settings: settings.prod
+  # What fits in each server's memory: 2 GB and 4 GB. OtherType is another
+  # server of the same size, so that AWS running out of one is not a problem.
+  Size:
+    t3a.small:
+      OtherType: t3.small
+      WebProcesses: "2"
+      CeleryProcesses: "1"
+      CeleryProcessMemory: "350000"
+      CeleryMemoryLimit: 700m
+    t3a.medium:
+      OtherType: t3.medium
+      WebProcesses: "3"
+      CeleryProcesses: "2"
+      CeleryProcessMemory: "600000"
+      CeleryMemoryLimit: 1200m
+  Pricing:
+    on-demand:
+      OnDemandPercentage: 100
+    spot:
+      OnDemandPercentage: 0
 
 Parameters:
   Environment:
@@ -52,7 +72,16 @@ Parameters:
     Description: Use disabled to look at a restored site before it sends email, scores or runs scheduled jobs.
   InstanceType:
     Type: String
+    AllowedValues: [t3a.small, t3a.medium]
     Default: t3a.medium
+    Description: The number of web and background processes follows from this.
+  ServerPricing:
+    Type: String
+    AllowedValues: [on-demand, spot]
+    Default: on-demand
+    Description: >-
+      Spot costs less than half as much, but AWS can take the server back at two
+      minutes' notice. The site can then be down until a new one is ready.
   BackendImage:
     Type: String
     AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/evalai-(staging|production)-backend@sha256:[0-9a-f]{64}$
@@ -333,6 +362,10 @@ Resources:
               MEMCACHED_LOCATION=${MemcachedLocation}
               BACKGROUND_TASKS=${BackgroundTasks}
               TRUSTED_PROXY_COUNT=${TrustedProxyCount}
+              UWSGI_PROCESSES=${WebProcesses}
+              CELERY_CONCURRENCY=${CeleryProcesses}
+              CELERY_MAX_MEMORY_PER_CHILD=${CeleryProcessMemory}
+              CELERY_MEMORY_LIMIT=${CeleryMemoryLimit}
               SECRET_PREFIX=${SecretPrefix}
               ENVIRONMENT=${Environment}
               SITE_HOST=${SiteHost}
@@ -390,6 +423,10 @@ Resources:
               exec bash /opt/evalai/start-server.sh
             - SiteHost: !FindInMap [Site, !Ref Environment, Host]
               Settings: !FindInMap [Site, !Ref Environment, Settings]
+              WebProcesses: !FindInMap [Size, !Ref InstanceType, WebProcesses]
+              CeleryProcesses: !FindInMap [Size, !Ref InstanceType, CeleryProcesses]
+              CeleryProcessMemory: !FindInMap [Size, !Ref InstanceType, CeleryProcessMemory]
+              CeleryMemoryLimit: !FindInMap [Size, !Ref InstanceType, CeleryMemoryLimit]
 
   Servers:
     Type: AWS::AutoScaling::AutoScalingGroup
@@ -402,16 +439,32 @@ Resources:
         Preferences:
           MinHealthyPercentage: 100
           MaxHealthyPercentage: 200
+          # Otherwise a change of ServerPricing alone could keep the old server.
+          SkipMatching: false
     Properties:
       VPCZoneIdentifier: !Ref SubnetIds
       MinSize: !Ref ServerCount
       DesiredCapacity: !Ref ServerCount
       # Room for the new server that each release starts first.
       MaxSize: "3"
-      LaunchTemplate:
-        LaunchTemplateId: !Ref LaunchTemplate
-        # A number, not $Latest, so that a rollback has a version to return to.
-        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MixedInstancesPolicy:
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref LaunchTemplate
+            # A number, not $Latest, so that a rollback has a version to return to.
+            Version: !GetAtt LaunchTemplate.LatestVersionNumber
+          Overrides:
+            - InstanceType: !Ref InstanceType
+            - InstanceType: !FindInMap [Size, !Ref InstanceType, OtherType]
+        InstancesDistribution:
+          OnDemandPercentageAboveBaseCapacity: !FindInMap [Pricing, !Ref ServerPricing, OnDemandPercentage]
+          # On demand, OtherType is used only when AWS has no room for
+          # InstanceType. Spot takes either, by price and spare capacity.
+          OnDemandAllocationStrategy: prioritized
+          SpotAllocationStrategy: price-capacity-optimized
+      # When AWS warns that it may take a Spot server back, start its
+      # replacement at once. On-demand servers get no such warning.
+      CapacityRebalance: true
       TargetGroupARNs:
         - !Ref TargetGroup
       # Replace a server when the website on it stops, not only when the
