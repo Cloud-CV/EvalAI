@@ -207,7 +207,18 @@ Resources:
           - Sid: SendEmail
             Effect: Allow
             Action: ses:SendRawEmail
-            Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/eval.ai
+            # SES checks the sender's own identity when the address has one.
+            Resource:
+              - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/eval.ai
+              - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/team@eval.ai
+            Condition:
+              StringEquals:
+                aws:SourceVpc: !Ref VpcId
+          # django-ses reads the sending limit before each email.
+          - Sid: ReadEmailLimit
+            Effect: Allow
+            Action: ses:GetSendQuota
+            Resource: "*"
             Condition:
               StringEquals:
                 aws:SourceVpc: !Ref VpcId
