@@ -77,7 +77,8 @@ and let these through in the endpoints' policies:
 
 | Endpoint | Who | What |
 | --- | --- | --- |
-| `ecr.api`, `ecr.dkr` | `ExecutionRoleArn` | Sign in, and pull `evalai-<environment>-worker-py*` |
+| `ecr.api`, `ecr.dkr` | `ExecutionRoleArn` | Sign in, and pull `evalai-<environment>-worker-py*` and `evalai-<environment>-code-upload-worker` |
+| `ecr.api`, `sts` | Code-upload hosts' AWS accounts | Create and describe repositories, and `GetFederationToken`, so participants can upload images |
 | `secretsmanager` | `ExecutionRoleArn` | Read the worker secret |
 | `logs` | `ExecutionRoleArn` | Write to `challenge-pk-*` log groups |
 | `s3`, if the public subnets route to it | `WorkerRoleArn` | The media bucket, and ECR's image layers for everyone |

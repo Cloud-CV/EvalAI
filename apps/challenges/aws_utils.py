@@ -471,6 +471,10 @@ def _use_worker_role(definition, scoring_container):
     """Give the container that scores predictions its own role and secret."""
     definition["taskRoleArn"] = WORKER_TASK_ROLE_ARN
     for container in definition["containerDefinitions"]:
+        # The roles in deploy/scoring allow logs only in EvalAI's own region.
+        container["logConfiguration"]["options"]["awslogs-region"] = aws_keys[
+            "AWS_REGION"
+        ]
         # A static code-upload worker also has a container that starts Jobs. It
         # signs in to the challenge's cluster with the challenge's own keys.
         if container["name"] != scoring_container:
@@ -488,10 +492,6 @@ def _use_worker_role(definition, scoring_container):
         container["secrets"] = [
             {"name": name, "valueFrom": f"{WORKER_SECRET_ARN}:{name}::"}
             for name in WORKER_SECRET_FIELDS
-        ]
-        # The roles in deploy/scoring allow logs only in EvalAI's own region.
-        container["logConfiguration"]["options"]["awslogs-region"] = aws_keys[
-            "AWS_REGION"
         ]
     return definition
 

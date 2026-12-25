@@ -11306,6 +11306,22 @@ class TestWorkersWithoutPermanentKeys(TestCase):
         )
         self.assertNotIn("site-", json.dumps(definition))
 
+    def test_both_code_upload_containers_log_in_the_worker_region(self):
+        with patch.dict(aws_utils.aws_keys, {"AWS_REGION": "eu-west-1"}):
+            definition, error = self.build_code_upload(
+                {**aws_utils.aws_keys, **PERMANENT_KEYS},
+                use_host_credentials=True,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(
+            [
+                c["logConfiguration"]["options"]["awslogs-region"]
+                for c in definition["containerDefinitions"]
+            ],
+            ["eu-west-1", "eu-west-1"],
+        )
+
     def test_code_upload_still_needs_keys_for_its_cluster(self):
         for static in (True, False):
             with self.subTest(static=static):
