@@ -86,3 +86,14 @@ class ArtifactStorageTests(SimpleTestCase):
                 head.assert_called_once_with(
                     Bucket="files", Key="media/submission_files/a.json"
                 )
+
+    def test_an_unreadable_local_file_is_not_reported_as_deleted(self):
+        file = SimpleNamespace(name="a.json", storage=TestPrivateStorage())
+        for error, missing in (
+            (FileNotFoundError(), True),
+            (PermissionError(), False),
+        ):
+            with self.subTest(error=error), patch(
+                "os.path.getsize", side_effect=error
+            ):
+                self.assertIs(stored_file_missing(file), missing)

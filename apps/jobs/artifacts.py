@@ -163,21 +163,25 @@ def resolve_artifact(params):
 def stored_file_missing(file):
     """Return True only when storage confirms that the file is gone.
 
-    The S3 backend's exists() also returns False when S3 is busy or refuses
-    the request. A file must not be reported as deleted for those reasons.
+    exists() also returns False when S3 is busy, or when the file cannot be
+    read. A file must not be reported as deleted for those reasons.
     """
     bucket = getattr(file.storage, "bucket_name", None)
-    if not bucket:
-        return not file.storage.exists(file.name)
     try:
-        file.storage.connection.meta.client.head_object(
-            Bucket=bucket, Key=get_submission_artifact_s3_key(file.name)
-        )
+        if bucket:
+            file.storage.connection.meta.client.head_object(
+                Bucket=bucket, Key=get_submission_artifact_s3_key(file.name)
+            )
+        else:
+            file.storage.size(file.name)
+    except FileNotFoundError:
+        return True
     except ClientError as error:
         code = error.response.get("Error", {}).get("Code")
         return code in {"404", "NotFound", "NoSuchKey"}
-    except BotoCoreError:
-        pass
+    except (BotoCoreError, OSError):
+        # The check itself failed, so nothing is known about the file.
+        return False
     return False
 
 
