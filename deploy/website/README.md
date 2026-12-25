@@ -13,9 +13,9 @@ That sets the site's address, its settings module and the names of its images an
 queues. Test each release on staging, then give production the same code.
 
 Only these differ: names and addresses, and each one's own network, database,
-bucket, secrets and accounts, and [the server they pay for](#server-size-and-price).
-Use the same `ServerCount` and `TrustedProxyCount` for both. If one needs a change
-to these files, both get it.
+bucket, secrets and accounts. Use the same server and `TrustedProxyCount` for both.
+Staging has a server only [after a push](../staging). If one needs a change to these
+files, both get it.
 Sentry records every request on staging and a tenth of them in production.
 
 | File | What it does |
@@ -25,28 +25,23 @@ Sentry records every request on staging and a tenth of them in production.
 | `limit-containers.sh` | Lets the containers reach only the private AWS endpoints they use |
 | `compose.yml` | The four containers on a server |
 | `runtime_env.py` | Turns the secrets into settings for the containers |
+| `prepare_database.py` | Runs once per release: migrations, static files, and what each login may do |
 
 All but the first are read from the backend image, so they always match the release.
 
 ## Server size and price
 
-| | `InstanceType` | `ServerPricing` |
-|---|---|---|
-| Staging | `t3a.small`, 2 GB | `spot` |
-| Production | `t3a.medium`, 4 GB | `on-demand` |
+Staging and production both use the defaults, `t3a.medium` with 4 GB and
+`on-demand`. Staging then shows whether production has enough memory for a release.
 
-The template runs fewer web and background processes on the small server, so that
-they fit. Staging therefore shows whether a release works, but not whether
-production has enough memory for it.
+Two cheaper settings exist, and neither site uses them:
 
-AWS can take a Spot server back at two minutes' notice. Auto Scaling starts a new
-one, and the site can be down until that one is ready. A background task that was
-running starts again on the new server, up to two hours later, and repeats what it
-had already done: a submission by link can be added twice. Do not use `spot` for
-production.
-
-Before the first change to `t3a.small`, release images that include this section.
-Older ones ignore the smaller settings.
+- `t3a.small`, 2 GB. The template runs fewer web and background processes on it, so
+  that they fit. Older images ignore those smaller settings.
+- `spot`. AWS can take the server back at two minutes' notice. Auto Scaling starts a
+  new one, and the site can be down until that one is ready. A background task that
+  was running starts again up to two hours later, and repeats what it had already
+  done: a submission by link can be added twice. Do not use it for production.
 
 ## Before the first server
 
@@ -117,10 +112,13 @@ queue if those tasks should not run, then update the stack with `enabled`.
 
 ## Release
 
+Staging does all of this by itself: see [`deploy/staging`](../staging).
+
 1. Build and push the images, and note their digests. Build the frontend with
    `NODE_ENV` set to the `Environment`. Without it, staging's pages would call
    production.
-2. Apply migrations and upload static files.
+2. In the new backend image, and signed in as the owner of the tables, run
+   `prepare_database.py --web-login <username>` with the username in `db-web`.
 3. Update the stack with the three new digests.
 
 To undo a finished release, update the stack with the previous digests, but only

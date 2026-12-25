@@ -1,0 +1,67 @@
+name: Staging timer
+
+# Staging turns off by itself 30 minutes after a release: see deploy/staging.
+'on':
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do with staging
+        type: choice
+        options: [Stay on one hour longer, Turn off now]
+
+permissions:
+  contents: read
+
+jobs:
+  set_timer:
+    name: Set the timer
+    if: >-
+      github.repository == 'Cloud-CV/EvalAI' &&
+      github.ref == 'refs/heads/master' &&
+      vars.STAGING_TIMER_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.STAGING_TIMER_ROLE_ARN }}
+          role-session-name: evalai-staging-timer-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - name: Tell AWS
+        shell: bash
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          turn=later
+          if [[ "$ACTION" == "Turn off now" ]]; then turn=off; fi
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          run="$(aws stepfunctions start-execution \
+            --state-machine-arn "arn:aws:states:us-east-1:$account:stateMachine:evalai-staging-switch" \
+            --name "timer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --input "{\"turn\": \"$turn\"}" --query executionArn --output text)"
+          if [[ "$turn" == off ]]; then
+            echo "Staging is turning off. It takes about ten minutes." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          show() {
+            aws stepfunctions describe-execution --execution-arn "$run" --query "$1" --output text
+          }
+          for _ in {1..20}; do
+            sleep 3
+            if [[ "$(show status)" == RUNNING ]]; then continue; fi
+            if [[ "$(show output)" =~ T([0-9]{2}:[0-9]{2}) ]]; then
+              echo "Staging now stays on until ${BASH_REMATCH[1]} UTC." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            break
+          done
+          echo "::error::Staging is not on, or is still starting. A push to the staging branch turns it on."
+          exit 1

@@ -1,0 +1,1026 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Turns EvalAI's staging site on after a push to the staging branch and off
+  again half an hour later. Costs nothing by the hour, so it stays: what it
+  switches is in site.yaml and in the server count of deploy/website.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  SiteStack:
+    Type: String
+    Default: evalai-staging-site
+    Description: Made from site.yaml.
+  WebsiteStack:
+    Type: String
+    Default: evalai-staging-website
+    Description: Made from deploy/website/server.yaml.
+  TargetGroupArn:
+    Type: String
+    Description: From the website stack.
+  LaunchTemplateId:
+    Type: String
+    AllowedPattern: ^lt-[0-9a-f]+$
+    Description: The website stack's LaunchTemplate.
+  ServerRoleName:
+    Type: String
+  Cluster:
+    Type: String
+    Default: evalai-staging-scoring
+    Description: From deploy/scoring. Used only by staging, because turning staging off deletes every service in it.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Used only by staging. Turning staging off checks that nothing runs in it.
+  PrivateRouteTableId:
+    Type: String
+    AllowedPattern: ^rtb-[0-9a-f]+$
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet::Id
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet::Id
+  WorkerGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: From deploy/scoring. The database job uses it, because it may reach the database and AWS.
+  CeleryQueueName:
+    Type: String
+  MediaBucket:
+    Type: String
+  DatabaseIdentifier:
+    Type: String
+    AllowedPattern: ^evalai-staging-[a-z0-9-]+$
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+  AlertTopicArn:
+    Type: String
+    Description: Gets a message when staging could not be turned on or off, or has been on for hours.
+  GitHubProviderArn:
+    Type: String
+  GitHubReleaseSubjects:
+    Type: CommaDelimitedList
+    Description: >-
+      The staging branch, whose pushes release. As GitHub writes it:
+      repo:<owner>/<name>:ref:refs/heads/<branch>.
+  GitHubTimerSubjects:
+    Type: CommaDelimitedList
+    Description: The master branch, where the button to stay on longer runs.
+  GitHubRepositoryId:
+    Type: String
+    AllowedPattern: ^\d+$
+
+Resources:
+  JobLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /evalai/staging/database-job
+      RetentionInDays: 14
+
+  # What the job itself may do: replace the static files.
+  JobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: static-files
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                # With PutObjectAcl, because Django uploads them readable by everyone.
+                Action: [s3:GetObject, s3:PutObject, s3:PutObjectAcl, s3:DeleteObject]
+                Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/static/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}
+
+  # What AWS may do to start it.
+  JobExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: start-job
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-backend
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt JobLogs.Arn
+              # The owner's password of staging's own database, and of no other.
+              # RDS makes a new secret for every copy, and puts this tag on it.
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/aws:rds:primaryDBInstanceArn: !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${DatabaseIdentifier}
+
+  # CloudFormation uses this to change the two stacks. It can start and delete
+  # staging's own parts. It cannot change roles, secrets or anything in production.
+  BuilderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudformation.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: build-staging
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Look
+                Effect: Allow
+                Action:
+                  - autoscaling:Describe*
+                  - ec2:Describe*
+                  - ec2:GetSecurityGroupsForVpc
+                  - ec2:ValidateSecurityGroupQuotasForInterface
+                  - ecs:DescribeTaskDefinition
+                  - elasticloadbalancing:Describe*
+                  - kms:DescribeKey
+                  - rds:Describe*
+                  - rds:ListTagsForResource
+                  - route53:GetChange
+                  - route53:GetHostedZone
+                  - route53:ListHostedZones
+                  - route53:ListResourceRecordSets
+                Resource: "*"
+              - Sid: Database
+                Effect: Allow
+                Action:
+                  - rds:AddTagsToResource
+                  - rds:DeleteDBInstance
+                  - rds:ModifyDBInstance
+                  - rds:RebootDBInstance
+                  - rds:RestoreDBInstanceFromDBSnapshot
+                Resource:
+                  - !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${DatabaseIdentifier}
+                  - !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:snapshot:evalai-staging-*
+                  - !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:subgrp:evalai-staging-*
+                  - !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:og:default*
+                  - !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:pg:default*
+              # RDS keeps the owner's password in Secrets Manager, in our name.
+              - Sid: DatabasePassword
+                Effect: Allow
+                Action: [secretsmanager:CreateSecret, secretsmanager:TagResource]
+                Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-*
+              - Sid: DatabaseEncryption
+                Effect: Allow
+                Action: kms:CreateGrant
+                Resource: "*"
+                Condition:
+                  StringEquals: {kms:ViaService: !Sub "rds.${AWS::Region}.amazonaws.com"}
+                  Bool: {kms:GrantIsForAWSResource: "true"}
+              - Sid: DatabaseJob
+                Effect: Allow
+                Action: [ecs:DeregisterTaskDefinition, ecs:RegisterTaskDefinition, ecs:TagResource]
+                Resource: "*"
+                Condition:
+                  StringEquals: {aws:RequestedRegion: !Ref AWS::Region}
+              - Sid: DatabaseJobRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt JobRole.Arn, !GetAtt JobExecutionRole.Arn]
+                Condition:
+                  StringEquals: {iam:PassedToService: ecs-tasks.amazonaws.com}
+              - Sid: CreateNetworkParts
+                Effect: Allow
+                Action: [ec2:AllocateAddress, ec2:CreateNatGateway, ec2:CreateVpcEndpoint]
+                Resource: "*"
+                Condition:
+                  StringEquals: {aws:RequestedRegion: !Ref AWS::Region}
+              - Sid: NameNewParts
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: [AllocateAddress, CreateNatGateway, CreateVpcEndpoint, CreateLaunchTemplateVersion, RunInstances]
+              - Sid: DeleteNetworkParts
+                Effect: Allow
+                Action:
+                  - ec2:DeleteNatGateway
+                  - ec2:DeleteVpcEndpoints
+                  - ec2:DisassociateAddress
+                  - ec2:ModifyVpcEndpoint
+                  - ec2:ReleaseAddress
+                Resource: "*"
+                Condition:
+                  StringEquals: {aws:ResourceTag/aws:cloudformation:stack-name: !Ref SiteStack}
+              - Sid: Route
+                Effect: Allow
+                Action: [ec2:CreateRoute, ec2:DeleteRoute, ec2:ReplaceRoute]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableId}
+              - Sid: LoadBalancer
+                Effect: Allow
+                Action:
+                  - elasticloadbalancing:AddTags
+                  - elasticloadbalancing:CreateListener
+                  - elasticloadbalancing:CreateLoadBalancer
+                  - elasticloadbalancing:CreateRule
+                  - elasticloadbalancing:DeleteListener
+                  - elasticloadbalancing:DeleteLoadBalancer
+                  - elasticloadbalancing:DeleteRule
+                  - elasticloadbalancing:ModifyListenerAttributes
+                  - elasticloadbalancing:ModifyLoadBalancerAttributes
+                  - elasticloadbalancing:SetSecurityGroups
+                Resource:
+                  - !Sub arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/evalai-staging-site/*
+                  - !Sub arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/app/evalai-staging-site/*
+                  - !Sub arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener-rule/app/evalai-staging-site/*
+              # The same zone holds production's address.
+              - Sid: Address
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}
+                Condition:
+                  ForAllValues:StringEquals:
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: [staging.eval.ai]
+              - Sid: Servers
+                Effect: Allow
+                Action:
+                  - autoscaling:CancelInstanceRefresh
+                  - autoscaling:StartInstanceRefresh
+                  - autoscaling:UpdateAutoScalingGroup
+                Resource: !Sub arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${WebsiteStack}-*
+              - Sid: ServerSettings
+                Effect: Allow
+                Action: ec2:CreateLaunchTemplateVersion
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateId}
+              # Auto Scaling starts the servers, but checks that whoever changes
+              # the group could have.
+              - Sid: ServerParts
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::image/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateId}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+              - Sid: ServerSizes
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals: {ec2:InstanceType: [t3a.small, t3.small, t3a.medium, t3.medium]}
+              - Sid: ServerRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ServerRoleName}
+                Condition:
+                  StringEquals: {iam:PassedToService: ec2.amazonaws.com}
+
+  SwitchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: switch-staging
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ChangeTwoStacks
+                Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:UpdateStack]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${SiteStack}/*
+                  - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${WebsiteStack}/*
+              - Sid: GiveBuilderItsRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt BuilderRole.Arn
+                Condition:
+                  StringEquals: {iam:PassedToService: cloudformation.amazonaws.com}
+              - Sid: RunAndStopSwitches
+                Effect: Allow
+                Action:
+                  - states:DescribeExecution
+                  - states:ListExecutions
+                  - states:StartExecution
+                  - states:StopExecution
+                Resource:
+                  - !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-staging-switch
+                  - !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-staging-set-stack
+                  - !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-staging-switch:*
+                  - !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-staging-set-stack:*
+              # Step Functions learns this way that a job or a switch has ended.
+              - Sid: HearWhenTheyEnd
+                Effect: Allow
+                Action: [events:DescribeRule, events:PutRule, events:PutTargets]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForStepFunctionsExecutionRule
+                  - !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForECSTaskRule
+              - Sid: SetOffTime
+                Effect: Allow
+                Action: [scheduler:GetSchedule, scheduler:UpdateSchedule]
+                Resource: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/evalai-staging-off
+              - Sid: GiveTimerItsRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt TimerRole.Arn
+                Condition:
+                  StringEquals: {iam:PassedToService: scheduler.amazonaws.com}
+              - Sid: FindWorkers
+                Effect: Allow
+                Action: ecs:ListServices
+                Resource: "*"
+                Condition:
+                  ArnEquals: {ecs:cluster: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}"}
+              - Sid: DeleteWorkers
+                Effect: Allow
+                Action: ecs:DeleteService
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/*
+              - Sid: StopScalingThem
+                Effect: Allow
+                Action: application-autoscaling:DeregisterScalableTarget
+                Resource: !Sub arn:${AWS::Partition}:application-autoscaling:${AWS::Region}:${AWS::AccountId}:scalable-target/*
+              - Sid: DeleteTheirAlarms
+                Effect: Allow
+                Action: cloudwatch:DeleteAlarms
+                Resource: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*-staging-*
+              - Sid: EmptyQueue
+                Effect: Allow
+                Action: sqs:PurgeQueue
+                Resource: !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${CeleryQueueName}
+              - Sid: SeeWhatRuns
+                Effect: Allow
+                Action: [ec2:DescribeNetworkInterfaces, elasticloadbalancing:DescribeTargetHealth]
+                Resource: "*"
+              - Sid: RunDatabaseJob
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/evalai-staging-database-job:*
+                Condition:
+                  ArnEquals: {ecs:cluster: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}"}
+              - Sid: FollowDatabaseJob
+                Effect: Allow
+                Action: [ecs:DescribeTasks, ecs:StopTask]
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*
+              - Sid: GiveDatabaseJobItsRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt JobRole.Arn, !GetAtt JobExecutionRole.Arn]
+                Condition:
+                  StringEquals: {iam:PassedToService: ecs-tasks.amazonaws.com}
+
+  # Gives a stack the parameter values it is asked for, whatever it was doing.
+  SetStack:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: evalai-staging-set-stack
+      RoleArn: !GetAtt SwitchRole.Arn
+      DefinitionSubstitutions:
+        BuilderRoleArn: !GetAtt BuilderRole.Arn
+      Definition:
+        QueryLanguage: JSONata
+        TimeoutSeconds: 3600
+        StartAt: Remember
+        States:
+          Remember:
+            Type: Pass
+            Assign:
+              stack: "{% $states.input.stack %}"
+              wanted: "{% [$states.input.values] %}"
+              asked: false
+            Next: Look
+          Look:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudformation:describeStacks
+            Arguments:
+              StackName: "{% $stack %}"
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 10, MaxAttempts: 5}]
+            Assign:
+              status: "{% $states.result.Stacks[0].StackStatus %}"
+              current: "{% [$states.result.Stacks[0].Parameters] %}"
+            Next: Decide
+          Decide:
+            Type: Choice
+            Choices:
+              - Condition: "{% $contains($status, 'IN_PROGRESS') %}"
+                Next: Wait
+              - Condition: "{% $contains($status, 'FAILED') %}"
+                Next: Stuck
+              - Condition: >-
+                  {% $count($wanted) = $count($wanted.(
+                    $w := $; $current[ParameterKey = $w.ParameterKey and ParameterValue = $w.ParameterValue])) %}
+                Next: Done
+              - Condition: "{% $asked %}"
+                Next: Refused
+            Default: Ask
+          Wait:
+            Type: Wait
+            Seconds: 15
+            Next: Look
+          Ask:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudformation:updateStack
+            Arguments:
+              StackName: "{% $stack %}"
+              UsePreviousTemplate: true
+              RoleARN: "${BuilderRoleArn}"
+              Capabilities: [CAPABILITY_IAM]
+              Parameters: >-
+                {% [$current.(
+                  $c := $; $w := $wanted[ParameterKey = $c.ParameterKey];
+                  $exists($w) ? $w : {'ParameterKey': $c.ParameterKey, 'UsePreviousValue': true})] %}
+            Assign:
+              asked: true
+            Next: Wait
+          Done:
+            Type: Succeed
+          Stuck:
+            Type: Fail
+            Error: StackStuck
+            Cause: "{% $stack & ' is in ' & $status & '. Repair it in CloudFormation, then turn staging off.' %}"
+          Refused:
+            Type: Fail
+            Error: ChangeUndone
+            Cause: "{% $stack & ' undid the change. Its events in CloudFormation say why.' %}"
+
+  # Input: {"turn": "on", "backend": "sha256:...", "frontend": "sha256:..."},
+  # {"turn": "off"}, or {"turn": "later"} for one more hour.
+  Switch:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: evalai-staging-switch
+      RoleArn: !GetAtt SwitchRole.Arn
+      DefinitionSubstitutions:
+        SetStackArn: !GetAtt SetStack.Arn
+        SwitchArn: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-staging-switch
+        TimerRoleArn: !GetAtt TimerRole.Arn
+        SiteStack: !Ref SiteStack
+        WebsiteStack: !Ref WebsiteStack
+        TargetGroupArn: !Ref TargetGroupArn
+        Registry: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+        QueueUrl: !Sub https://sqs.${AWS::Region}.amazonaws.com/${AWS::AccountId}/${CeleryQueueName}
+        Cluster: !Ref Cluster
+        VpcId: !Ref VpcId
+        SubnetA: !Ref PublicSubnetA
+        SubnetB: !Ref PublicSubnetB
+        WorkerGroupId: !Ref WorkerGroupId
+      Definition:
+        QueryLanguage: JSONata
+        TimeoutSeconds: 7200
+        StartAt: Which
+        States:
+          Which:
+            Type: Choice
+            Choices:
+              - Condition: "{% $states.input.turn in ['later', 'time-up'] %}"
+                Next: ReadOffTime
+              - Condition: "{% $states.input.turn = 'off' %}"
+                Next: StopOlderRuns
+              - Condition: >-
+                  {% $states.input.turn = 'on'
+                    and $exists($match($states.input.backend, /^sha256:[0-9a-f]{64}$/))
+                    and $exists($match($states.input.frontend, /^sha256:[0-9a-f]{64}$/)) %}
+                Next: StopOlderRuns
+            Default: BadInput
+          BadInput:
+            Type: Fail
+            Error: BadInput
+            Cause: Expected turn on with two image digests, turn off, later or time-up.
+
+          ReadOffTime:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:scheduler:getSchedule
+            Arguments:
+              Name: evalai-staging-off
+            Assign:
+              # at(2026-01-31T12:00:00), always in UTC.
+              offAt: "{% $toMillis($substring($states.result.ScheduleExpression, 3, 19) & 'Z') %}"
+              isOn: "{% $states.result.Description = 'On' %}"
+            Next: WhatTime
+          WhatTime:
+            Type: Choice
+            Choices:
+              - Condition: "{% $states.context.Execution.Input.turn = 'later' and $isOn and $offAt > $millis() %}"
+                Assign:
+                  offAt: "{% $offAt + 3600000 %}"
+                  then: later
+                Next: SetOffTime
+              # The timer can be late. A push or the button may have moved the
+              # time since, and this run must not turn that off.
+              - Condition: "{% $states.context.Execution.Input.turn = 'time-up' and $offAt < $millis() + 60000 %}"
+                Next: StopOlderRuns
+            Default: NothingToDo
+          # Not a failure, which would send an alert.
+          NothingToDo:
+            Type: Succeed
+            Output: {}
+
+          SetOffTime:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:scheduler:updateSchedule
+            Arguments:
+              Name: evalai-staging-off
+              # ReadOffTime reads this back: only a site that is on can stay longer.
+              Description: "{% $then in ['begin', 'done'] ? 'Off, or changing' : 'On' %}"
+              State: "{% $then = 'done' ? 'DISABLED' : 'ENABLED' %}"
+              ScheduleExpression: "{% 'at(' & $fromMillis($offAt, '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]') & ')' %}"
+              FlexibleTimeWindow: {Mode: "OFF"}
+              Target:
+                Arn: "${SwitchArn}"
+                RoleArn: "${TimerRoleArn}"
+                Input: '{"turn": "time-up"}'
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Next: AfterOffTime
+          AfterOffTime:
+            Type: Choice
+            Choices:
+              - Condition: "{% $then = 'begin' %}"
+                Next: StopServer
+              - Condition: "{% $then = 'done' %}"
+                Next: "Off"
+              - Condition: "{% $then = 'failed' %}"
+                Next: Failed
+            Default: "On"
+          "On":
+            Type: Succeed
+            Output:
+              site: https://staging.eval.ai
+              offAt: "{% $fromMillis($offAt) %}"
+
+          # The newest run wins. Both workflows, because stopping one does not
+          # always stop the other that it is waiting for.
+          StopOlderRuns:
+            Type: Map
+            Items: ["${SwitchArn}", "${SetStackArn}"]
+            MaxConcurrency: 1
+            ItemProcessor:
+              StartAt: FindRuns
+              States:
+                FindRuns:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:sfn:listExecutions
+                  Arguments:
+                    StateMachineArn: "{% $states.input %}"
+                    StatusFilter: RUNNING
+                  Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+                  Output: >-
+                    {% [$states.result.Executions[
+                      ExecutionArn != $states.context.Execution.Id
+                      and $toMillis(StartDate) <= $toMillis($states.context.Execution.StartTime)
+                    ].ExecutionArn] %}
+                  Next: StopRuns
+                StopRuns:
+                  Type: Map
+                  ItemProcessor:
+                    StartAt: StopRun
+                    States:
+                      StopRun:
+                        Type: Task
+                        Resource: arn:aws:states:::aws-sdk:sfn:stopExecution
+                        Arguments:
+                          ExecutionArn: "{% $states.input %}"
+                          Cause: A newer run took over.
+                        Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+                        End: true
+                  End: true
+            Next: Begin
+          # Before anything is created or deleted, so that whatever goes wrong
+          # later, turning off is tried again.
+          Begin:
+            Type: Pass
+            Assign:
+              offAt: "{% $millis() + 2 * 3600000 %}"
+              then: begin
+            Next: SetOffTime
+
+          # A push while staging is on goes through all of this too, so every
+          # release starts from the saved copy.
+          StopServer:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Arguments:
+              StateMachineArn: "${SetStackArn}"
+              Input:
+                stack: "${WebsiteStack}"
+                values: [{ParameterKey: ServerCount, ParameterValue: "0"}]
+            Next: FindWorkers
+          # The website creates these, one service for each challenge, so
+          # CloudFormation does not know them. A forgotten one would start a
+          # paid container whenever its queue has a message.
+          FindWorkers:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ecs:listServices
+            Arguments:
+              Cluster: "${Cluster}"
+              MaxResults: 100
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Assign:
+              moreWorkers: "{% $exists($states.result.NextToken) %}"
+            Output: "{% [$states.result.ServiceArns.($split($, '/')[-1])] %}"
+            Next: StopWorkers
+          StopWorkers:
+            Type: Map
+            MaxConcurrency: 5
+            ItemProcessor:
+              StartAt: StopScaling
+              States:
+                StopScaling:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:applicationautoscaling:deregisterScalableTarget
+                  Arguments:
+                    ServiceNamespace: ecs
+                    ResourceId: "{% 'service/${Cluster}/' & $states.input %}"
+                    ScalableDimension: ecs:service:DesiredCount
+                  Output: "{% $states.input %}"
+                  Catch:
+                    - ErrorEquals: [ApplicationAutoScaling.ObjectNotFoundException]
+                      Output: "{% $states.input %}"
+                      Next: DeleteWorker
+                  Next: DeleteWorker
+                DeleteWorker:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:ecs:deleteService
+                  Arguments:
+                    Cluster: "${Cluster}"
+                    Service: "{% $states.input %}"
+                    Force: true
+                  Output: "{% $states.input %}"
+                  Next: DeleteAlarms
+                DeleteAlarms:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:cloudwatch:deleteAlarms
+                  Arguments:
+                    AlarmNames: "{% [$states.input & '_scale_up', $states.input & '_scale_down'] %}"
+                  End: true
+            Next: AllStopped
+          # Deleted services are no longer listed, so the next page is now the first.
+          AllStopped:
+            Type: Choice
+            Choices:
+              - Condition: "{% $moreWorkers %}"
+                Next: FindWorkers
+            Default: RemoveSite
+          RemoveSite:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution.sync:2
+            Arguments:
+              StateMachineArn: "${SetStackArn}"
+              Input:
+                stack: "${SiteStack}"
+                values: [{ParameterKey: State, ParameterValue: stopped}]
+            Assign:
+              giveUpAt: "{% $millis() + 15 * 60000 %}"
+            Next: LookForLeftovers
+          # CloudFormation can report success with a part still there. Everything
+          # that costs money by the hour has a network interface, so count those.
+          LookForLeftovers:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ec2:describeNetworkInterfaces
+            Arguments:
+              Filters:
+                - {Name: vpc-id, Values: ["${VpcId}"]}
+                - {Name: status, Values: [in-use]}
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Assign:
+              leftovers: "{% [$states.result.NetworkInterfaces.($.Description != '' ? $.Description : $.NetworkInterfaceId)] %}"
+            Next: AllGone
+          AllGone:
+            Type: Choice
+            Choices:
+              - Condition: "{% $count($leftovers) = 0 and $states.context.Execution.Input.turn = 'on' %}"
+                Next: TurnOn
+              - Condition: "{% $count($leftovers) = 0 %}"
+                Assign:
+                  then: done
+                Next: SetOffTime
+              - Condition: "{% $millis() > $giveUpAt %}"
+                Next: StillRunning
+            Default: WaitForLeftovers
+          WaitForLeftovers:
+            Type: Wait
+            Seconds: 20
+            Next: LookForLeftovers
+          "Off":
+            Type: Succeed
+          StillRunning:
+            Type: Fail
+            Error: StillRunning
+            Cause: "{% 'Staging is off, but these still cost money: ' & $join($leftovers, ', ') %}"
+
+          TurnOn:
+            Type: Parallel
+            Branches:
+              - StartAt: EmptyQueue
+                States:
+                  # Tasks of the last run are about rows this copy does not have.
+                  EmptyQueue:
+                    Type: Task
+                    Resource: arn:aws:states:::aws-sdk:sqs:purgeQueue
+                    Arguments:
+                      QueueUrl: "${QueueUrl}"
+                    Catch:
+                      - ErrorEquals: [Sqs.PurgeQueueInProgressException]
+                        Next: LoadRelease
+                    Next: LoadRelease
+                  # With no server yet, so the first one starts with this release.
+                  LoadRelease:
+                    Type: Task
+                    Resource: arn:aws:states:::states:startExecution.sync:2
+                    Arguments:
+                      StateMachineArn: "${SetStackArn}"
+                      Input:
+                        stack: "${WebsiteStack}"
+                        values:
+                          - ParameterKey: BackendImage
+                            ParameterValue: "{% '${Registry}/evalai-staging-backend@' & $states.context.Execution.Input.backend %}"
+                          - ParameterKey: FrontendImage
+                            ParameterValue: "{% '${Registry}/evalai-staging-frontend@' & $states.context.Execution.Input.frontend %}"
+                    Next: CreateSite
+                  CreateSite:
+                    Type: Task
+                    Resource: arn:aws:states:::states:startExecution.sync:2
+                    Arguments:
+                      StateMachineArn: "${SetStackArn}"
+                      Input:
+                        stack: "${SiteStack}"
+                        values:
+                          - {ParameterKey: State, ParameterValue: running}
+                          - ParameterKey: BackendImage
+                            ParameterValue: "{% '${Registry}/evalai-staging-backend@' & $states.context.Execution.Input.backend %}"
+                    Next: PrepareDatabase
+                  PrepareDatabase:
+                    Type: Task
+                    Resource: arn:aws:states:::ecs:runTask.sync
+                    TimeoutSeconds: 1800
+                    Arguments:
+                      Cluster: "${Cluster}"
+                      TaskDefinition: evalai-staging-database-job
+                      LaunchType: FARGATE
+                      NetworkConfiguration:
+                        AwsvpcConfiguration:
+                          Subnets: ["${SubnetA}", "${SubnetB}"]
+                          SecurityGroups: ["${WorkerGroupId}"]
+                          AssignPublicIp: ENABLED
+                    Next: StartServer
+                  StartServer:
+                    Type: Task
+                    Resource: arn:aws:states:::states:startExecution.sync:2
+                    Arguments:
+                      StateMachineArn: "${SetStackArn}"
+                      Input:
+                        stack: "${WebsiteStack}"
+                        values: [{ParameterKey: ServerCount, ParameterValue: "1"}]
+                    Assign:
+                      serverDueAt: "{% $millis() + 15 * 60000 %}"
+                    Next: LookAtServer
+                  LookAtServer:
+                    Type: Task
+                    Resource: arn:aws:states:::aws-sdk:elasticloadbalancingv2:describeTargetHealth
+                    Arguments:
+                      TargetGroupArn: "${TargetGroupArn}"
+                    Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+                    Assign:
+                      healthy: "{% 'healthy' in $states.result.TargetHealthDescriptions.TargetHealth.State %}"
+                    Next: Healthy
+                  Healthy:
+                    Type: Choice
+                    Choices:
+                      - Condition: "{% $healthy %}"
+                        Next: Serving
+                      - Condition: "{% $millis() > $serverDueAt %}"
+                        Next: NotServing
+                    Default: WaitForServer
+                  WaitForServer:
+                    Type: Wait
+                    Seconds: 15
+                    Next: LookAtServer
+                  Serving:
+                    Type: Succeed
+                  NotServing:
+                    Type: Fail
+                    Error: NotServing
+                    Cause: The new server did not become healthy in 15 minutes. Its console output says how far it got.
+            Assign:
+              offAt: "{% $millis() + 30 * 60000 %}"
+              then: ready
+            # Stay on as long as after a success, so that someone can look.
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Assign:
+                  offAt: "{% $millis() + 30 * 60000 %}"
+                  then: failed
+                  problem: "{% $states.errorOutput %}"
+                Next: SetOffTime
+            Next: SetOffTime
+          Failed:
+            Type: Fail
+            Error: "{% $problem.Error %}"
+            Cause: "{% $problem.Cause %}"
+
+  TimerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: turn-staging-off
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-staging-switch
+
+  # Switch moves the time. This one is long past.
+  Timer:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: evalai-staging-off
+      # The workflow sets both of these.
+      ScheduleExpression: at(2030-01-01T00:00:00)
+      State: DISABLED
+      FlexibleTimeWindow: {Mode: "OFF"}
+      Target:
+        Arn: !GetAtt Switch.Arn
+        RoleArn: !GetAtt TimerRole.Arn
+        Input: '{"turn": "time-up"}'
+
+  SwitchFailed:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        Staging could not be turned on or off. Look at the last run of the
+        evalai-staging-switch state machine. Until it is off, staging costs
+        about $0.21 an hour.
+      AlarmActions: [!Ref AlertTopicArn]
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions: [{Name: StateMachineArn, Value: !GetAtt Switch.Arn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # AWS counts these apart from failures.
+  SwitchTimedOut:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        Staging was still being turned on or off after two hours. Look at the last run of the
+        evalai-staging-switch state machine. Until it is off, staging costs
+        about $0.21 an hour.
+      AlarmActions: [!Ref AlertTopicArn]
+      Namespace: AWS/States
+      MetricName: ExecutionsTimedOut
+      Dimensions: [{Name: StateMachineArn, Value: !GetAtt Switch.Arn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # Does not depend on anything above: a database that exists reports its load.
+  OnForHours:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        Staging's database has existed for four hours, so staging was probably
+        not turned off. Run the "Staging timer" workflow on GitHub, and choose
+        to turn it off.
+      AlarmActions: [!Ref AlertTopicArn]
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref DatabaseIdentifier}]
+      Statistic: SampleCount
+      Period: 3600
+      EvaluationPeriods: 4
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # A push can upload staging's images and flip the switch. Nothing else.
+  GitHubRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: evalai-staging-github-release
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Federated: !Ref GitHubProviderArn}
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubReleaseSubjects
+                token.actions.githubusercontent.com:repository_id: !Ref GitHubRepositoryId
+      Policies:
+        - PolicyName: release-to-staging
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-backend
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-frontend
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-worker-py*
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-code-upload-worker
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !GetAtt Switch.Arn
+              - Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-staging-switch:*
+
+  # The button cannot upload images.
+  GitHubTimerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: evalai-staging-github-timer
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Federated: !Ref GitHubProviderArn}
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubTimerSubjects
+                token.actions.githubusercontent.com:repository_id: !Ref GitHubRepositoryId
+      Policies:
+        - PolicyName: set-staging-timer
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !GetAtt Switch.Arn
+              - Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-staging-switch:*
+
+Outputs:
+  GitHubRoleArn:
+    Description: Set this as the repository variable STAGING_RELEASE_ROLE_ARN.
+    Value: !GetAtt GitHubRole.Arn
+  GitHubTimerRoleArn:
+    Description: Set this as the repository variable STAGING_TIMER_ROLE_ARN.
+    Value: !GetAtt GitHubTimerRole.Arn
+  JobRoleArn:
+    Value: !GetAtt JobRole.Arn
+  JobExecutionRoleArn:
+    Value: !GetAtt JobExecutionRole.Arn
+  JobLogGroup:
+    Value: !Ref JobLogs

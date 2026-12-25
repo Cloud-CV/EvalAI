@@ -117,6 +117,13 @@ ENV EVALAI_GIT_REVISION=${EVALAI_GIT_REVISION}
 COPY --from=builder /usr/local/lib/python3.9/site-packages /usr/local/lib/python3.9/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
 
+# Amazon's public certificates, for deploy/website/prepare_database.py. The
+# website's servers use the copy in their own image. The worker images have the
+# same line: change the checksum in all of them together.
+ADD --checksum=sha256:b1711d12bae51838581281e23b6cb97b1074016873b4dafc80ed14002462dd77 --chmod=0444 \
+    https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem \
+    /etc/evalai-rds-ca.pem
+
 # Copy application code
 COPY . /code/
 

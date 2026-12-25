@@ -191,7 +191,7 @@ RUN test -x /usr/bin/setpriv
 
 # Amazon's public certificates, so the database gets the password only after it
 # proves who it is. If Amazon changes the file the build stops: check the new
-# file, then update the checksum in all three worker images.
+# file, then update the checksum in all three worker images and docker/prod/django.
 # --chmod also applies to a folder that ADD creates, so this is not in one.
 ADD --checksum=sha256:b1711d12bae51838581281e23b6cb97b1074016873b4dafc80ed14002462dd77 --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem \

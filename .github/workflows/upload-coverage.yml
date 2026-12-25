@@ -36,21 +36,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-          BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           ready="$(
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?filter=latest&per_page=100" |
-              jq -r --arg sha "$HEAD_SHA" --argjson run "$RUN_ID" --arg branch "$BRANCH" '
-                .total_count == 5 and (.jobs | length) == 5 and
+              jq -r --arg sha "$HEAD_SHA" --argjson run "$RUN_ID" '
+                .total_count == (.jobs | length) and
                 all(.jobs[]; .run_id == $run and .head_sha == $sha and .status == "completed") and
-                ([.jobs[] | [.name, .conclusion]] | sort) == ([
+                ([.jobs[]
+                  | select(.name | test("^(Staging image .*|Turn on staging|Request production release)$") | not)
+                  | [.name, .conclusion]] | sort) == ([
                   ["Code quality and migrations", "success"],
                   ["Tests (backend)", "success"],
-                  ["Tests (frontend)", "success"],
-                  ["Request staging release", (if $branch == "staging" then "failure" else "skipped" end)],
-                  ["Request production release", (if $branch == "production" then "failure" else "skipped" end)]
+                  ["Tests (frontend)", "success"]
                 ] | sort)
               '
           )"
