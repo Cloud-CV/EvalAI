@@ -8,7 +8,7 @@ This Lambda:
 3. Checks if the event is stale (task def already upgraded)
 4. Increases worker memory by 1 GB, upgrading CPU tier if needed
 5. Reserves the service with EvalAI before changing the task definition
-6. Calls the EvalAI API to update the challenge model and send email
+6. Calls the EvalAI API to update the challenge, where hosts see the error
 
 If the maximum Fargate memory (30 GB at 4 vCPU) is already reached,
 scales the service to 0 and notifies the team.
@@ -292,7 +292,7 @@ def scale_service_to_zero(ecs_client, cluster, service_name):
 
 def notify_evalai_api(challenge_pk, payload):
     """
-    Call the EvalAI API to update challenge fields and optionally send email.
+    Call the EvalAI API to update challenge fields.
     Uses urllib to avoid requiring the requests library in Lambda.
 
     payload is a dict that may contain:
@@ -300,7 +300,7 @@ def notify_evalai_api(challenge_pk, payload):
     - worker_memory (int)
     - worker_cpu_cores (int)
     - task_def_arn (str)
-    - send_email (bool)
+    - send_email (bool): EvalAI does not send this email yet
     """
     if not EVALAI_API_SERVER or not LAMBDA_AUTH_TOKEN:
         logger.error(
@@ -339,6 +339,29 @@ def notify_evalai_api(challenge_pk, payload):
     except (URLError, OSError, ValueError, AttributeError):
         logger.error("Worker callback failed for challenge %s.", challenge_pk)
     return False
+
+
+def stop_worker_and_report(
+    ecs_client, cluster, service_name, challenge_pk, recovery_id, details
+):
+    """
+    Stop a worker that cannot be recovered, and save why for its hosts.
+
+    Returns True only if the worker was stopped and EvalAI saved the message.
+    """
+    stopped = scale_service_to_zero(ecs_client, cluster, service_name)
+    state = "stopped" if stopped else "could not be stopped"
+    reported = notify_evalai_api(
+        challenge_pk,
+        {
+            "recovery_id": recovery_id,
+            "evaluation_module_error": (
+                f"Worker {state}: OutOfMemoryError. {details}"
+            ),
+            "send_email": True,
+        },
+    )
+    return stopped and reported
 
 
 def handler(event, context):
@@ -428,18 +451,14 @@ def handler(event, context):
         current_cpu = int(td.get("cpu", "512"))
     except (ClientError, ValueError) as e:
         logger.error("Failed to get task def details: %s", str(e))
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "recovery_id": recovery_id,
-                "evaluation_module_error": (
-                    "Worker stopped: OutOfMemoryError. "
-                    "Could not read current memory configuration. "
-                    "Please increase worker memory manually and restart."
-                ),
-                "send_email": True,
-            },
+            recovery_id,
+            "Could not read current memory configuration. "
+            "Please increase worker memory manually and restart.",
         )
         return {"statusCode": 500, "body": "Failed to read task definition."}
 
@@ -454,20 +473,20 @@ def handler(event, context):
             current_memory,
             current_cpu,
         )
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        if not stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "recovery_id": recovery_id,
-                "evaluation_module_error": (
-                    f"Worker stopped: OutOfMemoryError. "
-                    f"Current memory: {current_memory} MB (CPU: {current_cpu}). "
-                    f"Maximum Fargate memory reached. "
-                    f"The evaluation script needs to be optimized to use less memory."
-                ),
-                "send_email": True,
-            },
-        )
+            recovery_id,
+            f"Current memory: {current_memory} MB (CPU: {current_cpu}). "
+            f"Maximum Fargate memory reached. "
+            f"The evaluation script needs to be optimized to use less memory.",
+        ):
+            return {
+                "statusCode": 500,
+                "body": "Max memory reached, but the stop was not confirmed.",
+            }
         return {
             "statusCode": 200,
             "body": json.dumps(
@@ -494,18 +513,14 @@ def handler(event, context):
         ecs_client, event_task_def_arn, new_memory, new_cpu
     )
     if not new_task_def_arn:
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "recovery_id": recovery_id,
-                "evaluation_module_error": (
-                    f"Worker stopped: OutOfMemoryError. "
-                    f"Failed to register new task definition with {new_memory} MB. "
-                    f"Please increase worker memory manually and restart."
-                ),
-                "send_email": True,
-            },
+            recovery_id,
+            f"Failed to register new task definition with {new_memory} MB. "
+            f"Please increase worker memory manually and restart.",
         )
         return {
             "statusCode": 500,
@@ -530,19 +545,15 @@ def handler(event, context):
     if not update_service_with_new_task_def(
         ecs_client, ECS_CLUSTER, service_name, new_task_def_arn
     ):
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "recovery_id": recovery_id,
-                "evaluation_module_error": (
-                    f"Worker stopped: OutOfMemoryError. "
-                    f"New task definition registered ({new_memory} MB) but "
-                    f"failed to update the service. "
-                    f"Please restart the worker manually."
-                ),
-                "send_email": True,
-            },
+            recovery_id,
+            f"New task definition registered ({new_memory} MB) but "
+            f"failed to update the service. "
+            f"Please restart the worker manually.",
         )
         return {"statusCode": 500, "body": "Failed to update service."}
 

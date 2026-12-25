@@ -755,6 +755,33 @@ class TestHandler(unittest.TestCase):
         self.assertTrue(payload["send_email"])
 
     @patch("boto3.client")
+    def test_max_memory_reports_a_stop_that_failed(self, mock_boto3_client):
+        for stop_error, notified in (
+            (ClientError({"Error": {"Code": "Err"}}, "UpdateService"), True),
+            (None, False),
+        ):
+            with self.subTest(stopped=not stop_error, notified=notified):
+                mock_ecs = mock_boto3_client.return_value = MagicMock()
+                _mock_ecs_for_handler(
+                    mock_ecs, current_memory="30720", current_cpu="4096"
+                )
+                mock_ecs.update_service.side_effect = stop_error
+                # The reservation succeeds, then the final status is sent.
+                self.module.notify_evalai_api = MagicMock(
+                    side_effect=[True, notified]
+                )
+
+                result = self.module.handler(_make_oom_event(), self.context)
+
+                self.assertEqual(result["statusCode"], 500)
+                error = self.module.notify_evalai_api.call_args.args[1][
+                    "evaluation_module_error"
+                ]
+                self.assertEqual(
+                    error.startswith("Worker stopped:"), not stop_error
+                )
+
+    @patch("boto3.client")
     def test_clone_failure_scales_to_zero(self, mock_boto3_client):
         mock_ecs = MagicMock()
         mock_boto3_client.return_value = mock_ecs
