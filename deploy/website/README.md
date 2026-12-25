@@ -41,8 +41,9 @@ production has enough memory for it.
 
 AWS can take a Spot server back at two minutes' notice. Auto Scaling starts a new
 one, and the site can be down until that one is ready. A background task that was
-running starts again on the new server, up to two hours later. Do not use `spot`
-for production.
+running starts again on the new server, up to two hours later, and repeats what it
+had already done: a submission by link can be added twice. Do not use `spot` for
+production.
 
 Before the first change to `t3a.small`, release images that include this section.
 Older ones ignore the smaller settings.
@@ -125,4 +126,6 @@ queue if those tasks should not run, then update the stack with `enabled`.
 To undo a finished release, update the stack with the previous digests, but only
 after both checks that `deploy.sh check-rollback` runs have passed and new work is
 paused. They show whether accepted work would be left half done. They run inside
-Django, and these servers do not offer a way to do that yet.
+Django, and these servers do not offer a way to do that yet. If the previous images
+are older than [the smaller settings](#server-size-and-price), set `InstanceType`
+back to `t3a.medium` in the same update.

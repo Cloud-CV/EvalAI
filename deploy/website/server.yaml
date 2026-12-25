@@ -13,8 +13,8 @@ Mappings:
     production:
       Host: eval.ai
       Settings: settings.prod
-  # What fits in each server's memory: 2 GB and 4 GB. OtherType is a server of
-  # the same size to use when AWS is short of the first.
+  # What fits in each server's memory: 2 GB and 4 GB. OtherType is another
+  # server of the same size, so that AWS running out of one is not a problem.
   Size:
     t3a.small:
       OtherType: t3.small
@@ -458,7 +458,8 @@ Resources:
             - InstanceType: !FindInMap [Size, !Ref InstanceType, OtherType]
         InstancesDistribution:
           OnDemandPercentageAboveBaseCapacity: !FindInMap [Pricing, !Ref ServerPricing, OnDemandPercentage]
-          # Use OtherType only when AWS has no room for InstanceType.
+          # On demand, OtherType is used only when AWS has no room for
+          # InstanceType. Spot takes either, by price and spare capacity.
           OnDemandAllocationStrategy: prioritized
           SpotAllocationStrategy: price-capacity-optimized
       # When AWS warns that it may take a Spot server back, start its
