@@ -37,7 +37,9 @@ All but the first are read from the backend image, so they always match the rele
 3. **Private endpoints**, with private DNS, for ECR (`ecr.api` and `ecr.dkr`),
    Secrets Manager, SQS and email, and an S3 gateway. Their policies must allow
    the three secrets, real messages, the media bucket, and the regional bucket
-   that holds ECR's image layers.
+   that holds ECR's image layers. For email, allow `ses:GetSendQuota` as well as
+   `ses:SendRawEmail`, and name both `identity/eval.ai` and the sender's own
+   identity. Otherwise every sign-up fails after its account is created.
 4. **Secrets** under `SecretPrefix`: `db-web`, `django-signing`, and a new `app`
    with `LAMBDA_AUTH_TOKEN` and `WORKER_RECOVERY_AUTH_TOKEN`, which must differ.
    No value may contain a single quote or a backslash.
@@ -70,8 +72,9 @@ containers can use the new one within a minute.
 ## The first start on restored data
 
 Set `BackgroundTasks` to `disabled`. The website then works, but Celery does not
-start, so nothing is emailed, scored or changed by the scheduled jobs. Tasks that
-visitors cause wait in the queue. Check the site and the restored data, empty the
+start, so the scheduled jobs change nothing. Sign-up and password reset emails are
+still sent, because the website sends those itself. Tasks that visitors cause wait
+in the queue. Check the site and the restored data, empty the
 queue if those tasks should not run, then update the stack with `enabled`.
 
 ## Not covered yet

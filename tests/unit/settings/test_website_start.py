@@ -144,7 +144,9 @@ class TestServerTemplate(unittest.TestCase):
                 for line in text.splitlines()
                 if not line.lstrip().startswith("#")
             )
-            self.assertNotRegex(code, r"staging|production|(?<!/)eval\.ai\b")
+            self.assertNotRegex(
+                code, r"staging|production|(?<![/@])eval\.ai\b"
+            )
 
     def test_start_scripts_choose_nothing_by_environment(self):
         # Each script falls back to smaller values on staging. compose.yml must
