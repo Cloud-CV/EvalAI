@@ -24,6 +24,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .authentication import ExpiringTokenAuthentication, lock_token_owner
 from .models import JwtToken
 from .permissions import HasVerifiedEmail
+from .saved_token import get_working_token
 from .serializers import (
     JwtTokenSerializer,
     UpdateEmailSerializer,
@@ -128,22 +129,7 @@ def disable_user(request):
 @transaction.atomic
 def get_auth_token(request):
     user = lock_token_owner(request.user, request.auth)
-    try:
-        token = JwtToken.objects.get(user=user)
-    except JwtToken.DoesNotExist:
-        jwt_refresh_token = RefreshToken.for_user(user)
-        token = JwtToken(user=user)
-        token_serializer = JwtTokenSerializer(
-            token,
-            data={
-                "refresh_token": str(jwt_refresh_token),
-                "access_token": str(jwt_refresh_token.access_token),
-            },
-            partial=True,
-        )
-        if token_serializer.is_valid():
-            token_serializer.save()
-        token = token_serializer.instance
+    token = get_working_token(user)
 
     outstanding_token = OutstandingToken.objects.filter(user=user).order_by(
         "-created_at"
