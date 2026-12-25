@@ -201,7 +201,9 @@ Resources:
                   - ecr:BatchCheckLayerAvailability
                   - ecr:BatchGetImage
                   - ecr:GetDownloadUrlForLayer
-                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-code-upload-worker
               - Sid: ReadWorkerSecret
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
@@ -283,7 +285,9 @@ Resources:
           - Sid: PinWorkerImages
             Effect: Allow
             Action: ecr:BatchGetImage
-            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+            Resource:
+              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-code-upload-worker
 
 Outputs:
   ClusterName:
