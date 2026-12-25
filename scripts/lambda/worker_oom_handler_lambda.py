@@ -3,7 +3,7 @@ AWS Lambda function to handle ECS worker OOM (OutOfMemory) crashes.
 
 Triggered by EventBridge when an ECS task stops with an OOM error.
 This Lambda:
-1. Validates the event is an OOM crash (stoppedReason or exit code 137)
+1. Validates the event is an OOM crash, not a worker that ECS stopped
 2. Reads ECS service tags to get challenge_pk
 3. Checks if the event is stale (task def already upgraded)
 4. Increases worker memory by 1 GB, upgrading CPU tier if needed
@@ -80,19 +80,30 @@ def is_oom_event(detail):
     Check if the ECS task state change event indicates an OOM crash.
 
     An OOM is identified by either:
-    - stoppedReason containing "OutOfMemory"
-    - Any container having exit code 137 (SIGKILL, typical of OOM killer)
+    - stoppedReason or a container's reason containing "OutOfMemory"
+    - A container that exited by itself with code 137 (SIGKILL, typical of
+      the OOM killer)
+
+    Exit code 137 alone is not enough: ECS also kills a healthy worker that is
+    still busy 30 seconds after it was asked to stop, for example when the
+    service scales down.
     """
-    stopped_reason = detail.get("stoppedReason", "")
-    if "OutOfMemory" in stopped_reason:
+    stopped_reason = detail.get("stoppedReason") or ""
+    containers = detail.get("containers", [])
+    if "OutOfMemory" in stopped_reason or any(
+        "OutOfMemory" in (container.get("reason") or "")
+        for container in containers
+    ):
         return True
 
-    containers = detail.get("containers", [])
-    for container in containers:
-        if container.get("exitCode") == 137:
-            return True
-
-    return False
+    exited_by_itself = detail.get(
+        "stopCode"
+    ) == "EssentialContainerExited" or stopped_reason.startswith(
+        "Essential container"
+    )
+    return exited_by_itself and any(
+        container.get("exitCode") == 137 for container in containers
+    )
 
 
 def get_challenge_pk_from_service(ecs_client, cluster, service_name):
@@ -105,6 +116,7 @@ def get_challenge_pk_from_service(ecs_client, cluster, service_name):
         response = ecs_client.describe_services(
             cluster=cluster,
             services=[service_name],
+            include=["TAGS"],
         )
         services = response.get("services", [])
         if not services:

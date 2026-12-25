@@ -53,6 +53,41 @@ class TestIsOomEvent(unittest.TestCase):
         }
         self.assertTrue(self.module.is_oom_event(detail))
 
+    def test_oom_via_container_reason(self):
+        detail = {
+            "stopCode": "ServiceSchedulerInitiated",
+            "stoppedReason": "Scaling activity initiated by (deployment x)",
+            "containers": [
+                {"exitCode": 0, "name": "worker"},
+                {
+                    "exitCode": 137,
+                    "name": "code_upload_worker",
+                    "reason": "OutOfMemoryError: Container killed due to memory usage",
+                },
+            ],
+        }
+        self.assertTrue(self.module.is_oom_event(detail))
+
+    def test_not_oom_when_ecs_force_stops_the_worker(self):
+        # A worker that is still busy 30 seconds after ECS asks it to stop is
+        # killed, which also gives exit code 137.
+        for code, reason in (
+            (
+                "ServiceSchedulerInitiated",
+                "Scaling activity initiated by (deployment x)",
+            ),
+            ("SpotInterruption", "Your Spot Task was interrupted."),
+            ("UserInitiated", "Stopped from the console"),
+        ):
+            for stop_code in ({"stopCode": code}, {}):
+                with self.subTest(code=code, given=bool(stop_code)):
+                    detail = {
+                        **stop_code,
+                        "stoppedReason": reason,
+                        "containers": [{"exitCode": 137, "name": "worker"}],
+                    }
+                    self.assertFalse(self.module.is_oom_event(detail))
+
     def test_not_oom_normal_exit(self):
         detail = {
             "stoppedReason": "Essential container exited",
@@ -120,6 +155,22 @@ class TestGetChallengePkFromService(unittest.TestCase):
             mock_client, "test-cluster", "test_service"
         )
         self.assertEqual(result, "42")
+
+    def test_asks_ecs_for_the_tags(self):
+        # ECS leaves the tags out unless the request includes them.
+        def describe_services(include=(), **kwargs):
+            service = {"serviceName": "my-service"}
+            if "TAGS" in include:
+                service["tags"] = [{"key": "challenge_pk", "value": "42"}]
+            return {"services": [service]}
+
+        client = MagicMock(describe_services=describe_services)
+        self.assertEqual(
+            self.module.get_challenge_pk_from_service(
+                client, "test-cluster", "my-service"
+            ),
+            "42",
+        )
 
     def test_returns_none_when_no_tag(self):
         mock_client = MagicMock()
