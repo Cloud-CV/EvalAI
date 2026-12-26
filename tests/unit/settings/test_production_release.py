@@ -149,8 +149,8 @@ class TestProductionRelease(SimpleTestCase):
         (ten,) = look["ItemProcessor"]["States"].values()
         for count in ("DesiredCount", "RunningCount", "PendingCount"):
             self.assertIn(count, ten["Output"])
-        self.assertIn("[$not(busy)]", look["Assign"]["idle"])
-        self.assertIn("[busy]", look["Assign"]["workers"])
+        self.assertIn("[$not(on)]", look["Assign"]["idle"])
+        self.assertIn("[on]", look["Assign"]["workers"])
         update = self.move["UpdateIdleWorkers"]
         self.assertEqual(update["Items"], "{% $idle %}")
         change = update["ItemProcessor"]["States"]["UpdateWorker"]
@@ -162,6 +162,22 @@ class TestProductionRelease(SimpleTestCase):
         self.assertEqual(self.move["AllMoved"]["Default"], "WaitForWorkers")
         self.assertEqual(self.move["WaitForWorkers"]["Next"], "LookAtWorkers")
         self.assertIn("$workers", self.move["NotAllMoved"]["Cause"])
+
+    def test_a_worker_that_is_always_on_moves_when_its_queue_is_empty(self):
+        ask = self.move["AskQueues"]
+        # The application makes this alarm for every worker.
+        code = (DEPLOY.parent / "apps/challenges/aws_utils.py").read_text()
+        self.assertIn('AlarmName=f"{service_name}_scale_down"', code)
+        self.assertIn("'_scale_down'", ask["Arguments"]["AlarmNames"])
+        self.assertEqual(ask["Arguments"]["StateValue"], "ALARM")
+        # One look is not enough: the alarm is late for a worker that just started.
+        for name in ("idle", "workers"):
+            self.assertIn("$ in $quiet", ask["Assign"][name])
+        # Without a name, AWS would answer with every alarm there is.
+        (none,) = self.move["AnyWorkerOn"]["Choices"]
+        self.assertEqual(none["Condition"], "{% $count($workers) = 0 %}")
+        self.assertEqual(none["Next"], "UpdateIdleWorkers")
+        self.assertEqual(self.move["AnyWorkerOn"]["Default"], "AskQueues")
 
     def test_github_can_watch_a_release_until_it_ends(self):
         path = DEPLOY.parent / ".github/workflows/ci-cd.yml"

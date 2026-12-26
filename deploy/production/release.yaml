@@ -590,6 +590,10 @@ Resources:
                 Effect: Allow
                 Action: [ecs:DescribeServices, ecs:UpdateService]
                 Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/*
+              - Sid: AskQueues
+                Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: "*"
 
   # Gives idle scoring workers the new release at once, and busy ones when they
   # have finished. Input: {"release": "release-..."}.
@@ -620,6 +624,7 @@ Resources:
               giveUpAt: "{% $millis() + 3 * 24 * 3600000 %}"
               page: "{% null %}"
               workers: []
+              quiet: []
             Output: >-
               {% [$states.result.Executions[
                 ExecutionArn != $states.context.Execution.Id
@@ -700,7 +705,7 @@ Resources:
                 Next: FindWorkers
             Default: LookAtWorkers
           # Once for every ten workers, the most that one request can ask about. A
-          # run may have 25,000 events, so about 100 workers can all stay busy for
+          # run may have 25,000 events, so about 90 workers can all stay busy for
           # three days. With more, the run fails early and the alarm says so.
           LookAtWorkers:
             Type: Map
@@ -722,11 +727,38 @@ Resources:
                   Output: >-
                     {% [$states.result.Services[Status = 'ACTIVE'].{
                       'name': ServiceName,
-                      'busy': $sum([DesiredCount, RunningCount, PendingCount]) > 0}] %}
+                      'on': $sum([DesiredCount, RunningCount, PendingCount]) > 0}] %}
                   End: true
             Assign:
-              idle: "{% [$reduce($states.result, $append, [])[$not(busy)].name] %}"
-              workers: "{% [$reduce($states.result, $append, [])[busy].name] %}"
+              idle: "{% [$reduce($states.result, $append, [])[$not(on)].name] %}"
+              workers: "{% [$reduce($states.result, $append, [])[on].name] %}"
+            Next: AnyWorkerOn
+          AnyWorkerOn:
+            Type: Choice
+            Choices:
+              - Condition: "{% $count($workers) = 0 %}"
+                Next: UpdateIdleWorkers
+            Default: AskQueues
+          # A challenge can keep workers on without entries (min_ecs_workers). They
+          # are idle when the alarm that turns workers off says that the queue is
+          # empty. It is a few minutes behind for a worker that just started, so it
+          # has to say so in two rounds. Other workers are off by the second one.
+          AskQueues:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudwatch:describeAlarms
+            Arguments:
+              AlarmNames: "{% [$workers[[0..99]].($ & '_scale_down')] %}"
+              StateValue: ALARM
+              MaxRecords: 100
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 8, BackoffRate: 2, JitterStrategy: FULL}]
+            Assign:
+              idle: >-
+                {% [$append($idle, $workers[$ in $quiet
+                  and ($ & '_scale_down') in $states.result.MetricAlarms.AlarmName])] %}
+              workers: >-
+                {% [$workers[$not($ in $quiet
+                  and ($ & '_scale_down') in $states.result.MetricAlarms.AlarmName)]] %}
+              quiet: "{% [$workers[($ & '_scale_down') in $states.result.MetricAlarms.AlarmName]] %}"
             Next: UpdateIdleWorkers
           # ECS keeps a service on the image its first worker started from, even
           # after latest has moved. Only a new deployment reads the name again.

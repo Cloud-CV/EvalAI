@@ -16,8 +16,10 @@ the scoring workers from [`deploy/scoring`](../scoring).
    access: `deploy/website/prepare_database.py`.
 4. The website's stack gets the new images, which replaces the server.
 5. The scoring workers move to the new release. Idle ones move at once. A busy one
-   moves within 15 minutes of finishing. An entry that reaches a worker in the
-   seconds in which it moves may be scored a second time from the start.
+   moves within 15 minutes of finishing. One that a challenge always keeps on
+   (`min_ecs_workers`) moves when its queue was empty at two checks in a row, 15
+   minutes apart. An entry that reaches a worker while it moves may be scored a
+   second time from the start.
 6. Meanwhile, GitHub opens the site from outside. This only reports a problem. The
    workers do not wait for it, because a newer push stops the run on GitHub.
 
