@@ -207,6 +207,23 @@ class TestServerTemplate(unittest.TestCase):
             self.user_data.index("containerd-rootless.sh"),
         )
 
+    def test_start_files_are_copied_whole_and_belong_to_root(self):
+        """nerdctl can cut off what a container prints, so nothing is piped."""
+        start = self.user_data.index("evalai-ctl pull")
+        steps = self.user_data[start:].replace("\\\n", " ")
+        copy = re.search(r"^evalai-ctl run .*$", steps, re.M)
+
+        self.assertNotIn("|", copy[0])
+        self.assertIn("--volume /opt/evalai:/target ", copy[0])
+        self.assertRegex(copy[0], r"-R /code/deploy/website/\. /target/$")
+        self.assertLess(
+            steps.index("chown -R root:root /opt/evalai"),
+            steps.index("exec bash /opt/evalai/start-server.sh"),
+        )
+        self.assertLess(
+            copy.end(), steps.index("chown -R root:root /opt/evalai")
+        )
+
     def test_servers_can_open_only_https_connections(self):
         group = self.template["Resources"]["ServerGroup"]["Properties"]
         (rule,) = group["SecurityGroupEgress"]
