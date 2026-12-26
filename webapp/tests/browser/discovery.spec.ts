@@ -14,6 +14,22 @@ test('the landing page displays the four featured Django records and searches th
   await expect(page.getByRole('article')).toHaveCount(1);
   await expect(page.getByRole('heading', { name: 'Lidar Scene Segmentation' })).toBeVisible();
 });
+test('the landing page leaves out featured challenges when there are none', async ({ page }) => {
+  await page.route('**/next/catalog/featured/**', (route) =>
+    route.fulfill({ json: { count: 0, next: null, previous: null, results: [] } }),
+  );
+  await page.goto('/contact');
+  await page.getByRole('button', { name: 'Decline', exact: true }).click();
+  const answer = page.waitForResponse('**/next/catalog/featured/**');
+  await page
+    .getByRole('banner')
+    .getByRole('link', { name: /EvalAI/ })
+    .first()
+    .click();
+  await answer;
+  await expect(page.getByRole('heading', { name: 'EvalAI in numbers' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Featured challenges' })).toHaveCount(0);
+});
 test('the catalog pages through every example challenge', async ({ page }) => {
   await page.goto('/web/challenges/list');
   await page.getByRole('button', { name: 'Decline', exact: true }).click();

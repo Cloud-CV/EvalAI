@@ -2,7 +2,16 @@ import { Heading } from '../ui/heading';
 import { useEffect, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Link, NavLink, useParams, useNavigate, useSearchParams } from 'react-router';
-import { LockKeyhole, Pencil, ShieldCheck } from 'lucide-react';
+import {
+  ArrowRight,
+  Check,
+  LockKeyhole,
+  Mail,
+  MailCheck,
+  MailWarning,
+  Pencil,
+  ShieldCheck,
+} from 'lucide-react';
 import {
   type Profile,
   cache,
@@ -61,60 +70,86 @@ export function Verify({ user }: { user: Profile }) {
       return () => clearInterval(id);
     }
   }, [waiting]);
+  // A link sent to another address replaces the one that failed.
+  const bounced = user.email_bounced && (!pending || pending === user.email);
+  const verified = status.data?.verified && !pending && !bounced;
+  // Nothing was sent that could arrive, so a new address comes first.
+  const needed = bounced || (status.data && !verified && !pending);
+  const Icon = bounced ? MailWarning : verified ? MailCheck : Mail;
   return (
-    <section className="panel stack">
-      <h2>
-        {user.email_bounced
-          ? 'Email delivery failed'
-          : status.data?.verified && !pending
-            ? 'Email verified'
-            : 'Verify your email'}
-      </h2>
-      {status.error && <Failure error={status.error} retry={status.refetch} />}
-      {pending ? (
-        <p>
-          Use the link sent to <strong>{pending}</strong> to verify your address.{' '}
-          {pending !== user.email &&
-            'Your current email stays active until you confirm the change.'}
-        </p>
-      ) : (
-        status.data && (
+    <section className="panel verify">
+      <div className={'symbol ' + (bounced ? 'bad' : verified ? 'good' : '')}>
+        <Icon size={22} aria-hidden />
+      </div>
+      <div className="stack">
+        <div>
+          <h2>
+            {bounced ? 'Email delivery failed' : verified ? 'Email verified' : 'Verify your email'}
+          </h2>
           <p>
-            {user.email_bounced
-              ? 'Provide a working email address to restore delivery.'
-              : 'To change your email address, enter a new one and confirm the link in your inbox.'}
+            {bounced ? (
+              <>
+                We couldn’t reach <strong>{user.email}</strong>. Enter an address that works.
+              </>
+            ) : pending ? (
+              <>
+                We sent a link to <strong>{pending}</strong>. Open it to verify your address.
+                {pending !== user.email && ' Your current address stays active until then.'}
+              </>
+            ) : verified ? (
+              <>
+                Your account uses <strong>{user.email}</strong>.
+              </>
+            ) : (
+              needed && 'Enter your email address, and we’ll send you a link.'
+            )}
           </p>
-        )
-      )}
+        </div>
+        {status.error && <Failure error={status.error} retry={status.refetch} />}
+        {update.error && <Failure error={update.error} />}
+        {update.isSuccess && (
+          <p role="status" className="sent">
+            <Check size={16} aria-hidden /> Check your inbox for the verification link.
+          </p>
+        )}
+        <div className="row wrap">
+          {pending && (
+            <button
+              className="btn"
+              disabled={update.isPending || waiting}
+              onClick={() => update.mutate('')}
+            >
+              {waiting
+                ? 'Resend in ' + Math.ceil((until - now) / 1000) + 's'
+                : 'Resend verification'}
+            </button>
+          )}
+          <Link className={'btn ' + (needed ? '' : 'primary')} to={localPath(params.get('next'))}>
+            Continue <ArrowRight size={16} aria-hidden />
+          </Link>
+        </div>
+      </div>
       <form
-        className="row wrap"
         onSubmit={(e) => {
           e.preventDefault();
-          update.mutate(String(new FormData(e.currentTarget).get('email')));
+          const form = e.currentTarget;
+          update.mutate(String(new FormData(form).get('email')), {
+            onSuccess: () => form.reset(),
+          });
         }}
       >
-        <label>
-          New email
-          <input name="email" required type="email" />
-        </label>
-        <button className="btn small" disabled={update.isPending}>
-          Update address
-        </button>
-      </form>
-      <div className="row wrap">
-        {pending && (
-          <button
-            className="btn"
-            disabled={update.isPending || waiting}
-            onClick={() => update.mutate('')}
-          >
-            {waiting ? 'Resend in ' + Math.ceil((until - now) / 1000) + 's' : 'Resend verification'}
+        {!needed && <h3>{verified ? 'Change your address' : 'Wrong address?'}</h3>}
+        <div className="new-address">
+          <label>
+            New email
+            <input name="email" required type="email" autoComplete="email" />
+          </label>
+          <button className={'btn ' + (needed ? 'primary' : '')} disabled={update.isPending}>
+            Update address
           </button>
-        )}
-        <Link to={localPath(params.get('next'))}>Continue</Link>
-      </div>
-      {update.error && <Failure error={update.error} />}
-      {update.isSuccess && <p role="status">Check your inbox for the verification link.</p>}
+        </div>
+        <small>We’ll send a verification link to the new address.</small>
+      </form>
     </section>
   );
 }

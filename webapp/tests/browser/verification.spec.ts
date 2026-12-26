@@ -111,9 +111,13 @@ test('changing an address is pending until verified and the new credential works
   const profile = '/web/profile/update-profile';
   const nextEmail = name + '-new@example.test';
   await page.goto(profile + '?verify=1');
+  await expect(page.getByRole('heading', { name: 'Email verified' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Resend/ })).toHaveCount(0);
   await field('New email').fill(nextEmail);
   await click('Update address');
   await expect(page.getByRole('status')).toContainText('Check your inbox');
+  await expect(field('New email')).toHaveValue('');
+  await expect(page.getByRole('button', { name: /^Resend in/ })).toBeDisabled();
   await page.reload();
   await expect(page.locator('main')).toContainText(email);
   await expect(page.locator('main')).toContainText(nextEmail);

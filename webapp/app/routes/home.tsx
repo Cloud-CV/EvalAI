@@ -19,7 +19,7 @@ import { allPages, catalogPath, docs, useList } from '../lib/api';
 import { prefetch } from '../lib/visitor.server';
 import type { ChallengeSummary } from '../lib/model';
 import { Header } from '../ui/shell';
-import { Brand, Away, Dialog, Failure, Loading } from '../ui/common';
+import { Brand, Away, Dialog, Failure } from '../ui/common';
 import { ChallengeCard } from '../ui/cards';
 import { SearchBox } from '../ui/search';
 import { Served } from '../ui/served';
@@ -382,30 +382,29 @@ function Landing() {
           </dl>
           <Carousel />
         </section>
-        <section className="home-section" aria-labelledby="featured">
-          <div className="between wrap">
-            <div>
-              <h2 id="featured">Featured challenges</h2>
-              <p>Test your models on images, audio, and tabular data.</p>
+        {/* Nothing here until there is a challenge to show. */}
+        {(featured.error || !!featured.data?.length) && (
+          <section className="home-section" aria-labelledby="featured">
+            <div className="between wrap">
+              <div>
+                <h2 id="featured">Featured challenges</h2>
+                <p>Test your models on images, audio, and tabular data.</p>
+              </div>
+              <Link to={catalogPath} className="btn">
+                View all challenges <ArrowRight size={17} />
+              </Link>
             </div>
-            <Link to={catalogPath} className="btn">
-              View all challenges <ArrowRight size={17} />
-            </Link>
-          </div>
-          {featured.isPending ? (
-            <Loading />
-          ) : featured.error ? (
-            <Failure error={featured.error} retry={featured.refetch} />
-          ) : !featured.data.length ? (
-            <p>No featured challenges right now.</p>
-          ) : (
-            <div className="features">
-              {featured.data.slice(0, 4).map((c) => (
-                <ChallengeCard featured data={c} key={c.id} />
-              ))}
-            </div>
-          )}
-        </section>
+            {featured.data ? (
+              <div className="features">
+                {featured.data.slice(0, 4).map((c) => (
+                  <ChallengeCard featured data={c} key={c.id} />
+                ))}
+              </div>
+            ) : (
+              <Failure error={featured.error} retry={featured.refetch} />
+            )}
+          </section>
+        )}
         <Guide />
         <section className="home-section">
           <Carousel community />
