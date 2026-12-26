@@ -5686,6 +5686,32 @@ class CreateChallengeUsingZipFile(APITestCase):  # pylint: disable=too-many-inst
             self.assertTrue(max_con == 3)
 
     @responses.activate
+    @mock.patch("challenges.views.worker_file_url")
+    def test_reads_the_uploaded_zip_through_a_private_link(self, link):
+        responses.add(responses.POST, settings.SLACK_WEB_HOOK_URL, status=200)
+        link.return_value = "https://files.invalid/challenge.zip?signed"
+        with mock.patch("challenges.views.requests.get") as get:
+            get.return_value = mock.Mock(
+                content=self.test_zip_file.read(), status_code=200
+            )
+            response = self.client.post(
+                reverse_lazy(
+                    "challenges:create_challenge_using_zip_file",
+                    kwargs={
+                        "challenge_host_team_pk": self.challenge_host_team.pk
+                    },
+                ),
+                {"zip_configuration": self.input_zip_file},
+                format="multipart",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        get.assert_called_once_with(link.return_value, stream=True)
+        self.assertRegex(
+            link.call_args[0][0].name, r"^zip_configuration_files/.*\.zip$"
+        )
+
+    @responses.activate
     def test_create_challenge_using_zip_file_success(self):
         responses.add(responses.POST, settings.SLACK_WEB_HOOK_URL, status=200)
         self.url = (  # pylint: disable=attribute-defined-outside-init
@@ -7538,6 +7564,30 @@ class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
         self.client.force_authenticate(user=self.user1)
         self.assertEqual(self.client.get(self.url).status_code, 401)
         url.assert_not_called()
+
+    @mock.patch("challenges.views.worker_file_url")
+    def test_host_workers_get_a_private_link_to_the_evaluation_script(
+        self, link
+    ):
+        link.return_value = "https://files.invalid/script.zip?signed"
+        url = reverse_lazy(
+            "challenges:get_challenge_by_queue_name",
+            kwargs={"queue_name": "host-queue"},
+        )
+        challenge = Challenge.objects.filter(pk=self.challenge.pk)
+        challenge.update(queue="host-queue", evaluation_script="scripts/a.zip")
+
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertEqual(response.data["evaluation_script"], link.return_value)
+        self.assertEqual(link.call_args[0][0].name, "scripts/a.zip")
+
+        link.reset_mock()
+        challenge.update(evaluation_script="")
+        self.assertIsNone(self.client.get(url).data["evaluation_script"])
+        link.assert_not_called()
 
     @mock.patch("challenges.views.worker_annotation_url")
     def test_only_upgraded_host_workers_receive_private_annotations(self, url):
