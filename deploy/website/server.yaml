@@ -450,9 +450,15 @@ Resources:
               aws ecr get-login-password |
                   evalai-ctl login --username AWS --password-stdin "$REGISTRY" >/dev/null
               evalai-ctl pull --quiet "$BACKEND_IMAGE"
-              evalai-ctl run --rm --network none --entrypoint tar "$BACKEND_IMAGE" \
-                  -C /code/deploy/website -cf - . | tar -xf - -C /opt/evalai --no-same-owner
-              chmod -R a+rX /opt/evalai
+              # Copied into a mounted folder, not sent through a pipe: nerdctl can
+              # lose the end of what a container prints and still report success.
+              # The containers' user owns the folder only while the copy runs.
+              chown evalai-run:evalai-run /opt/evalai
+              evalai-ctl run --rm --network none --user 0 --entrypoint cp \
+                  --volume /opt/evalai:/target "$BACKEND_IMAGE" \
+                  -R /code/deploy/website/. /target/
+              chown -R root:root /opt/evalai
+              chmod -R a+rX,go-w /opt/evalai
               trap - ERR
               exec bash /opt/evalai/start-server.sh
             - SiteHost: !FindInMap [Site, !Ref Environment, Host]
