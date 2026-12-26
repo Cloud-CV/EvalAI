@@ -39,7 +39,6 @@
             callback: {
                 onSuccess: function (response) {
                     var host_teams = response["data"]["results"];
-                    var timezone = moment.tz.guess();
                     
                     // Create separate parameter objects for each host team request
                     for (var i = 0; i < host_teams.length; i++) {
@@ -59,8 +58,7 @@
                                             var id = challenge.id;
                                             vm.challengeCreator[id] = challenge.creator.id;
                                             utilities.storeData("challengeCreator", vm.challengeCreator);
-                                            var offset = new Date(challenge.start_date).getTimezoneOffset();
-                                            challenge.time_zone = moment.tz.zone(timezone).abbr(offset);
+                                            challenge.time_zone = utilities.getTimezoneAbbr(challenge.start_date);
                                             challenge.gmt_zone = gmtZone;
 
                                             var startDate = new Date(challenge.start_date);

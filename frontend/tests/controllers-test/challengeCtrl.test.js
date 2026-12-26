@@ -525,15 +525,13 @@ describe('Unit tests for challenge controller', function () {
             spyOn(utilities, 'hideLoader');
             vm = createController();
             expect(vm.phases).toEqual(successResponse);
-            var timezone = moment.tz.guess();
             for (var i = 0; i < successResponse.count; i++) {
                 expect(successResponse.results[i].is_public).toBeFalsy();
                 expect(vm.phases.results[i].showPrivate).toBeTruthy();
             }
 
             for (var i = 0; i < successResponse.results.length; i++) {
-                var offset = new Date(successResponse.results[i].start_date).getTimezoneOffset();
-                expect(vm.phases.results[i].time_zone).toEqual(moment.tz.zone(timezone).abbr(offset));
+                expect(vm.phases.results[i].time_zone).toEqual(utilities.getTimezoneAbbr(successResponse.results[i].start_date));
             }
             expect(utilities.hideLoader).toHaveBeenCalled();
         });

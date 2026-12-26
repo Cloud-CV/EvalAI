@@ -105,7 +105,6 @@
         vm.queueName = null;
 
         vm.workerLogs = [];
-        var timezone = moment.tz.guess();
         var gmtOffset = moment().utcOffset();
         var gmtSign = gmtOffset >= 0 ? '+' : '-';
         var gmtHours = Math.abs(Math.floor(gmtOffset / 60));
@@ -375,8 +374,7 @@
             onSuccess: function(response) {
                 var details = response.data;
                 vm.page = details;
-                var offset = new Date(vm.page.start_date).getTimezoneOffset();
-                vm.page.time_zone = moment.tz.zone(timezone).abbr(offset);
+                vm.page.time_zone = utilities.getTimezoneAbbr(vm.page.start_date);
                 vm.page.gmt_zone = gmtZone;
                 vm.isActive = details.is_active;
                 vm.isPublished = vm.page.published;
@@ -807,8 +805,7 @@
                     }
                 }
                 for (var j=0; j<vm.phases.results.length; j++){
-                    var offset = new Date(vm.phases.results[j].start_date).getTimezoneOffset();
-                    vm.phases.results[j].time_zone = moment.tz.zone(timezone).abbr(offset);
+                    vm.phases.results[j].time_zone = utilities.getTimezoneAbbr(vm.phases.results[j].start_date);
                     vm.phases.results[j].gmt_zone = gmtZone;
                 }
 

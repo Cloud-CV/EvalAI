@@ -88,9 +88,7 @@
                 vm.jsonResponse = response.data;
                 vm.token = response.data['token'];
                 vm.expiresAt = moment.utc(response.data['expires_at']).local().format("MMM D, YYYY h:mm:ss A");
-                let expiresAtOffset = new Date(vm.expiresAt).getTimezoneOffset();
-                var timezone = moment.tz.guess();
-                vm.expiresAtTimezone = moment.tz.zone(timezone).abbr(expiresAtOffset);
+                vm.expiresAtTimezone = utilities.getTimezoneAbbr(response.data['expires_at']);
                 var gmtOffset = moment().utcOffset();
                 var gmtSign = gmtOffset >= 0 ? '+' : '-';
                 var gmtHours = Math.abs(Math.floor(gmtOffset / 60));

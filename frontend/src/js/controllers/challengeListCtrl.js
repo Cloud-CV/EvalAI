@@ -46,7 +46,6 @@
                         vm[countKey] = data.count;
                     }
                     
-                    var timezone = moment.tz.guess();
                     for (var i in results) {
 
                         var descLength = results[i].description.length;
@@ -56,8 +55,7 @@
                             results[i].isLarge = "";
                         }
 
-                        var offset = new Date(results[i].start_date).getTimezoneOffset();
-                        results[i].time_zone = moment.tz.zone(timezone).abbr(offset);
+                        results[i].time_zone = utilities.getTimezoneAbbr(results[i].start_date);
                         results[i].gmt_zone = gmtZone;
 
                         var id = results[i].id;

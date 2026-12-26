@@ -59,3 +59,92 @@ describe('Unit tests for utilities.sendRequest', function () {
         expect(errorFor().data).toBe('');
     });
 });
+
+describe('Unit tests for utilities.getTimezoneAbbr', function () {
+    beforeEach(angular.mock.module('evalai', function ($urlRouterProvider) {
+        $urlRouterProvider.deferIntercept();
+    }));
+
+    var utilities, originalDateTimeFormat;
+
+    beforeEach(inject(function (_utilities_) {
+        utilities = _utilities_;
+        originalDateTimeFormat = Intl.DateTimeFormat;
+    }));
+
+    afterEach(function () {
+        Intl.DateTimeFormat = originalDateTimeFormat;
+    });
+
+    function mockIntlTimezone(tzName, formattedAbbr) {
+        Intl.DateTimeFormat = function () {
+            return {
+                resolvedOptions: function () {
+                    return { timeZone: tzName };
+                },
+                formatToParts: function () {
+                    return [
+                        { type: 'month', value: '7' },
+                        { type: 'timeZoneName', value: formattedAbbr }
+                    ];
+                }
+            };
+        };
+    }
+
+    it('resolves Europe/Kyiv to EEST in summer when moment-timezone lacks the alias', function () {
+        var originalZone = moment.tz.zone;
+        spyOn(moment.tz, 'zone').and.callFake(function (name) {
+            if (name === 'Europe/Kyiv') {
+                return null;
+            }
+            return originalZone.call(moment.tz, name);
+        });
+        mockIntlTimezone('Europe/Kyiv', 'GMT+3');
+
+        expect(utilities.getTimezoneAbbr('2026-07-01T12:00:00Z')).toEqual('EEST');
+    });
+
+    it('resolves Europe/Kyiv to EET in winter when moment-timezone lacks the alias', function () {
+        var originalZone = moment.tz.zone;
+        spyOn(moment.tz, 'zone').and.callFake(function (name) {
+            if (name === 'Europe/Kyiv') {
+                return null;
+            }
+            return originalZone.call(moment.tz, name);
+        });
+        mockIntlTimezone('Europe/Kyiv', 'GMT+2');
+
+        expect(utilities.getTimezoneAbbr('2026-01-15T12:00:00Z')).toEqual('EET');
+    });
+
+    it('uses the provided timestamp rather than getTimezoneOffset for DST zones', function () {
+        mockIntlTimezone('America/Los_Angeles', 'PDT');
+
+        expect(utilities.getTimezoneAbbr('2026-07-01T12:00:00Z')).toEqual('PDT');
+        expect(utilities.getTimezoneAbbr('2026-01-15T12:00:00Z')).toEqual('PST');
+    });
+
+    it('falls back to current time for null or undefined date inputs', function () {
+        var originalZone = moment.tz.zone;
+        spyOn(moment.tz, 'zone').and.callFake(function (name) {
+            if (name === 'Europe/Kyiv') {
+                return null;
+            }
+            return originalZone.call(moment.tz, name);
+        });
+        mockIntlTimezone('Europe/Kyiv', 'GMT+3');
+
+        expect(['EET', 'EEST']).toContain(utilities.getTimezoneAbbr(null));
+        expect(['EET', 'EEST']).toContain(utilities.getTimezoneAbbr(undefined));
+    });
+
+    it('uses Intl formatToParts when an IANA zone is missing from moment-timezone and aliases', function () {
+        spyOn(moment.tz, 'zone').and.returnValue(null);
+        spyOn(moment.tz, 'guess');
+        mockIntlTimezone('Mars/Olympus_Mons', 'MTC+2');
+
+        expect(utilities.getTimezoneAbbr('2026-07-01T12:00:00Z')).toEqual('MTC+2');
+        expect(moment.tz.guess).not.toHaveBeenCalled();
+    });
+});
