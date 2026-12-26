@@ -133,16 +133,16 @@ queue if those tasks should not run, then update the stack with `enabled`.
 - **Scoring workers** come from their own stack, `deploy/scoring`. Put its outputs
   in the `Worker...` parameters, with two public subnets. These servers stay in
   private ones. Until then the website refuses to start any worker. A
-  stack update does not hold submissions or verify the workers, as
-  `deploy.sh auto_deploy` does. Do not release this way while challenges are being
-  scored.
+  stack update does not hold submissions or move the workers. A push to
+  `production` [moves them](../production) when they are idle.
 - **Rate limits.** Each server has its own cache. Limits count per server while a
   release has two running, and start again on the new one. Share one cache to
   avoid this. Do that, and use two zones, before setting `ServerCount` to 2.
 
 ## Release
 
-Staging does all of this by itself: see [`deploy/staging`](../staging).
+A push does all of this: see [`deploy/staging`](../staging) and
+[`deploy/production`](../production). By hand:
 
 1. Build and push the images, and note their digests. Build the frontend with
    `NODE_ENV` set to the `Environment`. Without it, staging's pages would call

@@ -1,0 +1,923 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Releases EvalAI after a push to the production branch: updates the database,
+  replaces the web server, then moves the scoring workers. Costs nothing by the
+  hour. What it changes is in deploy/website and deploy/scoring.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Mappings:
+  Site:
+    staging:
+      Host: staging.eval.ai
+      Settings: settings.staging
+    production:
+      Host: eval.ai
+      Settings: settings.prod
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [staging, production]
+    Default: production
+    Description: staging is only for trying a change to this file. Its releases come from deploy/staging.
+  WebsiteStack:
+    Type: String
+    Default: evalai-production-website
+    Description: Made from deploy/website/server.yaml.
+  LaunchTemplateId:
+    Type: String
+    AllowedPattern: ^lt-[0-9a-f]+$
+    Description: The website stack's LaunchTemplate.
+  ServerRoleName:
+    Type: String
+  Cluster:
+    Type: String
+    Default: evalai-production-scoring
+    Description: From deploy/scoring.
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet::Id
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet::Id
+  WorkerGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: From deploy/scoring. The database job uses it, because it may reach the database and AWS.
+  MediaBucket:
+    Type: String
+  DatabaseIdentifier:
+    Type: String
+  DatabaseAddress:
+    Type: String
+    Description: The name RDS gave the database. An alias fails the certificate check.
+  DatabaseName:
+    Type: String
+  DatabaseOwnerSecretArn:
+    Type: String
+    Description: Where RDS keeps the password of the login that owns the tables.
+  WebLogin:
+    Type: String
+    Description: The username in the db-web secret.
+  AlertTopicArn:
+    Type: String
+    Description: Gets a message when a release fails, or when workers could not be moved to it.
+  GitHubProviderArn:
+    Type: String
+  GitHubReleaseSubjects:
+    Type: CommaDelimitedList
+    Description: >-
+      The production branch, whose pushes release. As GitHub writes it:
+      repo:<owner>/<name>:ref:refs/heads/<branch>.
+  GitHubRepositoryId:
+    Type: String
+    AllowedPattern: ^\d+$
+
+Resources:
+  JobLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /evalai/${Environment}/release-database-job
+      RetentionInDays: 90
+
+  # What the job itself may do: replace the static files.
+  JobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: static-files
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                # With PutObjectAcl, because Django uploads them readable by everyone.
+                Action: [s3:GetObject, s3:PutObject, s3:PutObjectAcl, s3:DeleteObject]
+                Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}/static/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${MediaBucket}
+
+  # What AWS may do to start it. The policy of Secrets Manager's private endpoint
+  # must allow this role too.
+  JobExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: start-job
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-backend
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt JobLogs.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseOwnerSecretArn
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/aws:rds:primaryDBInstanceArn: !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${DatabaseIdentifier}
+
+  # CloudFormation uses this to give the website stack new images. Those change
+  # the servers and nothing else, so it cannot change roles, secrets, networks or
+  # the database. Other changes to that stack are made by hand, with another role.
+  BuilderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudformation.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: replace-servers
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Look
+                Effect: Allow
+                Action:
+                  - autoscaling:Describe*
+                  - ec2:Describe*
+                  - elasticloadbalancing:Describe*
+                Resource: "*"
+              - Sid: Servers
+                Effect: Allow
+                Action:
+                  - autoscaling:CancelInstanceRefresh
+                  - autoscaling:StartInstanceRefresh
+                  - autoscaling:UpdateAutoScalingGroup
+                Resource: !Sub arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${WebsiteStack}-*
+              - Sid: ServerSettings
+                Effect: Allow
+                Action: ec2:CreateLaunchTemplateVersion
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateId}
+              # Auto Scaling starts the servers, but checks that whoever changes
+              # the group could have.
+              - Sid: ServerParts
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::image/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateId}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+              - Sid: ServerSizes
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals: {ec2:InstanceType: [t3a.small, t3.small, t3a.medium, t3.medium]}
+              - Sid: NameNewServers
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: [CreateLaunchTemplateVersion, RunInstances]
+              - Sid: ServerRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ServerRoleName}
+                Condition:
+                  StringEquals: {iam:PassedToService: ec2.amazonaws.com}
+
+  ReleaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: release
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SeeOlderReleases
+                Effect: Allow
+                Action: states:ListExecutions
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-${Environment}-release
+              - Sid: FindImages
+                Effect: Allow
+                Action: ecr:DescribeImages
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-*
+              - Sid: ChangeOneStack
+                Effect: Allow
+                Action:
+                  - cloudformation:CancelUpdateStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:UpdateStack
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${WebsiteStack}/*
+              - Sid: GiveBuilderItsRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt BuilderRole.Arn
+                Condition:
+                  StringEquals: {iam:PassedToService: cloudformation.amazonaws.com}
+              - Sid: DescribeDatabaseJob
+                Effect: Allow
+                Action: ecs:RegisterTaskDefinition
+                Resource: "*"
+                Condition:
+                  StringEquals: {aws:RequestedRegion: !Ref AWS::Region}
+              - Sid: RunDatabaseJob
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/evalai-${Environment}-release-database-job:*
+                Condition:
+                  ArnEquals: {ecs:cluster: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}"}
+              - Sid: FollowDatabaseJob
+                Effect: Allow
+                Action: [ecs:DescribeTasks, ecs:StopTask]
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*
+              - Sid: GiveDatabaseJobItsRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt JobRole.Arn, !GetAtt JobExecutionRole.Arn]
+                Condition:
+                  StringEquals: {iam:PassedToService: ecs-tasks.amazonaws.com}
+              # Step Functions learns this way that the job has ended.
+              - Sid: HearWhenItEnds
+                Effect: Allow
+                Action: [events:DescribeRule, events:PutRule, events:PutTargets]
+                Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForECSTaskRule
+              - Sid: MoveWorkers
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !GetAtt MoveWorkers.Arn
+
+  # Input: {"release": "release-<first 12 characters of the commit>"}, the tag of
+  # all six images.
+  Release:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub evalai-${Environment}-release
+      RoleArn: !GetAtt ReleaseRole.Arn
+      DefinitionSubstitutions:
+        Self: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-${Environment}-release
+        MoveWorkersArn: !GetAtt MoveWorkers.Arn
+        Environment: !Ref Environment
+        Host: !FindInMap [Site, !Ref Environment, Host]
+        Settings: !FindInMap [Site, !Ref Environment, Settings]
+        Region: !Ref AWS::Region
+        Account: !Ref AWS::AccountId
+        Registry: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+        WebsiteStack: !Ref WebsiteStack
+        BuilderRoleArn: !GetAtt BuilderRole.Arn
+        JobRoleArn: !GetAtt JobRole.Arn
+        JobExecutionRoleArn: !GetAtt JobExecutionRole.Arn
+        JobLogGroup: !Ref JobLogs
+        Cluster: !Ref Cluster
+        SubnetA: !Ref PublicSubnetA
+        SubnetB: !Ref PublicSubnetB
+        WorkerGroupId: !Ref WorkerGroupId
+        MediaBucket: !Ref MediaBucket
+        DatabaseAddress: !Ref DatabaseAddress
+        DatabaseName: !Ref DatabaseName
+        DatabaseOwnerSecretArn: !Ref DatabaseOwnerSecretArn
+        WebLogin: !Ref WebLogin
+      Definition:
+        QueryLanguage: JSONata
+        TimeoutSeconds: 7200
+        StartAt: Which
+        States:
+          Which:
+            Type: Choice
+            Choices:
+              - Condition: "{% $exists($match($states.input.release, /^release-[0-9a-f]{12}$/)) %}"
+                Assign:
+                  release: "{% $states.input.release %}"
+                  databaseReady: false
+                  asked: false
+                  mayGiveUp: false
+                  serverDueAt: 0
+                Next: FindOlderReleases
+            Default: BadInput
+          BadInput:
+            Type: Fail
+            Error: BadInput
+            Cause: Expected the tag of a release's images.
+
+          # One at a time, in order. Stopping an older one could leave its
+          # server half replaced.
+          FindOlderReleases:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:sfn:listExecutions
+            Arguments:
+              StateMachineArn: "${Self}"
+              StatusFilter: RUNNING
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Assign:
+              older: >-
+                {% $count($states.result.Executions[
+                  ExecutionArn != $states.context.Execution.Id
+                  and $toMillis(StartDate) <= $toMillis($states.context.Execution.StartTime)
+                ]) %}
+            Next: MyTurn
+          MyTurn:
+            Type: Choice
+            Choices:
+              - Condition: "{% $older > 0 %}"
+                Next: WaitForOlderReleases
+            Default: FindImages
+          WaitForOlderReleases:
+            Type: Wait
+            Seconds: 30
+            Next: FindOlderReleases
+
+          # All of them, before anything changes.
+          FindImages:
+            Type: Map
+            Items: [backend, frontend, worker-py3.7, worker-py3.8, worker-py3.9, code-upload-worker]
+            ItemProcessor:
+              StartAt: FindImage
+              States:
+                FindImage:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:ecr:describeImages
+                  Arguments:
+                    RepositoryName: "{% 'evalai-${Environment}-' & $states.input %}"
+                    ImageIds: [{ImageTag: "{% $release %}"}]
+                  Retry:
+                    - ErrorEquals: [Ecr.ImageNotFoundException]
+                      MaxAttempts: 0
+                    - ErrorEquals: [States.ALL]
+                      IntervalSeconds: 5
+                      MaxAttempts: 5
+                  Output: "{% '${Registry}/evalai-${Environment}-' & $states.input & '@' & $states.result.ImageDetails[0].ImageDigest %}"
+                  End: true
+            Assign:
+              backend: "{% $states.result[0] %}"
+              frontend: "{% $states.result[1] %}"
+            Next: LookAtWebsite
+
+          # Goes round twice: to see that the website can be updated before the
+          # database is, and to update it.
+          LookAtWebsite:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudformation:describeStacks
+            Arguments:
+              StackName: "${WebsiteStack}"
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 10, MaxAttempts: 5}]
+            Assign:
+              status: "{% $states.result.Stacks[0].StackStatus %}"
+              current: "{% [$states.result.Stacks[0].Parameters] %}"
+            Next: Decide
+          Decide:
+            Type: Choice
+            Choices:
+              - Condition: "{% $status = 'UPDATE_IN_PROGRESS' and $mayGiveUp and $millis() > $serverDueAt %}"
+                Next: GiveUp
+              - Condition: "{% $contains($status, 'IN_PROGRESS') %}"
+                Next: WaitForWebsite
+              - Condition: "{% $contains($status, 'FAILED') %}"
+                Next: Stuck
+              - Condition: "{% $not($databaseReady) %}"
+                Next: DescribeDatabaseJob
+              - Condition: >-
+                  {% $current[ParameterKey = 'BackendImage'].ParameterValue = $backend
+                    and $current[ParameterKey = 'FrontendImage'].ParameterValue = $frontend %}
+                Next: MoveWorkers
+              - Condition: "{% $asked %}"
+                Next: NotServing
+            Default: ReplaceServer
+          WaitForWebsite:
+            Type: Wait
+            Seconds: 15
+            Next: LookAtWebsite
+
+          # The site stays open meanwhile, on the previous release.
+          DescribeDatabaseJob:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ecs:registerTaskDefinition
+            Arguments:
+              Family: evalai-${Environment}-release-database-job
+              RequiresCompatibilities: [FARGATE]
+              NetworkMode: awsvpc
+              Cpu: "512"
+              Memory: "1024"
+              RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+              ExecutionRoleArn: "${JobExecutionRoleArn}"
+              TaskRoleArn: "${JobRoleArn}"
+              ContainerDefinitions:
+                - Name: job
+                  Image: "{% $backend %}"
+                  Command:
+                    - python
+                    - /code/deploy/website/prepare_database.py
+                    - --web-login
+                    - "${WebLogin}"
+                  Environment:
+                    - {Name: DJANGO_SETTINGS_MODULE, Value: "${Settings}"}
+                    - {Name: ENVIRONMENT, Value: "${Environment}"}
+                    - {Name: EVALAI_API_SERVER, Value: "https://${Host}"}
+                    - {Name: AWS_DEFAULT_REGION, Value: "${Region}"}
+                    - {Name: AWS_ACCOUNT_ID, Value: "${Account}"}
+                    - {Name: AWS_STORAGE_BUCKET_NAME, Value: "${MediaBucket}"}
+                    - {Name: RDS_HOSTNAME, Value: "${DatabaseAddress}"}
+                    - {Name: RDS_PORT, Value: "5432"}
+                    - {Name: RDS_DB_NAME, Value: "${DatabaseName}"}
+                    - {Name: RDS_SSL_ROOT_CERT, Value: /etc/evalai-rds-ca.pem}
+                    # A migration waits for the table it changes, and every visitor
+                    # who needs that table waits behind it. Give up instead.
+                    - {Name: PGOPTIONS, Value: "-c lock_timeout=15s"}
+                    # Django will not start without these. This job signs nothing,
+                    # sends no email and uses no cache or queue.
+                    - {Name: SECRET_KEY, Value: not-a-secret-this-job-signs-nothing-0123456789012345}
+                    - {Name: LAMBDA_AUTH_TOKEN, Value: unused}
+                    - {Name: WORKER_RECOVERY_AUTH_TOKEN, Value: also-unused}
+                    - {Name: CELERY_QUEUE_NAME, Value: unused}
+                    - {Name: CLUSTER, Value: unused}
+                    - {Name: MEMCACHED_LOCATION, Value: "127.0.0.1:11211"}
+                    - {Name: AWS_SES_REGION_NAME, Value: "${Region}"}
+                    - {Name: AWS_SES_REGION_ENDPOINT, Value: "email.${Region}.amazonaws.com"}
+                    - {Name: TRUSTED_PROXY_COUNT, Value: "2"}
+                  Secrets:
+                    - {Name: RDS_USERNAME, ValueFrom: "${DatabaseOwnerSecretArn}:username::"}
+                    - {Name: RDS_PASSWORD, ValueFrom: "${DatabaseOwnerSecretArn}:password::"}
+                  LogConfiguration:
+                    LogDriver: awslogs
+                    Options:
+                      awslogs-group: "${JobLogGroup}"
+                      awslogs-region: "${Region}"
+                      awslogs-stream-prefix: job
+            Assign:
+              job: "{% $states.result.TaskDefinition.TaskDefinitionArn %}"
+            Next: UpdateDatabase
+          UpdateDatabase:
+            Type: Task
+            Resource: arn:aws:states:::ecs:runTask.sync
+            TimeoutSeconds: 1800
+            Arguments:
+              Cluster: "${Cluster}"
+              TaskDefinition: "{% $job %}"
+              LaunchType: FARGATE
+              NetworkConfiguration:
+                AwsvpcConfiguration:
+                  Subnets: ["${SubnetA}", "${SubnetB}"]
+                  SecurityGroups: ["${WorkerGroupId}"]
+                  AssignPublicIp: ENABLED
+            Assign:
+              databaseReady: true
+            Next: LookAtWebsite
+
+          # A new server starts beside the old one, which goes only when the new
+          # one is healthy. Otherwise CloudFormation puts the old images back.
+          ReplaceServer:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudformation:updateStack
+            Arguments:
+              StackName: "${WebsiteStack}"
+              UsePreviousTemplate: true
+              RoleARN: "${BuilderRoleArn}"
+              Capabilities: [CAPABILITY_IAM]
+              Parameters: >-
+                {% [$current.(
+                  ParameterKey = 'BackendImage' ? {'ParameterKey': ParameterKey, 'ParameterValue': $backend}
+                  : ParameterKey = 'FrontendImage' ? {'ParameterKey': ParameterKey, 'ParameterValue': $frontend}
+                  : {'ParameterKey': ParameterKey, 'UsePreviousValue': true})] %}
+            Assign:
+              asked: true
+              mayGiveUp: true
+              # Normally six minutes.
+              serverDueAt: "{% $millis() + 20 * 60000 %}"
+            Next: WaitForWebsite
+          # AWS itself would wait for a broken server for an hour or more, and the
+          # next release would wait behind it.
+          GiveUp:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudformation:cancelUpdateStack
+            Arguments:
+              StackName: "${WebsiteStack}"
+            Assign:
+              mayGiveUp: false
+            # It may have finished at the last moment.
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Assign:
+                  mayGiveUp: false
+                Next: WaitForWebsite
+            Next: WaitForWebsite
+
+          # Does not wait for them: a worker can be scoring for days.
+          MoveWorkers:
+            Type: Task
+            Resource: arn:aws:states:::states:startExecution
+            Arguments:
+              StateMachineArn: "${MoveWorkersArn}"
+              Input:
+                release: "{% $release %}"
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Next: Released
+          Released:
+            Type: Succeed
+            Output:
+              site: https://${Host}
+          Stuck:
+            Type: Fail
+            Error: StackStuck
+            Cause: "{% '${WebsiteStack} is in ' & $status & '. Repair it in CloudFormation. The site still runs its previous release.' %}"
+          NotServing:
+            Type: Fail
+            Error: NotServing
+            Cause: The new server did not become healthy in 20 minutes, so the site still runs its previous release. The console output of the new server says how far it got.
+
+  MoveWorkersRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: move-workers
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StopOlderRuns
+                Effect: Allow
+                Action: [states:ListExecutions, states:StopExecution]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-${Environment}-move-workers
+                  - !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-${Environment}-move-workers:*
+              - Sid: NameImages
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:PutImage]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-code-upload-worker
+              - Sid: FindWorkers
+                Effect: Allow
+                Action: ecs:ListServices
+                Resource: "*"
+                Condition:
+                  ArnEquals: {ecs:cluster: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}"}
+              - Sid: UpdateWorkers
+                Effect: Allow
+                Action: [ecs:DescribeServices, ecs:UpdateService]
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${Cluster}/*
+              - Sid: AskQueues
+                Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: "*"
+
+  # Gives idle scoring workers the new release at once, and busy ones when they
+  # have finished. Input: {"release": "release-..."}.
+  MoveWorkers:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub evalai-${Environment}-move-workers
+      RoleArn: !GetAtt MoveWorkersRole.Arn
+      DefinitionSubstitutions:
+        Self: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:evalai-${Environment}-move-workers
+        Environment: !Ref Environment
+        Cluster: !Ref Cluster
+      Definition:
+        QueryLanguage: JSONata
+        TimeoutSeconds: 270000
+        StartAt: FindOlderRuns
+        States:
+          # The newest release moves every worker, so older runs have nothing left.
+          FindOlderRuns:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:sfn:listExecutions
+            Arguments:
+              StateMachineArn: "${Self}"
+              StatusFilter: RUNNING
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Assign:
+              release: "{% $states.input.release %}"
+              giveUpAt: "{% $millis() + 3 * 24 * 3600000 %}"
+              page: "{% null %}"
+              workers: []
+              quiet: []
+            Output: >-
+              {% [$states.result.Executions[
+                ExecutionArn != $states.context.Execution.Id
+                and $toMillis(StartDate) <= $toMillis($states.context.Execution.StartTime)
+              ].ExecutionArn] %}
+            Next: StopOlderRuns
+          StopOlderRuns:
+            Type: Map
+            ItemProcessor:
+              StartAt: StopRun
+              States:
+                StopRun:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:sfn:stopExecution
+                  Arguments:
+                    ExecutionArn: "{% $states.input %}"
+                    Cause: A newer release took over.
+                  Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+                  End: true
+            Next: NameImages
+
+          # Workers start from the image called latest. The registry changes the
+          # name, so nothing is downloaded or uploaded.
+          NameImages:
+            Type: Map
+            Items: [worker-py3.7, worker-py3.8, worker-py3.9, code-upload-worker]
+            ItemProcessor:
+              StartAt: ReadImage
+              States:
+                ReadImage:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:ecr:batchGetImage
+                  Arguments:
+                    RepositoryName: "{% 'evalai-${Environment}-' & $states.input %}"
+                    ImageIds: [{ImageTag: "{% $release %}"}]
+                  Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+                  Output: "{% $states.result.Images[0] %}"
+                  Next: NameImage
+                NameImage:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:ecr:putImage
+                  Arguments:
+                    RepositoryName: "{% $states.input.RepositoryName %}"
+                    ImageManifest: "{% $states.input.ImageManifest %}"
+                    ImageManifestMediaType: "{% $states.input.ImageManifestMediaType %}"
+                    ImageTag: latest
+                  Retry:
+                    - ErrorEquals: [Ecr.ImageAlreadyExistsException]
+                      MaxAttempts: 0
+                    - ErrorEquals: [States.ALL]
+                      IntervalSeconds: 5
+                      MaxAttempts: 5
+                  Catch:
+                    - ErrorEquals: [Ecr.ImageAlreadyExistsException]
+                      Next: Named
+                  Output: {}
+                  Next: Named
+                Named:
+                  Type: Succeed
+            Next: FindWorkers
+
+          FindWorkers:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ecs:listServices
+            Arguments:
+              Cluster: "${Cluster}"
+              MaxResults: 100
+              NextToken: "{% $page %}"
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+            Assign:
+              page: "{% $exists($states.result.NextToken) ? $states.result.NextToken : null %}"
+              workers: "{% [$append($workers, $states.result.ServiceArns.($split($, '/')[-1]))] %}"
+            Next: AllFound
+          AllFound:
+            Type: Choice
+            Choices:
+              - Condition: "{% $page != null %}"
+                Next: FindWorkers
+            Default: LookAtWorkers
+          # Once for every ten workers, the most that one request can ask about. A
+          # run may have 25,000 events, so about 90 workers can all stay busy for
+          # three days. With more, the run fails early and the alarm says so.
+          LookAtWorkers:
+            Type: Map
+            Items: >-
+              {% [$map([0..$ceil($count($workers) / 10) - 1], function($ten) {
+                {'names': [$filter($workers, function($name, $i) { $floor($i / 10) = $ten })]}
+              })] %}
+            ItemProcessor:
+              StartAt: LookAtTen
+              States:
+                LookAtTen:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:ecs:describeServices
+                  Arguments:
+                    Cluster: "${Cluster}"
+                    Services: "{% $states.input.names %}"
+                  Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 8, BackoffRate: 2, JitterStrategy: FULL}]
+                  # Without the ones that someone deleted meanwhile.
+                  Output: >-
+                    {% [$states.result.Services[Status = 'ACTIVE'].{
+                      'name': ServiceName,
+                      'on': $sum([DesiredCount, RunningCount, PendingCount]) > 0}] %}
+                  End: true
+            Assign:
+              idle: "{% [$reduce($states.result, $append, [])[$not(on)].name] %}"
+              workers: "{% [$reduce($states.result, $append, [])[on].name] %}"
+            Next: AnyWorkerOn
+          AnyWorkerOn:
+            Type: Choice
+            Choices:
+              - Condition: "{% $count($workers) = 0 %}"
+                Next: UpdateIdleWorkers
+            Default: AskQueues
+          # A challenge can keep workers on without entries (min_ecs_workers). They
+          # are idle when the alarm that turns workers off says that the queue is
+          # empty. It is a few minutes behind for a worker that just started, so it
+          # has to say so in two rounds. Other workers are off by the second one.
+          AskQueues:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudwatch:describeAlarms
+            Arguments:
+              AlarmNames: "{% [$workers[[0..99]].($ & '_scale_down')] %}"
+              StateValue: ALARM
+              MaxRecords: 100
+            Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 8, BackoffRate: 2, JitterStrategy: FULL}]
+            Assign:
+              idle: >-
+                {% [$append($idle, $workers[$ in $quiet
+                  and ($ & '_scale_down') in $states.result.MetricAlarms.AlarmName])] %}
+              workers: >-
+                {% [$workers[$not($ in $quiet
+                  and ($ & '_scale_down') in $states.result.MetricAlarms.AlarmName)]] %}
+              quiet: "{% [$workers[($ & '_scale_down') in $states.result.MetricAlarms.AlarmName]] %}"
+            Next: UpdateIdleWorkers
+          # ECS keeps a service on the image its first worker started from, even
+          # after latest has moved. Only a new deployment reads the name again.
+          UpdateIdleWorkers:
+            Type: Map
+            Items: "{% $idle %}"
+            MaxConcurrency: 10
+            ItemProcessor:
+              StartAt: UpdateWorker
+              States:
+                UpdateWorker:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:ecs:updateService
+                  Arguments:
+                    Cluster: "${Cluster}"
+                    Service: "{% $states.input %}"
+                    ForceNewDeployment: true
+                  Retry:
+                    - ErrorEquals: [Ecs.ServiceNotActiveException, Ecs.ServiceNotFoundException]
+                      MaxAttempts: 0
+                    - ErrorEquals: [States.ALL]
+                      IntervalSeconds: 5
+                      MaxAttempts: 8
+                      BackoffRate: 2
+                      JitterStrategy: FULL
+                  Catch:
+                    - ErrorEquals: [Ecs.ServiceNotActiveException, Ecs.ServiceNotFoundException]
+                      Next: Updated
+                  Output: {}
+                  Next: Updated
+                Updated:
+                  Type: Succeed
+            Next: AllMoved
+          AllMoved:
+            Type: Choice
+            Choices:
+              - Condition: "{% $count($workers) = 0 %}"
+                Next: Done
+              - Condition: "{% $millis() > $giveUpAt %}"
+                Next: NotAllMoved
+            Default: WaitForWorkers
+          WaitForWorkers:
+            Type: Wait
+            Seconds: 900
+            Next: LookAtWorkers
+          Done:
+            Type: Succeed
+          NotAllMoved:
+            Type: Fail
+            Error: StillBusy
+            Cause: "{% 'These workers were busy for three days and still run an older release: ' & $join($workers, ', ') %}"
+
+  ReleaseFailed:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub >-
+        A release to ${Environment} failed. The previous one normally keeps
+        serving. The last run of the evalai-${Environment}-release state machine
+        says what happened.
+      AlarmActions: [!Ref AlertTopicArn]
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions: [{Name: StateMachineArn, Value: !GetAtt Release.Arn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # AWS counts these apart from failures.
+  ReleaseTimedOut:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub >-
+        A release to ${Environment} was still running after two hours, and was
+        stopped. Look at the last run of the evalai-${Environment}-release state
+        machine, and at the website stack in CloudFormation.
+      AlarmActions: [!Ref AlertTopicArn]
+      Namespace: AWS/States
+      MetricName: ExecutionsTimedOut
+      Dimensions: [{Name: StateMachineArn, Value: !GetAtt Release.Arn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  WorkersNotMoved:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub >-
+        Some scoring workers still run an older release of ${Environment}. The
+        last run of the evalai-${Environment}-move-workers state machine names
+        them.
+      AlarmActions: [!Ref AlertTopicArn]
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions: [{Name: StateMachineArn, Value: !GetAtt MoveWorkers.Arn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # A push can upload images and start a release. Nothing else.
+  GitHubRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub evalai-${Environment}-github-push
+      # As long as a release may take, so that GitHub can report how it ended.
+      MaxSessionDuration: 7500
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Federated: !Ref GitHubProviderArn}
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubReleaseSubjects
+                token.actions.githubusercontent.com:repository_id: !Ref GitHubRepositoryId
+      Policies:
+        - PolicyName: release
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-backend
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-frontend
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-worker-py*
+                  - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-code-upload-worker
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !GetAtt Release.Arn
+              - Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:evalai-${Environment}-release:*
+
+Outputs:
+  GitHubRoleArn:
+    Description: Set this as the repository variable PRODUCTION_RELEASE_ROLE_ARN.
+    Value: !GetAtt GitHubRole.Arn
+  JobExecutionRoleArn:
+    Description: The policy of Secrets Manager's private endpoint must let this role read the database owner's secret.
+    Value: !GetAtt JobExecutionRole.Arn

@@ -21,7 +21,7 @@ def test_validation_jobs_have_no_deployment_access():
         "code_quality",
         "test_backend",
         "test_frontend",
-        "staging_images",
+        "images",
         "start_staging",
         "start_production",
     }
@@ -38,104 +38,19 @@ def test_validation_jobs_have_no_deployment_access():
         assert checkouts
         for checkout in checkouts:
             assert checkout["with"]["persist-credentials"] is False
-    production_secret = "${{ secrets.PRODUCTION_PIPELINE_NAME }}"
-    assert workflow.count(production_secret) == 1
-    assert config["jobs"]["start_production"]["env"] == {
-        "PRODUCTION_PIPELINE_NAME": production_secret
-    }
-    remaining = workflow.replace(production_secret, "")
     assert "gulp production" in workflow
-    assert not re.search(r"\bsecrets\s*[.\[]", remaining, re.IGNORECASE)
+    assert not re.search(r"\bsecrets\s*[.\[]", workflow, re.IGNORECASE)
     assert "scripts/deployment/" not in workflow
-
-
-def _assert_dispatch_behavior(guard, dispatch, record, branch):
-    # Run with synthetic inputs and no inherited credentials or CLI binaries.
-    assert dispatch["id"] == "dispatch"
-    assert record["if"] == "steps.dispatch.outputs.execution_id != ''"
-    assert record["env"] == {
-        "EXECUTION_ID": "${{ steps.dispatch.outputs.execution_id }}"
-    }
-    stubs = """
-gh() {
-    [[ "$*" == "api repos/Cloud-CV/EvalAI/git/ref/heads/$BRANCH --jq .object.sha" ]] || return 1
-    echo "$FAKE_HEAD"
-}
-aws() {
-    echo called >> "$CALLS"
-    echo "$FAKE_ID"
-    return "$FAKE_STATUS"
-}
-readonly -f gh aws
-"""
-    revision = "a" * 40
-    moved = "b" * 40
-    valid = "00000000-1234-4321-9876-123456789abc"
-
-    def run(step, head, execution=valid, status=0, fails=False):
-        assert "uses" not in step
-        with TemporaryDirectory() as tmp:
-            output, calls, summary = [
-                Path(tmp) / name for name in ("output", "calls", "summary")
-            ]
-            for path in (output, calls, summary):
-                path.touch()
-            result = subprocess.run(
-                [
-                    "/bin/bash",
-                    "--noprofile",
-                    "--norc",
-                    "-c",
-                    stubs + step["run"],
-                ],
-                cwd=tmp,
-                env={
-                    "PATH": "/nonexistent",
-                    "BRANCH": branch,
-                    "FAKE_HEAD": head,
-                    "FAKE_ID": execution,
-                    "FAKE_STATUS": str(status),
-                    "CALLS": str(calls),
-                    "EXECUTION_ID": execution,
-                    "GITHUB_SHA": revision,
-                    "GITHUB_OUTPUT": str(output),
-                    "GITHUB_STEP_SUMMARY": str(summary),
-                    "ROLE_ARN": (
-                        "arn:aws:iam::000000000000:role/"
-                        f"evalai-{branch}-github-start"
-                    ),
-                    f"{branch.upper()}_PIPELINE_NAME": f"evalai-{branch}",
-                },
-                capture_output=True,
-                timeout=5,
-            )
-            assert (result.returncode != 0) == fails
-            called = step is dispatch and head == revision
-            assert calls.read_text().splitlines() == (
-                ["called"] if called else []
-            )
-            if step is record:
-                assert execution in summary.read_text()
-                assert revision in summary.read_text()
-            else:
-                assert not summary.read_text()
-            return output.read_text().splitlines()
-
-    assert run(guard, revision) == ["current=true"]
-    assert run(guard, moved) == []
-    assert run(dispatch, moved) == []
-    assert run(dispatch, revision) == [f"execution_id={valid}"]
-    assert run(dispatch, revision, status=1, fails=True) == []
-    for malformed in ("", "None", "garbage", valid + "\nother=bad"):
-        assert run(dispatch, revision, malformed, fails=True) == []
-    assert run(record, revision) == []
 
 
 SIGN_IN = (
     "aws-actions/configure-aws-credentials"
     "@789683517d297d8e6dae7a179e3ab5483a61a739"
 )
-ROLE = "${{ vars.STAGING_RELEASE_ROLE_ARN }}"
+ROLES = {
+    "staging": "${{ vars.STAGING_RELEASE_ROLE_ARN }}",
+    "production": "${{ vars.PRODUCTION_RELEASE_ROLE_ARN }}",
+}
 
 
 def _run(script, **environment):
@@ -189,26 +104,23 @@ aws() {
         )
 
 
-def test_only_a_successful_staging_push_builds_and_releases():
+def test_only_a_successful_push_builds_and_releases():
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
-    images, start = jobs["staging_images"], jobs["start_staging"]
+    images = jobs["images"]
     assert images["needs"] == ["code_quality", "test_backend", "test_frontend"]
     assert images["if"] == (
         "success() && needs.code_quality.result == 'success' && "
         "needs.test_backend.result == 'success' && "
         "needs.test_frontend.result == 'success' && "
         "github.repository == 'Cloud-CV/EvalAI' && "
-        "github.event_name == 'push' && github.ref == 'refs/heads/staging' && "
+        "github.event_name == 'push' && "
         "github.ref_protected && !github.event.deleted && "
-        "vars.STAGING_RELEASE_ROLE_ARN != ''"
+        "(github.ref == 'refs/heads/staging' && "
+        "vars.STAGING_RELEASE_ROLE_ARN != '' || "
+        "github.ref == 'refs/heads/production' && "
+        "vars.PRODUCTION_RELEASE_ROLE_ARN != '')"
     )
-    # Without its images, or after a skipped job, there is nothing to start.
-    assert start["needs"] == ["staging_images"]
-    assert "if" not in start
-    for job in (images, start):
-        assert job["permissions"] == {"contents": "read", "id-token": "write"}
-        (sign_in,) = [s for s in job["steps"] if s.get("uses") == SIGN_IN]
-        assert sign_in["with"]["role-to-assume"] == ROLE
+    assert images["env"] == {"SITE": "${{ github.ref_name }}"}
     # The build runs other people's code, so it comes before the access.
     names = [step["name"] for step in images["steps"]]
     assert names == [
@@ -218,39 +130,71 @@ def test_only_a_successful_staging_push_builds_and_releases():
         "Upload",
     ]
     assert images["steps"][0]["with"]["persist-credentials"] is False
-    # The job that starts the release has no code to run.
-    assert [s["uses"] for s in start["steps"] if "uses" in s] == [SIGN_IN]
+    # Each branch signs in with its own site's role.
+    assert images["steps"][2]["with"]["role-to-assume"] == (
+        "${{ github.ref == 'refs/heads/production' && "
+        "vars.PRODUCTION_RELEASE_ROLE_ARN || vars.STAGING_RELEASE_ROLE_ARN }}"
+    )
+    for site, role in ROLES.items():
+        start = jobs[f"start_{site}"]
+        # Without its images, there is nothing to start.
+        assert start["needs"] == ["images"]
+        assert start["if"] == (
+            f"success() && github.ref == 'refs/heads/{site}'"
+        )
+        # The job that starts the release has no code to run.
+        (sign_in,) = [s for s in start["steps"] if "uses" in s]
+        assert sign_in["uses"] == images["steps"][2]["uses"] == SIGN_IN
+        assert sign_in["with"]["role-to-assume"] == role
+        for job in (images, start):
+            assert job["permissions"] == {
+                "contents": "read",
+                "id-token": "write",
+            }
 
 
-def test_staging_images_are_built_from_files_that_exist():
+def test_images_are_built_from_files_that_exist():
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
-    matrix = jobs["staging_images"]["strategy"]["matrix"]["include"]
+    matrix = jobs["images"]["strategy"]["matrix"]["include"]
     root = WORKFLOW.parents[2]
     for each in matrix:
         assert (root / "docker/prod" / each["folder"] / "Dockerfile").is_file()
     assert {"backend", "frontend"} < {each["image"] for each in matrix}
 
 
-def test_an_image_is_uploaded_once_and_workers_also_become_latest():
+def test_an_image_is_uploaded_once():
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
-    upload = jobs["staging_images"]["steps"][-1]["run"]
-    registry = "111122223333.dkr.ecr.us-east-1.amazonaws.com/evalai-staging-"
-    release = f"docker push --quiet {registry}%s:release-{'a' * 12}"
-    latest = f"docker push --quiet {registry}%s:latest"
+    upload = jobs["images"]["steps"][-1]["run"]
+    registry = (
+        "docker push --quiet 111122223333.dkr.ecr.us-east-1.amazonaws.com/"
+    )
 
-    def pushes(**environment):
-        code, _, _, calls = _run(upload, **environment)
+    def pushes(site, image, **environment):
+        code, _, _, calls = _run(upload, SITE=site, IMAGE=image, **environment)
         assert code == 0
-        return [x for x in calls.splitlines() if x.startswith("docker push")]
+        return [
+            line.replace(registry, "")
+            for line in calls.splitlines()
+            if line.startswith("docker push")
+        ]
 
-    assert pushes(IMAGE="backend") == [release % "backend"]
-    assert pushes(IMAGE="backend", IMAGE_EXISTS="1") == []
-    worker = "worker-py3.9"
-    assert pushes(IMAGE=worker) == [release % worker, latest % worker]
-    assert pushes(IMAGE=worker, IMAGE_EXISTS="1") == [latest % worker]
+    for site in ROLES:
+        backend = f"evalai-{site}-backend"
+        assert pushes(site, "backend") == [f"{backend}:release-{'a' * 12}"]
+        assert pushes(site, "backend", IMAGE_EXISTS="1") == []
+    # Staging's workers start from latest at once. Production's do not until
+    # the new release serves: deploy/production/release.yaml names that image.
+    release = f"release-{'a' * 12}"
+    worker = "evalai-staging-worker-py3.9"
+    both = [f"{worker}:{release}", f"{worker}:latest"]
+    assert pushes("staging", "worker-py3.9") == both
+    assert pushes("staging", "worker-py3.9", IMAGE_EXISTS="1") == both[1:]
+    assert pushes("production", "worker-py3.9") == [
+        f"evalai-production-worker-py3.9:{release}"
+    ]
 
 
-def test_the_release_starts_only_for_the_newest_commit():
+def test_staging_starts_only_for_the_newest_commit():
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     _, start, wait, visit = jobs["start_staging"]["steps"]
     code, output, _, calls = _run(start["run"])
@@ -267,7 +211,7 @@ def test_the_release_starts_only_for_the_newest_commit():
     assert visit["if"] == "steps.wait.outputs.on == 'true'"
 
 
-def test_the_release_reports_how_it_went():
+def test_staging_reports_how_it_went():
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     wait = jobs["start_staging"]["steps"][2]["run"]
     done = (
@@ -313,44 +257,32 @@ def test_the_staging_timer():
     assert '--input {"turn": "off"}' in calls
 
 
-def test_only_a_successful_production_push_can_request_a_release():
-    workflow = WORKFLOW.read_text()
-    job = yaml.safe_load(workflow)["jobs"]["start_production"]
-    assert job["needs"] == ["code_quality", "test_backend", "test_frontend"]
-    assert job["if"] == (
-        "success() && needs.code_quality.result == 'success' && "
-        "needs.test_backend.result == 'success' && "
-        "needs.test_frontend.result == 'success' && "
-        "github.repository == 'Cloud-CV/EvalAI' && "
-        "github.event_name == 'push' && github.ref == 'refs/heads/production' && "
-        "github.ref_protected && !github.event.deleted && "
-        "vars.PRODUCTION_PIPELINE_ROLE_ARN != ''"
-    )
-    assert job["permissions"] == {"contents": "read", "id-token": "write"}
-    assert "environment" not in job
-    assert job["runs-on"] == "ubuntu-24.04"
-    guard, auth, dispatch, record = job["steps"]
-    assert guard["id"] == "guard"
-    assert (
-        '"$PRODUCTION_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$'
-        in guard["run"]
-    )
-    assert "role/evalai-production-github-start$" in guard["run"]
-    _assert_dispatch_behavior(guard, dispatch, record, "production")
-    for step in (auth, dispatch):
-        assert step["if"] == "steps.guard.outputs.current == 'true'"
-    assert re.fullmatch(
-        r"aws-actions/configure-aws-credentials@[0-9a-f]{40}", auth["uses"]
-    )
-    role = "${{ vars.PRODUCTION_PIPELINE_ROLE_ARN }}"
-    assert auth["with"]["role-to-assume"] == role
-    assert auth["with"]["role-duration-seconds"] == 900
-    assert auth["with"]["aws-region"] == "us-east-1"
-    assert "aws codepipeline start-pipeline-execution" in dispatch["run"]
-    assert '--name="$PRODUCTION_PIPELINE_NAME"' in dispatch["run"]
-    command = dispatch["run"]
-    assert "revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" in command
-    assert '--client-request-token "production-${GITHUB_SHA}"' in command
+def test_production_releases_only_the_newest_commit():
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    _, start, wait, visit = jobs["start_production"]["steps"]
+    code, output, _, calls = _run(start["run"])
+    assert (code, output) == (0, "run=arn:run\n")
+    assert "stateMachine:evalai-production-release " in calls
+    assert f'--input {{"release": "release-{"a" * 12}"}}' in calls
+    assert f"--name push-{'a' * 12}-7-1" in calls
+    code, output, _, calls = _run(start["run"], FAKE_HEAD="b" * 40)
+    assert (code, output) == (0, "")
+    assert "start-execution" not in calls
+    assert wait["if"] == "steps.start.outputs.run != ''"
+    assert visit["if"] == "steps.wait.outputs.live == 'true'"
+
+
+def test_production_reports_how_it_went():
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    wait = jobs["start_production"]["steps"][2]["run"]
+    code, output, summary, _ = _run(wait, RUN="arn:run", STATUS="SUCCEEDED")
+    assert (code, output) == (0, "live=true\n")
+    assert f"https://eval.ai runs release-{'a' * 12}" in summary
+    # Nothing takes over a production release, so a stopped one is a failure.
+    for status in ("FAILED", "TIMED_OUT", "ABORTED"):
+        code, output, summary, _ = _run(wait, RUN="arn:run", STATUS=status)
+        assert (code, output) == (1, "")
+        assert "Because of this" in summary
 
 
 def test_ci_provides_the_artifacts_expected_by_coverage():
