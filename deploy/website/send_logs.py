@@ -85,7 +85,7 @@ def read_journal(cursor):
                 text = bytes(text).decode("utf-8", "replace")
             source = entry["SYSLOG_IDENTIFIER"][len(PREFIX) :]
             # nerdctl leaves the line break on.
-            text = without_secrets(text[:LONGEST_LINE].rstrip("\r\n"))
+            text = without_secrets(text.rstrip("\r\n"))[:LONGEST_LINE]
             text = f"{source.partition('-')[0]} {text}"
             # CloudWatch refuses lines from the future. The server's clock can have
             # been wrong when this one was written.
@@ -97,16 +97,20 @@ def read_journal(cursor):
 
 def in_batches(lines):
     """Groups of lines that CloudWatch accepts, each with its last cursor."""
-    batch, size, last = [], 0, None
+    batch, size, last, first, latest = [], 0, None, 0, 0
     for cursor, at, text in lines:
         more = len(text.encode()) + 26
         if batch and (
             len(batch) == MOST_LINES
             or size + more > MOST_BYTES
-            or abs(at - batch[0]["timestamp"]) > LONGEST_SPAN
+            # Not in order when the server's clock was corrected.
+            or max(latest, at) - min(first, at) > LONGEST_SPAN
         ):
             yield last, batch
             batch, size = [], 0
+        first, latest = (
+            (min(first, at), max(latest, at)) if batch else (at, at)
+        )
         batch.append({"timestamp": at, "message": text})
         size += more
         last = cursor
@@ -143,10 +147,12 @@ def send_new_lines(group, stream, place):
         )
         if sent.returncode:
             raise RuntimeError(sent.stderr.strip())
-        # CloudWatch takes the other lines of a batch that has some it refuses.
-        # Those are two weeks old, so trying again would not help.
-        if "rejectedLogEventsInfo" in sent.stdout:
-            refused = " ".join(sent.stdout.split())
+        # CloudWatch can take a batch and still refuse some of its lines.
+        refused = json.loads(sent.stdout or "{}").get("rejectedLogEventsInfo")
+        if refused and "tooNewLogEventStartIndex" in refused:
+            raise RuntimeError("the server's clock is wrong")
+        if refused:
+            # Two weeks old, so trying again would not help.
             print(f"Logs too old for CloudWatch: {refused}", flush=True)
         cursor = last
         new = place.with_suffix(".new")

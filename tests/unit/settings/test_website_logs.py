@@ -40,8 +40,9 @@ if "--log-events" in sys.argv:
     request["lines"] = json.load(sys.stdin)
 with open(folder + "/requests", "a") as file:
     file.write(json.dumps(request) + "\\n")
-if os.path.exists(folder + "/some-are-too-old"):
-    print(json.dumps({"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 1}}, indent=4))
+for problem in ("tooOldLogEventEndIndex", "tooNewLogEventStartIndex"):
+    if os.path.exists(folder + "/" + problem):
+        print(json.dumps({"rejectedLogEventsInfo": {problem: 1}}, indent=4))
 if request["action"] == "create-log-stream" and os.path.exists(folder + "/stream-exists"):
     sys.exit("ResourceAlreadyExistsException")
 """
@@ -244,7 +245,7 @@ class TestSendLogs(TestCase):
         self.assertLess(abs(after["timestamp"] - now), 60_000)
 
     def test_refused_lines_are_reported_and_not_sent_again(self):
-        (self.folder / "some-are-too-old").touch()
+        (self.folder / "tooOldLogEventEndIndex").touch()
         self.write("old", "new")
         with mock.patch("builtins.print") as said:
             self.send()
@@ -252,6 +253,44 @@ class TestSendLogs(TestCase):
         (call,) = said.call_args_list
         self.assertIn("too old", call.args[0])
         self.assertEqual(self.sent(), ["django old", "django new"])
+
+    def test_lines_refused_as_too_new_are_sent_again(self):
+        (self.folder / "tooNewLogEventStartIndex").touch()
+        self.write("one", "two")
+        with self.assertRaisesRegex(RuntimeError, "clock"):
+            self.send()
+        (self.folder / "tooNewLogEventStartIndex").unlink()
+        self.send()
+        self.assertEqual(self.sent()[-2:], ["django one", "django two"])
+
+    def test_no_batch_covers_too_much_time(self):
+        hour = 3600 * 1000
+        for hours, batches in (
+            ((-26, -13, 0), 2),
+            # The clock went back, then forward.
+            ((-13, -26, 0), 2),
+            ((0, -13, -26), 2),
+            ((-13, -6, 0), 1),
+        ):
+            with self.subTest(hours):
+                lines = [
+                    (str(n), 1_750_000_000_000 + at * hour, "x")
+                    for n, at in enumerate(hours)
+                ]
+                made = list(self.module.in_batches(lines))
+                self.assertEqual(len(made), batches)
+                self.assertEqual(sum(len(b) for _, b in made), 3)
+                for _, batch in made:
+                    times = [line["timestamp"] for line in batch]
+                    self.assertLess(max(times) - min(times), 24 * hour)
+
+    def test_a_token_at_the_longest_line_s_end_is_hidden(self):
+        start = "Authorization: Bearer "
+        filler = "." * (self.module.LONGEST_LINE - len(start) - 10) + " "
+        self.write(filler + start + "SECRETSECRETSECRETSECRET")
+        self.send()
+        (line,) = self.sent()
+        self.assertNotIn("SECRET", line)
 
     def test_a_problem_is_reported_once(self):
         results = [
