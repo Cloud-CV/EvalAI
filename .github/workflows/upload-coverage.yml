@@ -45,7 +45,7 @@ jobs:
                 .total_count == (.jobs | length) and
                 all(.jobs[]; .run_id == $run and .head_sha == $sha and .status == "completed") and
                 ([.jobs[]
-                  | select(.name | test("^(Staging image .*|Turn on staging|Request production release)$") | not)
+                  | select(.name | test("^(Image .*|Turn on staging|Release to production)$") | not)
                   | [.name, .conclusion]] | sort) == ([
                   ["Code quality and migrations", "success"],
                   ["Tests (backend)", "success"],

@@ -201,8 +201,8 @@ jobs:
 
   # Each image on its own machine, so that they build at the same time. The build
   # runs before the job signs in to AWS, so nothing it downloads can use that.
-  staging_images:
-    name: Staging image (${{ matrix.image }})
+  images:
+    name: Image (${{ matrix.image }})
     needs: [code_quality, test_backend, test_frontend]
     if: >-
       success() &&
@@ -211,10 +211,10 @@ jobs:
       needs.test_frontend.result == 'success' &&
       github.repository == 'Cloud-CV/EvalAI' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/staging' &&
       github.ref_protected &&
       !github.event.deleted &&
-      vars.STAGING_RELEASE_ROLE_ARN != ''
+      (github.ref == 'refs/heads/staging' && vars.STAGING_RELEASE_ROLE_ARN != '' ||
+      github.ref == 'refs/heads/production' && vars.PRODUCTION_RELEASE_ROLE_ARN != '')
     strategy:
       matrix:
         include:
@@ -226,6 +226,9 @@ jobs:
           - {image: code-upload-worker, folder: code-upload-worker}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # staging or production: the branch has the site's name.
+      SITE: ${{ github.ref_name }}
     permissions:
       contents: read
       id-token: write
@@ -240,13 +243,13 @@ jobs:
           FOLDER: ${{ matrix.folder }}
         run: |
           docker build --file "docker/prod/$FOLDER/Dockerfile" --tag release \
-            --build-arg NODE_ENV=staging --build-arg "EVALAI_GIT_REVISION=$GITHUB_SHA" .
+            --build-arg "NODE_ENV=$SITE" --build-arg "EVALAI_GIT_REVISION=$GITHUB_SHA" .
 
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ vars.STAGING_RELEASE_ROLE_ARN }}
-          role-session-name: evalai-staging-image-${{ github.run_id }}
+          role-to-assume: ${{ github.ref == 'refs/heads/production' && vars.PRODUCTION_RELEASE_ROLE_ARN || vars.STAGING_RELEASE_ROLE_ARN }}
+          role-session-name: evalai-${{ github.ref_name }}-image-${{ github.run_id }}
           role-duration-seconds: 900
           aws-region: us-east-1
           mask-aws-account-id: true
@@ -258,7 +261,7 @@ jobs:
           IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
-          repository="evalai-staging-$IMAGE"
+          repository="evalai-$SITE-$IMAGE"
           tag="release-${GITHUB_SHA:0:12}"
           registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.us-east-1.amazonaws.com"
           aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
@@ -267,8 +270,9 @@ jobs:
             docker tag release "$registry/$repository:$tag"
             docker push --quiet "$registry/$repository:$tag"
           fi
-          # The website starts workers from this one.
-          if [[ "$IMAGE" == *worker* ]]; then
+          # The website starts workers from this one. Production's workers get it from
+          # AWS instead, once the new release serves.
+          if [[ "$SITE" == staging && "$IMAGE" == *worker* ]]; then
             docker tag release "$registry/$repository:latest"
             docker push --quiet "$registry/$repository:latest"
           fi
@@ -277,7 +281,8 @@ jobs:
   # reports how it went: see deploy/staging.
   start_staging:
     name: Turn on staging
-    needs: [staging_images]
+    needs: [images]
+    if: success() && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     permissions:
@@ -364,104 +369,81 @@ jobs:
               --retry 8 --retry-delay 15 --retry-all-errors "https://staging.eval.ai$path"
           done
 
+  # AWS does the work here too: see deploy/production.
   start_production:
-    name: Request production release
-    needs: [code_quality, test_backend, test_frontend]
-    if: >-
-      success() &&
-      needs.code_quality.result == 'success' &&
-      needs.test_backend.result == 'success' &&
-      needs.test_frontend.result == 'success' &&
-      github.repository == 'Cloud-CV/EvalAI' &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/production' &&
-      github.ref_protected &&
-      !github.event.deleted &&
-      vars.PRODUCTION_PIPELINE_ROLE_ARN != ''
+    name: Release to production
+    needs: [images]
+    if: success() && github.ref == 'refs/heads/production'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    env:
-      PRODUCTION_PIPELINE_NAME: ${{ secrets.PRODUCTION_PIPELINE_NAME }}
+    timeout-minutes: 65
     permissions:
       contents: read
       id-token: write
     steps:
-      # Never check out code or consume artifacts in this privileged job.
-      - name: Verify the role and the current production commit
-        id: guard
-        shell: bash
-        env:
-          ROLE_ARN: ${{ vars.PRODUCTION_PIPELINE_ROLE_ARN }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$PRODUCTION_PIPELINE_NAME" =~ ^[a-zA-Z0-9.@_-]{1,100}$ ]] || {
-            echo "::error::Missing or invalid production pipeline name."
-            exit 1
-          }
-          [[ "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/evalai-production-github-start$ ]] || {
-            echo "::error::Invalid production role ARN."
-            exit 1
-          }
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Invalid commit SHA."
-            exit 1
-          }
-          head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/production --jq .object.sha)"
-          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Invalid branch revision."
-            exit 1
-          }
-          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "Skipping a superseded production revision."
-            exit 0
-          fi
-          echo "current=true" >> "$GITHUB_OUTPUT"
-
-      - name: Assume the production pipeline starter role
-        if: steps.guard.outputs.current == 'true'
+      - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ vars.PRODUCTION_PIPELINE_ROLE_ARN }}
+          role-to-assume: ${{ vars.PRODUCTION_RELEASE_ROLE_ARN }}
           role-session-name: evalai-production-${{ github.run_id }}-${{ github.run_attempt }}
-          role-duration-seconds: 900
+          role-duration-seconds: 3600
           aws-region: us-east-1
           mask-aws-account-id: true
           unset-current-credentials: true
 
-      - name: Start the pipeline for the tested commit
-        id: dispatch
-        if: steps.guard.outputs.current == 'true'
+      - name: Start
+        id: start
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/production --jq .object.sha)"
-          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Invalid branch revision."
-            exit 1
-          }
           if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "Production advanced before dispatch. Skipping this revision."
+            echo "::warning::The production branch has moved on. Not releasing this older commit."
             exit 0
           fi
-          execution_id="$(aws codepipeline start-pipeline-execution \
-            --region us-east-1 --name="$PRODUCTION_PIPELINE_NAME" \
-            --source-revisions "actionName=Source,revisionType=COMMIT_ID,revisionValue=${GITHUB_SHA}" \
-            --client-request-token "production-${GITHUB_SHA}" \
-            --query pipelineExecutionId --output text --no-cli-pager)"
-          if [[ ! "$execution_id" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
-            echo "::error::Missing or invalid pipeline execution ID."
-            exit 1
-          fi
-          echo "execution_id=$execution_id" >> "$GITHUB_OUTPUT"
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          run="$(aws stepfunctions start-execution \
+            --state-machine-arn "arn:aws:states:us-east-1:$account:stateMachine:evalai-production-release" \
+            --name "push-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --input "{\"release\": \"release-${GITHUB_SHA:0:12}\"}" \
+            --query executionArn --output text)"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
-      - name: Record the accepted pipeline execution
-        if: steps.dispatch.outputs.execution_id != ''
+      - name: Wait until it serves
+        id: wait
+        if: steps.start.outputs.run != ''
         shell: bash
         env:
-          EXECUTION_ID: ${{ steps.dispatch.outputs.execution_id }}
+          RUN: ${{ steps.start.outputs.run }}
         run: |
           set -euo pipefail
-          printf 'AWS accepted execution %s for commit %s.\n' "$EXECUTION_ID" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          show() {
+            aws stepfunctions describe-execution --execution-arn "$RUN" --query "$1" --output text
+          }
+          while true; do
+            case "$(show status)" in
+              RUNNING)
+                sleep 20
+                ;;
+              SUCCEEDED)
+                echo "https://eval.ai runs release-${GITHUB_SHA:0:12}." | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "Scoring workers get it when they are idle. An email says if one is busy for three days." >> "$GITHUB_STEP_SUMMARY"
+                echo "live=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              *)
+                echo "::error::The release did not finish. The previous one normally keeps serving."
+                show '[error, cause]' | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Open it from outside
+        if: steps.wait.outputs.live == 'true'
+        run: |
+          for path in / /api/health/ /api/challenges/challenge/present/approved/public; do
+            curl --fail --silent --show-error --output /dev/null --max-time 20 \
+              --retry 8 --retry-delay 15 --retry-all-errors "https://eval.ai$path"
+          done
