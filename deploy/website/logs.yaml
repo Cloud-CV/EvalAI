@@ -1,0 +1,58 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Where EvalAI's web servers keep their logs, for staging or production. Create it
+  once. Servers send their logs as soon as it exists, and work without it.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [staging, production]
+  ServerRoleName:
+    Type: String
+    Description: As in the stack from server.yaml.
+  GatewayAddresses:
+    Type: CommaDelimitedList
+    Default: 0.0.0.0/0
+    Description: >-
+      As in the stack from server.yaml. Staging leaves this open, because its
+      address changes with every push.
+
+Mappings:
+  Keep:
+    staging:
+      Days: 30
+    production:
+      Days: 90
+
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    # Deleting this stack must not delete what happened.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # start-server.sh uses this name.
+      LogGroupName: !Sub /evalai/${Environment}/website
+      RetentionInDays: !FindInMap [Keep, !Ref Environment, Days]
+
+  # Servers can add lines, but not read, change or delete any. Their containers
+  # share this role, so someone who takes one over could add false lines.
+  SendLogs:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref ServerRoleName
+      PolicyName: !Sub evalai-${Environment}-send-logs
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AddLines
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/evalai/${Environment}/website:*
+            # Credentials taken from a server are useless elsewhere. This also
+            # refuses a private endpoint for logs, if there ever is one.
+            Condition:
+              IpAddress:
+                aws:SourceIp: !Ref GatewayAddresses

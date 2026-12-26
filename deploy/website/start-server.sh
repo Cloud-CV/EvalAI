@@ -13,7 +13,10 @@ secrets=/run/evalai
 stage=SETTINGS
 
 # shellcheck disable=SC2317  # finish runs from the trap below
-report() { echo "EVALAI_SERVER_$1" | tee /dev/console; }
+report() {
+    echo "EVALAI_SERVER_$1" | tee /dev/console
+    logger --tag evalai-website-server "EVALAI_SERVER_$1 ${BACKEND_IMAGE-}" || true
+}
 # shellcheck disable=SC2317
 finish() {
     local result=$?
@@ -37,6 +40,22 @@ done
 [[ -s /etc/evalai/rds-ca.pem ]]
 # A public certificate, which the containers' user must be able to read.
 chmod 0644 /etc/evalai/rds-ca.pem
+
+# Send what the containers print to CloudWatch, from before the first one starts.
+# The website works without it, so nothing here stops the server. It runs as a
+# user of its own that can read the journal and little else. The AWS command needs
+# a home folder, which that user does not have.
+id="$(cat /var/lib/cloud/data/instance-id || hostname)"
+systemd-run --quiet --unit=evalai-send-logs \
+    --property=DynamicUser=yes --property=SupplementaryGroups=systemd-journal \
+    --property=StateDirectory=evalai-send-logs --property=MemoryMax=300M \
+    --property=Restart=always --property=RestartSec=60 \
+    --property=After=network-online.target \
+    --property=StandardOutput=journal+console --property=StandardError=inherit \
+    --setenv=PATH="$PATH" --setenv=HOME=/var/lib/evalai-send-logs \
+    --setenv=AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
+    /usr/bin/python3 -I "$here/send_logs.py" "/evalai/$ENVIRONMENT/website" "$id" ||
+    report LOGS_NOT_SENT
 
 stage=SECRETS
 secret() {
@@ -71,12 +90,17 @@ compose() {
     evalai-ctl compose --env-file /etc/evalai/release.env \
         -f "$here/compose.yml" "$@"
 }
+# Everything printed here goes to the EC2 console output, which must hold no
+# settings. So show only the problems that nerdctl reports, not what it runs.
+start() {
+    compose up -d "$@" 2>&1 | { grep -E '^[^"]*"[^"]*" level=(warning|error|fatal) ' || true; }
+}
 
 # The load balancer's check only shows that Django runs. Also refuse to serve
 # when the database cannot be reached or lacks a migration that this release
 # needs. Nothing reaches Django until nginx starts, after these checks.
 stage=DATABASE
-compose up -d memcached django
+start memcached django
 plan="$(compose exec -T django python manage.py migrate --plan)"
 grep -q "No planned migration operations" <<<"$plan"
 
@@ -97,7 +121,7 @@ done
 stage=START
 closed=(INPUT -p tcp --dport 8080 ! -i lo -j REJECT)
 iptables -w 5 -C "${closed[@]}" 2>/dev/null || iptables -w 5 -I "${closed[@]}"
-compose up -d nodejs
+start nodejs
 
 stage=WEBSITE
 website() {
@@ -113,7 +137,7 @@ done
 # Only a server that works may take background tasks from the shared queue.
 stage=CELERY
 if [[ $BACKGROUND_TASKS == enabled ]]; then
-    compose up -d celery
+    start celery
 fi
 iptables -w 5 -D "${closed[@]}"
 report READY

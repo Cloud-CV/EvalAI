@@ -26,8 +26,11 @@ Sentry records every request on staging and a tenth of them in production.
 | `compose.yml` | The four containers on a server |
 | `runtime_env.py` | Turns the secrets into settings for the containers |
 | `prepare_database.py` | Runs once per release: migrations, static files, and what each login may do |
+| `send_logs.py` | Runs on each server: sends what the containers print to CloudWatch |
+| `logs.yaml` | CloudFormation: where the logs are kept, and the permission to add to them |
 
-All but the first are read from the backend image, so they always match the release.
+All but the two templates are read from the backend image, so they always match the
+release.
 
 ## Server size and price
 
@@ -115,6 +118,38 @@ If you add a private endpoint for another service that the website uses, add it 
 that list. When an endpoint's address changes, the containers can use the new one
 within a minute.
 
+### Logs
+
+Create one stack from `logs.yaml` for each site, once. Give it the server's role,
+and for production the same `GatewayAddresses`. It needs no change to the servers:
+they start to send their logs within a minute.
+
+The logs are then in `/evalai/<environment>/website`, for 90 days in production and
+30 on staging, with one stream for each server. Each line starts with its source:
+
+| Starts with | What it is |
+|---|---|
+| `nodejs` | One line for each request: the visitor's address, time, address asked for, answer, size, seconds, and browser |
+| `django` | What the application reports, and requests that failed or took over two seconds |
+| `celery` | Background tasks |
+| `server` | How the server's start went, with its release |
+
+- A visitor's own address is the last one at the start of the line. Visitors can
+  make up the ones before it.
+- One-time codes in links, and tokens or passwords in addresses, are replaced with
+  `[hidden]` before a line leaves the server. If a new kind of link holds a secret,
+  add it to `send_logs.py`.
+- Lines do contain visitors' addresses, and some contain email addresses.
+- Servers can add lines, but not read, change or delete them.
+- The website does not depend on this. If CloudWatch does not answer, the server's
+  journal keeps the lines and they are sent later. A line can then appear twice. A
+  server that fails suddenly loses its last minute.
+- If the lines stop, look for `Logs not sent` in the server's console output.
+- To stop, delete the stack. The logs stay until their days are over.
+
+The first 5 GB each month are free, for all logs in the account together. After that
+CloudWatch charges about $0.50 for each GB.
+
 ## The first start on restored data
 
 Set `BackgroundTasks` to `disabled`. The website then works, but Celery does not
@@ -128,8 +163,6 @@ queue if those tasks should not run, then update the stack with `enabled`.
 - **Email templates.** `send_email` downloads each template from SendGrid, so
   those emails need [internet access](#internet-access) until the templates are
   kept in this repository.
-- **Logs** stay on the server and are lost with it. Send them to CloudWatch before
-  launch. Startup results are in the EC2 console output, as `EVALAI_SERVER_...`.
 - **Scoring workers** come from their own stack, `deploy/scoring`. Put its outputs
   in the `Worker...` parameters, with two public subnets. These servers stay in
   private ones. Until then the website refuses to start any worker. A

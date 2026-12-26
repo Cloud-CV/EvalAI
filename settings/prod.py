@@ -313,6 +313,10 @@ LOGGING["root"] = {  # noqa
     "level": "INFO",
     "handlers": ["console", "logfile"],
 }
+# deploy/website sets this, because it keeps what the containers print. Without it,
+# the console handler is silent while DEBUG is off. Scoring workers print their own.
+if os.environ.get("PRINT_MESSAGES") == "true":
+    LOGGING["handlers"]["console"]["filters"] = []  # noqa
 
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 200
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
