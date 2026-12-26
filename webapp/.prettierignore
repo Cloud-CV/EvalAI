@@ -1,0 +1,12 @@
+build
+.react-router
+node_modules
+test-results
+playwright-report
+coverage
+.local
+public
+package-lock.json
+local/compose.yaml
+local/*.py
+local/https.yaml

@@ -1,0 +1,9 @@
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!vite.config.ts
+!react-router.config.ts
+!app/
+!public/
+!server/

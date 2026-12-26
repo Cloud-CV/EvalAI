@@ -1,0 +1,16 @@
+services:
+  cli:
+    image: evalai-next-cli:local
+    build:
+      context: ..
+      dockerfile: runtime/Cli.Dockerfile
+    profiles: [cli]
+    pull_policy: never
+    networks: [sandbox]
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    init: true
+    tmpfs: ['/tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777']
+    mem_limit: 192m
+    pids_limit: 32

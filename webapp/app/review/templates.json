@@ -1,0 +1,4620 @@
+[
+  {
+    "name": "about-us.html",
+    "source": "frontend/src/views/web/about-us.html",
+    "states": ["R44"],
+    "rules": [
+      {
+        "line": 39,
+        "directive": "ng-if",
+        "condition": "!cookieConsent.cookieConsentResponded"
+      }
+    ]
+  },
+  {
+    "name": "analytics/host-analytics.html",
+    "source": "frontend/src/views/web/analytics/host-analytics.html",
+    "states": ["R13"],
+    "rules": [
+      {
+        "line": 27,
+        "directive": "ng-disabled",
+        "condition": "analytics.challengeListCount === 0"
+      },
+      {
+        "line": 27,
+        "directive": "ng-click",
+        "condition": "analytics.showChallengeAnalysis()"
+      },
+      {
+        "line": 31,
+        "directive": "ng-if",
+        "condition": "!analytics.isTeamSelected && analytics.challengeListCount > 0"
+      },
+      {
+        "line": 32,
+        "directive": "ng-if",
+        "condition": "analytics.challengeListCount === 0 && analytics.challengeList.length === 0"
+      },
+      {
+        "line": 32,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 33,
+        "directive": "ng-if",
+        "condition": "analytics.isTeamSelected"
+      },
+      {
+        "line": 37,
+        "directive": "ng-show",
+        "condition": "analytics.currentChallengeDetails.image!==null"
+      },
+      {
+        "line": 63,
+        "directive": "ng-click",
+        "condition": "analytics.downloadChallengeParticipantTeams()"
+      },
+      {
+        "line": 102,
+        "directive": "ng-if",
+        "condition": "analytics.lastSubmissionTime[item.id]"
+      },
+      {
+        "line": 105,
+        "directive": "ng-if",
+        "condition": "!analytics.lastSubmissionTime[item.id]"
+      }
+    ]
+  },
+  {
+    "name": "auth/auth.html",
+    "source": "frontend/src/views/web/auth/auth.html",
+    "states": ["R02"],
+    "rules": [
+      {
+        "line": 27,
+        "directive": "ui-sref",
+        "condition": "home"
+      },
+      {
+        "line": 38,
+        "directive": "ui-sref",
+        "condition": "home"
+      }
+    ]
+  },
+  {
+    "name": "auth/get-token.html",
+    "source": "frontend/src/views/web/auth/get-token.html",
+    "states": ["R34", "D07"],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ng-submit",
+        "condition": "profile.getAuthToken(getTokenForm.$valid)"
+      },
+      {
+        "line": 10,
+        "directive": "ng-click",
+        "condition": "profile.showConfirmation()"
+      },
+      {
+        "line": 20,
+        "directive": "ng-click",
+        "condition": "profile.getAuthToken(false)"
+      },
+      {
+        "line": 23,
+        "directive": "ng-click",
+        "condition": "profile.downloadToken()"
+      },
+      {
+        "line": 26,
+        "directive": "ng-click",
+        "condition": "profile.refreshToken()"
+      },
+      {
+        "line": 29,
+        "directive": "ng-click",
+        "condition": "profile.hideShowPassword()"
+      }
+    ]
+  },
+  {
+    "name": "auth/login.html",
+    "source": "frontend/src/views/web/auth/login.html",
+    "states": ["R03"],
+    "rules": [
+      {
+        "line": 3,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 3,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 4,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 4,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 5,
+        "directive": "ui-sref",
+        "condition": "auth.reset-password"
+      },
+      {
+        "line": 5,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 10,
+        "directive": "ng-submit",
+        "condition": "auth.userLogin(loginForm.$valid)"
+      },
+      {
+        "line": 16,
+        "directive": "ng-if",
+        "condition": "loginForm.name.$touched || loginForm.$submitted"
+      },
+      {
+        "line": 24,
+        "directive": "ng-click",
+        "condition": "auth.togglePasswordVisibility()"
+      },
+      {
+        "line": 25,
+        "directive": "ng-if",
+        "condition": "!canShowPassword"
+      },
+      {
+        "line": 26,
+        "directive": "ng-if",
+        "condition": "canShowPassword"
+      },
+      {
+        "line": 29,
+        "directive": "ng-if",
+        "condition": "loginForm.password.$touched || loginForm.$submitted"
+      },
+      {
+        "line": 44,
+        "directive": "ui-sref",
+        "condition": "auth.reset-password"
+      },
+      {
+        "line": 47,
+        "directive": "ng-if",
+        "condition": "auth.isFormError"
+      },
+      {
+        "line": 50,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 50,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      }
+    ]
+  },
+  {
+    "name": "auth/reset-password-confirm.html",
+    "source": "frontend/src/views/web/auth/reset-password-confirm.html",
+    "states": ["R07"],
+    "rules": [
+      {
+        "line": 1,
+        "directive": "ng-if",
+        "condition": "auth.isResetPassword"
+      },
+      {
+        "line": 7,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "!auth.isResetPassword"
+      },
+      {
+        "line": 15,
+        "directive": "ui-sref",
+        "condition": "auth.reset-password-confirm"
+      },
+      {
+        "line": 15,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 19,
+        "directive": "ng-submit",
+        "condition": "auth.resetPasswordConfirm(resetconfirmForm.$valid)"
+      },
+      {
+        "line": 23,
+        "directive": "ng-click",
+        "condition": "auth.togglePasswordVisibility()"
+      },
+      {
+        "line": 24,
+        "directive": "ng-if",
+        "condition": "!canShowPassword"
+      },
+      {
+        "line": 25,
+        "directive": "ng-if",
+        "condition": "canShowPassword"
+      },
+      {
+        "line": 28,
+        "directive": "ng-if",
+        "condition": "resetconfirmForm.new_password1.$touched || resetconfirmForm.$submitted"
+      },
+      {
+        "line": 35,
+        "directive": "ng-click",
+        "condition": "auth.toggleConfirmPasswordVisibility()"
+      },
+      {
+        "line": 36,
+        "directive": "ng-if",
+        "condition": "!canShowConfirmPassword"
+      },
+      {
+        "line": 37,
+        "directive": "ng-if",
+        "condition": "canShowConfirmPassword"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "resetconfirmForm.new_password2.$touched || resetconfirmForm.$submitted"
+      },
+      {
+        "line": 52,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 55,
+        "directive": "ng-if",
+        "condition": "auth.isFormError"
+      },
+      {
+        "line": 58,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 58,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      }
+    ]
+  },
+  {
+    "name": "auth/reset-password.html",
+    "source": "frontend/src/views/web/auth/reset-password.html",
+    "states": ["R06"],
+    "rules": [
+      {
+        "line": 1,
+        "directive": "ng-if",
+        "condition": "!auth.isMail"
+      },
+      {
+        "line": 13,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 13,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 19,
+        "directive": "ng-if",
+        "condition": "auth.isMail"
+      },
+      {
+        "line": 22,
+        "directive": "ui-sref",
+        "condition": "auth.reset-password"
+      },
+      {
+        "line": 22,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 26,
+        "directive": "ng-submit",
+        "condition": "auth.resetPassword(resetpassForm.$valid)"
+      },
+      {
+        "line": 32,
+        "directive": "ng-if",
+        "condition": "resetpassForm.email.$touched || resetpassForm.$submitted"
+      },
+      {
+        "line": 43,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 46,
+        "directive": "ng-if",
+        "condition": "auth.isFormError"
+      },
+      {
+        "line": 49,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 49,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      }
+    ]
+  },
+  {
+    "name": "auth/signup.html",
+    "source": "frontend/src/views/web/auth/signup.html",
+    "states": ["R04"],
+    "rules": [
+      {
+        "line": 3,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 3,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 4,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 4,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 5,
+        "directive": "ui-sref",
+        "condition": "auth.reset-password"
+      },
+      {
+        "line": 5,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 10,
+        "directive": "ng-submit",
+        "condition": "auth.userSignUp(signupForm.$valid)"
+      },
+      {
+        "line": 16,
+        "directive": "ng-if",
+        "condition": "signupForm.name.$touched || signupForm.$submitted"
+      },
+      {
+        "line": 26,
+        "directive": "ng-if",
+        "condition": "signupForm.email.$touched || signupForm.$submitted"
+      },
+      {
+        "line": 33,
+        "directive": "ng-change",
+        "condition": "auth.checkStrength(auth.regUser.password)"
+      },
+      {
+        "line": 34,
+        "directive": "ng-click",
+        "condition": "auth.togglePasswordVisibility()"
+      },
+      {
+        "line": 35,
+        "directive": "ng-if",
+        "condition": "!canShowPassword"
+      },
+      {
+        "line": 36,
+        "directive": "ng-if",
+        "condition": "canShowPassword"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "auth.showPasswordStrength"
+      },
+      {
+        "line": 42,
+        "directive": "ng-if",
+        "condition": "signupForm.password.$touched || signupForm.$submitted"
+      },
+      {
+        "line": 50,
+        "directive": "ng-click",
+        "condition": "auth.toggleConfirmPasswordVisibility()"
+      },
+      {
+        "line": 51,
+        "directive": "ng-if",
+        "condition": "!canShowConfirmPassword"
+      },
+      {
+        "line": 52,
+        "directive": "ng-if",
+        "condition": "canShowConfirmPassword"
+      },
+      {
+        "line": 55,
+        "directive": "ng-if",
+        "condition": "signupForm.confirm_password.$touched || signupForm.$submitted"
+      },
+      {
+        "line": 65,
+        "directive": "ng-if",
+        "condition": "auth.isFormError"
+      },
+      {
+        "line": 68,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      }
+    ]
+  },
+  {
+    "name": "auth/verify-email.html",
+    "source": "frontend/src/views/web/auth/verify-email.html",
+    "states": ["R05"],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      }
+    ]
+  },
+  {
+    "name": "challenge-create.html",
+    "source": "frontend/src/views/web/challenge-create.html",
+    "states": ["R15"],
+    "rules": [
+      {
+        "line": 40,
+        "directive": "ng-submit",
+        "condition": "challengeCreate.challengeCreate(ChallengeCreateForm.$valid)"
+      },
+      {
+        "line": 51,
+        "directive": "ng-if",
+        "condition": "challengeCreate.isFormError"
+      },
+      {
+        "line": 66,
+        "directive": "ng-if",
+        "condition": "challengeCreate.isSyntaxErrorInYamlFile"
+      }
+    ]
+  },
+  {
+    "name": "challenge-host-teams.html",
+    "source": "frontend/src/views/web/challenge-host-teams.html",
+    "states": ["R14"],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ng-show",
+        "condition": "challengeHostTeams.isExistLoader"
+      },
+      {
+        "line": 17,
+        "directive": "ng-if",
+        "condition": "!showPagination"
+      },
+      {
+        "line": 24,
+        "directive": "ng-if",
+        "condition": "value.team_url != ''"
+      },
+      {
+        "line": 25,
+        "directive": "ng-if",
+        "condition": "value.team_url == ''"
+      },
+      {
+        "line": 26,
+        "directive": "ng-click",
+        "condition": "challengeHostTeams.confirmDelete($event, value.id)"
+      },
+      {
+        "line": 27,
+        "directive": "ng-click",
+        "condition": "challengeHostTeams.showMdDialog($event, value.id)"
+      },
+      {
+        "line": 28,
+        "directive": "ng-click",
+        "condition": "challengeHostTeams.inviteOthers($event, value.id)"
+      },
+      {
+        "line": 42,
+        "directive": "ng-if",
+        "condition": "challengeHostTeams.showPagination"
+      },
+      {
+        "line": 45,
+        "directive": "ng-click",
+        "condition": "challengeHostTeams.load(challengeHostTeams.existTeam.previous)"
+      },
+      {
+        "line": 49,
+        "directive": "ng-click",
+        "condition": "challengeHostTeams.load(challengeHostTeams.existTeam.next)"
+      },
+      {
+        "line": 54,
+        "directive": "ng-if",
+        "condition": "challengeHostTeams.challengeHostTeamId"
+      },
+      {
+        "line": 54,
+        "directive": "ng-click",
+        "condition": "challengeHostTeams.storeChallengeHostTeamId()"
+      },
+      {
+        "line": 80,
+        "directive": "ng-submit",
+        "condition": "challengeHostTeams.createNewTeam()"
+      },
+      {
+        "line": 85,
+        "directive": "ng-show",
+        "condition": "challengeHostTeams.team.error"
+      },
+      {
+        "line": 95,
+        "directive": "ng-hide",
+        "condition": "auth.isConfirm"
+      }
+    ]
+  },
+  {
+    "name": "challenge-invite.html",
+    "source": "frontend/src/views/web/challenge-invite.html",
+    "states": ["R55"],
+    "rules": [
+      {
+        "line": 8,
+        "directive": "ng-show",
+        "condition": "teams.isLoader"
+      },
+      {
+        "line": 20,
+        "directive": "ng-if",
+        "condition": "challenge_invitation.requiresLogin === false"
+      },
+      {
+        "line": 22,
+        "directive": "ng-if",
+        "condition": "challenge_invitation.requiresLogin"
+      },
+      {
+        "line": 23,
+        "directive": "ng-if",
+        "condition": "!challenge_invitation.signedIn"
+      },
+      {
+        "line": 24,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 26,
+        "directive": "ng-if",
+        "condition": "challenge_invitation.signedIn"
+      },
+      {
+        "line": 28,
+        "directive": "ng-click",
+        "condition": "challenge_invitation.registerChallengeParticipant()"
+      },
+      {
+        "line": 30,
+        "directive": "ng-if",
+        "condition": "challenge_invitation.requiresLogin === false"
+      },
+      {
+        "line": 31,
+        "directive": "ng-submit",
+        "condition": "challenge_invitation.registerChallengeParticipant(registerChallengeParticipantForm.$valid)"
+      },
+      {
+        "line": 36,
+        "directive": "ng-disabled",
+        "condition": "challenge_invitation.userDetails.username"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "registerChallengeParticipantForm.username.$touched || registerChallengeParticipantForm.$submitted"
+      },
+      {
+        "line": 51,
+        "directive": "ng-disabled",
+        "condition": "challenge_invitation.email"
+      },
+      {
+        "line": 64,
+        "directive": "ng-show",
+        "condition": "challenge_invitation.error"
+      },
+      {
+        "line": 73,
+        "directive": "ng-show",
+        "condition": "challenge_invitation.error"
+      },
+      {
+        "line": 88,
+        "directive": "ng-if",
+        "condition": "registerChallengeParticipantForm.password.$touched || registerChallengeParticipantForm.$submitted"
+      },
+      {
+        "line": 103,
+        "directive": "ng-if",
+        "condition": "registerChallengeParticipantForm.confirm_password.$touched || registerChallengeParticipantForm.$submitted"
+      }
+    ]
+  },
+  {
+    "name": "challenge-list.html",
+    "source": "frontend/src/views/web/challenge-list.html",
+    "states": ["R17"],
+    "rules": [
+      {
+        "line": 8,
+        "directive": "ng-click",
+        "condition": "challengeList.tab = 1"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "challengeList.upcomingCount > 0"
+      },
+      {
+        "line": 13,
+        "directive": "ng-click",
+        "condition": "challengeList.tab = 2"
+      },
+      {
+        "line": 18,
+        "directive": "ng-click",
+        "condition": "challengeList.tab = 3"
+      },
+      {
+        "line": 27,
+        "directive": "ng-show",
+        "condition": "challengeList.tab === 1"
+      },
+      {
+        "line": 28,
+        "directive": "ng-if",
+        "condition": "challengeList.noneCurrentChallenge"
+      },
+      {
+        "line": 30,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:challenge.id})"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "challenge.domain"
+      },
+      {
+        "line": 73,
+        "directive": "ng-show",
+        "condition": "challengeList.tab === 2"
+      },
+      {
+        "line": 74,
+        "directive": "ng-if",
+        "condition": "challengeList.noneUpcomingChallenge"
+      },
+      {
+        "line": 76,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:challenge.id})"
+      },
+      {
+        "line": 86,
+        "directive": "ng-if",
+        "condition": "challenge.domain"
+      },
+      {
+        "line": 102,
+        "directive": "ng-show",
+        "condition": "challengeList.tab === 3"
+      },
+      {
+        "line": 103,
+        "directive": "ng-if",
+        "condition": "challengeList.nonePastChallenge"
+      },
+      {
+        "line": 106,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:challenge.id})"
+      },
+      {
+        "line": 116,
+        "directive": "ng-if",
+        "condition": "challenge.domain"
+      },
+      {
+        "line": 134,
+        "directive": "ng-if",
+        "condition": "!cookieConsent.cookieConsentResponded"
+      }
+    ]
+  },
+  {
+    "name": "challenge-main.html",
+    "source": "frontend/src/views/web/challenge-main.html",
+    "states": ["R16"],
+    "rules": []
+  },
+  {
+    "name": "challenge/approval-team.html",
+    "source": "frontend/src/views/web/challenge/approval-team.html",
+    "states": ["R26"],
+    "rules": [
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "challenge.manual_participant_approval"
+      },
+      {
+        "line": 18,
+        "directive": "ng-if",
+        "condition": "value.team_url != ''"
+      },
+      {
+        "line": 19,
+        "directive": "ng-if",
+        "condition": "value.team_url == ''"
+      },
+      {
+        "line": 24,
+        "directive": "ng-change",
+        "condition": "challenge.showapprovalparticipantteamDialog(challenge.challengeId, key.id, key.approved)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/cancel-submission.html",
+    "source": "frontend/src/views/web/challenge/cancel-submission.html",
+    "states": ["D13"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.cancelSubmission(challenge.submissionId)"
+      },
+      {
+        "line": 9,
+        "directive": "ng-click",
+        "condition": "challenge.hideDialog()"
+      }
+    ]
+  },
+  {
+    "name": "challenge/challenge-page.html",
+    "source": "frontend/src/views/web/challenge/challenge-page.html",
+    "states": ["R18"],
+    "rules": [
+      {
+        "line": 2,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && !challenge.approved_by_admin"
+      },
+      {
+        "line": 20,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && !challenge.approved_by_admin"
+      },
+      {
+        "line": 22,
+        "directive": "ng-click",
+        "condition": "challenge.sendApprovalRequest()"
+      },
+      {
+        "line": 23,
+        "directive": "ng-disabled",
+        "condition": "challenge.is_approval_requested"
+      },
+      {
+        "line": 31,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 32,
+        "directive": "ng-click",
+        "condition": "challenge.challengeTitleDialog($event)"
+      },
+      {
+        "line": 35,
+        "directive": "ng-click",
+        "condition": "challenge.deleteChallengeDialog($event)"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "challenge.page.creator.team_url != ''"
+      },
+      {
+        "line": 44,
+        "directive": "ng-if",
+        "condition": "challenge.page.creator.team_url == ''"
+      },
+      {
+        "line": 47,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 49,
+        "directive": "ng-if",
+        "condition": "challenge.isPublished"
+      },
+      {
+        "line": 50,
+        "directive": "ng-click",
+        "condition": "challenge.publishChallenge($event)"
+      },
+      {
+        "line": 55,
+        "directive": "ng-if",
+        "condition": "!challenge.isPublished"
+      },
+      {
+        "line": 56,
+        "directive": "ng-click",
+        "condition": "challenge.publishChallenge($event)"
+      },
+      {
+        "line": 68,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && !challenge.isFrozen"
+      },
+      {
+        "line": 69,
+        "directive": "ng-click",
+        "condition": "challenge.challengeDateDialog($event)"
+      },
+      {
+        "line": 73,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.isFrozen"
+      },
+      {
+        "line": 83,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && !challenge.isFrozen"
+      },
+      {
+        "line": 84,
+        "directive": "ng-click",
+        "condition": "challenge.challengeDateDialog($event)"
+      },
+      {
+        "line": 88,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.isFrozen"
+      },
+      {
+        "line": 93,
+        "directive": "ng-if",
+        "condition": "challenge.page.list_tags[0]"
+      },
+      {
+        "line": 94,
+        "directive": "ng-if",
+        "condition": "challenge.page.domain_name"
+      },
+      {
+        "line": 95,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 96,
+        "directive": "ng-click",
+        "condition": "challenge.editchallengeTagDialog($event)"
+      },
+      {
+        "line": 97,
+        "directive": "ng-if",
+        "condition": "!(challenge.page.domain_name && challenge.page.list_tags)"
+      },
+      {
+        "line": 105,
+        "directive": "ng-if",
+        "condition": "(challenge.isChallengeHost) && challenge.githubRepository"
+      },
+      {
+        "line": 112,
+        "directive": "ng-click",
+        "condition": "challenge.starChallenge()"
+      },
+      {
+        "line": 114,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 115,
+        "directive": "ng-click",
+        "condition": "challenge.toggleParticipation($event, challenge.isRegistrationOpen)"
+      },
+      {
+        "line": 132,
+        "directive": "ui-sref",
+        "condition": ".overview"
+      },
+      {
+        "line": 134,
+        "directive": "ui-sref",
+        "condition": ".evaluation"
+      },
+      {
+        "line": 136,
+        "directive": "ui-sref",
+        "condition": ".phases"
+      },
+      {
+        "line": 138,
+        "directive": "ng-if",
+        "condition": "!challenge.isParticipated && challenge.isRegistrationOpen"
+      },
+      {
+        "line": 139,
+        "directive": "ui-sref",
+        "condition": ".participate"
+      },
+      {
+        "line": 141,
+        "directive": "ng-if",
+        "condition": "challenge.isParticipated"
+      },
+      {
+        "line": 141,
+        "directive": "ui-sref",
+        "condition": ".submission"
+      },
+      {
+        "line": 144,
+        "directive": "ng-if",
+        "condition": "challenge.isParticipated"
+      },
+      {
+        "line": 144,
+        "directive": "ui-sref",
+        "condition": ".my-submission"
+      },
+      {
+        "line": 147,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 147,
+        "directive": "ui-sref",
+        "condition": ".my-challenge-all-submission"
+      },
+      {
+        "line": 150,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.manual_participant_approval"
+      },
+      {
+        "line": 150,
+        "directive": "ui-sref",
+        "condition": ".approval_team"
+      },
+      {
+        "line": 153,
+        "directive": "ui-sref",
+        "condition": ".leaderboard"
+      },
+      {
+        "line": 155,
+        "directive": "ng-if",
+        "condition": "challenge.hasPrizes"
+      },
+      {
+        "line": 155,
+        "directive": "ui-sref",
+        "condition": ".prizes"
+      },
+      {
+        "line": 157,
+        "directive": "ng-if",
+        "condition": "challenge.has_sponsors"
+      },
+      {
+        "line": 157,
+        "directive": "ui-sref",
+        "condition": ".sponsors"
+      },
+      {
+        "line": 159,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 159,
+        "directive": "ui-sref",
+        "condition": ".manage"
+      },
+      {
+        "line": 161,
+        "directive": "ng-if",
+        "condition": "challenge.isForumEnabled && challenge.forumURL"
+      }
+    ]
+  },
+  {
+    "name": "challenge/delete-challenge/delete-challenge.html",
+    "source": "frontend/src/views/web/challenge/delete-challenge/delete-challenge.html",
+    "states": ["D27"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.deleteChallenge(deleteChallengeForm.$valid)"
+      },
+      {
+        "line": 12,
+        "directive": "ng-click",
+        "condition": "challenge.deleteChallenge(false)"
+      },
+      {
+        "line": 15,
+        "directive": "ng-disabled",
+        "condition": "!(nameInput==challenge.page.title)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-approvalConfirm.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-approvalConfirm.html",
+    "states": ["D15"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.check_approval_status(challenge.dialog.challengeId, challenge.dialog.participant_team_id, challenge.dialog.approved_status, approvalform.$valid)"
+      },
+      {
+        "line": 10,
+        "directive": "ng-click",
+        "condition": "challenge.check_approval_status(challenge.dialog.challengeId, challenge.dialog.participant_team_id, challenge.dialog.approved_status, false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-date.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-date.html",
+    "states": ["D19"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editChallengeDate(editChallengeDateForm.$valid)"
+      },
+      {
+        "line": 7,
+        "directive": "ng-if",
+        "condition": "challenge.isFrozen"
+      },
+      {
+        "line": 18,
+        "directive": "ng-disabled",
+        "condition": "challenge.isFrozen"
+      },
+      {
+        "line": 29,
+        "directive": "ng-disabled",
+        "condition": "challenge.isFrozen"
+      },
+      {
+        "line": 36,
+        "directive": "ng-click",
+        "condition": "challenge.editChallengeDate(false)"
+      },
+      {
+        "line": 41,
+        "directive": "ng-disabled",
+        "condition": "challenge.isFrozen"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-deregister.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-deregister.html",
+    "states": ["D10"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.deregister(Deregisterform.$valid)"
+      },
+      {
+        "line": 12,
+        "directive": "ng-click",
+        "condition": "challenge.deregister(false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-evaluation-criteria.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-evaluation-criteria.html",
+    "states": ["D22"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editEvaluationCriteria(editEvaluationCriteriaForm.$valid)"
+      },
+      {
+        "line": 30,
+        "directive": "ng-click",
+        "condition": "challenge.editEvaluationCriteria(false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-evaluation-script.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-evaluation-script.html",
+    "states": ["D23"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editEvalScript(editEvaluationScriptForm.$valid)"
+      },
+      {
+        "line": 20,
+        "directive": "ng-click",
+        "condition": "challenge.editEvalScript(false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-overview.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-overview.html",
+    "states": ["D21"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editChallengeOverview(editChallengeOverviewForm.$valid)"
+      },
+      {
+        "line": 28,
+        "directive": "ng-click",
+        "condition": "challenge.editChallengeOverview(false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-phase.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-phase.html",
+    "states": ["D25"],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ng-submit",
+        "condition": "challenge.editChallengePhase(editChallengePhaseForm.$valid)"
+      },
+      {
+        "line": 119,
+        "directive": "ng-if",
+        "condition": "challenge.testAnnotationFile.name.length"
+      },
+      {
+        "line": 131,
+        "directive": "ng-if",
+        "condition": "(!(challenge.sanityCheck == challenge.page.challenge_phase.name) && (challenge.sanityCheck!=''))"
+      },
+      {
+        "line": 134,
+        "directive": "ng-if",
+        "condition": "challenge.sanityCheck == challenge.page.challenge_phase.name"
+      },
+      {
+        "line": 147,
+        "directive": "ng-click",
+        "condition": "challenge.editChallengePhase(false)"
+      },
+      {
+        "line": 153,
+        "directive": "ng-disabled",
+        "condition": "!challenge.sanityCheckPass"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-submission-guidelines.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-submission-guidelines.html",
+    "states": ["D26"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editSubmissionGuideline(editSubmissionGuidelinesForm.$valid)"
+      },
+      {
+        "line": 28,
+        "directive": "ng-click",
+        "condition": "challenge.editSubmissionGuideline(false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-tag.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-tag.html",
+    "states": ["D20"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editChallengeTag(editChallengeTagDomainForm.$valid)"
+      },
+      {
+        "line": 26,
+        "directive": "ng-click",
+        "condition": "challenge.editChallengeDate(false)"
+      },
+      {
+        "line": 31,
+        "directive": "ng-disabled",
+        "condition": "editChallengeTagDomainForm.$error.required"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-terms-and-conditions.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-terms-and-conditions.html",
+    "states": ["D24"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editTermsAndConditions(editTermsAndConditionsForm.$valid)"
+      },
+      {
+        "line": 28,
+        "directive": "ng-click",
+        "condition": "challenge.editTermsAndConditions(false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/edit-challenge/edit-challenge-title.html",
+    "source": "frontend/src/views/web/challenge/edit-challenge/edit-challenge-title.html",
+    "states": ["D18"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.editChallengeTitle(editChallengeTitleForm.$valid)"
+      },
+      {
+        "line": 14,
+        "directive": "ng-click",
+        "condition": "challenge.editChallengeTitle(false)"
+      },
+      {
+        "line": 17,
+        "directive": "ng-disabled",
+        "condition": "editChallengeTitleForm.$pristine"
+      }
+    ]
+  },
+  {
+    "name": "challenge/evaluation.html",
+    "source": "frontend/src/views/web/challenge/evaluation.html",
+    "states": ["R20"],
+    "rules": [
+      {
+        "line": 2,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && !challenge.approved_by_admin"
+      },
+      {
+        "line": 20,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 21,
+        "directive": "ng-click",
+        "condition": "challenge.evaluationCriteriaDialog($event)"
+      },
+      {
+        "line": 25,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 26,
+        "directive": "ng-click",
+        "condition": "challenge.evaluationScriptDialog($event)"
+      },
+      {
+        "line": 42,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 43,
+        "directive": "ng-click",
+        "condition": "challenge.termsAndConditionsDialog($event)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/leaderboard.html",
+    "source": "frontend/src/views/web/challenge/leaderboard.html",
+    "states": ["R27", "R31", "R32"],
+    "rules": [
+      {
+        "line": 1,
+        "directive": "ng-show",
+        "condition": "challenge.isExistLoader"
+      },
+      {
+        "line": 18,
+        "directive": "ng-if",
+        "condition": "challenge.page.leaderboard_description.length"
+      },
+      {
+        "line": 22,
+        "directive": "ng-click",
+        "condition": "challenge.refreshSubmissionData()"
+      },
+      {
+        "line": 23,
+        "directive": "ng-if",
+        "condition": "challenge.showLeaderboardUpdate"
+      },
+      {
+        "line": 32,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page.phase-leaderboard({phaseSplitId:key.id})"
+      },
+      {
+        "line": 33,
+        "directive": "ng-show",
+        "condition": "{{key.visibility}}"
+      },
+      {
+        "line": 37,
+        "directive": "ng-if",
+        "condition": "key.showPrivate"
+      },
+      {
+        "line": 38,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeLeaderboardPrivate"
+      },
+      {
+        "line": 43,
+        "directive": "ng-if",
+        "condition": "challenge.isMultiMetricLeaderboardEnabled[challenge.phaseSplitId] && (!challenge.selectedPhaseSplit || challenge.selectedPhaseSplit.show_scores_on_leaderboard !== false)"
+      },
+      {
+        "line": 47,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page.phase-metric-leaderboard({phaseSplitId:challenge.phaseSplitId, metric:challenge.encodeMetricURI(key)})"
+      },
+      {
+        "line": 57,
+        "directive": "ng-if",
+        "condition": "challenge.isResult && challenge.leaderboard.length && !challenge.leaderboard.error"
+      },
+      {
+        "line": 71,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.showLeaderboardToggle"
+      },
+      {
+        "line": 73,
+        "directive": "ng-change",
+        "condition": "challenge.toggleLeaderboard(challenge.getAllEntries)"
+      },
+      {
+        "line": 77,
+        "directive": "ng-if",
+        "condition": "!challenge.selectedPhaseSplit || challenge.selectedPhaseSplit.show_scores_on_leaderboard !== false"
+      },
+      {
+        "line": 79,
+        "directive": "ng-if",
+        "condition": "!challenge.leaderboardDropdown"
+      },
+      {
+        "line": 80,
+        "directive": "ng-if",
+        "condition": "challenge.leaderboardDropdown"
+      },
+      {
+        "line": 85,
+        "directive": "ng-if",
+        "condition": "challenge.isResult && challenge.leaderboard.length"
+      },
+      {
+        "line": 89,
+        "directive": "ng-click",
+        "condition": "challenge.sortLeaderboard(challenge, 'rank');"
+      },
+      {
+        "line": 100,
+        "directive": "ng-click",
+        "condition": "challenge.sortLeaderboard(challenge, 'string');"
+      },
+      {
+        "line": 110,
+        "directive": "ng-if",
+        "condition": "(challenge.chosenMetrics || []).indexOf($index.toString()) !== -1"
+      },
+      {
+        "line": 112,
+        "directive": "ng-click",
+        "condition": "$parent.challenge.sortLeaderboard($parent.challenge, 'number', $index);"
+      },
+      {
+        "line": 113,
+        "directive": "ng-if",
+        "condition": "challenge.isMetricOrderedAscending(key) && key != challenge.orderLeaderboardBy"
+      },
+      {
+        "line": 113,
+        "directive": "ng-if",
+        "condition": "challenge.getLabelDescription(key).length != 0"
+      },
+      {
+        "line": 114,
+        "directive": "ng-if",
+        "condition": "!challenge.isMetricOrderedAscending(key) && key != challenge.orderLeaderboardBy"
+      },
+      {
+        "line": 114,
+        "directive": "ng-if",
+        "condition": "challenge.getLabelDescription(key).length != 0"
+      },
+      {
+        "line": 115,
+        "directive": "ng-if",
+        "condition": "challenge.isMetricOrderedAscending(key) && key == challenge.orderLeaderboardBy"
+      },
+      {
+        "line": 115,
+        "directive": "ng-if",
+        "condition": "challenge.getLabelDescription(key).length != 0"
+      },
+      {
+        "line": 116,
+        "directive": "ng-if",
+        "condition": "!challenge.isMetricOrderedAscending(key) && key == challenge.orderLeaderboardBy"
+      },
+      {
+        "line": 116,
+        "directive": "ng-if",
+        "condition": "challenge.getLabelDescription(key).length != 0"
+      },
+      {
+        "line": 125,
+        "directive": "ng-if",
+        "condition": "challenge.selectedPhaseSplit.show_execution_time"
+      },
+      {
+        "line": 127,
+        "directive": "ng-click",
+        "condition": "challenge.sortLeaderboard(challenge, 'exec');"
+      },
+      {
+        "line": 138,
+        "directive": "ng-click",
+        "condition": "challenge.sortLeaderboard(challenge, 'date');"
+      },
+      {
+        "line": 148,
+        "directive": "ng-if",
+        "condition": "challenge.showSubmissionMetaAttributesOnLeaderboard"
+      },
+      {
+        "line": 154,
+        "directive": "ng-click",
+        "condition": "challenge.highlightSpecificLeaderboardEntry('leaderboardrank-' + challenge.initial_ranking[key.id])"
+      },
+      {
+        "line": 158,
+        "directive": "ng-if",
+        "condition": "key.submission__participant_team__team_url"
+      },
+      {
+        "line": 161,
+        "directive": "ng-if",
+        "condition": "!key.submission__participant_team__team_url"
+      },
+      {
+        "line": 162,
+        "directive": "ng-if",
+        "condition": "key.submission__is_public === false"
+      },
+      {
+        "line": 164,
+        "directive": "ng-if",
+        "condition": "key.submission__method_name"
+      },
+      {
+        "line": 166,
+        "directive": "ng-if",
+        "condition": "key.submission__is_baseline"
+      },
+      {
+        "line": 169,
+        "directive": "ng-if",
+        "condition": "key.submission__is_verified_by_host"
+      },
+      {
+        "line": 171,
+        "directive": "ng-if",
+        "condition": "(challenge.chosenMetrics || []).indexOf($index.toString()) !== -1"
+      },
+      {
+        "line": 172,
+        "directive": "ng-if",
+        "condition": "challenge.leaderboard[0].leaderboard__schema.labels[i] == challenge.orderLeaderboardBy"
+      },
+      {
+        "line": 173,
+        "directive": "ng-if",
+        "condition": "challenge.leaderboard[0].leaderboard__schema.labels[i] != challenge.orderLeaderboardBy"
+      },
+      {
+        "line": 175,
+        "directive": "ng-if",
+        "condition": "score === '#'"
+      },
+      {
+        "line": 176,
+        "directive": "ng-if",
+        "condition": "key.error[i] != null"
+      },
+      {
+        "line": 179,
+        "directive": "ng-if",
+        "condition": "challenge.selectedPhaseSplit.show_execution_time"
+      },
+      {
+        "line": 182,
+        "directive": "ng-if",
+        "condition": "challenge.showSubmissionMetaAttributesOnLeaderboard"
+      },
+      {
+        "line": 183,
+        "directive": "ng-disabled",
+        "condition": "!challenge.hasSubmissionMetaAttributes(key.submission__submission_metadata);"
+      },
+      {
+        "line": 183,
+        "directive": "ng-click",
+        "condition": "challenge.showMetaAttributesDialog($event, key.submission__submission_metadata);"
+      },
+      {
+        "line": 188,
+        "directive": "ng-if",
+        "condition": "challenge.isResult && challenge.leaderboard.error"
+      },
+      {
+        "line": 191,
+        "directive": "ng-if",
+        "condition": "challenge.isResult && !challenge.leaderboard.length && !challenge.leaderboard.error"
+      }
+    ]
+  },
+  {
+    "name": "challenge/manage.html",
+    "source": "frontend/src/views/web/challenge/manage.html",
+    "states": ["R30"],
+    "rules": [
+      {
+        "line": 2,
+        "directive": "ng-if",
+        "condition": "!challenge.isRemoteChallenge"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "!challenge.isRemoteChallenge"
+      },
+      {
+        "line": 22,
+        "directive": "ng-submit",
+        "condition": "challenge.setWorkerResources()"
+      },
+      {
+        "line": 45,
+        "directive": "ng-click",
+        "condition": "challenge.manageWorker('start');"
+      },
+      {
+        "line": 46,
+        "directive": "ng-click",
+        "condition": "challenge.manageWorker('stop');"
+      },
+      {
+        "line": 47,
+        "directive": "ng-click",
+        "condition": "challenge.manageWorker('restart');"
+      },
+      {
+        "line": 59,
+        "directive": "ng-if",
+        "condition": "challenge.isRemoteChallenge"
+      }
+    ]
+  },
+  {
+    "name": "challenge/my-challenge-all-submission.html",
+    "source": "frontend/src/views/web/challenge/my-challenge-all-submission.html",
+    "states": ["R25"],
+    "rules": [
+      {
+        "line": 1,
+        "directive": "ng-show",
+        "condition": "challenge.isExistLoader"
+      },
+      {
+        "line": 18,
+        "directive": "ng-click",
+        "condition": "challenge.refreshSubmissionData()"
+      },
+      {
+        "line": 18,
+        "directive": "ng-if",
+        "condition": "challenge.showUpdate"
+      },
+      {
+        "line": 26,
+        "directive": "ng-click",
+        "condition": "challenge.getAllSubmissionResults(key.id)"
+      },
+      {
+        "line": 29,
+        "directive": "ng-if",
+        "condition": "key.showPrivate"
+      },
+      {
+        "line": 55,
+        "directive": "ng-click",
+        "condition": "challenge.downloadChallengeSubmissions()"
+      },
+      {
+        "line": 58,
+        "directive": "ng-if",
+        "condition": "challenge.isResult"
+      },
+      {
+        "line": 68,
+        "directive": "ng-keyup",
+        "condition": "challenge.getAllSubmissionResults(key.id)"
+      },
+      {
+        "line": 76,
+        "directive": "ng-if",
+        "condition": "!challenge.showPagination && challenge.isResult"
+      },
+      {
+        "line": 78,
+        "directive": "ng-if",
+        "condition": "challenge.showPagination && challenge.isResult"
+      },
+      {
+        "line": 91,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.isDockerBased && !challenge.isStaticCodeUploadChallenge"
+      },
+      {
+        "line": 95,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseLeaderboardPublic"
+      },
+      {
+        "line": 97,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.allowResumingSubmissions"
+      },
+      {
+        "line": 99,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.allowHostCancelSubmissions"
+      },
+      {
+        "line": 119,
+        "directive": "ng-if",
+        "condition": "!key.input_file"
+      },
+      {
+        "line": 119,
+        "directive": "ng-if",
+        "condition": "key.input_file"
+      },
+      {
+        "line": 119,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'input_file'})"
+      },
+      {
+        "line": 122,
+        "directive": "ng-if",
+        "condition": "key.stdout_file"
+      },
+      {
+        "line": 122,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'stdout_file'})"
+      },
+      {
+        "line": 124,
+        "directive": "ng-if",
+        "condition": "!key.stdout_file"
+      },
+      {
+        "line": 126,
+        "directive": "ng-if",
+        "condition": "key.stderr_file"
+      },
+      {
+        "line": 126,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'stderr_file'})"
+      },
+      {
+        "line": 128,
+        "directive": "ng-if",
+        "condition": "!key.stderr_file"
+      },
+      {
+        "line": 130,
+        "directive": "ng-if",
+        "condition": "key.environment_log_file && challenge.isChallengeHost && challenge.isDockerBased && !challenge.isStaticCodeUploadChallenge"
+      },
+      {
+        "line": 132,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'environment_log_file'})"
+      },
+      {
+        "line": 134,
+        "directive": "ng-if",
+        "condition": "!key.environment_log_file && challenge.isChallengeHost && challenge.isDockerBased && !challenge.isStaticCodeUploadChallenge"
+      },
+      {
+        "line": 137,
+        "directive": "ng-if",
+        "condition": "key.submission_result_file"
+      },
+      {
+        "line": 137,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'submission_result_file'})"
+      },
+      {
+        "line": 139,
+        "directive": "ng-if",
+        "condition": "!key.submission_result_file"
+      },
+      {
+        "line": 141,
+        "directive": "ng-if",
+        "condition": "key.submission_metadata_file"
+      },
+      {
+        "line": 141,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'submission_metadata_file'})"
+      },
+      {
+        "line": 143,
+        "directive": "ng-if",
+        "condition": "!key.submission_metadata_file"
+      },
+      {
+        "line": 145,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseLeaderboardPublic"
+      },
+      {
+        "line": 146,
+        "directive": "ng-if",
+        "condition": "key.status == 'finished'"
+      },
+      {
+        "line": 149,
+        "directive": "ng-change",
+        "condition": "challenge.changeSubmissionVisibility(key.id)"
+      },
+      {
+        "line": 151,
+        "directive": "ng-if",
+        "condition": "key.status !== 'finished'"
+      },
+      {
+        "line": 155,
+        "directive": "ng-click",
+        "condition": "challenge.reRunSubmission(key)"
+      },
+      {
+        "line": 157,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.allowResumingSubmissions"
+      },
+      {
+        "line": 158,
+        "directive": "ng-click",
+        "condition": "challenge.resumeSubmission(key)"
+      },
+      {
+        "line": 161,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.allowHostCancelSubmissions"
+      },
+      {
+        "line": 162,
+        "directive": "ng-click",
+        "condition": "challenge.showCancelSubmissionDialog(key.id, key.status)"
+      },
+      {
+        "line": 170,
+        "directive": "ng-change",
+        "condition": "challenge.verifySubmission(key.id, challenge.verifiedStatus[key.id])"
+      },
+      {
+        "line": 180,
+        "directive": "ng-if",
+        "condition": "challenge.showPagination"
+      },
+      {
+        "line": 184,
+        "directive": "ng-click",
+        "condition": "challenge.load(challenge.submissionResult.previous)"
+      },
+      {
+        "line": 191,
+        "directive": "ng-click",
+        "condition": "challenge.load(challenge.submissionResult.next)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/my-submission.html",
+    "source": "frontend/src/views/web/challenge/my-submission.html",
+    "states": ["R24"],
+    "rules": [
+      {
+        "line": 10,
+        "directive": "ng-click",
+        "condition": "challenge.refreshSubmissionData()"
+      },
+      {
+        "line": 10,
+        "directive": "ng-if",
+        "condition": "challenge.showUpdate"
+      },
+      {
+        "line": 17,
+        "directive": "ng-click",
+        "condition": "challenge.getResults(key.id)"
+      },
+      {
+        "line": 20,
+        "directive": "ng-if",
+        "condition": "key.showPrivate"
+      },
+      {
+        "line": 32,
+        "directive": "ng-click",
+        "condition": "challenge.downloadChallengeSubmissions()"
+      },
+      {
+        "line": 35,
+        "directive": "ng-if",
+        "condition": "challenge.phaseId && challenge.isResult"
+      },
+      {
+        "line": 50,
+        "directive": "ng-if",
+        "condition": "!challenge.showPagination && challenge.isResult"
+      },
+      {
+        "line": 52,
+        "directive": "ng-if",
+        "condition": "challenge.showPagination && challenge.isResult"
+      },
+      {
+        "line": 56,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['method_name'] != false"
+      },
+      {
+        "line": 57,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['method_description'] != false"
+      },
+      {
+        "line": 58,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['project_url'] != false"
+      },
+      {
+        "line": 59,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['publication_url'] != false"
+      },
+      {
+        "line": 66,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost && challenge.isDockerBased && !challenge.isStaticCodeUploadChallenge"
+      },
+      {
+        "line": 69,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseLeaderboardPublic"
+      },
+      {
+        "line": 72,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 76,
+        "directive": "ng-if",
+        "condition": "challenge.allowParticipantsResubmissions"
+      },
+      {
+        "line": 77,
+        "directive": "ng-if",
+        "condition": "challenge.allowParticipantsResubmissions && challenge.allowResumingSubmissions"
+      },
+      {
+        "line": 82,
+        "directive": "ng-if",
+        "condition": "key.method_name != '' && challenge.currentPhaseMetaAttributesVisibility['method_name'] != false"
+      },
+      {
+        "line": 83,
+        "directive": "ng-if",
+        "condition": "key.method_name == '' && challenge.currentPhaseMetaAttributesVisibility['method_name'] != false"
+      },
+      {
+        "line": 85,
+        "directive": "ng-if",
+        "condition": "key.method_description != '' && challenge.currentPhaseMetaAttributesVisibility['method_description'] != false"
+      },
+      {
+        "line": 86,
+        "directive": "ng-if",
+        "condition": "key.method_description == '' && challenge.currentPhaseMetaAttributesVisibility['method_description'] != false"
+      },
+      {
+        "line": 88,
+        "directive": "ng-if",
+        "condition": "key.project_url != '' && challenge.currentPhaseMetaAttributesVisibility['project_url'] != false"
+      },
+      {
+        "line": 89,
+        "directive": "ng-if",
+        "condition": "key.project_url == '' && challenge.currentPhaseMetaAttributesVisibility['project_url'] != false"
+      },
+      {
+        "line": 91,
+        "directive": "ng-if",
+        "condition": "key.publication_url != '' && challenge.currentPhaseMetaAttributesVisibility['publication_url'] != false"
+      },
+      {
+        "line": 92,
+        "directive": "ng-if",
+        "condition": "key.publication_url == '' && challenge.currentPhaseMetaAttributesVisibility['publication_url'] != false"
+      },
+      {
+        "line": 98,
+        "directive": "ng-if",
+        "condition": "!key.input_file"
+      },
+      {
+        "line": 98,
+        "directive": "ng-if",
+        "condition": "key.input_file"
+      },
+      {
+        "line": 98,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'input_file'})"
+      },
+      {
+        "line": 101,
+        "directive": "ng-if",
+        "condition": "key.submission_result_file"
+      },
+      {
+        "line": 101,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'submission_result_file'})"
+      },
+      {
+        "line": 104,
+        "directive": "ng-if",
+        "condition": "!key.submission_result_file"
+      },
+      {
+        "line": 106,
+        "directive": "ng-if",
+        "condition": "key.stdout_file"
+      },
+      {
+        "line": 106,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'stdout_file'})"
+      },
+      {
+        "line": 108,
+        "directive": "ng-if",
+        "condition": "!key.stdout_file"
+      },
+      {
+        "line": 110,
+        "directive": "ng-if",
+        "condition": "key.stderr_file"
+      },
+      {
+        "line": 110,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'stderr_file'})"
+      },
+      {
+        "line": 112,
+        "directive": "ng-if",
+        "condition": "!key.stderr_file"
+      },
+      {
+        "line": 114,
+        "directive": "ng-if",
+        "condition": "key.environment_log_file && challenge.isChallengeHost && challenge.isDockerBased && !challenge.isStaticCodeUploadChallenge"
+      },
+      {
+        "line": 116,
+        "directive": "ui-sref",
+        "condition": "get-submission-related-files({submission: key.id, field: 'environment_log_file'})"
+      },
+      {
+        "line": 118,
+        "directive": "ng-if",
+        "condition": "!key.environment_log_file && challenge.isChallengeHost && challenge.isDockerBased && !challenge.isStaticCodeUploadChallenge"
+      },
+      {
+        "line": 123,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseLeaderboardPublic"
+      },
+      {
+        "line": 124,
+        "directive": "ng-if",
+        "condition": "!challenge.isCurrentPhaseRestrictedToSelectOneSubmission"
+      },
+      {
+        "line": 127,
+        "directive": "ng-change",
+        "condition": "challenge.changeSubmissionVisibility(key.id, challenge.submissionVisibility[key.id])"
+      },
+      {
+        "line": 128,
+        "directive": "ng-if",
+        "condition": "challenge.isCurrentPhaseRestrictedToSelectOneSubmission"
+      },
+      {
+        "line": 131,
+        "directive": "ng-change",
+        "condition": "challenge.showVisibilityDialog(key.id, challenge.submissionVisibility[key.id])"
+      },
+      {
+        "line": 132,
+        "directive": "ng-if",
+        "condition": "!challenge.isCurrentPhaseRestrictedToSelectOneSubmission"
+      },
+      {
+        "line": 134,
+        "directive": "ng-if",
+        "condition": "challenge.isCurrentPhaseRestrictedToSelectOneSubmission"
+      },
+      {
+        "line": 137,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 138,
+        "directive": "ng-if",
+        "condition": "key.status == 'finished' || key.status == 'partially_evaluated'"
+      },
+      {
+        "line": 141,
+        "directive": "ng-change",
+        "condition": "challenge.changeBaselineStatus(key.id)"
+      },
+      {
+        "line": 143,
+        "directive": "ng-if",
+        "condition": "key.status !== 'finished' && key.status !== 'partially_evaluated'"
+      },
+      {
+        "line": 145,
+        "directive": "ng-click",
+        "condition": "challenge.showMdDialog($event, key.id)"
+      },
+      {
+        "line": 147,
+        "directive": "ng-click",
+        "condition": "challenge.showCancelSubmissionDialog(key.id, key.status)"
+      },
+      {
+        "line": 150,
+        "directive": "ng-if",
+        "condition": "challenge.allowParticipantsResubmissions"
+      },
+      {
+        "line": 150,
+        "directive": "ng-click",
+        "condition": "challenge.reRunSubmission(key)"
+      },
+      {
+        "line": 153,
+        "directive": "ng-if",
+        "condition": "challenge.allowParticipantsResubmissions && challenge.allowResumingSubmissions"
+      },
+      {
+        "line": 154,
+        "directive": "ng-click",
+        "condition": "challenge.resumeSubmission(key)"
+      },
+      {
+        "line": 164,
+        "directive": "ng-if",
+        "condition": "challenge.showPagination && challenge.isResult"
+      },
+      {
+        "line": 168,
+        "directive": "ng-click",
+        "condition": "challenge.load(challenge.submissionResult.previous)"
+      },
+      {
+        "line": 175,
+        "directive": "ng-click",
+        "condition": "challenge.load(challenge.submissionResult.next)"
+      },
+      {
+        "line": 183,
+        "directive": "ng-show",
+        "condition": "challenge.isExistLoader"
+      }
+    ]
+  },
+  {
+    "name": "challenge/overview.html",
+    "source": "frontend/src/views/web/challenge/overview.html",
+    "states": ["R19"],
+    "rules": [
+      {
+        "line": 8,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 9,
+        "directive": "ng-click",
+        "condition": "challenge.overviewDialog($event)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/participate.html",
+    "source": "frontend/src/views/web/challenge/participate.html",
+    "states": ["R22"],
+    "rules": [
+      {
+        "line": 1,
+        "directive": "ng-show",
+        "condition": "challenge.isExistLoader"
+      },
+      {
+        "line": 10,
+        "directive": "ng-if",
+        "condition": "isAuth &&challenge.isActive"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "challenge.isParticipated"
+      },
+      {
+        "line": 15,
+        "directive": "ng-if",
+        "condition": "!challenge.isParticipated"
+      },
+      {
+        "line": 23,
+        "directive": "ng-if",
+        "condition": "!showPagination"
+      },
+      {
+        "line": 33,
+        "directive": "ng-if",
+        "condition": "value.team_url != ''"
+      },
+      {
+        "line": 41,
+        "directive": "ng-if",
+        "condition": "value.team_url == ''"
+      },
+      {
+        "line": 55,
+        "directive": "ng-disabled",
+        "condition": "!challenge.teamId"
+      },
+      {
+        "line": 55,
+        "directive": "ng-if",
+        "condition": "challenge.existTeam.results.length"
+      },
+      {
+        "line": 57,
+        "directive": "ng-click",
+        "condition": "challenge.termsAndConditionDialog($event)"
+      },
+      {
+        "line": 64,
+        "directive": "ng-if",
+        "condition": "challenge.showPagination"
+      },
+      {
+        "line": 69,
+        "directive": "ng-click",
+        "condition": "challenge.load(challenge.existTeam.previous)"
+      },
+      {
+        "line": 77,
+        "directive": "ng-click",
+        "condition": "challenge.load(challenge.existTeam.next)"
+      },
+      {
+        "line": 90,
+        "directive": "ng-submit",
+        "condition": "challenge.createNewTeam()"
+      },
+      {
+        "line": 97,
+        "directive": "ng-show",
+        "condition": "challenge.team.error"
+      },
+      {
+        "line": 122,
+        "directive": "ng-if",
+        "condition": "!challenge.isActive"
+      },
+      {
+        "line": 127,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 129,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 129,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 130,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      }
+    ]
+  },
+  {
+    "name": "challenge/phases.html",
+    "source": "frontend/src/views/web/challenge/phases.html",
+    "states": ["R21"],
+    "rules": [
+      {
+        "line": 7,
+        "directive": "ng-if",
+        "condition": "item.showPrivate"
+      },
+      {
+        "line": 10,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 11,
+        "directive": "ng-click",
+        "condition": "challenge.challengePhaseDialog($event, item)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/prizes.html",
+    "source": "frontend/src/views/web/challenge/prizes.html",
+    "states": ["R28"],
+    "rules": []
+  },
+  {
+    "name": "challenge/sponsors.html",
+    "source": "frontend/src/views/web/challenge/sponsors.html",
+    "states": ["R29"],
+    "rules": [
+      {
+        "line": 27,
+        "directive": "ui-sref",
+        "condition": "sponsor.website"
+      }
+    ]
+  },
+  {
+    "name": "challenge/submission-meta-attributes-dialog.html",
+    "source": "frontend/src/views/web/challenge/submission-meta-attributes-dialog.html",
+    "states": ["D14"],
+    "rules": [
+      {
+        "line": 7,
+        "directive": "ng-if",
+        "condition": "!a.values"
+      },
+      {
+        "line": 8,
+        "directive": "ng-if",
+        "condition": "a.value"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "a.values && a.values.length != 0"
+      },
+      {
+        "line": 21,
+        "directive": "ng-click",
+        "condition": "challenge.showMetaAttributesDialog($event, false);"
+      }
+    ]
+  },
+  {
+    "name": "challenge/submission.html",
+    "source": "frontend/src/views/web/challenge/submission.html",
+    "states": ["R23"],
+    "rules": [
+      {
+        "line": 1,
+        "directive": "ng-if",
+        "condition": "challenge.isActive"
+      },
+      {
+        "line": 7,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 8,
+        "directive": "ng-click",
+        "condition": "challenge.submissionGuidelinesDialog($event)"
+      },
+      {
+        "line": 17,
+        "directive": "ng-if",
+        "condition": "challenge.isChallengeHost"
+      },
+      {
+        "line": 30,
+        "directive": "ng-if",
+        "condition": "!challenge.isChallengeHost"
+      },
+      {
+        "line": 33,
+        "directive": "ng-click",
+        "condition": "challenge.deregisterdialog($event)"
+      },
+      {
+        "line": 38,
+        "directive": "ng-if",
+        "condition": "challenge.eligible_to_submit"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "challenge.page.is_docker_based"
+      },
+      {
+        "line": 51,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 59,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 67,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 84,
+        "directive": "ng-if",
+        "condition": "challenge.page.is_docker_based"
+      },
+      {
+        "line": 111,
+        "directive": "ng-if",
+        "condition": "challenge.phaseRemainingSubmissionsFlags[key.id] === 'showSubmissionNumbers'"
+      },
+      {
+        "line": 125,
+        "directive": "ng-if",
+        "condition": "challenge.phaseRemainingSubmissionsFlags[key.id] === 'showClock'"
+      },
+      {
+        "line": 129,
+        "directive": "ng-if",
+        "condition": "challenge.days!=0"
+      },
+      {
+        "line": 136,
+        "directive": "ng-if",
+        "condition": "challenge.phaseRemainingSubmissionsFlags[key.id] === 'maxExceeded'"
+      },
+      {
+        "line": 146,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 155,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 166,
+        "directive": "ng-show",
+        "condition": "challenge.isExistLoader"
+      },
+      {
+        "line": 181,
+        "directive": "ng-if",
+        "condition": "!challenge.page.is_docker_based"
+      },
+      {
+        "line": 190,
+        "directive": "ng-submit",
+        "condition": "challenge.makeSubmission();"
+      },
+      {
+        "line": 195,
+        "directive": "ng-disabled",
+        "condition": "challenge.currentDate < item.start_date || challenge.currentDate >= item.end_date"
+      },
+      {
+        "line": 198,
+        "directive": "ng-click",
+        "condition": "challenge.showRemainingSubmissions(item.id); challenge.loadPhaseAttributes(item.id); challenge.clearMetaAttributeValues();"
+      },
+      {
+        "line": 200,
+        "directive": "ng-if",
+        "condition": "!item.showPrivate"
+      },
+      {
+        "line": 209,
+        "directive": "ng-if",
+        "condition": "item.showPrivate"
+      },
+      {
+        "line": 227,
+        "directive": "ng-click",
+        "condition": "challenge.isSubmissionUsingCli = true; challenge.isSubmissionUsingFile = false; challenge.isSubmissionUsingUrl = false"
+      },
+      {
+        "line": 235,
+        "directive": "ng-click",
+        "condition": "challenge.isSubmissionUsingFile = true; challenge.isSubmissionUsingUrl = false; challenge.isSubmissionUsingCli = false;"
+      },
+      {
+        "line": 243,
+        "directive": "ng-show",
+        "condition": "challenge.isSubmissionUsingFile && challenge.isSubmissionUsingCli == false && challenge.isSubmissionUsingUrl == false"
+      },
+      {
+        "line": 256,
+        "directive": "ng-show",
+        "condition": "challenge.isSubmissionUsingUrl && challenge.isSubmissionUsingCli == false && challenge.isSubmissionUsingFile == false"
+      },
+      {
+        "line": 266,
+        "directive": "ng-show",
+        "condition": "challenge.isSubmissionUsingUrl || challenge.isSubmissionUsingFile"
+      },
+      {
+        "line": 268,
+        "directive": "ng-if",
+        "condition": "challenge.isSubmissionUsingUrl && challenge.isCurrentPhaseRestrictedToSelectOneSubmission"
+      },
+      {
+        "line": 270,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseLeaderboardPublic"
+      },
+      {
+        "line": 272,
+        "directive": "ng-show",
+        "condition": "challenge.currentPhaseLeaderboardPublic && !(challenge.isSubmissionUsingUrl && challenge.isCurrentPhaseRestrictedToSelectOneSubmission)"
+      },
+      {
+        "line": 276,
+        "directive": "ng-click",
+        "condition": "challenge.isPublicSubmission = true"
+      },
+      {
+        "line": 286,
+        "directive": "ng-click",
+        "condition": "challenge.isPublicSubmission = false"
+      },
+      {
+        "line": 294,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['method_name'] == true"
+      },
+      {
+        "line": 302,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['method_description'] == true"
+      },
+      {
+        "line": 310,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['project_url'] == true"
+      },
+      {
+        "line": 318,
+        "directive": "ng-if",
+        "condition": "challenge.currentPhaseMetaAttributesVisibility['publication_url'] == true"
+      },
+      {
+        "line": 327,
+        "directive": "ng-if",
+        "condition": "challenge.metaAttributesforCurrentSubmission != null"
+      },
+      {
+        "line": 328,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'text'"
+      },
+      {
+        "line": 331,
+        "directive": "ng-required",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 333,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 337,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'radio'"
+      },
+      {
+        "line": 340,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 351,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'checkbox'"
+      },
+      {
+        "line": 354,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 357,
+        "directive": "ng-click",
+        "condition": "challenge.toggleSelection(attribute, option);"
+      },
+      {
+        "line": 365,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'boolean'"
+      },
+      {
+        "line": 368,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 386,
+        "directive": "ng-disabled",
+        "condition": "challenge.disableSubmit || (!challenge.input_file && !challenge.fileUrl)"
+      },
+      {
+        "line": 400,
+        "directive": "ng-if",
+        "condition": "challenge.maxExceeded"
+      },
+      {
+        "line": 411,
+        "directive": "ng-if",
+        "condition": "challenge.showSubmissionNumbers"
+      },
+      {
+        "line": 453,
+        "directive": "ng-if",
+        "condition": "challenge.showClock"
+      },
+      {
+        "line": 464,
+        "directive": "ng-if",
+        "condition": "challenge.days!=0"
+      },
+      {
+        "line": 474,
+        "directive": "ng-show",
+        "condition": "challenge.isSubmissionUsingCli === true"
+      },
+      {
+        "line": 481,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 490,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 499,
+        "directive": "ng-click",
+        "condition": "challenge.showConfirmation('Command copied to clipboard')"
+      },
+      {
+        "line": 523,
+        "directive": "ng-if",
+        "condition": "!challenge.eligible_to_submit"
+      },
+      {
+        "line": 530,
+        "directive": "ng-if",
+        "condition": "!challenge.isActive"
+      }
+    ]
+  },
+  {
+    "name": "challenge/terms-and-conditions.html",
+    "source": "frontend/src/views/web/challenge/terms-and-conditions.html",
+    "states": ["D09"],
+    "rules": [
+      {
+        "line": 18,
+        "directive": "ng-click",
+        "condition": "challenge.acceptTermsAndConditions(false)"
+      },
+      {
+        "line": 21,
+        "directive": "ng-disabled",
+        "condition": "!challenge.termsAndConditions"
+      },
+      {
+        "line": 23,
+        "directive": "ng-click",
+        "condition": "challenge.acceptTermsAndConditions(true)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/update-submission-metadata.html",
+    "source": "frontend/src/views/web/challenge/update-submission-metadata.html",
+    "states": ["D11"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.updateSubmissionMetaData(updateSubmissionMetaDataForm.$valid)"
+      },
+      {
+        "line": 35,
+        "directive": "ng-if",
+        "condition": "challenge.currentSubmissionMetaData != null"
+      },
+      {
+        "line": 36,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'text'"
+      },
+      {
+        "line": 37,
+        "directive": "ng-required",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 41,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 44,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'radio'"
+      },
+      {
+        "line": 47,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 57,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'checkbox'"
+      },
+      {
+        "line": 60,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 64,
+        "directive": "ng-click",
+        "condition": "challenge.toggleSelection(attribute, option);"
+      },
+      {
+        "line": 70,
+        "directive": "ng-if",
+        "condition": "attribute.type == 'boolean'"
+      },
+      {
+        "line": 73,
+        "directive": "ng-if",
+        "condition": "attribute.required === true"
+      },
+      {
+        "line": 85,
+        "directive": "ng-click",
+        "condition": "challenge.updateSubmissionMetaData(false)"
+      }
+    ]
+  },
+  {
+    "name": "challenge/update-submission-visibility.html",
+    "source": "frontend/src/views/web/challenge/update-submission-visibility.html",
+    "states": ["D12"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challenge.changeSubmissionVisibility(challenge.submissionId, true)"
+      },
+      {
+        "line": 9,
+        "directive": "ng-click",
+        "condition": "challenge.hideDialog()"
+      }
+    ]
+  },
+  {
+    "name": "change-password.html",
+    "source": "frontend/src/views/web/change-password.html",
+    "states": ["R40"],
+    "rules": [
+      {
+        "line": 8,
+        "directive": "ng-submit",
+        "condition": "profile.changePassword(profileForm.$valid)"
+      },
+      {
+        "line": 11,
+        "directive": "ng-click",
+        "condition": "profile.toggleOldPasswordVisibility()"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "!canShowOldPassword"
+      },
+      {
+        "line": 13,
+        "directive": "ng-if",
+        "condition": "canShowOldPassword"
+      },
+      {
+        "line": 16,
+        "directive": "ng-if",
+        "condition": "profileForm.old_password.$touched || profileForm.$submitted"
+      },
+      {
+        "line": 23,
+        "directive": "ng-click",
+        "condition": "profile.toggleNewPasswordVisibility()"
+      },
+      {
+        "line": 24,
+        "directive": "ng-if",
+        "condition": "!canShowNewPassword"
+      },
+      {
+        "line": 25,
+        "directive": "ng-if",
+        "condition": "canShowNewPassword"
+      },
+      {
+        "line": 28,
+        "directive": "ng-if",
+        "condition": "profileForm.new_password1.$touched || profileForm.$submitted"
+      },
+      {
+        "line": 36,
+        "directive": "ng-click",
+        "condition": "profile.toggleNewConfirmVisibility()"
+      },
+      {
+        "line": 37,
+        "directive": "ng-if",
+        "condition": "!canShowNewConfirmPassword"
+      },
+      {
+        "line": 38,
+        "directive": "ng-if",
+        "condition": "canShowNewConfirmPassword"
+      },
+      {
+        "line": 41,
+        "directive": "ng-if",
+        "condition": "profileForm.new_password2.$touched || profileForm.$submitted"
+      },
+      {
+        "line": 50,
+        "directive": "ng-if",
+        "condition": "profile.isFormError"
+      }
+    ]
+  },
+  {
+    "name": "contact-us.html",
+    "source": "frontend/src/views/web/contact-us.html",
+    "states": ["R47"],
+    "rules": [
+      {
+        "line": 183,
+        "directive": "ng-submit",
+        "condition": "contactUs.contactUs(contactusForm.$valid)"
+      },
+      {
+        "line": 188,
+        "directive": "ng-disabled",
+        "condition": "contactUs.isDisabled"
+      },
+      {
+        "line": 192,
+        "directive": "ng-if",
+        "condition": "contactusForm.name.$touched || contactusForm.$submitted"
+      },
+      {
+        "line": 200,
+        "directive": "ng-disabled",
+        "condition": "contactUs.isDisabled"
+      },
+      {
+        "line": 204,
+        "directive": "ng-if",
+        "condition": "contactusForm.email.$touched || contactusForm.$submitted"
+      },
+      {
+        "line": 216,
+        "directive": "ng-if",
+        "condition": "contactusForm.message.$touched || contactusForm.$submitted"
+      },
+      {
+        "line": 226,
+        "directive": "ng-if",
+        "condition": "contactUs.isFormError"
+      },
+      {
+        "line": 242,
+        "directive": "ng-if",
+        "condition": "!cookieConsent.cookieConsentResponded"
+      }
+    ]
+  },
+  {
+    "name": "cookie-consent.html",
+    "source": "frontend/src/views/web/cookie-consent.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 7,
+        "directive": "ng-click",
+        "condition": "cookieConsent.acceptCookies()"
+      },
+      {
+        "line": 10,
+        "directive": "ng-click",
+        "condition": "cookieConsent.declineCookies()"
+      }
+    ]
+  },
+  {
+    "name": "dashboard.html",
+    "source": "frontend/src/views/web/dashboard.html",
+    "states": ["R10"],
+    "rules": [
+      {
+        "line": 2,
+        "directive": "ng-if",
+        "condition": "dash.isPrivileged == false"
+      },
+      {
+        "line": 19,
+        "directive": "ui-sref",
+        "condition": "web.host-analytics"
+      },
+      {
+        "line": 28,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 33,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 38,
+        "directive": "ui-sref",
+        "condition": "web.teams"
+      }
+    ]
+  },
+  {
+    "name": "edit-host-teams.html",
+    "source": "frontend/src/views/web/edit-host-teams.html",
+    "states": ["D06"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "challengeHostTeams.updateChallengeHostTeamData(updateChallengeHostTeamDataForm.$valid)"
+      },
+      {
+        "line": 16,
+        "directive": "ng-click",
+        "condition": "challengeHostTeams.updateChallengeHostTeamData(false)"
+      },
+      {
+        "line": 17,
+        "directive": "ng-disabled",
+        "condition": "updateChallengeHostTeamDataForm.$pristine"
+      }
+    ]
+  },
+  {
+    "name": "edit-teams.html",
+    "source": "frontend/src/views/web/edit-teams.html",
+    "states": ["D03"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "teams.updateParticipantTeamData(updateParticipantTeamDataForm.$valid)"
+      },
+      {
+        "line": 16,
+        "directive": "ng-click",
+        "condition": "teams.updateParticipantTeamData(false)"
+      },
+      {
+        "line": 17,
+        "directive": "ng-disabled",
+        "condition": "updateParticipantTeamDataForm.$pristine"
+      }
+    ]
+  },
+  {
+    "name": "error-pages/error-404.html",
+    "source": "frontend/src/views/web/error-pages/error-404.html",
+    "states": ["R41"],
+    "rules": [
+      {
+        "line": 27,
+        "directive": "ui-sref",
+        "condition": "home"
+      }
+    ]
+  },
+  {
+    "name": "error-pages/error-500.html",
+    "source": "frontend/src/views/web/error-pages/error-500.html",
+    "states": ["R42"],
+    "rules": [
+      {
+        "line": 13,
+        "directive": "ui-sref",
+        "condition": "home"
+      }
+    ]
+  },
+  {
+    "name": "featured-challenge/challenge-page.html",
+    "source": "frontend/src/views/web/featured-challenge/challenge-page.html",
+    "states": ["R48"],
+    "rules": [
+      {
+        "line": 18,
+        "directive": "ng-if",
+        "condition": "featured_challenge.page.creator.team_url != ''"
+      },
+      {
+        "line": 22,
+        "directive": "ng-if",
+        "condition": "featured_challenge.page.creator.team_url == ''"
+      },
+      {
+        "line": 32,
+        "directive": "ui-sref",
+        "condition": ".overview"
+      },
+      {
+        "line": 34,
+        "directive": "ui-sref",
+        "condition": ".evaluation"
+      },
+      {
+        "line": 37,
+        "directive": "ui-sref",
+        "condition": ".phases"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "!featured_challenge.isParticipated"
+      },
+      {
+        "line": 40,
+        "directive": "ui-sref",
+        "condition": ".participate"
+      },
+      {
+        "line": 43,
+        "directive": "ui-sref",
+        "condition": ".leaderboard"
+      }
+    ]
+  },
+  {
+    "name": "featured-challenge/evaluation.html",
+    "source": "frontend/src/views/web/featured-challenge/evaluation.html",
+    "states": ["R50"],
+    "rules": []
+  },
+  {
+    "name": "featured-challenge/leaderboard.html",
+    "source": "frontend/src/views/web/featured-challenge/leaderboard.html",
+    "states": ["R53", "R54"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-show",
+        "condition": "featured_challenge.isExistLoader"
+      },
+      {
+        "line": 14,
+        "directive": "ng-if",
+        "condition": "featured_challenge.page.leaderboard_description"
+      },
+      {
+        "line": 31,
+        "directive": "ui-sref",
+        "condition": "featured-challenge-page.phase-leaderboard({phaseSplitId:key.id})"
+      },
+      {
+        "line": 31,
+        "directive": "ng-show",
+        "condition": "{{key.visibility}}==3"
+      },
+      {
+        "line": 40,
+        "directive": "ng-if",
+        "condition": "!featured_challenge.isResult"
+      },
+      {
+        "line": 41,
+        "directive": "ng-if",
+        "condition": "featured_challenge.isResult && featured_challenge.leaderboard.length"
+      },
+      {
+        "line": 54,
+        "directive": "ng-if",
+        "condition": "key.error[i] != null"
+      },
+      {
+        "line": 59,
+        "directive": "ng-if",
+        "condition": "featured_challenge.isResult && featured_challenge.leaderboard.error"
+      },
+      {
+        "line": 62,
+        "directive": "ng-if",
+        "condition": "featured_challenge.isResult && !featured_challenge.leaderboard.length && !featured_challenge.leaderboard.error"
+      }
+    ]
+  },
+  {
+    "name": "featured-challenge/overview.html",
+    "source": "frontend/src/views/web/featured-challenge/overview.html",
+    "states": ["R49"],
+    "rules": []
+  },
+  {
+    "name": "featured-challenge/participate.html",
+    "source": "frontend/src/views/web/featured-challenge/participate.html",
+    "states": ["R52"],
+    "rules": [
+      {
+        "line": 10,
+        "directive": "ng-if",
+        "condition": "featured_challenge.isActive"
+      },
+      {
+        "line": 11,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 11,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:featured_challenge.page.id})"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 12,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 12,
+        "directive": "ng-click",
+        "condition": "auth.resetForm()"
+      },
+      {
+        "line": 14,
+        "directive": "ng-if",
+        "condition": "!featured_challenge.isActive"
+      }
+    ]
+  },
+  {
+    "name": "featured-challenge/phases.html",
+    "source": "frontend/src/views/web/featured-challenge/phases.html",
+    "states": ["R51"],
+    "rules": []
+  },
+  {
+    "name": "get-involved.html",
+    "source": "frontend/src/views/web/get-involved.html",
+    "states": ["R46"],
+    "rules": [
+      {
+        "line": 41,
+        "directive": "ng-if",
+        "condition": "!cookieConsent.cookieConsentResponded"
+      }
+    ]
+  },
+  {
+    "name": "host-challenge.html",
+    "source": "frontend/src/views/web/host-challenge.html",
+    "states": ["R38"],
+    "rules": []
+  },
+  {
+    "name": "hosted-challenges.html",
+    "source": "frontend/src/views/web/hosted-challenges.html",
+    "states": ["R12"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-if",
+        "condition": "!hostedChallenges.challengeList.length"
+      },
+      {
+        "line": 6,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 8,
+        "directive": "ng-if",
+        "condition": "hostedChallenges.challengeList.length"
+      },
+      {
+        "line": 12,
+        "directive": "ng-click",
+        "condition": "hostedChallenges.setCurrentTab('ongoing')"
+      },
+      {
+        "line": 17,
+        "directive": "ng-click",
+        "condition": "hostedChallenges.setCurrentTab('upcoming')"
+      },
+      {
+        "line": 22,
+        "directive": "ng-click",
+        "condition": "hostedChallenges.setCurrentTab('past')"
+      },
+      {
+        "line": 29,
+        "directive": "ng-if",
+        "condition": "hostedChallenges.currentTab === 'ongoing'"
+      },
+      {
+        "line": 30,
+        "directive": "ng-if",
+        "condition": "!hostedChallenges.ongoingChallenges.length"
+      },
+      {
+        "line": 31,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 33,
+        "directive": "ng-if",
+        "condition": "hostedChallenges.ongoingChallenges.length"
+      },
+      {
+        "line": 35,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:challenge.id})"
+      },
+      {
+        "line": 45,
+        "directive": "ng-if",
+        "condition": "challenge.domain"
+      },
+      {
+        "line": 53,
+        "directive": "ng-if",
+        "condition": "challenge.approved_by_admin"
+      },
+      {
+        "line": 56,
+        "directive": "ng-if",
+        "condition": "!challenge.approved_by_admin"
+      },
+      {
+        "line": 59,
+        "directive": "ng-if",
+        "condition": "challenge.published"
+      },
+      {
+        "line": 62,
+        "directive": "ng-if",
+        "condition": "!challenge.published"
+      },
+      {
+        "line": 75,
+        "directive": "ng-if",
+        "condition": "hostedChallenges.currentTab === 'upcoming'"
+      },
+      {
+        "line": 76,
+        "directive": "ng-if",
+        "condition": "!hostedChallenges.upcomingChallenges.length"
+      },
+      {
+        "line": 77,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 79,
+        "directive": "ng-if",
+        "condition": "hostedChallenges.upcomingChallenges.length"
+      },
+      {
+        "line": 81,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:challenge.id})"
+      },
+      {
+        "line": 91,
+        "directive": "ng-if",
+        "condition": "challenge.domain"
+      },
+      {
+        "line": 99,
+        "directive": "ng-if",
+        "condition": "challenge.approved_by_admin"
+      },
+      {
+        "line": 102,
+        "directive": "ng-if",
+        "condition": "!challenge.approved_by_admin"
+      },
+      {
+        "line": 105,
+        "directive": "ng-if",
+        "condition": "challenge.published"
+      },
+      {
+        "line": 108,
+        "directive": "ng-if",
+        "condition": "!challenge.published"
+      },
+      {
+        "line": 121,
+        "directive": "ng-if",
+        "condition": "hostedChallenges.currentTab === 'past'"
+      },
+      {
+        "line": 122,
+        "directive": "ng-if",
+        "condition": "!hostedChallenges.pastChallenges.length"
+      },
+      {
+        "line": 125,
+        "directive": "ng-if",
+        "condition": "hostedChallenges.pastChallenges.length"
+      },
+      {
+        "line": 127,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:challenge.id})"
+      },
+      {
+        "line": 137,
+        "directive": "ng-if",
+        "condition": "challenge.domain"
+      },
+      {
+        "line": 145,
+        "directive": "ng-if",
+        "condition": "challenge.approved_by_admin"
+      },
+      {
+        "line": 148,
+        "directive": "ng-if",
+        "condition": "!challenge.approved_by_admin"
+      },
+      {
+        "line": 151,
+        "directive": "ng-if",
+        "condition": "challenge.published"
+      },
+      {
+        "line": 154,
+        "directive": "ng-if",
+        "condition": "!challenge.published"
+      }
+    ]
+  },
+  {
+    "name": "landing.html",
+    "source": "frontend/src/views/web/landing.html",
+    "states": ["R01"],
+    "rules": [
+      {
+        "line": 15,
+        "directive": "ng-click",
+        "condition": "main.hostChallenge()"
+      },
+      {
+        "line": 19,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 177,
+        "directive": "ng-if",
+        "condition": "$index < 4"
+      },
+      {
+        "line": 178,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main.challenge-page({challengeId:challenge.id})"
+      },
+      {
+        "line": 204,
+        "directive": "ng-if",
+        "condition": "!main.challengeList.count"
+      },
+      {
+        "line": 432,
+        "directive": "ng-if",
+        "condition": "!cookieConsent.cookieConsentResponded"
+      }
+    ]
+  },
+  {
+    "name": "our-team.html",
+    "source": "frontend/src/views/web/our-team.html",
+    "states": ["R45"],
+    "rules": [
+      {
+        "line": 7,
+        "directive": "ng-if",
+        "condition": "ourTeam.noTeamDisplay"
+      },
+      {
+        "line": 13,
+        "directive": "ng-if",
+        "condition": "data.linkedin_url !== 'null'"
+      },
+      {
+        "line": 16,
+        "directive": "ng-if",
+        "condition": "data.github_url !== 'null'"
+      },
+      {
+        "line": 19,
+        "directive": "ng-if",
+        "condition": "data.personal_website !== 'null'"
+      },
+      {
+        "line": 45,
+        "directive": "ng-if",
+        "condition": "data.linkedin_url !== 'null'"
+      },
+      {
+        "line": 48,
+        "directive": "ng-if",
+        "condition": "data.github_url !== 'null'"
+      },
+      {
+        "line": 51,
+        "directive": "ng-if",
+        "condition": "data.personal_website !== 'null'"
+      },
+      {
+        "line": 78,
+        "directive": "ng-if",
+        "condition": "!cookieConsent.cookieConsentResponded"
+      }
+    ]
+  },
+  {
+    "name": "partials/dashboard-footer.html",
+    "source": "frontend/src/views/web/partials/dashboard-footer.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 16,
+        "directive": "ui-sref",
+        "condition": "about-us"
+      },
+      {
+        "line": 17,
+        "directive": "ui-sref",
+        "condition": "contact-us"
+      },
+      {
+        "line": 18,
+        "directive": "ui-sref",
+        "condition": "our-team"
+      },
+      {
+        "line": 19,
+        "directive": "ui-sref",
+        "condition": "get-involved"
+      },
+      {
+        "line": 20,
+        "directive": "ui-sref",
+        "condition": "privacy_policy"
+      }
+    ]
+  },
+  {
+    "name": "partials/dyn-header.html",
+    "source": "frontend/src/views/web/partials/dyn-header.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 7,
+        "directive": "ui-sref",
+        "condition": "home"
+      },
+      {
+        "line": 10,
+        "directive": "ng-hide",
+        "condition": "isAuth"
+      },
+      {
+        "line": 10,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 11,
+        "directive": "ng-hide",
+        "condition": "isAuth"
+      },
+      {
+        "line": 11,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 13,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 13,
+        "directive": "ui-sref",
+        "condition": "web.dashboard"
+      },
+      {
+        "line": 14,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 20,
+        "directive": "ui-sref",
+        "condition": "web.change-password"
+      },
+      {
+        "line": 22,
+        "directive": "ng-click",
+        "condition": "logout()"
+      },
+      {
+        "line": 32,
+        "directive": "ui-sref",
+        "condition": "home"
+      },
+      {
+        "line": 33,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 33,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 34,
+        "directive": "ng-hide",
+        "condition": "isAuth"
+      },
+      {
+        "line": 34,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 35,
+        "directive": "ng-hide",
+        "condition": "isAuth"
+      },
+      {
+        "line": 35,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 37,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 37,
+        "directive": "ui-sref",
+        "condition": "web.dashboard"
+      },
+      {
+        "line": 38,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 38,
+        "directive": "ui-sref",
+        "condition": "web.profile"
+      }
+    ]
+  },
+  {
+    "name": "partials/evalai-badge.html",
+    "source": "frontend/src/views/web/partials/evalai-badge.html",
+    "states": ["R18", "R48"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-if",
+        "condition": "$ctrl.canShare"
+      },
+      {
+        "line": 6,
+        "directive": "ng-click",
+        "condition": "$ctrl.toggle()"
+      },
+      {
+        "line": 9,
+        "directive": "ng-if",
+        "condition": "$ctrl.canShare && $ctrl.open"
+      },
+      {
+        "line": 11,
+        "directive": "ng-click",
+        "condition": "$ctrl.copy(snippet)"
+      },
+      {
+        "line": 15,
+        "directive": "ng-if",
+        "condition": "$ctrl.copied"
+      },
+      {
+        "line": 16,
+        "directive": "ng-if",
+        "condition": "$ctrl.manual"
+      },
+      {
+        "line": 18,
+        "directive": "ng-if",
+        "condition": "$ctrl.manual"
+      },
+      {
+        "line": 19,
+        "directive": "ng-click",
+        "condition": "$event.target.select()"
+      }
+    ]
+  },
+  {
+    "name": "partials/footer.html",
+    "source": "frontend/src/views/web/partials/footer.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 17,
+        "directive": "ui-sref",
+        "condition": "about-us"
+      },
+      {
+        "line": 18,
+        "directive": "ui-sref",
+        "condition": "contact-us"
+      },
+      {
+        "line": 19,
+        "directive": "ui-sref",
+        "condition": "our-team"
+      },
+      {
+        "line": 20,
+        "directive": "ui-sref",
+        "condition": "get-involved"
+      },
+      {
+        "line": 21,
+        "directive": "ui-sref",
+        "condition": "privacy_policy"
+      }
+    ]
+  },
+  {
+    "name": "partials/loader.html",
+    "source": "frontend/src/views/web/partials/loader.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 2,
+        "directive": "ng-show",
+        "condition": "isLoader"
+      }
+    ]
+  },
+  {
+    "name": "partials/main-header.html",
+    "source": "frontend/src/views/web/partials/main-header.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 7,
+        "directive": "ng-if",
+        "condition": "isAuth && emailBounced"
+      },
+      {
+        "line": 9,
+        "directive": "ui-sref",
+        "condition": "web.profile"
+      },
+      {
+        "line": 17,
+        "directive": "ui-sref",
+        "condition": "home"
+      },
+      {
+        "line": 18,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 18,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 19,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 21,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 21,
+        "directive": "ui-sref",
+        "condition": "web.dashboard"
+      },
+      {
+        "line": 22,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 25,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 25,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 26,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 26,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 28,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 29,
+        "directive": "ng-click",
+        "condition": "header.profileDropdown($event)"
+      },
+      {
+        "line": 29,
+        "directive": "ui-sref",
+        "condition": "web.profile"
+      },
+      {
+        "line": 32,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 33,
+        "directive": "ng-click",
+        "condition": "logout()"
+      },
+      {
+        "line": 44,
+        "directive": "ui-sref",
+        "condition": "home"
+      },
+      {
+        "line": 45,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 45,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 46,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 46,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 47,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 47,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 49,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 49,
+        "directive": "ui-sref",
+        "condition": "web.dashboard"
+      },
+      {
+        "line": 50,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 50,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 51,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 51,
+        "directive": "ui-sref",
+        "condition": "web.teams"
+      },
+      {
+        "line": 52,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 52,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 53,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 53,
+        "directive": "ui-sref",
+        "condition": "web.profile"
+      }
+    ]
+  },
+  {
+    "name": "partials/rocket-container.html",
+    "source": "frontend/src/views/web/partials/rocket-container.html",
+    "states": [],
+    "rules": []
+  },
+  {
+    "name": "partials/sidebar.html",
+    "source": "frontend/src/views/web/partials/sidebar.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 7,
+        "directive": "ui-sref",
+        "condition": "web.dashboard"
+      },
+      {
+        "line": 13,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 19,
+        "directive": "ui-sref",
+        "condition": "web.hosted-challenge"
+      },
+      {
+        "line": 25,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 31,
+        "directive": "ui-sref",
+        "condition": "web.teams"
+      },
+      {
+        "line": 37,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      }
+    ]
+  },
+  {
+    "name": "partials/sim-header.html",
+    "source": "frontend/src/views/web/partials/sim-header.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ui-sref",
+        "condition": "home"
+      },
+      {
+        "line": 7,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 10,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 11,
+        "directive": "ui-sref",
+        "condition": "web.profile"
+      },
+      {
+        "line": 13,
+        "directive": "ng-click",
+        "condition": "logout()"
+      },
+      {
+        "line": 16,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 17,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 19,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 30,
+        "directive": "ui-sref",
+        "condition": "home"
+      },
+      {
+        "line": 31,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      },
+      {
+        "line": 31,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 32,
+        "directive": "ng-hide",
+        "condition": "isAuth"
+      },
+      {
+        "line": 32,
+        "directive": "ui-sref",
+        "condition": "auth.signup"
+      },
+      {
+        "line": 33,
+        "directive": "ng-hide",
+        "condition": "isAuth"
+      },
+      {
+        "line": 33,
+        "directive": "ui-sref",
+        "condition": "auth.login"
+      },
+      {
+        "line": 35,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 35,
+        "directive": "ui-sref",
+        "condition": "web.dashboard"
+      },
+      {
+        "line": 36,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 36,
+        "directive": "ui-sref",
+        "condition": "web.challenge-main"
+      },
+      {
+        "line": 37,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 37,
+        "directive": "ui-sref",
+        "condition": "web.teams"
+      },
+      {
+        "line": 38,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 38,
+        "directive": "ui-sref",
+        "condition": "web.challenge-host-teams"
+      },
+      {
+        "line": 39,
+        "directive": "ng-show",
+        "condition": "isAuth"
+      },
+      {
+        "line": 39,
+        "directive": "ui-sref",
+        "condition": "web.profile"
+      }
+    ]
+  },
+  {
+    "name": "partials/sim-loader.html",
+    "source": "frontend/src/views/web/partials/sim-loader.html",
+    "states": [],
+    "rules": []
+  },
+  {
+    "name": "permission-denied.html",
+    "source": "frontend/src/views/web/permission-denied.html",
+    "states": ["R39"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-if",
+        "condition": "perm.isEmailVerificationRequired"
+      },
+      {
+        "line": 10,
+        "directive": "ng-if",
+        "condition": "perm.isEmailVerificationRequired"
+      },
+      {
+        "line": 11,
+        "directive": "ng-if",
+        "condition": "!perm.isEmailVerificationRequired"
+      },
+      {
+        "line": 12,
+        "directive": "ng-if",
+        "condition": "perm.isEmailVerificationRequired && !perm.sendMail"
+      },
+      {
+        "line": 13,
+        "directive": "ng-click",
+        "condition": "perm.requestLink()"
+      },
+      {
+        "line": 15,
+        "directive": "ng-if",
+        "condition": "perm.isEmailVerificationRequired && perm.sendMail"
+      }
+    ]
+  },
+  {
+    "name": "privacy-policy.html",
+    "source": "frontend/src/views/web/privacy-policy.html",
+    "states": ["R43"],
+    "rules": [
+      {
+        "line": 101,
+        "directive": "ng-if",
+        "condition": "!cookieConsent.cookieConsentResponded"
+      }
+    ]
+  },
+  {
+    "name": "profile/edit-profile/deactivate-account.html",
+    "source": "frontend/src/views/web/profile/edit-profile/deactivate-account.html",
+    "states": ["R37"],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ng-submit",
+        "condition": "profile.confirmDeactivateAccount(deactivateAccountForm.$valid)"
+      },
+      {
+        "line": 13,
+        "directive": "ng-click",
+        "condition": "profile.confirmDeactivateAccount(false)"
+      },
+      {
+        "line": 16,
+        "directive": "ng-disabled",
+        "condition": "!(nameInput==profile.user.username)"
+      }
+    ]
+  },
+  {
+    "name": "profile/edit-profile/edit-profile.html",
+    "source": "frontend/src/views/web/profile/edit-profile/edit-profile.html",
+    "states": ["R36", "D08"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ng-submit",
+        "condition": "profile.updateProfile(editprofileForm.$valid, profile.editid)"
+      },
+      {
+        "line": 14,
+        "directive": "ng-click",
+        "condition": "profile.updateProfile(false)"
+      }
+    ]
+  },
+  {
+    "name": "profile/edit-profile/update-profile.html",
+    "source": "frontend/src/views/web/profile/edit-profile/update-profile.html",
+    "states": ["R35"],
+    "rules": [
+      {
+        "line": 2,
+        "directive": "ng-if",
+        "condition": "profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 28,
+        "directive": "ng-if",
+        "condition": "!profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 29,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 37,
+        "directive": "ng-if",
+        "condition": "!profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 38,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 48,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 56,
+        "directive": "ng-if",
+        "condition": "!profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 57,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 68,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 80,
+        "directive": "ng-if",
+        "condition": "!profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 81,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 89,
+        "directive": "ng-if",
+        "condition": "!profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 90,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 98,
+        "directive": "ng-if",
+        "condition": "!profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 99,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 107,
+        "directive": "ng-if",
+        "condition": "!profile.userdetails.is_profile_fields_locked"
+      },
+      {
+        "line": 108,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 120,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      },
+      {
+        "line": 132,
+        "directive": "ng-click",
+        "condition": "profile.editprofileDialog($event)"
+      }
+    ]
+  },
+  {
+    "name": "profile/profile.html",
+    "source": "frontend/src/views/web/profile/profile.html",
+    "states": ["R33"],
+    "rules": [
+      {
+        "line": 5,
+        "directive": "ui-sref",
+        "condition": ".Updateprofile"
+      },
+      {
+        "line": 7,
+        "directive": "ui-sref",
+        "condition": ".AuthToken"
+      },
+      {
+        "line": 9,
+        "directive": "ui-sref",
+        "condition": ".change-password"
+      },
+      {
+        "line": 11,
+        "directive": "ui-sref",
+        "condition": ".deactivate-account"
+      }
+    ]
+  },
+  {
+    "name": "submission-file.html",
+    "source": "frontend/src/views/web/submission-file.html",
+    "states": ["R56"],
+    "rules": [
+      {
+        "line": 1,
+        "directive": "ng-if",
+        "condition": "submission_files.unavailable"
+      }
+    ]
+  },
+  {
+    "name": "teams.html",
+    "source": "frontend/src/views/web/teams.html",
+    "states": ["R11"],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ng-show",
+        "condition": "teams.isExistLoader"
+      },
+      {
+        "line": 17,
+        "directive": "ng-if",
+        "condition": "!showPagination"
+      },
+      {
+        "line": 22,
+        "directive": "ng-if",
+        "condition": "value.team_url != ''"
+      },
+      {
+        "line": 23,
+        "directive": "ng-if",
+        "condition": "value.team_url == ''"
+      },
+      {
+        "line": 24,
+        "directive": "ng-click",
+        "condition": "teams.confirmDelete($event, value.id)"
+      },
+      {
+        "line": 25,
+        "directive": "ng-click",
+        "condition": "teams.showMdDialog($event, value.id)"
+      },
+      {
+        "line": 26,
+        "directive": "ng-click",
+        "condition": "teams.inviteOthers($event, value.id)"
+      },
+      {
+        "line": 38,
+        "directive": "ng-if",
+        "condition": "teams.showPagination"
+      },
+      {
+        "line": 41,
+        "directive": "ng-click",
+        "condition": "teams.load(teams.existTeam.previous)"
+      },
+      {
+        "line": 45,
+        "directive": "ng-click",
+        "condition": "teams.load(teams.existTeam.next)"
+      },
+      {
+        "line": 57,
+        "directive": "ng-show",
+        "condition": "teams.isLoader"
+      },
+      {
+        "line": 67,
+        "directive": "ng-submit",
+        "condition": "teams.createNewTeam()"
+      },
+      {
+        "line": 72,
+        "directive": "ng-show",
+        "condition": "teams.team.error"
+      }
+    ]
+  },
+  {
+    "name": "update-profile.html",
+    "source": "frontend/src/views/web/update-profile.html",
+    "states": [],
+    "rules": [
+      {
+        "line": 6,
+        "directive": "ng-if",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 9,
+        "directive": "ng-submit",
+        "condition": "updateProfile.updateProfile(updateProfileForm.$valid)"
+      },
+      {
+        "line": 14,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.username.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 21,
+        "directive": "ng-required",
+        "condition": "!updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 21,
+        "directive": "ng-readonly",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 24,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.first_name.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 30,
+        "directive": "ng-required",
+        "condition": "!updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 30,
+        "directive": "ng-readonly",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 33,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.last_name.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 42,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.affiliation.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 48,
+        "directive": "ng-required",
+        "condition": "!updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 48,
+        "directive": "ng-readonly",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 51,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.university.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 56,
+        "directive": "ng-required",
+        "condition": "!updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 56,
+        "directive": "ng-readonly",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 59,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.address_street.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 64,
+        "directive": "ng-required",
+        "condition": "!updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 64,
+        "directive": "ng-readonly",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 67,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.address_city.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 72,
+        "directive": "ng-required",
+        "condition": "!updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 72,
+        "directive": "ng-readonly",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 75,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.address_state.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 80,
+        "directive": "ng-required",
+        "condition": "!updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 80,
+        "directive": "ng-readonly",
+        "condition": "updateProfile.user.is_profile_fields_locked"
+      },
+      {
+        "line": 83,
+        "directive": "ng-if",
+        "condition": "updateProfileForm.address_country.$touched || updateProfileForm.$submitted"
+      },
+      {
+        "line": 91,
+        "directive": "ng-if",
+        "condition": "updateProfile.errorResponse.data.github_url"
+      },
+      {
+        "line": 99,
+        "directive": "ng-if",
+        "condition": "updateProfile.errorResponse.data.google_scholar_url"
+      },
+      {
+        "line": 107,
+        "directive": "ng-if",
+        "condition": "updateProfile.errorResponse.data.linkedin_url"
+      },
+      {
+        "line": 114,
+        "directive": "ng-if",
+        "condition": "updateProfile.isFormError"
+      },
+      {
+        "line": 120,
+        "directive": "ui-sref",
+        "condition": "web.profile"
+      },
+      {
+        "line": 125,
+        "directive": "ui-sref",
+        "condition": "web.change-password"
+      }
+    ]
+  },
+  {
+    "name": "web.html",
+    "source": "frontend/src/views/web/web.html",
+    "states": ["R09"],
+    "rules": [
+      {
+        "line": 2,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 9,
+        "directive": "ng-if",
+        "condition": "isAuth"
+      },
+      {
+        "line": 13,
+        "directive": "ng-if",
+        "condition": "!isAuth"
+      }
+    ]
+  }
+]

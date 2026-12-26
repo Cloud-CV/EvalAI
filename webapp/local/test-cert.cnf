@@ -1,0 +1,11 @@
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = ext
+[dn]
+CN = web.evalai.test
+[ext]
+subjectAltName = DNS:web.evalai.test,DNS:staff.evalai.test
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign
+extendedKeyUsage = serverAuth

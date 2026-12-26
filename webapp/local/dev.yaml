@@ -1,0 +1,10 @@
+# Only development processes read source from the host. QA and the
+# installed site start from the same packaged application files.
+x-live-source: &source
+  volumes:
+    - ../backend:/code/webapp/backend:ro
+    - ../local:/code/webapp/local:ro
+services:
+  django: *source
+  tasks: *source
+  evaluator: *source

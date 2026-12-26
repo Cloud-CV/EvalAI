@@ -9,6 +9,7 @@ omit =
     */tests/*
     */middleware/*
     frontend/
+    webapp/
     settings/custom_storages.py
     settings/staging.py
     settings/dev.py

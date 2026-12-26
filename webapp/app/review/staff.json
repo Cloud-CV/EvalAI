@@ -1,0 +1,479 @@
+[
+  {
+    "model": "Profile",
+    "app": "accounts",
+    "line": 22,
+    "source": "apps/accounts/admin.py",
+    "search": [
+      "user__first_name",
+      "user__last_name",
+      "contact_number",
+      "github_url",
+      "google_scholar_url",
+      "linkedin_url"
+    ],
+    "filters": ["receive_participated_challenge_updates", "recieve_newsletter"],
+    "display": [
+      "id",
+      "user",
+      "contact_number",
+      "affiliation",
+      "receive_participated_challenge_updates",
+      "recieve_newsletter",
+      "github_url",
+      "google_scholar_url",
+      "linkedin_url"
+    ],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "User",
+    "app": "accounts",
+    "line": 72,
+    "source": "apps/accounts/admin.py",
+    "search": [],
+    "filters": [],
+    "display": [],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "Token",
+    "app": "accounts",
+    "line": 86,
+    "source": "apps/accounts/admin.py",
+    "search": ["user__username"],
+    "filters": ["created"],
+    "display": [],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "JwtToken",
+    "app": "accounts",
+    "line": 139,
+    "source": "apps/accounts/admin.py",
+    "search": ["user__username", "user__email"],
+    "filters": ["user"],
+    "display": [
+      "user",
+      "created_at",
+      "modified_at",
+      "jwt_issued_at",
+      "jwt_expires_at",
+      "is_blacklisted"
+    ],
+    "actions": [],
+    "readonly": [
+      "user",
+      "access_token",
+      "refresh_token",
+      "created_at",
+      "modified_at",
+      "jwt_issued_at",
+      "jwt_expires_at",
+      "is_blacklisted"
+    ]
+  },
+  {
+    "model": "EmailAddress",
+    "app": "accounts",
+    "line": 200,
+    "source": "apps/accounts/admin.py",
+    "search": [],
+    "filters": [],
+    "display": [],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "Challenge",
+    "app": "challenges",
+    "line": 117,
+    "source": "apps/challenges/admin.py",
+    "search": [
+      "id",
+      "title",
+      "creator__team_name",
+      "creator__created_by__email",
+      "slug",
+      "github_repository",
+      "github_branch"
+    ],
+    "filters": [
+      "ChallengeFilter",
+      "challenge_usage_type",
+      "published",
+      "is_frozen",
+      "is_submission_paused",
+      "is_registration_open",
+      "enable_forum",
+      "anonymous_leaderboard",
+      "remote_evaluation",
+      "use_fargate_spot",
+      "start_date",
+      "end_date"
+    ],
+    "display": [
+      "id",
+      "title",
+      "start_date",
+      "end_date",
+      "creator",
+      "challenge_usage_type",
+      "published",
+      "approved_by_admin",
+      "is_frozen",
+      "is_submission_paused",
+      "remote_evaluation",
+      "created_at",
+      "workers",
+      "max_ecs_workers",
+      "min_ecs_workers",
+      "use_fargate_spot",
+      "task_def_arn",
+      "github_repository"
+    ],
+    "actions": [
+      "start_selected_workers",
+      "stop_selected_workers",
+      "scale_selected_workers",
+      "restart_selected_workers",
+      "refresh_selected_worker_task_definitions",
+      "delete_selected_workers",
+      "freeze_selected_challenges",
+      "unfreeze_selected_challenges",
+      "pause_selected_challenge_submissions",
+      "unpause_selected_challenge_submissions",
+      "recreate_selected_eks_nodegroups"
+    ],
+    "readonly": ["created_at"]
+  },
+  {
+    "model": "ChallengeConfiguration",
+    "app": "challenges",
+    "line": 434,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "challenge__title"],
+    "filters": ["is_created", "created_at"],
+    "display": ["id", "user", "challenge", "created_at", "is_created", "zip_configuration"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ChallengePhase",
+    "app": "challenges",
+    "line": 448,
+    "source": "apps/challenges/admin.py",
+    "search": ["name", "challenge__title"],
+    "filters": [
+      "submission_artifact_retention_policy",
+      "leaderboard_public",
+      "start_date",
+      "end_date"
+    ],
+    "display": [
+      "id",
+      "name",
+      "get_challenge_name_and_id",
+      "start_date",
+      "end_date",
+      "test_annotation",
+      "submission_artifact_retention_policy",
+      "is_public",
+      "is_submission_public",
+      "leaderboard_public"
+    ],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ChallengePhaseSplit",
+    "app": "challenges",
+    "line": 478,
+    "source": "apps/challenges/admin.py",
+    "search": [
+      "id",
+      "challenge_phase__challenge__title",
+      "challenge_phase__name",
+      "dataset_split__name",
+      "leaderboard__id",
+      "dataset_split__codename"
+    ],
+    "filters": ["visibility"],
+    "display": [
+      "id",
+      "get_challenge",
+      "challenge_phase",
+      "dataset_split",
+      "leaderboard",
+      "visibility",
+      "leaderboard_decimal_precision",
+      "is_leaderboard_order_descending",
+      "show_execution_time",
+      "show_scores_on_leaderboard"
+    ],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ChallengeTemplate",
+    "app": "challenges",
+    "line": 511,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "title", "dataset", "phases", "splits", "eval_metrics"],
+    "filters": ["title", "dataset", "phases", "splits", "eval_metrics"],
+    "display": ["id", "title", "image", "dataset", "eval_metrics", "phases", "splits"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "DatasetSplit",
+    "app": "challenges",
+    "line": 533,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "name", "codename"],
+    "filters": ["name", "codename"],
+    "display": ["name", "codename"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "Leaderboard",
+    "app": "challenges",
+    "line": 540,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "schema"],
+    "filters": [],
+    "display": ["id", "schema"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "LeaderboardData",
+    "app": "challenges",
+    "line": 546,
+    "source": "apps/challenges/admin.py",
+    "search": [
+      "id",
+      "challenge_phase_split__challenge_phase__name",
+      "submission__participant_team__team_name",
+      "leaderboard__schema",
+      "result"
+    ],
+    "filters": ["challenge_phase_split", "created_at", "modified_at"],
+    "display": [
+      "id",
+      "get_challenge",
+      "challenge_phase_split",
+      "submission",
+      "leaderboard",
+      "is_disabled",
+      "result"
+    ],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "StarChallenge",
+    "app": "challenges",
+    "line": 574,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "user__username", "challenge__title"],
+    "filters": ["is_starred"],
+    "display": ["user", "challenge", "is_starred"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "UserInvitation",
+    "app": "challenges",
+    "line": 581,
+    "source": "apps/challenges/admin.py",
+    "search": ["email"],
+    "filters": ["status", "challenge__title"],
+    "display": [
+      "email",
+      "invitation_key",
+      "status",
+      "get_challenge_name_and_id",
+      "get_username_and_id",
+      "get_host_team_and_member_name"
+    ],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ChallengeEvaluationCluster",
+    "app": "challenges",
+    "line": 619,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "name"],
+    "filters": ["name"],
+    "display": ["id", "name", "cluster_yaml", "kube_config"],
+    "actions": [],
+    "readonly": ["created_at"]
+  },
+  {
+    "model": "PWCChallengeLeaderboard",
+    "app": "challenges",
+    "line": 627,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "area", "task", "dataset"],
+    "filters": ["area", "enable_sync"],
+    "display": [
+      "id",
+      "get_challenge_name_and_id",
+      "phase_split",
+      "get_challenge_phase_split_id",
+      "area",
+      "task",
+      "dataset",
+      "enable_sync"
+    ],
+    "actions": [],
+    "readonly": ["created_at"]
+  },
+  {
+    "model": "ChallengeSponsor",
+    "app": "challenges",
+    "line": 662,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "name"],
+    "filters": ["name"],
+    "display": ["id", "name", "website"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ChallengePrize",
+    "app": "challenges",
+    "line": 669,
+    "source": "apps/challenges/admin.py",
+    "search": ["id", "rank"],
+    "filters": ["rank"],
+    "display": ["id", "amount", "rank"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ChallengeHostTeam",
+    "app": "hosts",
+    "line": 11,
+    "source": "apps/hosts/admin.py",
+    "search": ["id", "team_name", "created_by__username"],
+    "filters": [],
+    "display": ["id", "team_name", "created_by", "team_url"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ChallengeHost",
+    "app": "hosts",
+    "line": 44,
+    "source": "apps/hosts/admin.py",
+    "search": ["id", "user__username", "team_name__team_name"],
+    "filters": ["status", "permissions"],
+    "display": ["id", "user", "team_name", "status", "permissions"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "Submission",
+    "app": "jobs",
+    "line": 23,
+    "source": "apps/jobs/admin.py",
+    "search": [
+      "participant_team__team_name",
+      "challenge_phase__name",
+      "challenge_phase__challenge__title",
+      "created_by__username",
+      "status",
+      "=submission_number"
+    ],
+    "filters": ["TopActiveChallengesFilter", "ActiveChallengePhaseFilter", "status", "is_public"],
+    "display": [
+      "id",
+      "participant_team",
+      "get_challenge_name_and_id",
+      "challenge_phase",
+      "created_by",
+      "status",
+      "is_public",
+      "submission_number",
+      "submitted_at",
+      "execution_time",
+      "input_file",
+      "submission_input_file",
+      "stdout_file",
+      "stderr_file",
+      "environment_log_file",
+      "submission_result_file",
+      "submission_metadata_file",
+      "job_name"
+    ],
+    "actions": [
+      "submit_job_to_worker",
+      "make_submission_public",
+      "make_submission_private",
+      "change_submission_status_to_cancel"
+    ],
+    "readonly": []
+  },
+  {
+    "model": "Participant",
+    "app": "participants",
+    "line": 16,
+    "source": "apps/participants/admin.py",
+    "search": ["id", "user__username", "status", "team__team_name"],
+    "filters": ["status"],
+    "display": ["id", "user", "status", "team"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "ParticipantTeam",
+    "app": "participants",
+    "line": 30,
+    "source": "apps/participants/admin.py",
+    "search": ["id", "team_name", "team_url", "created_by__username"],
+    "filters": [],
+    "display": ["id", "team_name", "get_all_participants_email", "team_url"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "Contact",
+    "app": "web",
+    "line": 8,
+    "source": "apps/web/admin.py",
+    "search": ["email"],
+    "filters": [],
+    "display": ["name", "email", "message", "status", "created_at", "modified_at"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "Subscribers",
+    "app": "web",
+    "line": 21,
+    "source": "apps/web/admin.py",
+    "search": ["email"],
+    "filters": [],
+    "display": ["email"],
+    "actions": [],
+    "readonly": []
+  },
+  {
+    "model": "Team",
+    "app": "web",
+    "line": 27,
+    "source": "apps/web/admin.py",
+    "search": ["email", "name"],
+    "filters": ["team_type"],
+    "display": ["position", "name", "email", "team_type"],
+    "actions": [],
+    "readonly": []
+  }
+]

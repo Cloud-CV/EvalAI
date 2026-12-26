@@ -1,0 +1,27 @@
+# Send only what the images copy. Local settings and secrets stay out.
+*
+!.github/workflows/
+!apps/
+!deploy/
+!docker/
+!docker-compose-production.yml
+!docker-compose-staging.yml
+!evalai/
+!examples/
+!frontend/src/images/logo.png
+!frontend/src/images/rocket.png
+!webapp/backend/
+!webapp/deploy/
+!webapp/local/
+!webapp/runtime/
+!manage.py
+!requirements/
+!scripts/
+!settings/
+!tests/
+**/__pycache__
+**/*.py[cod]
+**/.DS_Store
+**/.env*
+**/*.env
+**/.aws

@@ -1,0 +1,55 @@
+.thread-list > article {
+  padding: 20px 0;
+  gap: 20px;
+}
+.thread-list > article:first-child {
+  padding-top: 0;
+}
+.thread-list > article:last-child {
+  padding-bottom: 0;
+}
+.thread-list > article + article {
+  border-top: 1px solid var(--line);
+}
+.thread-list h3 {
+  margin: 12px 0;
+  font-size: 19px;
+}
+.thread-list h3 a {
+  display: inline;
+  text-align: left;
+}
+.thread-list h3 a:hover {
+  text-decoration: underline;
+}
+.thread-list .byline,
+.thread .byline {
+  font-size: 14px;
+  gap: 8px;
+}
+.thread-list .byline small,
+.thread .byline small {
+  font-size: 13px;
+}
+.thread .pinned {
+  background: #f1faf5;
+  border-color: #aad9bf;
+}
+.answer-label {
+  font-size: 13px;
+  color: #196541;
+  font-weight: 560;
+}
+.thread article p {
+  white-space: pre-wrap;
+  color: var(--ink);
+  line-height: 1.7;
+}
+.discuss-search {
+  flex: 1 0 min(300px, 100%);
+  max-width: 410px;
+}
+.discuss-search input {
+  min-width: 0;
+  flex: 1;
+}

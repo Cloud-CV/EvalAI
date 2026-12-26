@@ -1,0 +1,84 @@
+.starter {
+  background: #fbf6ef;
+  padding: 26px 28px;
+  border-radius: 19px;
+  margin: 27px auto 33px;
+}
+.starter > div:first-child {
+  flex: 1;
+  min-width: min(350px, 100%);
+}
+.starter h2 {
+  font-size: 22px;
+  margin-bottom: 7px;
+}
+.starter p {
+  max-width: 640px;
+}
+.setup section > ol {
+  list-style: none;
+  counter-reset: step;
+  padding: 0;
+  margin: 12px 0;
+}
+.setup ol li {
+  position: relative;
+  padding: 23px 0 23px 49px;
+  border-bottom: 1px solid var(--line);
+  counter-increment: step;
+}
+.setup ol li:before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 23px;
+  width: 32px;
+  height: 32px;
+  border-radius: 100%;
+  background: #f1f3f5;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 590;
+}
+.setup h3 {
+  font-size: 18px;
+}
+.setup p {
+  margin: 6px 0 9px;
+  font-size: 15px;
+}
+.setup a {
+  font-size: 14px;
+  font-weight: 560;
+}
+.setup code {
+  font-family: Mono, monospace;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+.setup .support-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 14px;
+  background: #fff4e3;
+  color: #713500;
+  font-size: 14px;
+}
+.setup aside .panel {
+  gap: 10px;
+}
+@media (max-width: 750px) {
+  .setup aside {
+    grid-row: 1;
+  }
+  .starter {
+    padding: 20px;
+  }
+  .starter .btn {
+    padding: 10px 13px;
+    font-size: 14px;
+  }
+}

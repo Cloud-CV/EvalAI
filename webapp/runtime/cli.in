@@ -1,0 +1,11 @@
+# Imports used by the official EvalAI login and file submission commands.
+# Resolve the current libraries separately from the upstream web runtime.
+-c requirements.txt
+click
+requests
+python-dateutil
+beautifulsoup4
+beautifultable
+termcolor
+tqdm
+packaging

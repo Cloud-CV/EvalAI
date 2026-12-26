@@ -1,0 +1,10 @@
+# Test tools for running upstream suites in the modern isolated image.
+-c requirements.txt
+pytest>=8
+pytest-django
+mock
+responses
+# Worker test fixtures use the pre-Pydantic API client.
+kubernetes>=34,<36
+# Offline upstream worker fixture invokes pip with --user and --no-index.
+pip>=26

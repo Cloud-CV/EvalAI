@@ -1,0 +1,32 @@
+import { test, expect } from '@playwright/test';
+import { signIn } from './journeys';
+test('a host previews, tests and queues one local message for pending teams', async ({ page }) => {
+  await signIn(page, 'host', '/web/challenges/challenge-page/4/manage?panel=announcements');
+  const title = 'Deadline reminder ' + Date.now();
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click();
+  await page.getByRole('combobox', { name: 'Audience', exact: true }).selectOption('pending');
+  await page.getByLabel('Subject', { exact: true }).fill(title);
+  await page.getByLabel('Message', { exact: true }).fill('Please confirm your team details.');
+  await click('Preview announcement');
+  await expect(page.getByText('1 recipient · 1 team')).toBeVisible();
+  const send = page.getByRole('button', { name: 'Review delivery' });
+  await expect(send).toBeDisabled();
+  await click('Send test to me');
+  await send.click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Confirm local delivery' }).click();
+  const receipt = page.locator('article').filter({ hasText: title }).last();
+  await expect(receipt).toContainText('1 saved', { timeout: 9000 });
+  await page.reload();
+  await expect(receipt).toContainText('1 saved');
+});
+test('an update preference persists in the profile', async ({ page }) => {
+  await signIn(page, 'explorer', '/web/profile');
+  const choice = page.getByRole('checkbox', { name: 'Challenge updates' });
+  const before = await choice.isChecked();
+  await choice.click();
+  await expect(page.getByText('Email preference saved.')).toBeVisible();
+  await page.reload();
+  await expect(choice).toBeChecked({ checked: !before });
+  await choice.click();
+  await expect(page.getByText('Email preference saved.')).toBeVisible();
+});

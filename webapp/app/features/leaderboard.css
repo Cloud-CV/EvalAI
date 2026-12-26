@@ -1,0 +1,121 @@
+.rankings .board-info {
+  padding: 16px 20px;
+  border-radius: 15px;
+  background: #f7f8f9;
+}
+.board-info p {
+  font-size: 14px;
+  margin-top: 3px;
+}
+.board-info > div:first-child {
+  flex: 1 1 220px;
+}
+.board-info .btn[aria-pressed='true'] {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: white;
+}
+.rankings .sub-tools {
+  margin: 0;
+  gap: 14px;
+}
+.ranking-table th button,
+.ranking-table td button.rank-link {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  background: none;
+  border: 0;
+  color: inherit;
+  padding: 4px 0;
+  font-size: inherit;
+  white-space: nowrap;
+}
+.ranking-table [aria-sort] button {
+  color: var(--ink);
+}
+.ranking-table .numeric {
+  font:
+    14px Mono,
+    monospace;
+}
+.ranking-table .target-score {
+  font-weight: 600;
+}
+.ranking-table .method-label {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 230px;
+  margin-top: 4px;
+  font-size: 13px;
+}
+.ranking-table .highlight td {
+  background: #fff0d9;
+}
+.ranking-table .rank-link svg {
+  opacity: 0.5;
+}
+.ranking-table .own td:first-child {
+  box-shadow: inset 3px 0 var(--accent);
+}
+.rankings dialog .facts {
+  margin: 0;
+}
+.rankings.stack {
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.rankings .content {
+  margin: 0;
+  line-height: 1.55;
+  font-size: 15px;
+}
+.rankings .content:empty {
+  display: none;
+}
+.rankings .sub-tools {
+  padding: 0;
+}
+.rankings .sub-tools input[type='search'] {
+  width: 245px;
+  max-width: 100%;
+}
+.rankings .ranking-table td {
+  padding-block: 12px;
+}
+@media (max-width: 750px) {
+  .rankings .filters {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+    width: 100%;
+    gap: 8px;
+  }
+  .rankings .filters select {
+    width: 100%;
+    padding: 8px;
+  }
+  .rankings .sub-tools input[type='search'] {
+    width: auto;
+    min-width: 125px;
+    flex: 1;
+  }
+  .rankings .sub-tools .row {
+    gap: 7px;
+  }
+  .rankings .sub-tools button {
+    padding: 7px 10px;
+  }
+  .rankings .board-info {
+    padding: 12px;
+  }
+}
+@media (min-width: 380px) and (max-width: 750px) {
+  .rankings .filters:has(label:nth-child(3)) {
+    grid-template-columns: 1.16fr 1fr 1fr;
+  }
+  .rankings .filters label select {
+    padding-inline: 7px;
+  }
+}

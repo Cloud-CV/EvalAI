@@ -1,0 +1,257 @@
+.guest {
+  padding: 30px 0 60px;
+}
+.headline {
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  margin: 20px 0 12px;
+}
+.headline .cover {
+  width: 162px;
+  height: 84px;
+  flex: none;
+  border-radius: 15px;
+}
+.headline > div:nth-child(2) {
+  min-width: 0;
+  flex: 1;
+}
+.headline h1 {
+  font-size: clamp(25px, 2.35vw, 36px);
+  font-weight: 550;
+}
+.headline p {
+  font-size: 14px;
+  margin-top: 8px;
+  color: var(--muted);
+}
+.headline > div:last-child {
+  margin-left: auto;
+}
+.closed {
+  font-size: 11.5px;
+  border-radius: 6px;
+  line-height: 1.3;
+  padding: 3px 7px;
+}
+.detail-tabs a:not(.active) .closed {
+  background: #eff0f2;
+  color: #4d535b;
+}
+.detail-tabs,
+.host-tabs {
+  overflow-x: auto;
+  min-width: 0;
+  scrollbar-width: thin;
+}
+.detail-tabs a,
+.host-tabs a {
+  margin-bottom: 0;
+}
+.host-tabs {
+  font-size: 14px;
+  min-height: 52px;
+  align-items: stretch;
+  gap: 20px;
+}
+.host-tabs span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.host-tabs a:last-child {
+  margin-left: auto;
+}
+.phone-tabs {
+  display: none;
+}
+.detail-body {
+  margin-top: 30px;
+  min-width: 0;
+}
+.closure {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: clamp(26px, 7vh, 78px) 10px 30px;
+}
+.lock {
+  display: grid;
+  place-items: center;
+  color: #8b400b;
+  background: #fff3e3;
+  border: 1px solid #ffe3bf;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  margin-bottom: 19px;
+}
+.closure p {
+  max-width: 440px;
+  font-size: 16px;
+  text-wrap: balance;
+  line-height: 1.55;
+  margin-top: 11px;
+}
+.closure .actions {
+  justify-content: center;
+}
+.content {
+  line-height: 1.65;
+  font-size: 16px;
+  margin: 16px 0;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+.content h3,
+.content h2 {
+  margin: 25px 0 12px;
+}
+.content img {
+  max-width: 100%;
+  height: auto;
+}
+.content p {
+  color: #434b53;
+}
+.content a {
+  display: inline;
+  color: #155f9e;
+  text-decoration: underline;
+}
+.facts {
+  margin: 10px 0 18px;
+}
+.facts > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 15px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.facts dt {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.facts dd {
+  font-weight: 540;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.limits {
+  display: flex;
+  gap: 36px;
+  flex-wrap: wrap;
+  margin-block: 22px;
+}
+.limits dt {
+  font-size: 13px;
+  color: var(--muted);
+}
+.limits dd {
+  font-size: 19px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+@media (max-width: 1200px) {
+  .detail-tabs,
+  .host-tabs {
+    gap: 17px;
+    font-size: 14px;
+  }
+  .headline .cover {
+    width: 123px;
+    height: 75px;
+  }
+}
+@media (max-width: 850px) {
+  .detail-tabs,
+  .host-tabs {
+    gap: 11px;
+    font-size: 13px;
+  }
+  .headline .cover {
+    width: 90px;
+  }
+  .headline p {
+    font-size: 12px;
+  }
+  .headline {
+    gap: 12px;
+  }
+}
+@media (max-width: 750px) {
+  .headline {
+    margin: 16px 0;
+  }
+  .headline > div:last-child,
+  .headline p,
+  .detail-tabs,
+  .host-tabs {
+    display: none;
+  }
+  .headline h1 {
+    font-size: 22px;
+  }
+  .headline .cover {
+    width: 62px;
+    height: 63px;
+    border-radius: 12px;
+  }
+  .headline .row {
+    gap: 6px;
+  }
+  .phone-tabs {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 14px;
+  }
+  .phone-tabs select {
+    flex: 1;
+    font-weight: 560;
+  }
+  .detail-body {
+    margin-top: 22px;
+  }
+  .limits {
+    gap: 15px;
+  }
+  .closure p {
+    font-size: 15px;
+    max-width: 308px;
+  }
+  .closure .actions {
+    gap: 8px;
+  }
+  .closure {
+    padding: 24px 0;
+  }
+  .content {
+    font-size: 15px;
+  }
+  .switch button {
+    font-size: 13px;
+  }
+  .guest {
+    padding-top: 14px;
+  }
+  .closed {
+    font-size: 11px;
+  }
+}
+.badge-share {
+  margin: 15px 0;
+  font-size: 14px;
+}
+.badge-share p {
+  margin: 10px 0;
+  font-size: 14px;
+}
+.badge-share textarea {
+  width: 100%;
+}

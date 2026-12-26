@@ -1,0 +1,89 @@
+.sign {
+  max-width: 1170px;
+  width: 88%;
+  margin: 36px auto 70px;
+  display: grid;
+  grid-template-columns: 1.1fr 1fr;
+  gap: 8%;
+  align-items: center;
+}
+.sign aside {
+  border-radius: 25px;
+  background: var(--paper);
+  padding: 8%;
+  display: flex;
+  flex-direction: column;
+  gap: 42px;
+  align-items: flex-start;
+}
+.sign aside small {
+  font:
+    500 12px Mono,
+    monospace;
+  letter-spacing: 0.075em;
+  color: var(--orange);
+  text-transform: uppercase;
+}
+.sign aside small:before {
+  content: '';
+  display: inline-block;
+  margin-right: 9px;
+  border-radius: 2px;
+  vertical-align: middle;
+  width: 23px;
+  height: 3px;
+  background: var(--accent);
+}
+.sign aside h2 {
+  font-size: clamp(35px, 3.45vw, 54px);
+  line-height: 1.08;
+  letter-spacing: -0.055em;
+  margin: 22px 0;
+  max-width: 395px;
+}
+.sign aside p {
+  font-size: 17px;
+  max-width: 395px;
+}
+.sign .mountain {
+  width: 112%;
+  margin-left: -6%;
+}
+.sign section {
+  max-width: 460px;
+  width: 100%;
+  margin: auto;
+}
+.sign h1 {
+  font-size: 36px;
+  margin: 15px 0;
+}
+.sign form {
+  margin-top: 28px;
+}
+.sign form > a {
+  justify-self: start;
+  font-size: 14px;
+}
+.sign .btn {
+  margin-top: 6px;
+}
+.sign form input {
+  min-height: 47px;
+  font-size: 15px;
+}
+.switch-account {
+  text-align: center;
+  margin-top: 21px;
+  font-size: 14px;
+}
+@media (max-width: 840px) {
+  .sign {
+    display: block;
+    max-width: 485px;
+    margin-top: 45px;
+  }
+  .sign aside {
+    display: none;
+  }
+}

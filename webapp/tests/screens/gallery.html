@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>EvalAI · Screen gallery</title>
+    <link rel="stylesheet" href="../../tests/screens/gallery.css" />
+    <script defer src="../../tests/screens/gallery.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <a href="{site}/"><img height="34" src="../../public/wordmark.png" alt="EvalAI" /></a>
+        <nav aria-label="Local app">
+          <a href="{site}/migration">Feature list</a
+          ><a class="open" href="{site}/">Open EvalAI ↗</a>
+        </nav>
+      </div>
+    </header>
+    <main class="wrap">
+      <h1>Screen gallery</h1>
+      <p>
+        Explore {shots} screenshots from {total} views of the local app. Select a screen to see it
+        at full size.
+      </p>
+      <div class="filters" role="group" aria-label="Account type">
+        <button type="button" data-role="all" aria-pressed="true">All <span>{total}</span></button>
+        {roles}
+      </div>
+      <div class="tools">
+        <label>Find a screen<input type="search" placeholder="Search screens" /></label>
+        <div class="mode" role="group" aria-label="View size">
+          <button type="button" data-width="1440" aria-pressed="true">Desktop</button>
+          <button type="button" data-width="390" aria-pressed="false">Phone</button>
+        </div>
+      </div>
+      <p id="result" role="status">{total} screens</p>
+      <div id="grid">{cards}</div>
+    </main>
+    <dialog aria-labelledby="title">
+      <div class="bar controls">
+        <strong id="title"></strong>
+        <div class="arrows">
+          <button type="button" id="back" aria-label="Previous screen">←</button>
+          <button type="button" id="next" aria-label="Next screen">→</button>
+          <button type="button" id="close" autofocus>Close</button>
+        </div>
+      </div>
+      <div id="viewer" tabindex="0" role="region" aria-label="Screenshot">
+        <img alt="" id="capture" />
+      </div>
+      <div class="bar bottom">
+        <button type="button" id="switch">Phone</button>
+        <a id="image" target="_blank" rel="noreferrer">View PNG ↗</a>
+        <a id="live" class="open" target="_blank" rel="noreferrer">Open in EvalAI ↗</a>
+      </div>
+    </dialog>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+# Only the ephemeral test client trusts this certificate. No ports on the host.
+name: evalai-next-transport
+services:
+  django:
+    environment:
+      DJANGO_SETTINGS_MODULE: nextweb.https_settings
+    volumes:
+      - ${TLS_TEST_DIR:?temporary certificate directory}/public.pem:/run/qa-public.pem:ro
+  web:
+    environment:
+      WEB_ORIGIN: https://web.evalai.test
+    ports: !reset []
+    networks: !override [sandbox]
+  gateway:
+    ports: !reset []
+    networks: !override
+      sandbox:
+        aliases: [web.evalai.test, staff.evalai.test]
+    volumes:
+      - ./https.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_TEST_DIR:?temporary certificate directory}:/etc/nginx/qa:ro
+    depends_on:
+      web:
+        condition: service_healthy

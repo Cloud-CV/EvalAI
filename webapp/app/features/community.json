@@ -1,0 +1,138 @@
+[
+  {
+    "company": "eBay",
+    "image": "ebay.png",
+    "quote": "We assessed various platforms to host the competition and EvalAI proved to be an ideal choice.",
+    "metrics": ["37 teams", "7 universities"],
+    "by": "Senthil Padmanabhan",
+    "event": "eBay ML Challenge · 2019",
+    "source": "https://innovation.ebayinc.com/stories/building-a-product-catalog-what-we-learned-from-our-university-machine-learning-competition/"
+  },
+  {
+    "company": "Meta",
+    "image": "organizations/meta.webp",
+    "quote": "The Habitat challenge would not have been possible without the infrastructure and support of EvalAI team.",
+    "metrics": ["4 yearly challenges", "Docker submissions"],
+    "by": "Habitat Challenge organizers",
+    "event": "Habitat Challenge · 2023",
+    "source": "https://aihabitat.org/challenge/2023/"
+  },
+  {
+    "company": "MIT",
+    "image": "mit.png",
+    "quote": "We'd like to extend our sincere gratitude to EvalAI for hosting this challenge and providing a robust platform.",
+    "metrics": ["35 active teams", "367+ submissions"],
+    "by": "SPLID challenge organizers",
+    "event": "MIT ARCLab Prize · 2024",
+    "source": "https://github.com/pengmun/splid-devkit/blob/main/docs/README.md#acknowledgements",
+    "results": "https://link.springer.com/article/10.1007/s40295-025-00515-5"
+  },
+  {
+    "company": "Northwestern University",
+    "image": "organizations/northwestern-university.webp",
+    "quote": "To ensure a seamless, accessible, and rigorous competition, the challenge was hosted on the EvalAI platform…",
+    "metrics": ["58 teams", "4,500+ submissions"],
+    "by": "Tianwei Bao et al.",
+    "event": "Embodied Agents Challenge · NeurIPS 2025",
+    "source": "https://raw.githubusercontent.com/mlresearch/v276/main/assets/bao26a/bao26a.pdf#page=5"
+  },
+  {
+    "company": "GSK",
+    "image": "causal.png",
+    "quote": "For the users, EvalAI provided a user-friendly overview of the challenge and a place to check the status of their submissions.",
+    "metrics": ["Remote evaluation", "Docker submissions"],
+    "by": "Mathieu Chevalley et al.",
+    "event": "CausalBench Challenge · 2023",
+    "source": "https://arxiv.org/pdf/2308.15395#page=19"
+  },
+  {
+    "company": "Carnegie Mellon University",
+    "image": "organizations/carnegie-mellon-university.webp",
+    "quote": "Thanks to the developers of EvalAI … for providing an excellent platform for hosting ML competitions.",
+    "metrics": ["7 teams", "6 countries"],
+    "by": "Abhishek Das et al.",
+    "event": "Open Catalyst Challenge · NeurIPS 2021",
+    "source": "https://proceedings.mlr.press/v176/das22a/das22a.pdf#page=10"
+  },
+  {
+    "company": "Ego4D",
+    "image": "Ego4D.png",
+    "quote": "EvalAI operates with voluntary support and as an open source platform for the community to track progress. We thank them for their work on Ego4D and their contributions to the field generally.",
+    "metrics": ["5 benchmark tasks", "18 ECCV teams"],
+    "by": "Rohit Girdhar and Andrew Westbury",
+    "event": "Ego4D Challenges · 2022",
+    "source": "https://discuss.ego4d-data.org/t/ego4d-challenges-2022-a-look-back/162"
+  },
+  {
+    "company": "Google DeepMind",
+    "image": "organizations/google-deepmind.webp",
+    "quote": "We thank … the EvalAI team for their help in hosting the four tracks.",
+    "metrics": ["120 teams", "1,254 test submissions"],
+    "by": "Fedor Kitashov et al.",
+    "event": "Perception Test · ECCV 2026",
+    "source": "https://arxiv.org/pdf/2610.12081#page=9"
+  },
+  {
+    "company": "Society for Industrial and Organizational Psychology",
+    "image": "siop.jpg",
+    "quote": "The live leaderboard encourages constant improvement of solutions, as it automates the performance feedback loop.",
+    "metrics": ["80+ teams", "Live leaderboard"],
+    "by": "Isaac Thompson",
+    "event": "SIOP ML Competition · 2019",
+    "source": "https://irp-cdn.multiscreensite.com/b2b36d3f/files/uploaded/tms2019_full_program.pdf#page=131"
+  },
+  {
+    "company": "IBM",
+    "image": "organizations/ibm.webp",
+    "quote": "The feature in EvalAI to declare submissions private or public allowed teams to create multiple private submissions and check how they perform in evaluation…",
+    "metrics": ["45 teams", "374 submissions"],
+    "by": "Christoph Auer et al.",
+    "event": "ICDAR Layout Segmentation · 2023",
+    "source": "https://arxiv.org/pdf/2305.14962#page=5"
+  },
+  {
+    "company": "FALCON",
+    "image": "falcon.jpg",
+    "quote": "It provides a simple interface for the participants to submit their solutions and for the challenge organizers to evaluate them.",
+    "metrics": ["5 datasets", "2 task groups"],
+    "by": "Brianna M. Karpowicz et al.",
+    "event": "FALCON Benchmark · NeurIPS 2024",
+    "source": "https://proceedings.neurips.cc/paper_files/paper/2024/file/8c2e6bb15be1894b8fb4e0f9bcad1739-Paper-Datasets_and_Benchmarks_Track.pdf#page=27"
+  },
+  {
+    "company": "University of Waterloo",
+    "image": "organizations/university-of-waterloo.webp",
+    "quote": "The platform provides the capability to configure customized evaluation pipelines with flexible dataset splits and challenge phases…",
+    "metrics": ["18 datasets", "Official leaderboard"],
+    "by": "Ehsan Kamalloo et al.",
+    "event": "BEIR Leaderboard · 2023",
+    "source": "https://arxiv.org/pdf/2306.07471#page=7"
+  },
+  {
+    "company": "Georgia Tech",
+    "image": "organizations/georgia-tech.webp",
+    "quote": "We used EvalAI to host the challenge, a popular platform for evaluating machine learning problems…",
+    "metrics": ["61 teams", "6 months"],
+    "by": "Sriram Yenamandra et al.",
+    "event": "HomeRobot Challenge · NeurIPS 2023",
+    "source": "https://arxiv.org/pdf/2407.06939#page=4"
+  },
+  {
+    "company": "University of Washington",
+    "image": "organizations/university-of-washington.webp",
+    "quote": "We thank the EvalAI team, particularly Ram Ramrakhya, for their help with hosting the shared task submission site.",
+    "metrics": ["16 languages", "4 teams"],
+    "by": "Akari Asai et al.",
+    "event": "MIA Shared Task · 2022",
+    "source": "https://aclanthology.org/2022.mia-1.11.pdf#page=11"
+  },
+  {
+    "company": "University of Texas at Austin",
+    "image": "organizations/university-of-texas-at-austin.webp",
+    "quote": "The SoundSpaces Challenge would not have been possible without the infrastructure and support of EvalAI and Habitat team.",
+    "metrics": ["Audio-visual navigation", "Public leaderboard"],
+    "by": "SoundSpaces Challenge organizers",
+    "event": "SoundSpaces Challenge · 2023",
+    "source": "https://soundspaces.org/challenge"
+  }
+]

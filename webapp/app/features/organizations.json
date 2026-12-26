@@ -1,0 +1,1142 @@
+[
+  {
+    "name": "Google",
+    "logo": "google",
+    "width": 96,
+    "height": 29
+  },
+  {
+    "name": "Meta",
+    "logo": "meta",
+    "width": 112,
+    "height": 22
+  },
+  {
+    "name": "Microsoft",
+    "logo": "microsoft",
+    "width": 112,
+    "height": 24
+  },
+  {
+    "name": "MIT",
+    "logo": "mit",
+    "width": 72,
+    "height": 38
+  },
+  {
+    "name": "Stanford University",
+    "logo": "stanford-university",
+    "width": 112,
+    "height": 24
+  },
+  {
+    "name": "Amazon",
+    "logo": "amazon",
+    "width": 92,
+    "height": 30
+  },
+  {
+    "name": "IBM",
+    "logo": "ibm",
+    "width": 86,
+    "height": 32
+  },
+  {
+    "name": "Carnegie Mellon University",
+    "logo": "carnegie-mellon-university",
+    "width": 112,
+    "height": 10
+  },
+  {
+    "name": "University of Oxford",
+    "logo": "university-of-oxford",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "NVIDIA",
+    "logo": "nvidia",
+    "width": 112,
+    "height": 21
+  },
+  {
+    "name": "Google DeepMind",
+    "logo": "google-deepmind",
+    "width": 110,
+    "height": 26
+  },
+  {
+    "name": "Harvard University",
+    "logo": "harvard-university",
+    "width": 106,
+    "height": 26
+  },
+  {
+    "name": "Intel",
+    "logo": "intel",
+    "width": 85,
+    "height": 33
+  },
+  {
+    "name": "Georgia Tech",
+    "logo": "georgia-tech",
+    "width": 112,
+    "height": 20
+  },
+  {
+    "name": "UC Berkeley",
+    "logo": "uc-berkeley",
+    "width": 102,
+    "height": 28
+  },
+  {
+    "name": "Apple",
+    "logo": "apple",
+    "width": 36,
+    "height": 44
+  },
+  {
+    "name": "eBay",
+    "logo": "ebay",
+    "width": 84,
+    "height": 34
+  },
+  {
+    "name": "University of Cambridge",
+    "logo": "university-of-cambridge",
+    "width": 112,
+    "height": 22
+  },
+  {
+    "name": "Allen Institute for AI",
+    "logo": "allen-institute-for-ai",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "ETH Zurich",
+    "logo": "eth-zurich",
+    "width": 112,
+    "height": 18
+  },
+  {
+    "name": "Princeton University",
+    "logo": "princeton-university",
+    "width": 106,
+    "height": 26
+  },
+  {
+    "name": "GSK",
+    "logo": "gsk",
+    "width": 96,
+    "height": 29
+  },
+  {
+    "name": "JetBrains",
+    "logo": "jetbrains",
+    "width": 112,
+    "height": 24
+  },
+  {
+    "name": "University of Washington",
+    "logo": "university-of-washington",
+    "width": 112,
+    "height": 23
+  },
+  {
+    "name": "Adobe",
+    "logo": "adobe",
+    "width": 106,
+    "height": 26
+  },
+  {
+    "name": "Tsinghua University",
+    "logo": "tsinghua-university",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "KAUST",
+    "logo": "kaust",
+    "width": 78,
+    "height": 36
+  },
+  {
+    "name": "Toyota Research Institute",
+    "logo": "toyota-research-institute",
+    "width": 56,
+    "height": 44
+  },
+  {
+    "name": "University of Tokyo",
+    "logo": "university-of-tokyo",
+    "width": 108,
+    "height": 26
+  },
+  {
+    "name": "New York University",
+    "logo": "new-york-university",
+    "width": 90,
+    "height": 31
+  },
+  {
+    "name": "Motional",
+    "logo": "motional",
+    "width": 112,
+    "height": 22
+  },
+  {
+    "name": "Salesforce",
+    "logo": "salesforce",
+    "width": 63,
+    "height": 44
+  },
+  {
+    "name": "Cornell University",
+    "logo": "cornell-university",
+    "width": 112,
+    "height": 14
+  },
+  {
+    "name": "National University of Singapore",
+    "logo": "national-university-of-singapore",
+    "width": 34,
+    "height": 44
+  },
+  {
+    "name": "IEEE",
+    "logo": "ieee",
+    "width": 70,
+    "height": 40
+  },
+  {
+    "name": "EPFL",
+    "logo": "epfl",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "Virginia Tech",
+    "logo": "virginia-tech",
+    "width": 112,
+    "height": 21
+  },
+  {
+    "name": "KU Leuven",
+    "logo": "ku-leuven",
+    "width": 88,
+    "height": 32
+  },
+  {
+    "name": "SIOP",
+    "logo": "siop",
+    "width": 103,
+    "height": 27
+  },
+  {
+    "name": "University of Leeds",
+    "logo": "university-of-leeds",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "Farfetch",
+    "logo": "farfetch",
+    "width": 112,
+    "height": 15
+  },
+  {
+    "name": "University of Victoria",
+    "logo": "university-of-victoria",
+    "width": 87,
+    "height": 32
+  },
+  {
+    "name": "IIT Madras",
+    "logo": "iit-madras",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "Columbia University",
+    "logo": "columbia-university",
+    "width": 34,
+    "height": 44
+  },
+  {
+    "name": "Shanghai AI Laboratory",
+    "logo": "shanghai-ai-laboratory",
+    "width": 112,
+    "height": 12
+  },
+  {
+    "name": "Elizabethtown College",
+    "logo": "elizabethtown-college",
+    "width": 104,
+    "height": 27
+  },
+  {
+    "name": "Wuhan University",
+    "logo": "wuhan-university",
+    "width": 99,
+    "height": 28
+  },
+  {
+    "name": "UC Santa Cruz",
+    "logo": "uc-santa-cruz",
+    "width": 108,
+    "height": 26
+  },
+  {
+    "name": "German Aerospace Center (DLR)",
+    "logo": "german-aerospace-center-dlr",
+    "width": 96,
+    "height": 29
+  },
+  {
+    "name": "Abaka AI",
+    "logo": "abaka-ai",
+    "width": 108,
+    "height": 26
+  },
+  {
+    "name": "University of Catania",
+    "logo": "university-of-catania",
+    "width": 90,
+    "height": 31
+  },
+  {
+    "name": "Roboflow",
+    "logo": "roboflow",
+    "width": 112,
+    "height": 25
+  },
+  {
+    "name": "University of Nottingham",
+    "logo": "university-of-nottingham",
+    "width": 87,
+    "height": 32
+  },
+  {
+    "name": "Sportradar",
+    "logo": "sportradar",
+    "width": 112,
+    "height": 14
+  },
+  {
+    "name": "University of Ottawa",
+    "logo": "university-of-ottawa",
+    "width": 112,
+    "height": 22
+  },
+  {
+    "name": "Universitas Gadjah Mada",
+    "logo": "universitas-gadjah-mada",
+    "width": 99,
+    "height": 28
+  },
+  {
+    "name": "Yale University",
+    "logo": "yale-university",
+    "width": 80,
+    "height": 35
+  },
+  {
+    "name": "Chinese Academy of Sciences",
+    "logo": "chinese-academy-of-sciences",
+    "width": 49,
+    "height": 44
+  },
+  {
+    "name": "UMass Lowell",
+    "logo": "umass-lowell",
+    "width": 36,
+    "height": 44
+  },
+  {
+    "name": "Zhejiang University",
+    "logo": "zhejiang-university",
+    "width": 90,
+    "height": 32
+  },
+  {
+    "name": "UC San Diego",
+    "logo": "uc-san-diego",
+    "width": 112,
+    "height": 21
+  },
+  {
+    "name": "University of Tübingen",
+    "logo": "university-of-tubingen",
+    "width": 104,
+    "height": 27
+  },
+  {
+    "name": "2077AI",
+    "logo": "2077ai",
+    "width": 88,
+    "height": 32
+  },
+  {
+    "name": "University of Bologna",
+    "logo": "university-of-bologna",
+    "width": 112,
+    "height": 16
+  },
+  {
+    "name": "Zalando",
+    "logo": "zalando",
+    "width": 112,
+    "height": 20
+  },
+  {
+    "name": "Cardiff University",
+    "logo": "cardiff-university",
+    "width": 46,
+    "height": 44
+  },
+  {
+    "name": "Argo AI",
+    "logo": "argo-ai",
+    "width": 68,
+    "height": 41
+  },
+  {
+    "name": "University of Waterloo",
+    "logo": "university-of-waterloo",
+    "width": 112,
+    "height": 14
+  },
+  {
+    "name": "Universiti Malaya",
+    "logo": "universiti-malaya",
+    "width": 95,
+    "height": 30
+  },
+  {
+    "name": "Johns Hopkins University",
+    "logo": "johns-hopkins-university",
+    "width": 112,
+    "height": 19
+  },
+  {
+    "name": "Westlake University",
+    "logo": "westlake-university",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "UMass Amherst",
+    "logo": "umass-amherst",
+    "width": 112,
+    "height": 14
+  },
+  {
+    "name": "Fudan University",
+    "logo": "fudan-university",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "UCLA",
+    "logo": "ucla",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "University of Augsburg",
+    "logo": "university-of-augsburg",
+    "width": 112,
+    "height": 19
+  },
+  {
+    "name": "SDG Group",
+    "logo": "sdg-group",
+    "width": 82,
+    "height": 34
+  },
+  {
+    "name": "University of Pisa",
+    "logo": "university-of-pisa",
+    "width": 43,
+    "height": 44
+  },
+  {
+    "name": "Snap",
+    "logo": "snap",
+    "width": 108,
+    "height": 26
+  },
+  {
+    "name": "University of Salford",
+    "logo": "university-of-salford",
+    "width": 66,
+    "height": 42
+  },
+  {
+    "name": "Universidad de los Andes",
+    "logo": "universidad-de-los-andes",
+    "width": 37,
+    "height": 44
+  },
+  {
+    "name": "Vector Institute",
+    "logo": "vector-institute",
+    "width": 47,
+    "height": 44
+  },
+  {
+    "name": "A*STAR",
+    "logo": "a-star",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "Caltech",
+    "logo": "caltech",
+    "width": 108,
+    "height": 26
+  },
+  {
+    "name": "ShanghaiTech University",
+    "logo": "shanghaitech-university",
+    "width": 105,
+    "height": 26
+  },
+  {
+    "name": "University of Maryland",
+    "logo": "university-of-maryland",
+    "width": 112,
+    "height": 22
+  },
+  {
+    "name": "Peking University",
+    "logo": "peking-university",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "Harvard Medical School",
+    "logo": "harvard-medical-school",
+    "width": 36,
+    "height": 44
+  },
+  {
+    "name": "Bauhaus-Universität Weimar",
+    "logo": "bauhaus-universitat-weimar",
+    "width": 69,
+    "height": 40
+  },
+  {
+    "name": "DarwinAI",
+    "logo": "darwinai",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "National Research Council of Italy",
+    "logo": "national-research-council-of-italy",
+    "width": 112,
+    "height": 13
+  },
+  {
+    "name": "WeBank",
+    "logo": "webank",
+    "width": 86,
+    "height": 33
+  },
+  {
+    "name": "University of Sheffield",
+    "logo": "university-of-sheffield",
+    "width": 96,
+    "height": 29
+  },
+  {
+    "name": "University of Sydney",
+    "logo": "university-of-sydney",
+    "width": 90,
+    "height": 31
+  },
+  {
+    "name": "University of British Columbia",
+    "logo": "university-of-british-columbia",
+    "width": 112,
+    "height": 24
+  },
+  {
+    "name": "Nanyang Technological University",
+    "logo": "nanyang-technological-university",
+    "width": 34,
+    "height": 44
+  },
+  {
+    "name": "University of Nebraska–Lincoln",
+    "logo": "university-of-nebraskalincoln",
+    "width": 82,
+    "height": 34
+  },
+  {
+    "name": "University of Macau",
+    "logo": "university-of-macau",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "Northwestern University",
+    "logo": "northwestern-university",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "Technion",
+    "logo": "technion",
+    "width": 30,
+    "height": 44
+  },
+  {
+    "name": "Boston Children's Hospital",
+    "logo": "boston-childrens-hospital",
+    "width": 74,
+    "height": 38
+  },
+  {
+    "name": "TU Darmstadt",
+    "logo": "tu-darmstadt",
+    "width": 84,
+    "height": 34
+  },
+  {
+    "name": "ViTrox",
+    "logo": "vitrox",
+    "width": 110,
+    "height": 26
+  },
+  {
+    "name": "Fraunhofer",
+    "logo": "fraunhofer",
+    "width": 112,
+    "height": 18
+  },
+  {
+    "name": "ByteDance",
+    "logo": "bytedance",
+    "width": 112,
+    "height": 20
+  },
+  {
+    "name": "Lancaster University",
+    "logo": "lancaster-university",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "Macquarie University",
+    "logo": "macquarie-university",
+    "width": 96,
+    "height": 29
+  },
+  {
+    "name": "Simon Fraser University",
+    "logo": "simon-fraser-university",
+    "width": 75,
+    "height": 38
+  },
+  {
+    "name": "National Yang Ming Chiao Tung University",
+    "logo": "national-yang-ming-chiao-tung-university",
+    "width": 106,
+    "height": 26
+  },
+  {
+    "name": "Iowa State University",
+    "logo": "iowa-state-university",
+    "width": 92,
+    "height": 30
+  },
+  {
+    "name": "University of Hong Kong",
+    "logo": "university-of-hong-kong",
+    "width": 112,
+    "height": 22
+  },
+  {
+    "name": "University of Pennsylvania",
+    "logo": "university-of-pennsylvania",
+    "width": 78,
+    "height": 36
+  },
+  {
+    "name": "Tel Aviv University",
+    "logo": "tel-aviv-university",
+    "width": 80,
+    "height": 34
+  },
+  {
+    "name": "MIT Lincoln Laboratory",
+    "logo": "mit-lincoln-laboratory",
+    "width": 112,
+    "height": 12
+  },
+  {
+    "name": "Technical University of Munich",
+    "logo": "technical-university-of-munich",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "DeepSig",
+    "logo": "deepsig",
+    "width": 112,
+    "height": 21
+  },
+  {
+    "name": "Aalborg University",
+    "logo": "aalborg-university",
+    "width": 112,
+    "height": 19
+  },
+  {
+    "name": "Alibaba",
+    "logo": "alibaba",
+    "width": 112,
+    "height": 18
+  },
+  {
+    "name": "University College London",
+    "logo": "university-college-london",
+    "width": 100,
+    "height": 28
+  },
+  {
+    "name": "Queensland University of Technology",
+    "logo": "queensland-university-of-technology",
+    "width": 93,
+    "height": 30
+  },
+  {
+    "name": "University of Toronto",
+    "logo": "university-of-toronto",
+    "width": 88,
+    "height": 32
+  },
+  {
+    "name": "National Tsing Hua University",
+    "logo": "national-tsing-hua-university",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "University of Central Florida",
+    "logo": "university-of-central-florida",
+    "width": 108,
+    "height": 26
+  },
+  {
+    "name": "HKUST",
+    "logo": "hkust",
+    "width": 94,
+    "height": 30
+  },
+  {
+    "name": "University of Michigan",
+    "logo": "university-of-michigan",
+    "width": 112,
+    "height": 22
+  },
+  {
+    "name": "Ariel University",
+    "logo": "ariel-university",
+    "width": 89,
+    "height": 32
+  },
+  {
+    "name": "Oregon State University",
+    "logo": "oregon-state-university",
+    "width": 42,
+    "height": 44
+  },
+  {
+    "name": "University of Stuttgart",
+    "logo": "university-of-stuttgart",
+    "width": 112,
+    "height": 24
+  },
+  {
+    "name": "Computer Vision Center",
+    "logo": "computer-vision-center",
+    "width": 66,
+    "height": 42
+  },
+  {
+    "name": "University of Strasbourg",
+    "logo": "university-of-strasbourg",
+    "width": 86,
+    "height": 32
+  },
+  {
+    "name": "Baidu",
+    "logo": "baidu",
+    "width": 93,
+    "height": 30
+  },
+  {
+    "name": "Imperial College London",
+    "logo": "imperial-college-london",
+    "width": 112,
+    "height": 12
+  },
+  {
+    "name": "Australian National University",
+    "logo": "australian-national-university",
+    "width": 90,
+    "height": 31
+  },
+  {
+    "name": "University of Southern California",
+    "logo": "university-of-southern-california",
+    "width": 112,
+    "height": 19
+  },
+  {
+    "name": "Kobe University",
+    "logo": "kobe-university",
+    "width": 50,
+    "height": 44
+  },
+  {
+    "name": "NC State University",
+    "logo": "nc-state-university",
+    "width": 76,
+    "height": 36
+  },
+  {
+    "name": "Wuhan University of Technology",
+    "logo": "wuhan-university-of-technology",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "University of Illinois Urbana-Champaign",
+    "logo": "university-of-illinois-urbana-champaign",
+    "width": 112,
+    "height": 20
+  },
+  {
+    "name": "Khalifa University",
+    "logo": "khalifa-university",
+    "width": 107,
+    "height": 26
+  },
+  {
+    "name": "University of Colorado Boulder",
+    "logo": "university-of-colorado-boulder",
+    "width": 112,
+    "height": 17
+  },
+  {
+    "name": "University of Freiburg",
+    "logo": "university-of-freiburg",
+    "width": 112,
+    "height": 14
+  },
+  {
+    "name": "Cooperative AI Foundation",
+    "logo": "cooperative-ai-foundation",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "Inria",
+    "logo": "inria",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "Huawei",
+    "logo": "huawei",
+    "width": 112,
+    "height": 20
+  },
+  {
+    "name": "Queen Mary University of London",
+    "logo": "queen-mary-university-of-london",
+    "width": 102,
+    "height": 28
+  },
+  {
+    "name": "University of Adelaide",
+    "logo": "university-of-adelaide",
+    "width": 96,
+    "height": 30
+  },
+  {
+    "name": "Indiana University",
+    "logo": "indiana-university",
+    "width": 112,
+    "height": 17
+  },
+  {
+    "name": "Sejong University",
+    "logo": "sejong-university",
+    "width": 92,
+    "height": 30
+  },
+  {
+    "name": "University of Wisconsin–Madison",
+    "logo": "university-of-wisconsinmadison",
+    "width": 91,
+    "height": 30
+  },
+  {
+    "name": "Hangzhou Dianzi University",
+    "logo": "hangzhou-dianzi-university",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "UC Merced",
+    "logo": "uc-merced",
+    "width": 100,
+    "height": 28
+  },
+  {
+    "name": "MBZUAI",
+    "logo": "mbzuai",
+    "width": 99,
+    "height": 28
+  },
+  {
+    "name": "University of Texas at Austin",
+    "logo": "university-of-texas-at-austin",
+    "width": 100,
+    "height": 28
+  },
+  {
+    "name": "Delft University of Technology",
+    "logo": "delft-university-of-technology",
+    "width": 84,
+    "height": 33
+  },
+  {
+    "name": "Chan Zuckerberg Biohub",
+    "logo": "chan-zuckerberg-biohub",
+    "width": 112,
+    "height": 18
+  },
+  {
+    "name": "CNRS",
+    "logo": "cnrs",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "Mitsubishi Electric Research Laboratories",
+    "logo": "mitsubishi-electric-research-laboratories",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "King's College London",
+    "logo": "kings-college-london",
+    "width": 64,
+    "height": 43
+  },
+  {
+    "name": "Monash University",
+    "logo": "monash-university",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "University of Minnesota",
+    "logo": "university-of-minnesota",
+    "width": 105,
+    "height": 26
+  },
+  {
+    "name": "Seoul National University",
+    "logo": "seoul-national-university",
+    "width": 106,
+    "height": 26
+  },
+  {
+    "name": "Texas A&M University",
+    "logo": "texas-am-university",
+    "width": 54,
+    "height": 44
+  },
+  {
+    "name": "South China University of Technology",
+    "logo": "south-china-university-of-technology",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "UC Riverside",
+    "logo": "uc-riverside",
+    "width": 96,
+    "height": 29
+  },
+  {
+    "name": "INSAIT",
+    "logo": "insait",
+    "width": 72,
+    "height": 39
+  },
+  {
+    "name": "University of Pittsburgh",
+    "logo": "university-of-pittsburgh",
+    "width": 80,
+    "height": 35
+  },
+  {
+    "name": "Vrije Universiteit Amsterdam",
+    "logo": "vrije-universiteit-amsterdam",
+    "width": 106,
+    "height": 26
+  },
+  {
+    "name": "JHU Applied Physics Laboratory",
+    "logo": "jhu-applied-physics-laboratory",
+    "width": 79,
+    "height": 36
+  },
+  {
+    "name": "University of Liège",
+    "logo": "university-of-liege",
+    "width": 81,
+    "height": 34
+  },
+  {
+    "name": "Innoviz",
+    "logo": "innoviz",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "Oxford Brookes University",
+    "logo": "oxford-brookes-university",
+    "width": 84,
+    "height": 34
+  },
+  {
+    "name": "IIIT Hyderabad",
+    "logo": "iiit-hyderabad",
+    "width": 75,
+    "height": 38
+  },
+  {
+    "name": "Brown University",
+    "logo": "brown-university",
+    "width": 112,
+    "height": 20
+  },
+  {
+    "name": "KAIST",
+    "logo": "kaist",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "The Ohio State University",
+    "logo": "the-ohio-state-university",
+    "width": 112,
+    "height": 16
+  },
+  {
+    "name": "Northwestern Polytechnical University",
+    "logo": "northwestern-polytechnical-university",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "UC Irvine",
+    "logo": "uc-irvine",
+    "width": 81,
+    "height": 34
+  },
+  {
+    "name": "Graz University of Technology",
+    "logo": "graz-university-of-technology",
+    "width": 86,
+    "height": 32
+  },
+  {
+    "name": "Penn State",
+    "logo": "penn-state",
+    "width": 112,
+    "height": 16
+  },
+  {
+    "name": "Ghent University",
+    "logo": "ghent-university",
+    "width": 58,
+    "height": 44
+  },
+  {
+    "name": "Dunhuang Academy",
+    "logo": "dunhuang-academy",
+    "width": 110,
+    "height": 26
+  },
+  {
+    "name": "University of Bristol",
+    "logo": "university-of-bristol",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "NCR",
+    "logo": "ncr",
+    "width": 98,
+    "height": 28
+  },
+  {
+    "name": "Mila",
+    "logo": "mila",
+    "width": 98,
+    "height": 29
+  },
+  {
+    "name": "IIIT Delhi",
+    "logo": "iiit-delhi",
+    "width": 76,
+    "height": 37
+  },
+  {
+    "name": "University of Utah",
+    "logo": "university-of-utah",
+    "width": 106,
+    "height": 26
+  },
+  {
+    "name": "BIGAI",
+    "logo": "bigai",
+    "width": 112,
+    "height": 19
+  },
+  {
+    "name": "Boston University",
+    "logo": "boston-university",
+    "width": 79,
+    "height": 36
+  },
+  {
+    "name": "Shanghai Jiao Tong University",
+    "logo": "shanghai-jiao-tong-university",
+    "width": 44,
+    "height": 44
+  },
+  {
+    "name": "UC Santa Barbara",
+    "logo": "uc-santa-barbara",
+    "width": 112,
+    "height": 8
+  },
+  {
+    "name": "Helmholtz Munich",
+    "logo": "helmholtz-munich",
+    "width": 112,
+    "height": 12
+  }
+]

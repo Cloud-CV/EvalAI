@@ -1,0 +1,12 @@
+# Send only what the image copies.
+*
+!webapp/app/
+!webapp/public/
+!webapp/server/
+!webapp/deploy/nginx.conf
+!webapp/package.json
+!webapp/package-lock.json
+!webapp/tsconfig.json
+!webapp/vite.config.ts
+!webapp/react-router.config.ts
+**/.DS_Store

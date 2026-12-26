@@ -158,7 +158,7 @@ def test_images_are_built_from_files_that_exist():
     matrix = jobs["images"]["strategy"]["matrix"]["include"]
     root = WORKFLOW.parents[2]
     for each in matrix:
-        assert (root / "docker/prod" / each["folder"] / "Dockerfile").is_file()
+        assert (root / each["file"]).is_file()
     assert {"backend", "frontend"} < {each["image"] for each in matrix}
 
 

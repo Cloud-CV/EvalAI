@@ -1,0 +1,108 @@
+name: evalai-next
+x-application: &application
+  image: evalai-next-web:local
+  pull_policy: never
+  environment: &env
+    DJANGO_SETTINGS_MODULE: nextweb.local_settings
+    POSTGRES_USER: evalai
+    POSTGRES_PASSWORD_FILE: /run/evalai/db
+    AWS_DEFAULT_REGION: us-east-1
+    AWS_EC2_METADATA_DISABLED: "true"
+    AWS_SQS_ENDPOINT: http://sqs:9324
+    EVALAI_API_SERVER: http://127.0.0.1:${NEXTWEB_SITE_PORT:-5173}
+    NEXTWEB_ORIGIN: http://127.0.0.1:${NEXTWEB_SITE_PORT:-5173}
+    NEXTWEB_STAFF_ORIGIN: http://127.0.0.1:${NEXTWEB_PORT:-8011}
+    SEED_SUBMISSIONS_PER_CHALLENGE: "40"
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs: ["/tmp:rw,noexec,nosuid,size=768m"]
+  volumes:
+    - credentials:/run/evalai:ro
+    - uploads:/code/media
+    - state:/var/lib/nextweb
+    - assets:/code/static
+  networks: [sandbox]
+
+services:
+  keys:
+    image: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+    network_mode: none
+    volumes: [credentials:/run/evalai]
+    command:
+      - python
+      - -c
+      - |
+        import os,secrets,pathlib
+        path=pathlib.Path("/run/evalai/db")
+        if not path.exists():
+            os.umask(0o077)
+            path.write_text(secrets.token_urlsafe(48))
+            os.chown(path, 10001, 10001)
+  db:
+    image: postgres:17.10@sha256:7958605b474b3d264a969cb3a123d6aa00ad1e1fe9da8a69984dabb704d93317
+    environment:
+      POSTGRES_USER: evalai
+      POSTGRES_PASSWORD_FILE: /run/evalai/db
+      POSTGRES_DB: evalai_migration
+    volumes:
+      - credentials:/run/evalai:ro
+      - data:/var/lib/postgresql/data
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d evalai_migration"]
+      interval: 2s
+      retries: 30
+    networks: [sandbox]
+  sqs:
+    image: softwaremill/elasticmq@sha256:f1de391a9b8c18fd3f2ce37b4f7d1b8989857e8a8e18bb01284fff899e69da82
+    networks: [sandbox]
+  django:
+    <<: *application
+    build:
+      context: ../..
+      dockerfile: webapp/runtime/Dockerfile
+      target: release
+    depends_on:
+      db:
+        condition: service_healthy
+      sqs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health/',timeout=3)"]
+      interval: 4s
+      timeout: 5s
+      retries: 50
+  evaluator: &worker
+    <<: *application
+    restart: on-failure
+    command: ["sh", "-c", "export SECRET_KEY=$$(cat /var/lib/nextweb/key) && exec python manage.py local_evaluator"]
+    depends_on:
+      django:
+        condition: service_healthy
+  tasks:
+    <<: *worker
+    command: ["sh", "-c", "export SECRET_KEY=$$(cat /var/lib/nextweb/key) && exec python manage.py local_tasks"]
+  gateway:
+    image: nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    depends_on:
+      django:
+        condition: service_healthy
+    ports: ["127.0.0.1:${NEXTWEB_PORT:-8011}:8000"]
+    volumes:
+      - ./gateway.conf:/etc/nginx/conf.d/default.conf:ro
+      - assets:/code/static:ro
+    networks: [sandbox, edge]
+networks:
+  edge:
+  sandbox:
+    internal: true
+volumes:
+  data:
+  uploads:
+  state:
+  assets:
+  credentials:

@@ -1,0 +1,54 @@
+.run-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+  gap: 14px;
+}
+.run-progress {
+  width: 100%;
+  height: 11px;
+  accent-color: var(--ink);
+}
+.run-input {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    13px/1.6 Mono,
+    monospace;
+  background: var(--soft);
+  padding: 12px;
+  border-radius: 8px;
+  max-height: 200px;
+  overflow: auto;
+}
+.run-note {
+  font-size: 14px;
+  background: var(--paper);
+  padding: 14px 16px;
+  border-radius: 10px;
+  line-height: 1.55;
+}
+.run-tools {
+  overflow: auto;
+  justify-self: start;
+  max-width: 100%;
+}
+.run-tools button {
+  white-space: nowrap;
+}
+.table-wrap td.run-detail {
+  white-space: normal;
+  min-width: 130px;
+  overflow-wrap: anywhere;
+  max-width: 380px;
+}
+@media (max-width: 700px) {
+  .run-tools.switch {
+    display: grid;
+    grid-template-columns: 1fr;
+    border-radius: 18px;
+    width: 100%;
+  }
+  .run-tools.switch button {
+    justify-content: flex-start;
+  }
+}

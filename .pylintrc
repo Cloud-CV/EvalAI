@@ -20,7 +20,7 @@ max-returns=10
 
 [MASTER]
 # Ignore migrations directories
-ignore=migrations
+ignore=migrations,webapp
 # Load plugins
 # pylint.extensions.docparams: Docstring parameter checker
 # pylint.extensions.no_self_use: Check for self usage in methods

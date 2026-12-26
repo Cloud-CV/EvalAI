@@ -1,0 +1,48 @@
+name: evalai-next-contracts
+services:
+  # One for each part of the suite that runs beside the last one (see qa.sh).
+  queue:
+    image: softwaremill/elasticmq@sha256:f1de391a9b8c18fd3f2ce37b4f7d1b8989857e8a8e18bb01284fff899e69da82
+    networks: [sandbox]
+  contracts:
+    image: evalai-next-contracts:local
+    pull_policy: never
+    build:
+      context: ../..
+      dockerfile: webapp/runtime/Dockerfile
+      target: contracts
+    init: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    environment:
+      POSTGRES_USER: evalai
+      POSTGRES_PASSWORD_FILE: /run/evalai/db
+      DJANGO_SETTINGS_MODULE: settings.test
+      DJANGO_SERVER: django
+      DJANGO_SERVER_PORT: '8000'
+      # The upstream queue and logging mocks assert these exact placeholders.
+      AWS_ACCESS_KEY_ID: x
+      AWS_SECRET_ACCESS_KEY: x
+      LIMIT_CONCURRENT_SUBMISSION_PROCESSING: 'True'
+      NEXTWEB_CONTRACTS: '1'
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_SQS_ENDPOINT: http://sqs:9324
+    volumes:
+      - credentials:/run/evalai:ro
+    networks: [sandbox]
+    depends_on:
+      db:
+        condition: service_healthy
+      sqs:
+        condition: service_started
+    # Upstream includes six demonstration cases for unsafe behavior. The browser
+    # suite asserts denial for these cases in nextweb.tests.test_access_boundaries.
+    entrypoint:
+      [
+        'sh',
+        '-c',
+        'export SECRET_KEY=$$(python -c ''import secrets; print(secrets.token_urlsafe(64))''); exec pytest -p no:cacheprovider --reuse-db --ignore=tests/unit/jobs/test_poc_access_control.py -q --tb=short "$$@"',
+        'api-tests',
+      ]
+    command: ['tests']

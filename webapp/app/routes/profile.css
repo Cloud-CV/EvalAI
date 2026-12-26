@@ -1,0 +1,38 @@
+.account-tabs {
+  margin: 22px 0;
+  overflow: auto;
+}
+.account-body {
+  max-width: 860px;
+}
+.account-body form.panel {
+  max-width: 570px;
+}
+.profile-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 30px;
+  margin: 15px 0 25px;
+}
+.profile-fields > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+  padding: 14px 0;
+}
+.profile-fields small {
+  display: block;
+  margin-bottom: 4px;
+}
+@media (max-width: 690px) {
+  .profile-fields {
+    grid-template-columns: 1fr;
+  }
+}
+.masked {
+  font-family: var(--mono, monospace);
+  letter-spacing: 0.05em;
+  padding: 1rem;
+  background: #f5f5f5;
+  border-radius: 10px;
+}

@@ -1,0 +1,141 @@
+.info-page {
+  padding: 62px 0 72px;
+  min-height: 60vh;
+}
+.intro-grid,
+.contact-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr);
+  gap: clamp(32px, 5vw, 88px);
+  align-items: start;
+}
+.intro-grid p {
+  max-width: 620px;
+  margin-top: 20px;
+  line-height: 1.65;
+}
+.intro-grid .art-panel {
+  padding: 20px;
+  background: #fbf6ee;
+  border-radius: 24px;
+  overflow: hidden;
+  align-self: center;
+}
+.art-panel img {
+  width: 100%;
+}
+.info-links,
+.people {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.info-links {
+  margin-top: 52px;
+}
+.info-links > .panel {
+  display: grid;
+  gap: 30px;
+}
+.roster {
+  margin-top: 46px;
+}
+.roster h2,
+.contact-grid h2 {
+  margin-bottom: 18px;
+}
+.people article {
+  align-content: start;
+}
+.people .row.wrap {
+  font-size: 14px;
+}
+.people .avatar {
+  overflow: hidden;
+  width: 49px;
+  height: 49px;
+}
+.people .avatar img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+}
+.involved,
+.contact-grid {
+  margin-top: 32px;
+}
+.involved h2 {
+  margin-top: 20px;
+  font-size: 22px;
+}
+.involved p {
+  margin: 12px 0 25px;
+}
+.questions {
+  margin-top: 34px;
+}
+.info-page details {
+  padding: 18px 0;
+  border-bottom: 1px solid var(--line);
+}
+.info-page summary {
+  font-weight: 550;
+  cursor: pointer;
+  line-height: 1.6;
+}
+.info-page details .content {
+  margin: 15px 0 0;
+}
+.info-page .content a {
+  text-decoration: underline;
+}
+.info-page .content pre,
+.info-page .content code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.policy {
+  max-width: 820px;
+  margin-inline: auto;
+}
+.policy .panel {
+  margin: 28px 0;
+}
+.policy .panel h2 {
+  font-size: 19px;
+}
+.policy .content {
+  margin-top: 34px;
+}
+.policy p:has(> b:first-child) {
+  margin-top: 26px;
+}
+.policy .content li {
+  list-style: disc;
+  margin-left: 20px;
+}
+@media (max-width: 900px) {
+  .people {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 750px) {
+  .intro-grid,
+  .contact-grid,
+  .info-links,
+  .people {
+    grid-template-columns: 1fr;
+  }
+  .info-page {
+    padding: 29px 0 42px;
+  }
+  .contact-grid .panel {
+    grid-row: 1;
+  }
+  .intro-grid .art-panel {
+    max-width: 340px;
+  }
+  .involved .panel {
+    padding: 19px;
+  }
+}

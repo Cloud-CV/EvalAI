@@ -1,0 +1,245 @@
+[
+  {
+    "id": "D01",
+    "title": "Leave team",
+    "to": "/web/teams",
+    "source": "frontend/src/js/controllers/teamsCtrl.js",
+    "line": 251,
+    "related": "R11",
+    "role": "Participant"
+  },
+  {
+    "id": "D02",
+    "title": "Invite teammate",
+    "to": "/web/teams",
+    "source": "frontend/src/js/controllers/teamsCtrl.js",
+    "line": 332,
+    "related": "R11",
+    "role": "Participant"
+  },
+  {
+    "id": "D03",
+    "title": "Edit participant team",
+    "to": "/web/teams",
+    "source": "frontend/src/js/controllers/teamsCtrl.js",
+    "line": 389,
+    "related": "R11",
+    "role": "Participant"
+  },
+  {
+    "id": "D04",
+    "title": "Leave host team",
+    "to": "/web/challenge-host-teams",
+    "source": "frontend/src/js/controllers/challengeHostTeamsCtrl.js",
+    "line": 293,
+    "related": "R14",
+    "role": "Host"
+  },
+  {
+    "id": "D05",
+    "title": "Invite host",
+    "to": "/web/challenge-host-teams",
+    "source": "frontend/src/js/controllers/challengeHostTeamsCtrl.js",
+    "line": 370,
+    "related": "R14",
+    "role": "Host"
+  },
+  {
+    "id": "D06",
+    "title": "Edit host team",
+    "to": "/web/challenge-host-teams",
+    "source": "frontend/src/js/controllers/challengeHostTeamsCtrl.js",
+    "line": 160,
+    "related": "R14",
+    "role": "Host"
+  },
+  {
+    "id": "D07",
+    "title": "API token view",
+    "to": "/web/profile/auth-token",
+    "source": "frontend/src/js/controllers/profileCtrl.js",
+    "line": 132,
+    "related": "R34",
+    "role": "Member"
+  },
+  {
+    "id": "D08",
+    "title": "Edit profile field",
+    "to": "/web/profile/edit-profile",
+    "source": "frontend/src/js/controllers/profileCtrl.js",
+    "line": 238,
+    "related": "R35 R36",
+    "role": "Member"
+  },
+  {
+    "id": "D09",
+    "title": "Accept terms",
+    "to": "/web/challenges/challenge-page/4/participate",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 3130,
+    "related": "R22",
+    "role": "Participant"
+  },
+  {
+    "id": "D10",
+    "title": "Deregister team",
+    "to": "/web/challenges/challenge-page/4/submission",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 3155,
+    "related": "R23",
+    "role": "Participant"
+  },
+  {
+    "id": "D11",
+    "title": "Edit submission details",
+    "to": "/web/challenges/challenge-page/4/my-submission",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2348,
+    "related": "R24",
+    "role": "Participant"
+  },
+  {
+    "id": "D12",
+    "title": "Replace public submission",
+    "to": "/web/challenges/challenge-page/4/my-submission",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2361,
+    "related": "R24",
+    "role": "Participant"
+  },
+  {
+    "id": "D13",
+    "title": "Cancel submission",
+    "to": "/web/challenges/challenge-page/4/my-submission",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2405,
+    "related": "R24 R25",
+    "role": "Participant or host"
+  },
+  {
+    "id": "D14",
+    "title": "Read leaderboard metadata",
+    "to": "/web/challenges/challenge-page/4/leaderboard",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 1252,
+    "related": "R27 R31 R32",
+    "role": "Permitted viewer"
+  },
+  {
+    "id": "D15",
+    "title": "Approve team",
+    "to": "/web/challenges/challenge-page/4/approval_team",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2057,
+    "related": "R26",
+    "role": "Host"
+  },
+  {
+    "id": "D16",
+    "title": "Open or close registration",
+    "to": "/web/challenges/challenge-page/4/manage?panel=access",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 637,
+    "related": "R18",
+    "role": "Host"
+  },
+  {
+    "id": "D17",
+    "title": "Change public visibility",
+    "to": "/web/challenges/challenge-page/4/manage?panel=general",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2940,
+    "related": "R18",
+    "role": "Host"
+  },
+  {
+    "id": "D18",
+    "title": "Rename challenge",
+    "to": "/web/challenges/challenge-page/4/manage?panel=general",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2816,
+    "related": "R18",
+    "role": "Host"
+  },
+  {
+    "id": "D19",
+    "title": "Edit challenge schedule",
+    "to": "/web/challenges/challenge-page/4/manage?panel=general",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2984,
+    "related": "R18",
+    "role": "Host"
+  },
+  {
+    "id": "D20",
+    "title": "Edit tags and domain",
+    "to": "/web/challenges/challenge-page/4/manage?panel=general",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 3040,
+    "related": "R18",
+    "role": "Host"
+  },
+  {
+    "id": "D21",
+    "title": "Edit overview",
+    "to": "/web/challenges/challenge-page/4/manage?panel=content",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2520,
+    "related": "R19",
+    "role": "Host"
+  },
+  {
+    "id": "D22",
+    "title": "Edit evaluation criteria",
+    "to": "/web/challenges/challenge-page/4/manage?panel=content",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2659,
+    "related": "R20",
+    "role": "Host"
+  },
+  {
+    "id": "D23",
+    "title": "Update evaluation script",
+    "to": "/web/challenges/challenge-page/4/manage?panel=evaluation",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2710,
+    "related": "R20",
+    "role": "Host"
+  },
+  {
+    "id": "D24",
+    "title": "Edit terms",
+    "to": "/web/challenges/challenge-page/4/manage?panel=content",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2768,
+    "related": "R20",
+    "role": "Host"
+  },
+  {
+    "id": "D25",
+    "title": "Edit phase",
+    "to": "/web/challenges/challenge-page/4/manage?panel=phases",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2870,
+    "related": "R21",
+    "role": "Host"
+  },
+  {
+    "id": "D26",
+    "title": "Edit submission guidelines",
+    "to": "/web/challenges/challenge-page/4/manage?panel=content",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2609,
+    "related": "R23",
+    "role": "Host"
+  },
+  {
+    "id": "D27",
+    "title": "Delete challenge",
+    "to": "/web/challenges/challenge-page/4/manage?panel=general",
+    "source": "frontend/src/js/controllers/challengeCtrl.js",
+    "line": 2570,
+    "related": "R18",
+    "role": "Host"
+  }
+]

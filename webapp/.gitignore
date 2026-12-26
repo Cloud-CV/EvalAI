@@ -1,0 +1,11 @@
+!package-lock.json
+node_modules/
+build/
+.react-router/
+test-results/
+playwright-report/
+.env*
+!.env.example
+.local/
+coverage/
+*.tsbuildinfo

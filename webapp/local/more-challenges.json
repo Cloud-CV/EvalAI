@@ -1,0 +1,302 @@
+[
+  {
+    "title": "Retail Shelf Product Counting",
+    "domain": "Computer Vision",
+    "tags": ["counting", "retail"],
+    "short": "Count every product on photos of crowded store shelves."
+  },
+  {
+    "title": "Wildfire Smoke Detection",
+    "domain": "Computer Vision",
+    "tags": ["environment", "detection"],
+    "short": "Spot early smoke in hilltop camera images."
+  },
+  {
+    "title": "Hospital Wait Time Prediction",
+    "domain": "Tabular data",
+    "tags": ["health", "regression"],
+    "short": "Estimate waiting times from anonymized arrival records."
+  },
+  {
+    "title": "Wildlife Camera Trap Recognition",
+    "domain": "Computer Vision",
+    "tags": ["animals", "classification"],
+    "short": "Name the animal in photos taken by motion-triggered cameras."
+  },
+  {
+    "title": "Speech Emotion Recognition",
+    "domain": "Audio",
+    "tags": ["speech", "emotion"],
+    "short": "Recognize the speaker’s emotion in short recordings."
+  },
+  {
+    "title": "Protein Stability Prediction",
+    "domain": "Tabular data",
+    "tags": ["biology", "regression"],
+    "short": "Predict how a mutation changes a protein’s stability."
+  },
+  {
+    "title": "Crop Disease Detection",
+    "domain": "Computer Vision",
+    "tags": ["agriculture", "detection"],
+    "short": "Find signs of disease on photographed crop leaves."
+  },
+  {
+    "title": "Bird Call Identification",
+    "domain": "Audio",
+    "tags": ["animals", "classification"],
+    "short": "Name the birds you can hear in field recordings."
+  },
+  {
+    "title": "Chart Question Answering",
+    "domain": "Multimodal",
+    "tags": ["charts", "reasoning"],
+    "short": "Answer questions about bar, line and pie charts."
+  },
+  {
+    "title": "Handwritten Formula Recognition",
+    "domain": "Computer Vision",
+    "tags": ["documents", "recognition"],
+    "short": "Turn photos of handwritten equations into text."
+  },
+  {
+    "title": "Meeting Transcription",
+    "domain": "Audio",
+    "tags": ["speech", "transcription"],
+    "short": "Transcribe meetings with several speakers and background noise."
+  },
+  {
+    "title": "Recipe Image Retrieval",
+    "domain": "Multimodal",
+    "tags": ["retrieval", "food"],
+    "short": "Match photos of finished dishes to their recipes."
+  },
+  {
+    "title": "Satellite Building Footprints",
+    "domain": "Computer Vision",
+    "tags": ["satellite", "segmentation"],
+    "short": "Outline each building visible in satellite images."
+  },
+  {
+    "title": "Music Genre Tagging",
+    "domain": "Audio",
+    "tags": ["music", "classification"],
+    "short": "Assign one or more genres to short pieces of music."
+  },
+  {
+    "title": "Image Captioning for Accessibility",
+    "domain": "Multimodal",
+    "tags": ["captions", "accessibility"],
+    "short": "Describe photos clearly for people who are blind."
+  },
+  {
+    "title": "Night Driving Pedestrian Detection",
+    "domain": "Computer Vision",
+    "tags": ["driving", "detection"],
+    "short": "Find people near the road in low-light street images."
+  },
+  {
+    "title": "Speaker Verification",
+    "domain": "Audio",
+    "tags": ["speech", "identity"],
+    "short": "Decide whether two recordings come from the same person."
+  },
+  {
+    "title": "Instruction Following in Virtual Homes",
+    "domain": "Multimodal",
+    "tags": ["navigation", "language"],
+    "short": "Guide a virtual agent through a home with written directions."
+  },
+  {
+    "title": "Industrial Surface Defects",
+    "domain": "Computer Vision",
+    "tags": ["inspection", "detection"],
+    "short": "Locate scratches and dents on manufactured parts."
+  },
+  {
+    "title": "Environmental Sound Detection",
+    "domain": "Audio",
+    "tags": ["events", "detection"],
+    "short": "Mark when sounds such as sirens and rain start and stop."
+  },
+  {
+    "title": "Video Moment Retrieval",
+    "domain": "Multimodal",
+    "tags": ["video", "retrieval"],
+    "short": "Find the part of a video that matches a sentence."
+  },
+  {
+    "title": "Sign Language Word Recognition",
+    "domain": "Computer Vision",
+    "tags": ["video", "language"],
+    "short": "Recognize single signs in short video clips."
+  },
+  {
+    "title": "Low-Resource Speech Recognition",
+    "domain": "Audio",
+    "tags": ["speech", "languages"],
+    "short": "Transcribe languages that have little training data."
+  },
+  {
+    "title": "Visual Fact Checking",
+    "domain": "Multimodal",
+    "tags": ["reasoning", "verification"],
+    "short": "Check whether an image supports a written claim."
+  },
+  {
+    "title": "Medical Scan Lesion Segmentation",
+    "domain": "Computer Vision",
+    "tags": ["medical", "segmentation"],
+    "short": "Mark lesions in anonymized example scans."
+  },
+  {
+    "title": "Machine Fault Detection by Sound",
+    "domain": "Audio",
+    "tags": ["inspection", "anomalies"],
+    "short": "Detect faulty machines from recordings of their sound."
+  },
+  {
+    "title": "Science Diagram Understanding",
+    "domain": "Multimodal",
+    "tags": ["diagrams", "reasoning"],
+    "short": "Answer school science questions that need a diagram."
+  },
+  {
+    "title": "Indoor Depth Estimation",
+    "domain": "Computer Vision",
+    "tags": ["depth", "3D"],
+    "short": "Estimate the distance to every pixel in a room photo."
+  },
+  {
+    "title": "Household Energy Forecasting",
+    "domain": "Tabular data",
+    "tags": ["energy", "forecasting"],
+    "short": "Forecast tomorrow’s electricity use for each household."
+  },
+  {
+    "title": "Audio-Visual Event Localization",
+    "domain": "Multimodal",
+    "tags": ["video", "audio"],
+    "short": "Find when an event is both visible and audible."
+  },
+  {
+    "title": "Object Tracking in Crowds",
+    "domain": "Computer Vision",
+    "tags": ["tracking", "video"],
+    "short": "Follow each person through a busy video without swapping identities."
+  },
+  {
+    "title": "Bike Share Demand Prediction",
+    "domain": "Tabular data",
+    "tags": ["transport", "forecasting"],
+    "short": "Predict how many bikes each station needs every hour."
+  },
+  {
+    "title": "Product Search with Text and Images",
+    "domain": "Multimodal",
+    "tags": ["retrieval", "retail"],
+    "short": "Find a product from a photo and a requested change."
+  },
+  {
+    "title": "Aerial Vehicle Counting",
+    "domain": "Computer Vision",
+    "tags": ["counting", "aerial"],
+    "short": "Count cars and trucks in photos taken from the air."
+  },
+  {
+    "title": "Flight Delay Prediction",
+    "domain": "Tabular data",
+    "tags": ["transport", "classification"],
+    "short": "Predict delays from schedules and weather records."
+  },
+  {
+    "title": "Receipt Understanding",
+    "domain": "Multimodal",
+    "tags": ["documents", "extraction"],
+    "short": "Read the shop, date, items and total from a receipt."
+  },
+  {
+    "title": "Historical Map Digitization",
+    "domain": "Computer Vision",
+    "tags": ["documents", "maps"],
+    "short": "Extract roads and place names from scanned maps."
+  },
+  {
+    "title": "River Level Forecasting",
+    "domain": "Tabular data",
+    "tags": ["environment", "forecasting"],
+    "short": "Forecast river levels for the next three days."
+  },
+  {
+    "title": "Screen Interface Navigation",
+    "domain": "Multimodal",
+    "tags": ["agents", "interfaces"],
+    "short": "Choose the next tap needed to finish a task in an app."
+  },
+  {
+    "title": "Hand Pose Estimation",
+    "domain": "Computer Vision",
+    "tags": ["pose", "3D"],
+    "short": "Predict the position of every hand joint in a single image."
+  },
+  {
+    "title": "Air Quality Prediction",
+    "domain": "Tabular data",
+    "tags": ["environment", "regression"],
+    "short": "Estimate pollution from weather and traffic measurements."
+  },
+  {
+    "title": "Comic Story Ordering",
+    "domain": "Multimodal",
+    "tags": ["reasoning", "stories"],
+    "short": "Put mixed-up comic panels back in the right order."
+  },
+  {
+    "title": "Image Quality Assessment",
+    "domain": "Computer Vision",
+    "tags": ["quality", "regression"],
+    "short": "Predict how people rate the quality of a photo."
+  },
+  {
+    "title": "House Price Estimation",
+    "domain": "Tabular data",
+    "tags": ["regression", "housing"],
+    "short": "Estimate sale prices from the details of each home."
+  },
+  {
+    "title": "Remote Sensing Question Answering",
+    "domain": "Multimodal",
+    "tags": ["satellite", "reasoning"],
+    "short": "Answer questions about land and buildings seen from space."
+  },
+  {
+    "title": "Reef Species Identification",
+    "domain": "Computer Vision",
+    "tags": ["animals", "underwater"],
+    "short": "Identify fish and coral in underwater photos."
+  },
+  {
+    "title": "Equipment Failure Forecasting",
+    "domain": "Tabular data",
+    "tags": ["maintenance", "forecasting"],
+    "short": "Predict which machines will need repairs this month."
+  },
+  {
+    "title": "Robot Task Planning",
+    "domain": "Multimodal",
+    "tags": ["robotics", "planning"],
+    "short": "Plan the steps a home robot needs to complete a request."
+  },
+  {
+    "title": "Panorama Room Layout",
+    "domain": "Computer Vision",
+    "tags": ["3D", "layout"],
+    "short": "Recover walls, doors and windows from one panorama."
+  },
+  {
+    "title": "Student Course Completion",
+    "domain": "Tabular data",
+    "tags": ["education", "classification"],
+    "short": "Predict who may need support to complete an online course."
+  }
+]

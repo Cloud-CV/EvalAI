@@ -1,0 +1,5 @@
+You requested a password reset for {{ user.get_username }} on EvalAI.
+
+{{ protocol }}://{{ domain }}{% url 'password_reset_confirm' uidb64=uid token=token %}
+
+If you didn’t request this change, ignore this email. Your password will stay the same.

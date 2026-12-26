@@ -1,0 +1,34 @@
+# The installed site keeps the Django application inside Docker.
+# Only the staff site, static staff assets and the health endpoint use port 8011.
+services:
+  gateway:
+    volumes:
+      - ./staff-only.conf:/etc/nginx/location.d/staff-only.conf:ro
+  web:
+    build:
+      context: ..
+      dockerfile: runtime/Web.Dockerfile
+    image: evalai-next-browser:local
+    pull_policy: never
+    environment:
+      WEB_ORIGIN: 'http://127.0.0.1:${NEXTWEB_SITE_PORT:-5173}'
+    ports: ['127.0.0.1:${NEXTWEB_SITE_PORT:-5173}:5173']
+    networks: [sandbox, edge]
+    init: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    depends_on:
+      django:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "const http=require('node:http');http.get('http://127.0.0.1:5173/api/health/',{headers:{host:new URL(process.env.WEB_ORIGIN).host,'x-evalai-request':'web'}},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1));",
+        ]
+      interval: 10s
+      timeout: 4s
+      retries: 6

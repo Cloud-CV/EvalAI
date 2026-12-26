@@ -218,12 +218,12 @@ jobs:
     strategy:
       matrix:
         include:
-          - {image: backend, folder: django}
-          - {image: frontend, folder: nodejs}
-          - {image: worker-py3.7, folder: worker_py3_7}
-          - {image: worker-py3.8, folder: worker_py3_8}
-          - {image: worker-py3.9, folder: worker_py3_9}
-          - {image: code-upload-worker, folder: code-upload-worker}
+          - {image: backend, file: webapp/runtime/Dockerfile}
+          - {image: frontend, file: webapp/deploy/Web.Dockerfile}
+          - {image: worker-py3.7, file: docker/prod/worker_py3_7/Dockerfile}
+          - {image: worker-py3.8, file: docker/prod/worker_py3_8/Dockerfile}
+          - {image: worker-py3.9, file: docker/prod/worker_py3_9/Dockerfile}
+          - {image: code-upload-worker, file: docker/prod/code-upload-worker/Dockerfile}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -240,9 +240,9 @@ jobs:
 
       - name: Build
         env:
-          FOLDER: ${{ matrix.folder }}
+          FILE: ${{ matrix.file }}
         run: |
-          docker build --file "docker/prod/$FOLDER/Dockerfile" --tag release \
+          docker build --file "$FILE" --tag release \
             --build-arg "NODE_ENV=$SITE" --build-arg "EVALAI_GIT_REVISION=$GITHUB_SHA" .
 
       - name: Sign in to AWS
