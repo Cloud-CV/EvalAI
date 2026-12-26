@@ -1,6 +1,7 @@
 """Run EvalAI's original API regression tests in a separate test container only."""
 
 import os
+from pathlib import Path
 
 from nextweb import local_settings as modern
 from nextweb.local_settings import *  # noqa: F403
@@ -30,6 +31,13 @@ MEDIAFILES_LOCATION = "media"
 # immediate credential revocation signal are exercised in nextweb.tests.
 INSTALLED_APPS = [
     a for a in modern.INSTALLED_APPS if not a.startswith("nextweb.")
+]
+# The browser app is left out above, but its account emails are still in use.
+TEMPLATES = [
+    {
+        **modern.TEMPLATES[0],
+        "DIRS": [Path(modern.__file__).parent / "templates"],
+    }
 ]
 SLACK_WEB_HOOK_URL = "https://slack.example.invalid/webhook"
 APPROVAL_WEBHOOK_URL = "https://approvals.example.invalid/webhook"

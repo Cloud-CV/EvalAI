@@ -314,6 +314,7 @@ function Contact() {
                   autoComplete="name"
                   defaultValue={user.data?.username ?? ''}
                   readOnly={!!user.data}
+                  aria-describedby={user.data ? 'contact-account' : undefined}
                 />
               </label>
               <label>
@@ -326,8 +327,12 @@ function Contact() {
                   autoComplete="email"
                   defaultValue={user.data?.email ?? ''}
                   readOnly={!!user.data}
+                  aria-describedby={user.data ? 'contact-account' : undefined}
                 />
               </label>
+              {user.data && (
+                <small id="contact-account">Your name and email come from your account.</small>
+              )}
               <label>
                 Message
                 <textarea

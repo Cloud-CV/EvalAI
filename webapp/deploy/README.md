@@ -25,5 +25,4 @@ Push `master` to `staging` again. That needs `--force-with-lease`, because `stag
 ## Not covered
 
 - Production. Its settings, addresses and session storage are not ready: sessions live in the web server’s memory, so a restart signs everyone out.
-- Scoring a submission on staging has not been tried with this version.
 - “Evaluation runs” and “Announcements” work only on a local site, so a server hides them.

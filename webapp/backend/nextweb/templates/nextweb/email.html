@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="supported-color-schemes" content="light" />
+    <title>{{ heading }}</title>
+  </head>
+  <body style="margin: 0; padding: 0; background-color: #fbf6ef; -webkit-text-size-adjust: 100%">
+    <div style="display: none; max-height: 0; overflow: hidden; opacity: 0">{{ lines|last }}</div>
+    <table
+      role="presentation"
+      width="100%"
+      cellpadding="0"
+      cellspacing="0"
+      border="0"
+      bgcolor="#fbf6ef"
+      style="background-color: #fbf6ef"
+    >
+      <tr>
+        <td align="center" style="padding: 36px 16px">
+          <table
+            role="presentation"
+            width="100%"
+            cellpadding="0"
+            cellspacing="0"
+            border="0"
+            style="
+              max-width: 560px;
+              font-family: Geist, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+              color: #202124;
+              text-align: left;
+            "
+          >
+            <tr>
+              <td
+                bgcolor="#ffffff"
+                style="
+                  background-color: #ffffff;
+                  border: 1px solid #efe6da;
+                  border-radius: 20px;
+                  padding: 36px 36px 34px;
+                "
+              >
+                <a href="{{ origin }}" style="text-decoration: none"
+                  ><img
+                    src="cid:evalai-logo"
+                    width="112"
+                    height="29"
+                    alt="EvalAI"
+                    style="
+                      display: block;
+                      border: 0;
+                      color: #202124;
+                      font-size: 22px;
+                      font-weight: 600;
+                    "
+                /></a>
+                <h1
+                  style="
+                    margin: 30px 0 16px;
+                    font-size: 28px;
+                    line-height: 34px;
+                    font-weight: 600;
+                    letter-spacing: -0.6px;
+                    color: #202124;
+                  "
+                >
+                  {{ heading }}<span style="color: #ff7e23">.</span>
+                </h1>
+                {% for line in lines %}
+                <p style="margin: 0 0 12px; font-size: 16px; line-height: 25px; color: #3c4149">
+                  {{ line }}
+                </p>
+                {% endfor %}
+                <table
+                  role="presentation"
+                  cellpadding="0"
+                  cellspacing="0"
+                  border="0"
+                  style="margin: 24px 0 26px"
+                >
+                  <tr>
+                    <td bgcolor="#202124" style="background-color: #202124; border-radius: 30px">
+                      <a
+                        href="{{ link }}"
+                        style="
+                          display: inline-block;
+                          padding: 13px 26px;
+                          font-size: 16px;
+                          line-height: 22px;
+                          font-weight: 600;
+                          color: #ffffff;
+                          text-decoration: none;
+                          border-radius: 30px;
+                        "
+                        >{{ action }}</a
+                      >
+                    </td>
+                  </tr>
+                </table>
+                <p style="margin: 0 0 18px; font-size: 14px; line-height: 21px; color: #565e69">
+                  {{ note }}
+                </p>
+                <p
+                  style="
+                    margin: 0;
+                    padding-top: 18px;
+                    border-top: 1px solid #efe6da;
+                    font-size: 13px;
+                    line-height: 20px;
+                    color: #565e69;
+                  "
+                >
+                  If the button doesn’t work, open this link:<br /><a
+                    href="{{ link }}"
+                    style="color: #a54509; word-break: break-all"
+                    >{{ link }}</a
+                  >
+                </p>
+              </td>
+            </tr>
+            <tr>
+              <td
+                align="center"
+                style="
+                  padding: 20px 16px 0;
+                  font-size: 13px;
+                  line-height: 20px;
+                  color: #565e69;
+                  text-align: center;
+                "
+              >
+                EvalAI, the open source platform for evaluating AI<br />
+                <a href="{{ origin }}" style="color: #565e69">{{ site }}</a> &nbsp;·&nbsp;
+                <a href="mailto:team@eval.ai" style="color: #565e69">team@eval.ai</a>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

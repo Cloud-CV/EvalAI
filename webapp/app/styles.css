@@ -288,6 +288,130 @@ textarea {
 textarea {
   resize: vertical;
 }
+input:read-only:not([type='checkbox'], [type='radio'], [type='file'], :disabled) {
+  background: var(--soft);
+  border-color: var(--line);
+  color: var(--muted);
+  cursor: default;
+}
+/* The browser's own dropdown, drawn like the rest of the site. Browsers that
+   cannot do this yet show their usual one. */
+@supports (appearance: base-select) {
+  select,
+  ::picker(select) {
+    appearance: base-select;
+  }
+  select {
+    position: relative;
+    display: block;
+    padding-right: 38px;
+    overflow: hidden;
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      border-color 0.16s,
+      background-color 0.16s;
+  }
+  select:enabled:hover,
+  select:open {
+    border-color: #8d95a0;
+  }
+  select:open {
+    outline: none;
+  }
+  select:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+  select::picker-icon {
+    content: '';
+    position: absolute;
+    right: var(--arrow, 14px);
+    top: calc(50% - 6px);
+    width: 7px;
+    height: 7px;
+    border: solid currentcolor;
+    border-width: 0 1.6px 1.6px 0;
+    rotate: 45deg;
+    transition:
+      rotate 0.2s ease,
+      translate 0.2s ease;
+  }
+  select:open::picker-icon {
+    rotate: 225deg;
+    translate: 0 4px;
+  }
+  ::picker(select) {
+    box-sizing: border-box;
+    min-width: max(anchor-size(self-inline), 150px);
+    max-width: min(420px, 92vw);
+    max-height: 320px;
+    margin-block: 6px;
+    padding: 6px;
+    /* Open downwards unless there is no room. */
+    position-try-order: normal;
+    color: var(--ink);
+    background: white;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow:
+      0 14px 34px rgb(32 33 36 / 13%),
+      0 2px 6px rgb(32 33 36 / 6%);
+    opacity: 0;
+    translate: 0 -6px;
+    transition:
+      opacity 0.16s ease,
+      translate 0.16s ease,
+      display 0.16s allow-discrete,
+      overlay 0.16s allow-discrete;
+  }
+  select:open::picker(select) {
+    opacity: 1;
+    translate: 0 0;
+  }
+  @starting-style {
+    select:open::picker(select) {
+      opacity: 0;
+      translate: 0 -6px;
+    }
+  }
+  option {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-height: 38px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    font-size: 14px;
+    font-weight: 450;
+    line-height: 1.35;
+    white-space: normal;
+    cursor: pointer;
+    transition: background-color 0.12s;
+  }
+  option:hover,
+  option:focus-visible {
+    background: var(--soft);
+    outline: none;
+  }
+  option:checked {
+    background: var(--paper);
+    font-weight: 570;
+  }
+  option::checkmark {
+    content: '';
+    order: 1;
+    flex: none;
+    width: 6px;
+    height: 11px;
+    margin: 0 3px 3px auto;
+    border: solid var(--orange);
+    border-width: 0 2px 2px 0;
+    rotate: 45deg;
+  }
+}
 label {
   display: grid;
   gap: 6px;
@@ -568,7 +692,7 @@ pre {
 }
 .filters label select {
   max-width: min(255px, 100%);
-  padding: 8px 12px;
+  padding: 8px 34px 8px 12px;
   font-size: 14px;
 }
 .sub-tools {

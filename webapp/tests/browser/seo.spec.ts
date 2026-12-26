@@ -40,12 +40,13 @@ test('missing pages return 404, private pages stay out of search, and old addres
 }) => {
   for (const path of [
     '/no-such-page',
+    '/migration',
     base + '/no-such-tab',
     base + '/leaderboard/999999',
     '/web/challenges/challenge-page/999999/overview',
   ])
     expect((await request.get(path)).status(), path).toBe(404);
-  for (const path of ['/auth/login', '/web/dashboard', base + '/submission', '/migration']) {
+  for (const path of ['/auth/login', '/web/dashboard', base + '/submission']) {
     const response = await request.get(path);
     expect(response.headers()['x-robots-tag'], path).toBe('noindex');
     // A form must not be usable before its script can keep it out of the address.

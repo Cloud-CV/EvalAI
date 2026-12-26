@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-const image = 'https://eval.ai/dist/images/powered-by-evalai.svg';
+// This website serves the image. The address works once the website is on eval.ai.
+const image = 'https://eval.ai/powered-by-evalai.svg';
 const project = 'https://github.com/Cloud-CV/EvalAI';
 const code = {
   Markdown: '[![Powered by EvalAI](' + image + ')](' + project + ')',
   HTML: '<a href="' + project + '"><img src="' + image + '" alt="Powered by EvalAI"></a>',
 };
-export function Badge({ canShare }: { canShare: boolean }) {
+// Only challenge hosts see this.
+export function Badge() {
   const [open, toggle] = useState(false);
   const copy = useMutation({
     mutationFn: async (type: keyof typeof code) => {
@@ -25,20 +27,18 @@ export function Badge({ canShare }: { canShare: boolean }) {
         >
           <img src="/powered-by-evalai.svg" alt="Powered by EvalAI" width="136" height="24" />
         </a>
-        {canShare && (
-          <button
-            className="link"
-            aria-expanded={open}
-            onClick={() => {
-              copy.reset();
-              toggle(!open);
-            }}
-          >
-            {open ? 'Hide badge code' : 'Get badge'}
-          </button>
-        )}
+        <button
+          className="link"
+          aria-expanded={open}
+          onClick={() => {
+            copy.reset();
+            toggle(!open);
+          }}
+        >
+          {open ? 'Hide badge code' : 'Get badge'}
+        </button>
       </div>
-      {canShare && open && (
+      {open && (
         <>
           <p>Add the badge to your challenge README or website.</p>
           <div className="row wrap">

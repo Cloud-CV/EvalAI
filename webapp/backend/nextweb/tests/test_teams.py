@@ -135,12 +135,4 @@ class TeamContracts(ChallengeCase):
                 ).status_code,
                 403,
             )
-            self.assertEqual(
-                self.client.post(
-                    f"/api/next/teams/{self.organizer.pk}/create/",
-                    {"mode": "draft"},
-                    format="json",
-                ).status_code,
-                403,
-            )
         self.assertFalse(self.challenge.approved_participant_teams.exists())

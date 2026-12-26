@@ -1,0 +1,12 @@
+{% autoescape off %}{{ heading }}
+
+{% for line in lines %}{{ line }}
+
+{% endfor %}{{ action }}:
+{{ link }}
+
+{{ note }}
+
+EvalAI
+{{ origin }}
+{% endautoescape %}

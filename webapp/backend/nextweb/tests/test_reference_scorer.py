@@ -2,9 +2,10 @@
 
 import json
 
-from challenges.models import Challenge, ChallengePhase, LeaderboardData
+from challenges.models import ChallengePhase, LeaderboardData
 from django.core.files.uploadedfile import SimpleUploadedFile
 from jobs.models import Submission
+from local.draft import make_draft
 
 from nextweb.runs import process_one
 from nextweb.sample import evaluate_message
@@ -16,19 +17,11 @@ class MatchingLines(ChallengeCase):
     def setUp(self):
         super().setUp()
         self.client.force_authenticate(self.host)
-        self.endpoint = f"/api/next/teams/{self.organizer.pk}/create/"
-        self.data = {
-            "title": "Count matching lines",
-            "start_date": self.start.isoformat(),
-            "end_date": self.end.isoformat(),
-            "domain": "CV",
-            "local_evaluator": "lines",
-        }
 
     def draft(self):
-        created = self.client.post(self.endpoint, self.data, format="json")
-        self.assertEqual(created.status_code, 201, created.data)
-        self.challenge = Challenge.objects.get(pk=created.data["id"])
+        self.challenge = make_draft(
+            self.organizer, "Count matching lines", "lines"
+        )
         self.team = self.challenge.participant_teams.get(created_by=self.host)
         self.member = self.host
         self.phase, self.final = ChallengePhase.objects.filter(
@@ -83,13 +76,7 @@ class MatchingLines(ChallengeCase):
         self.assertEqual(queued.status_code, 201, queued.data)
         return self.queue_url + str(queued.data["id"]) + "/"
 
-    def test_explicit_choice_only_and_private_annotations(self):
-        invalid = self.client.post(
-            self.endpoint,
-            {**self.data, "local_evaluator": "other"},
-            format="json",
-        )
-        self.assertEqual(invalid.status_code, 400)
+    def test_annotations_stay_private(self):
         self.draft()
         host_settings = self.client.get(self.url + "settings/").data
         self.assertEqual(host_settings["local_evaluator"], "lines")

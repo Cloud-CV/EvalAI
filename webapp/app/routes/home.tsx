@@ -294,7 +294,6 @@ export function Footer() {
       ))}
       <div className="between">
         <small>© {new Date().getFullYear()} EvalAI · CloudCV</small>
-        <Link to="/migration">Feature coverage</Link>
         <Link to="/privacy-policy">Privacy & cookies</Link>
       </div>
     </footer>

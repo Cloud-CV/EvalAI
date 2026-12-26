@@ -21,6 +21,20 @@ class AccountFlow(APITestCase):
         self.assertIsNotNone(link, "Expected an email link to the web app")
         return link.groups()
 
+    def assertThemed(self, subject, username):
+        """Both versions have the same link, and the logo is inside the email."""
+        message = mail.outbox[-1]
+        self.assertEqual(message.subject, subject)
+        ((page, kind),) = message.alternatives
+        self.assertEqual(kind, "text/html")
+        self.assertIn(f"Hi {username},", page)
+        link = re.search(r"http\S+/auth/api/\S+", message.body).group()
+        self.assertEqual(page.count(f'href="{link}"'), 2)
+        parts = message.message()
+        self.assertEqual(parts.get_content_type(), "multipart/related")
+        self.assertIn("<evalai-logo>", parts.as_string())
+        self.assertIn("cid:evalai-logo", page)
+
     def test_create_verify_recover_and_change_password(self):
         email = "new-member@example.test"
         old = token_urlsafe(16)
@@ -36,6 +50,7 @@ class AccountFlow(APITestCase):
         )
         self.assertEqual(result.status_code, 201, result.data)
         self.assertEqual(len(mail.outbox), 1)
+        self.assertThemed("Confirm your email address for EvalAI", "sunset")
         (key,) = self.link(
             r"auth/registration/account-confirm-email/([A-Za-z0-9_:-]+)"
         )
@@ -67,6 +82,7 @@ class AccountFlow(APITestCase):
         )
         self.assertEqual(result.data, unknown.data)
         self.assertEqual(len(mail.outbox), 2)
+        self.assertThemed("Reset your EvalAI password", "sunset")
         uid, token = self.link(r"password/reset/confirm/([\w-]+)/([\w-]+)")
         payload = {
             "uid": uid,

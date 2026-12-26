@@ -1,6 +1,6 @@
 # EvalAI migration
 
-The first comparison point was EvalAI at bab82cb867029224d5c74149202eb10884373b62, including the local badge work. The application now follows 3ac510a9 and also builds on 3e21ea2d. All application changes belong in webapp. Use real Django data and the original controllers, serializers, models, templates and tests to resolve behavior. The approved interactive walkthrough supplies the design. It must never be loaded as application code or used as a source of runtime results.
+The first comparison point was EvalAI at bab82cb867029224d5c74149202eb10884373b62. The application now follows 3ac510a9 and also builds on 3e21ea2d. All application changes belong in webapp. Use real Django data and the original controllers, serializers, models, templates and tests to resolve behavior. The approved interactive walkthrough supplies the design. It must never be loaded as application code or used as a source of runtime results.
 
 ## User acceptance criteria
 
@@ -9,7 +9,7 @@ The first comparison point was EvalAI at bab82cb867029224d5c74149202eb10884373b6
 - Retain the original EvalAI images and logo, Geist and Geist Mono, the mountain graphic, cross-period search, moving partners and community quotes, featured challenges, host citation, calls to action and footer. Put metrics and partner logos before How it works. Keep the landing page free of key dates and a leaderboard preview.
 - Land on Challenges after sign-in unless an intended destination was supplied. Verify registration closure in Participate, including the experience for already-registered teams. Remember explicit cookie choices between visits.
 - Include the six approved additions. Support search with saved and joined filters, discussions, phase reruns, announcements, final evaluation and launch rehearsal.
-- Provide an accessible feature list with review evidence and identify differences, limits and unverified external actions. Do not equate an interface implementation with live service parity or security certification.
+- Identify differences, limits and unverified external actions. Do not equate an interface implementation with live service parity or security certification.
 
 ## Verification boundaries
 

@@ -7,7 +7,6 @@ import {
   ArrowUpDown,
   CheckCircle2,
   Columns3,
-  Download,
   Link2,
   RefreshCw,
 } from 'lucide-react';
@@ -23,7 +22,6 @@ import {
   type SortKey,
 } from '../lib/ranking';
 import { instant } from '../lib/model';
-import { download, spreadsheet } from '../lib/files';
 import { Content } from '../ui/content';
 import { Away, Dialog, Failure, Loading, Empty } from '../ui/common';
 import './leaderboard.css';
@@ -313,40 +311,6 @@ function RankTable({ split, metric, data }: { split: Split; metric: string; data
       preventScrollReset: true,
     });
   }
-  function exportResults() {
-    const fields = [
-      'Rank',
-      'Team',
-      'Method',
-      'Team URL',
-      'Visibility',
-      'Verified',
-      'Baseline',
-      ...visible.map((t) => t.name),
-      ...(split.show_execution_time ? ['Seconds'] : []),
-      'Submitted (UTC)',
-      ...(metadata ? ['Details'] : []),
-    ];
-    download(
-      'evalai-' + split.id + '.csv',
-      spreadsheet([
-        fields,
-        ...rows.map((r) => [
-          r.rank,
-          r.team,
-          r.method,
-          r.team_url,
-          r.public ? 'Public' : 'Private',
-          r.verified,
-          r.baseline,
-          ...visible.map((t) => score(r, t.index)),
-          ...(split.show_execution_time ? [r.seconds] : []),
-          r.submitted,
-          ...(metadata ? [JSON.stringify(r.metadata)] : []),
-        ]),
-      ]),
-    );
-  }
   const header = (key: SortKey, label: string, caption: ReactNode) => (
     <SortHeader key={typeof key + key} field={key} label={label} sort={sort} choose={choose}>
       {caption}
@@ -365,18 +329,12 @@ function RankTable({ split, metric, data }: { split: Split; metric: string; data
             query(e.target.value);
           }}
         />
-        <div className="row wrap">
-          {labels.length > 1 && (
-            <button className="btn small" onClick={() => menu(true)}>
-              <Columns3 size={16} />
-              Metrics
-            </button>
-          )}
-          <button className="btn small" disabled={!rows.length} onClick={exportResults}>
-            <Download size={16} />
-            CSV
+        {labels.length > 1 && (
+          <button className="btn small" onClick={() => menu(true)}>
+            <Columns3 size={16} />
+            Metrics
           </button>
-        </div>
+        )}
       </div>
       {rows.length ? (
         <div className="table-wrap">

@@ -111,12 +111,7 @@ if (dev) {
         objectSrc: ["'none'"],
         frameAncestors: ["'none'"],
         imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-        connectSrc: [
-          "'self'",
-          'https://raw.githubusercontent.com',
-          'https://storage.googleapis.com',
-          ...reporting.policy.connect,
-        ],
+        connectSrc: ["'self'", ...reporting.policy.connect],
         styleSrc: ["'self'", "'unsafe-inline'"],
         fontSrc: ["'self'", 'data:'],
         upgradeInsecureRequests: null,
@@ -124,6 +119,11 @@ if (dev) {
     }),
   );
   app.use('/assets', express.static(resolve(folder, 'assets'), { immutable: true, maxAge: '1y' }));
+  // Hosts show the badge on their own websites.
+  app.use('/powered-by-evalai.svg', (_req, res, next) => {
+    res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+    next();
+  });
   app.use(express.static(folder, { index: false, redirect: false }));
   const render = pages(async () => build);
   app.get('/{*path}', (req, res, next) => {

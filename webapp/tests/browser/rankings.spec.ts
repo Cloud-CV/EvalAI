@@ -6,6 +6,7 @@ test('a member can change ranking metrics, inspect uncertainty and preserve rank
 }) => {
   await signIn(page, 'participant_1', base);
   await expect(page.getByRole('button', { name: 'Include private entries' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'CSV' })).toHaveCount(0);
   const combo = (name: string) => page.getByRole('combobox', { name, exact: true });
   await combo('Data split').selectOption({ label: 'Residential' });
   await combo('Rank by').selectOption('error rate');

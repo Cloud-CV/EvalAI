@@ -70,7 +70,7 @@ function Overview({ view }: { view: ChallengeView }) {
       </article>
       <aside className="panel">
         <h3>Challenge details</h3>
-        <Badge canShare={role.host} />
+        {role.host && <Badge />}
         <dl className="facts">
           {details.map(([k, v]) => (
             <div key={k}>

@@ -27,14 +27,20 @@ class ContactThrottle(UserRateThrottle):
 @transaction.atomic
 def contact(request):
     require_mapping(request.data)
+    user = request.user
+    data = (
+        request.data.dict()
+        if hasattr(request.data, "dict")
+        else dict(request.data)
+    )
+    if user.is_authenticated:
+        data.update(name=user.username, email=user.email)
     if not getattr(settings, "NEXTWEB_LOCAL_EVALUATOR", False):
         from web.views import contact_us
 
+        # EvalAI's notice to its team reads the name and email from the request.
+        request._full_data = data
         return contact_us.cls().post(request)
-    user = request.user
-    data = dict(request.data)
-    if user.is_authenticated:
-        data.update(name=user.username, email=user.email)
     serializer = ContactSerializer(data=data)
     serializer.is_valid(raise_exception=True)
     row = serializer.save()

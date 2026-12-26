@@ -34,9 +34,16 @@ test('guest contact saves to the local outbox and the directory comes from Djang
   await expect(page.getByRole('heading', { name: 'Core team', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Contributors', exact: true })).toBeVisible();
 });
-test('signed-in contact reuses the account identity', async ({ page }) => {
+test('signed-in contact locks the account identity', async ({ page }) => {
   await signIn(page, 'explorer');
   await page.goto('/contact');
-  await expect(page.getByLabel('Name', { exact: true })).toHaveValue('explorer');
-  await expect(page.getByLabel('Email', { exact: true })).toHaveValue('explorer@example.com');
+  const name = page.getByLabel('Name', { exact: true }),
+    email = page.getByLabel('Email', { exact: true });
+  await expect(name).toHaveValue('explorer');
+  await expect(email).toHaveValue('explorer@example.com');
+  for (const field of [name, email]) {
+    await expect(field).not.toBeEditable();
+    await expect(field).not.toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  }
+  await expect(page.getByText('Your name and email come from your account.')).toBeVisible();
 });

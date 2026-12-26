@@ -66,7 +66,7 @@ class WebSchema(SimpleTestCase):
                 if "download" in suffix:
                     self.assertIn("text/csv", content)
 
-    def test_schedule_files_and_drafts(self):
+    def test_schedule_and_files(self):
         schedule = next(
             v
             for k, v in self.paths.items()
@@ -88,17 +88,6 @@ class WebSchema(SimpleTestCase):
             "multipart/form-data", upload["post"]["requestBody"]["content"]
         )
         self.assertIn("201", upload["post"]["responses"])
-        create = next(
-            v
-            for k, v in self.paths.items()
-            if k.startswith("/api/next/teams/") and k.endswith("/create/")
-        )
-        self.assertIn(
-            "application/json", create["post"]["requestBody"]["content"]
-        )
-        self.assertIn(
-            "multipart/form-data", create["post"]["requestBody"]["content"]
-        )
         files = next(
             v
             for k, v in self.paths.items()

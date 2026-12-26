@@ -9,7 +9,6 @@ from . import (
     assets,
     catalog,
     control,
-    creation,
     discovery,
     discussions,
     entries,
@@ -40,7 +39,6 @@ challenge_urls = [
     path("files/", assets.change_file),
     path("cover/", assets.cover),
     path("phases/<int:pid>/submit/", upload.Upload.as_view()),
-    path("phases/<int:pid>/submit-link/", upload.UploadLink.as_view()),
     path("phases/<int:pid>/history/", history.history),
     path("entries/counts/", history.counts),
     path("entries/<int:sid>/rerun/", upload.Rerun.as_view()),
@@ -69,7 +67,6 @@ urlpatterns = [
         teams.ParticipantInvite.as_view(),
     ),
     path("api/next/challenges/<int:cid>/", include(challenge_urls)),
-    path("api/next/teams/<int:tid>/create/", creation.create),
     path("api/hosts/challenge_host_team/<int:pk>", teams.host_detail),
     path(
         "api/hosts/challenge_host_teams/<int:pk>/invite",

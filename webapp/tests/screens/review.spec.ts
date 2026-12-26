@@ -22,10 +22,6 @@ const paths = {
     ...['overview', 'phases', 'participate', 'evaluation', 'leaderboard/SPLIT'].map(
       (x) => guest + x,
     ),
-    '/migration',
-    ...['models', 'staff', 'templates', 'messages', 'features'].map(
-      (x) => '/migration?section=' + x,
-    ),
   ],
   explorer: [
     '/web/dashboard',

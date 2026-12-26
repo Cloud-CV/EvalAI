@@ -12,7 +12,6 @@ from challenges.serializers import (
 from challenges.utils import parse_invite_email_list
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.core.mail import send_mail
 from django.db import transaction
 from django.http import Http404
 from django.utils import timezone
@@ -29,6 +28,7 @@ from rest_framework.throttling import UserRateThrottle
 
 from .access import Conflict, challenge_for, member_api, require_host
 from .control import record
+from .mail import letter
 
 
 class InvitationThrottle(UserRateThrottle):
@@ -107,12 +107,17 @@ def invite(request, cid):
             + invitation.invitation_key
             + "/"
         )
-        send_mail(
+        letter(
+            user.email,
             "You’re invited to an EvalAI challenge",
-            f"{challenge.creator.team_name} invites you to participate in {challenge.title}.\n\n{link}\n\nIf you weren’t expecting this invitation, ignore this email.",
-            None,
-            [user.email],
-        )
+            heading="You’re invited to a challenge",
+            lines=[
+                f"{challenge.creator.team_name} invites you to participate in {challenge.title}."
+            ],
+            action="View invitation",
+            link=link,
+            note="If you weren’t expecting this invitation, ignore this email.",
+        ).send()
     record(
         challenge,
         request.user,

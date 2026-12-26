@@ -5,7 +5,7 @@ import { Clock, UploadCloud, Copy, History } from 'lucide-react';
 import { challengePath, request, useResource } from '../lib/api';
 import { refresh, phaseQuery, phaseOpen, type ChallengeView, type Phase } from '../lib/challenge';
 import { challengeApiPath, methodFields, type Registration } from '../lib/entries';
-import { validateFile, importFile, readsInBrowser } from '../lib/import';
+import { validateFile } from '../lib/upload';
 import { instant } from '../lib/model';
 import { Content } from '../ui/content';
 import { Dialog, Failure, Loading, Empty, Away } from '../ui/common';
@@ -39,8 +39,7 @@ function SubmissionForm({ view, phase, chooser }: UploadProps) {
     id = c.id,
     nav = useNavigate();
   const [params, setParams] = useSearchParams();
-  const method = params.get('method');
-  const mode = c.is_docker_based || method === 'cli' ? 'cli' : method === 'url' ? 'url' : 'file';
+  const mode = c.is_docker_based || params.get('method') === 'cli' ? 'cli' : 'file';
   function choose(next: string) {
     const updated = new URLSearchParams(params);
     if (next === 'file') updated.delete('method');
@@ -50,9 +49,6 @@ function SubmissionForm({ view, phase, chooser }: UploadProps) {
   const [filename, setName] = useState(''),
     [confirm, ask] = useState<FormData>();
   const [visibility, setVisibility] = useState(String(phase.is_submission_public));
-  const [link, setLink] = useState('');
-  // EvalAI downloads links that this page is not allowed to read.
-  const remote = mode === 'url' && /^https?:\/\/[^/]/i.test(link) && !readsInBrowser(link);
   const history = challengePath(id, 'my-submission') + phaseQuery(phase.id);
   const quota = useResource<Quota>('jobs/' + id + '/remaining_submissions/');
   const registration = useResource<Registration>(challengeApiPath(id) + 'participation/');
@@ -60,27 +56,9 @@ function SubmissionForm({ view, phase, chooser }: UploadProps) {
   const evaluator = localExample(registration.data?.local_evaluator);
   const previous =
     phase.is_restricted_to_select_one_submission && registration.data?.public[phase.id];
-  const download = useMutation({
-    mutationFn: (data: FormData) => {
-      // This route takes no answers to a phase's extra questions.
-      const body = {
-        ...methodFields(data, phase),
-        submission_metadata: undefined,
-        file_url: link,
-      };
-      return request<{ visibility_message?: string }>(
-        challengeApiPath(id) + 'phases/' + phase.id + '/submit-link/',
-        'POST',
-        body,
-      );
-    },
-    onSuccess: refresh,
-  });
   const upload = useMutation({
     mutationFn: async (data: FormData) => {
-      const link = data.get('url');
-      const input = link ? await importFile(String(link)) : data.get('file');
-      const file = validateFile(input, phase.allowed_submission_file_types);
+      const file = validateFile(data.get('file'), phase.allowed_submission_file_types);
       const { submission_metadata, ...fields } = methodFields(data, phase);
       const payload = new FormData();
       payload.append('input_file', file);
@@ -165,12 +143,7 @@ function SubmissionForm({ view, phase, chooser }: UploadProps) {
                 onChange={(e) => choose(e.target.value)}
                 disabled={upload.isPending}
               >
-                {!c.is_docker_based && (
-                  <>
-                    <option value="file">File</option>
-                    <option value="url">File URL</option>
-                  </>
-                )}
+                {!c.is_docker_based && <option value="file">File</option>}
                 <option value="cli">{c.is_docker_based ? 'Docker · CLI' : 'Command line'}</option>
               </select>
             </label>
@@ -214,41 +187,22 @@ function SubmissionForm({ view, phase, chooser }: UploadProps) {
               onSubmit={(e) => {
                 e.preventDefault();
                 const data = new FormData(e.currentTarget);
-                if (remote) download.mutate(data);
-                else if (previous && visibility === 'true') ask(data);
+                if (previous && visibility === 'true') ask(data);
                 else upload.mutate(data);
               }}
             >
-              {mode === 'url' ? (
-                <label>
-                  Submission file URL
-                  <input
-                    type="url"
-                    required
-                    name="url"
-                    placeholder="https://"
-                    value={link}
-                    onChange={(e) => {
-                      setLink(e.target.value);
-                      download.reset();
-                    }}
-                  />
-                  <small>Use a direct link to a file that anyone can download.</small>
-                </label>
-              ) : (
-                <label className="drop-area">
-                  <UploadCloud size={29} />
-                  <b>{filename || 'Choose a prediction file'}</b>
-                  <small>{phase.allowed_submission_file_types} · up to 400 MB</small>
-                  <input
-                    type="file"
-                    required
-                    name="file"
-                    accept={phase.allowed_submission_file_types}
-                    onChange={(e) => setName(e.target.files?.[0]?.name ?? '')}
-                  />
-                </label>
-              )}
+              <label className="drop-area">
+                <UploadCloud size={29} />
+                <b>{filename || 'Choose a prediction file'}</b>
+                <small>{phase.allowed_submission_file_types} · up to 400 MB</small>
+                <input
+                  type="file"
+                  required
+                  name="file"
+                  accept={phase.allowed_submission_file_types}
+                  onChange={(e) => setName(e.target.files?.[0]?.name ?? '')}
+                />
+              </label>
               {registration.data.local_sample && (
                 <p className="small-text">
                   {evaluator.instructions}{' '}
@@ -257,18 +211,7 @@ function SubmissionForm({ view, phase, chooser }: UploadProps) {
                   </a>
                 </p>
               )}
-              {remote && (
-                <p className="small-text">
-                  EvalAI downloads this file after you submit.{' '}
-                  {phase.is_submission_public && !phase.is_restricted_to_select_one_submission
-                    ? 'The entry starts public.'
-                    : 'The entry starts private.'}{' '}
-                  {phase.submission_meta_attributes?.length
-                    ? 'It won’t include answers to this phase’s extra questions. Upload the file to include them.'
-                    : ''}
-                </p>
-              )}
-              {phase.leaderboard_public && !remote && (
+              {phase.leaderboard_public && (
                 <label>
                   Submission visibility
                   <select value={visibility} onChange={(e) => setVisibility(e.target.value)}>
@@ -279,22 +222,10 @@ function SubmissionForm({ view, phase, chooser }: UploadProps) {
                 </label>
               )}
               <MethodFields phase={phase} />
-              {(remote ? download.error : upload.error) && (
-                <Failure error={remote ? download.error : upload.error} />
-              )}
-              {remote && download.data && (
-                <p className="panel" role="status">
-                  Your link was accepted. The entry appears in{' '}
-                  <Link to={history}>My submissions</Link> once EvalAI has downloaded the file.{' '}
-                  {download.data.visibility_message}
-                </p>
-              )}
+              {upload.error && <Failure error={upload.error} />}
               <div className="row">
-                <button
-                  className="btn primary"
-                  disabled={upload.isPending || download.isPending || (remote && !!download.data)}
-                >
-                  {upload.isPending || download.isPending ? 'Submitting…' : 'Submit predictions'}
+                <button className="btn primary" disabled={upload.isPending}>
+                  {upload.isPending ? 'Submitting…' : 'Submit predictions'}
                 </button>
                 {upload.error && <Link to={history}>Check history before retrying</Link>}
               </div>

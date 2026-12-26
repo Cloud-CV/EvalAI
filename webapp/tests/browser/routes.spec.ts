@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import routes from '../../app/review/routes.json' with { type: 'json' };
+import routes from './original-routes.json' with { type: 'json' };
 import { signIn, exampleSplit } from './journeys';
 
 // Assert a destination for every original state. R42 intentionally has no URL.

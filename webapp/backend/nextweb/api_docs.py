@@ -215,19 +215,12 @@ WRITES = {
     "public.contact": {201: MESSAGE},
     "control.request_approval": {200: obj(requested=FLAG)},
     "control.preferences": {200: SETTING},
-    "creation.create": {
-        200: obj(title=TEXT, phases=INT, splits=INT),
-        201: obj(id=INT, title=TEXT),
-    },
     "assets.change_file": {200: obj(updated=FLAG)},
     "discussions.topics": {201: ID},
     "discussions.thread": {201: ID},
     "entries.entry_action": {200: ID},
     "registration.approval": {200: obj(approved=FLAG)},
     "upload.Upload": {201: obj(id=INT, status=TEXT)},
-    "upload.UploadLink": {
-        200: obj(message=TEXT, is_public=FLAG, visibility_message=TEXT)
-    },
     "upload.Rerun": {200: OBJ},
     "upload.Resume": {200: OBJ},
     "runs.runs": {
@@ -286,13 +279,6 @@ REQUESTS = {
         is_flagged=FLAG,
         replace=INT,
         status=choice("cancelled"),
-    ),
-    "upload.UploadLink": obj(
-        file_url=TEXT,
-        method_name=TEXT,
-        method_description=TEXT,
-        project_url=TEXT,
-        publication_url=TEXT,
     ),
     "registration.approval": obj(approved=FLAG),
     "teams.host_detail": obj(team_name=TEXT, team_url=TEXT),
@@ -385,15 +371,6 @@ class BrowserSchema(AutoSchema):
             return super().get_request_serializer()
         if handler in FILE_REQUESTS:
             return {"multipart/form-data": FILE_REQUESTS[handler]}
-        if handler == "creation.create":
-            from .creation import Draft
-
-            return {
-                "application/json": Draft,
-                "multipart/form-data": obj(
-                    mode=choice("validate", "create"), zip_configuration=FILE
-                ),
-            }
         from web.serializers import ContactSerializer
 
         from .discussions import Message, Question

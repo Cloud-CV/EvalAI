@@ -176,9 +176,10 @@ dialog footer {
   font-weight: 400;
 }
 .count label select {
+  --arrow: 6px;
   border: 0;
   font-weight: 560;
-  padding: 3px;
+  padding: 3px 24px 3px 3px;
   cursor: pointer;
 }
 .card-grid {

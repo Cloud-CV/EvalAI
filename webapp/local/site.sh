@@ -13,7 +13,6 @@ case "${1:-up}" in
         docker compose up --no-build --detach --wait
         curl -fsS --max-time 10 http://127.0.0.1:5173/ >/dev/null
         printf '\nEvalAI is ready at http://127.0.0.1:5173/\n'
-        printf 'Review features at http://127.0.0.1:5173/migration\n'
         ;;
     stop) docker compose stop ;;
     status) docker compose ps ;;

@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
+import { makeDraft } from './draft';
 import { signIn } from './journeys';
 import { signInStaff } from './staff';
 
@@ -9,18 +10,11 @@ async function inDraft(
   evaluator: 'binary' | 'lines' = 'binary',
 ) {
   const title = 'Review workflow ' + Date.now();
-  await signIn(page, 'host', '/web/challenge-host-teams');
-  await page.getByRole('link', { name: 'Create challenge', exact: true }).first().click();
-  await page.getByRole('button', { name: 'Create a draft' }).click();
-  const dialog = page.getByRole('dialog');
-  await dialog.getByLabel('Challenge title').fill(title);
-  await dialog.getByLabel('Local evaluator').selectOption(evaluator);
-  await dialog.getByRole('button', { name: 'Create private draft' }).click();
+  const id = makeDraft(title, evaluator);
+  const root = '/web/challenges/challenge-page/' + id + '/';
+  await signIn(page, 'host', root + 'manage');
   await expect(page.locator('main h1')).toHaveText(title);
   const url = new URL(page.url());
-  const id = url.pathname.match(/^\/web\/challenges\/challenge-page\/(\d+)\/manage$/)?.[1];
-  if (!id || Number(id) <= 10) throw Error('Expected a fresh QA draft.');
-  const root = '/web/challenges/challenge-page/' + id + '/';
   try {
     await work(title, root, id);
   } finally {
@@ -200,17 +194,6 @@ test('persist rich text, tags, schedule, annotations and a validated script in a
   });
 });
 
-test('check an original EvalAI configuration ZIP before importing', async ({ page }) => {
-  await signIn(page, 'host', '/web/challenge-host-teams');
-  await page.getByRole('link', { name: 'Create challenge', exact: true }).first().click();
-  const { button, dialog } = ui(page);
-  await button('Import ZIP').click();
-  await dialog.locator('input[type=file]').setInputFiles('../examples/example4/test_zip_file.zip');
-  await button('Validate configuration').click();
-  await expect(dialog).toContainText(/\d+ phases · \d+ split mappings/);
-  await expect(button('Create private draft')).toBeEnabled();
-  await dialog.getByRole('button', { name: 'Cancel' }).click();
-});
 test('score the original EvalAI line example and rehearse against changed annotations', async ({
   page,
 }) => {

@@ -1,6 +1,6 @@
 # EvalAI web migration
 
-[Open EvalAI](http://127.0.0.1:5173/) · [Feature coverage](http://127.0.0.1:5173/migration) · [Screen gallery](.local/screens/index.html) · [Verification](VERIFICATION.md) · [Security](SECURITY.md)
+[Open EvalAI](http://127.0.0.1:5173/) · [Screen gallery](.local/screens/index.html) · [Verification](VERIFICATION.md) · [Security](SECURITY.md)
 
 This is a local React and TypeScript application backed by EvalAI’s Django models, a separate PostgreSQL database and an ElasticMQ queue. It lives alongside the AngularJS application. The approved walkthrough supplied the design. Signing in, joining a team, submitting a file, storing a score and publishing a challenge all use backend requests.
 
@@ -43,13 +43,17 @@ Sign in to the terminal with the same **local** account. Answer yes to include a
 
 [The wrapper](local/submit.sh) uses the [official EvalAI client](https://github.com/Cloud-CV/evalai-cli) in its own restricted Docker container. No system-wide CLI installation is needed. It runs only the login and private file submission commands. The separate instructions for an external server require credentials for that server. Never use a production token here.
 
-## Create and publish a local challenge
+## Publish a local challenge
 
-1. Sign in as `host`. [Choose a host team](http://127.0.0.1:5173/web/challenge-host-teams) and use **Create challenge**.
-2. Create a private draft with two phases or validate a configuration ZIP. The old example archive is in [examples/example4](../examples/example4/test_zip_file.zip). Check the dates, labels and phase configuration after importing older examples.
-3. For a new draft, choose **Binary accuracy** or **Matching lines**. The second choice implements the matching rule from [EvalAI example 1](../examples/example1/test_zip_file/evaluation_script.zip) with separate annotations per phase. The supplied [text file](public/examples/matching-lines.txt) scores 3 against the default labels. A duplicate line counts once. A final newline matters. Changing a phase’s annotations affects new scores. Rerun and review older entries before applying the change.
-4. Upload a sample in each phase as the host team. Wait for both to finish. Open Manage, request approval, then review the request in the separate [staff interface](http://127.0.0.1:8011/api/admin/). Select the requested challenge and use the local approval action. Publication and opening registration are separate host choices.
-5. For a final evaluation, choose successful public entries. The worker checks eligibility, per-team limits and the destination phase. Scores remain staged until a host explicitly releases them. The original development entry remains intact.
+Hosts create challenges from a GitHub repository, which a local copy cannot reach. The tests make a private draft with [a small script](local/draft.py) instead. To use one yourself, run this from `webapp` and open the challenge number that it prints. Choose `binary` or `lines`.
+
+```sh
+COMPOSE_PROJECT_NAME=evalai-next docker compose -f local/compose.yaml exec django python webapp/local/draft.py "My draft" lines
+```
+
+1. `lines` implements the matching rule from [EvalAI example 1](../examples/example1/test_zip_file/evaluation_script.zip) with separate annotations per phase. The supplied [text file](public/examples/matching-lines.txt) scores 3 against the default labels. A duplicate line counts once. A final newline matters. Changing a phase’s annotations affects new scores. Rerun and review older entries before applying the change.
+2. Sign in as `host` and upload a sample in each phase. Wait for both to finish. Open Manage, request approval, then review the request in the separate [staff interface](http://127.0.0.1:8011/api/admin/). Select the requested challenge and use the local approval action. Publication and opening registration are separate host choices.
+3. For a final evaluation, choose successful public entries. The worker checks eligibility, per-team limits and the destination phase. Scores remain staged until a host explicitly releases them. The original development entry remains intact.
 
 The local scoring methods accept inputs up to 64 KiB. File submissions through the browser have a 400 MiB transfer limit. An uploaded evaluation ZIP is validated and stored. This installation never executes an uploaded script. Tasks requiring an external evaluator or private cloud storage need the corresponding environment.
 

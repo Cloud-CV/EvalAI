@@ -1,7 +1,6 @@
 import { type RouteConfig, index, route } from '@react-router/dev/routes';
 export default [
   index('routes/home.tsx'),
-  route('migration', 'routes/migration.tsx'),
   route('auth/*', 'routes/auth.tsx'),
   route('web/challenges/list', 'routes/catalog.tsx'),
   route(

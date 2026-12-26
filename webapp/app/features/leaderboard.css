@@ -93,8 +93,9 @@
     gap: 8px;
   }
   .rankings .filters select {
+    --arrow: 10px;
     width: 100%;
-    padding: 8px;
+    padding: 8px 28px 8px 8px;
   }
   .rankings .sub-tools input[type='search'] {
     width: auto;
@@ -116,6 +117,6 @@
     grid-template-columns: 1.16fr 1fr 1fr;
   }
   .rankings .filters label select {
-    padding-inline: 7px;
+    padding-inline: 7px 26px;
   }
 }

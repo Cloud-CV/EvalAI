@@ -1,12 +1,9 @@
 import json
-from contextlib import nullcontext
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
-from django.test import override_settings
 from jobs.models import Submission
-from jobs.tasks import download_file_and_publish_submission_message
 from rest_framework.test import APITransactionTestCase
 
 from .base import ChallengeCase, ChallengeSetup
@@ -68,74 +65,6 @@ class QueueOrderTest(ChallengeSetup, APITransactionTestCase):
             self.seen,
             [("submitted",), ("submitted",), ("resuming",), ("submitted",)],
         )
-
-
-class LinkTest(ChallengeCase):
-    def setUp(self):
-        super().setUp()
-        self.challenge.approved_participant_teams.add(self.team)
-        self.path = self.url + f"phases/{self.phase.pk}/submit-link/"
-        self.data = {
-            "file_url": "https://files.example.com/predictions.json",
-            "method_name": "Baseline",
-        }
-
-    def send(self, **changes):
-        return self.client.post(
-            self.path, {**self.data, **changes}, format="json"
-        )
-
-    def test_this_local_copy_explains_that_it_has_no_internet(self):
-        with patch("jobs.views.is_url_valid") as check:
-            result = self.send()
-            self.assertEqual(result.status_code, 409)
-            self.assertIn("upload the file", str(result.data))
-            check.assert_not_called()
-
-    @override_settings(NEXTWEB_LOCAL_EVALUATOR=False)
-    def test_evalai_downloads_and_queues_the_file(self):
-        task = "jobs.views.download_file_and_publish_submission_message"
-        with patch("jobs.views.is_url_valid", return_value=True), patch(
-            task + ".apply_async"
-        ) as queue:
-            result = self.send()
-        self.assertEqual(result.status_code, 200, result.data)
-        self.assertFalse(Submission.objects.exists())
-        # Celery sends the arguments as JSON.
-        args = json.loads(json.dumps(queue.call_args.kwargs["args"]))
-        file = SimpleUploadedFile("predictions.json", b"[1,0]")
-        with patch(
-            "jobs.tasks.get_file_from_url", return_value=nullcontext(file)
-        ) as fetch, patch("jobs.tasks.queue_downloaded_submission") as send:
-            download_file_and_publish_submission_message(*args)
-        fetch.assert_called_once_with(self.data["file_url"])
-        send.assert_called_once()
-        entry = Submission.objects.get()
-        self.assertEqual(entry.participant_team, self.team)
-        self.assertEqual(entry.method_name, "Baseline")
-        self.assertEqual(entry.input_file.read(), b"[1,0]")
-
-    @override_settings(NEXTWEB_LOCAL_EVALUATOR=False)
-    def test_refused_links_never_reach_the_queue(self):
-        task = "jobs.views.download_file_and_publish_submission_message"
-        with patch(task + ".apply_async") as queue:
-            for link in (
-                "http://127.0.0.1/file.json",
-                "http://169.254.169.254/latest",
-                "file:///etc/passwd",
-            ):
-                with self.subTest(link=link):
-                    self.assertEqual(self.send(file_url=link).status_code, 400)
-            self.assertEqual(self.send(is_public="true").status_code, 400)
-            self.assertEqual(self.send(method_name=["a"]).status_code, 400)
-            self.phase.submission_meta_attributes = [
-                {"name": "Code", "type": "text", "required": True}
-            ]
-            self.phase.save()
-            self.assertEqual(self.send().status_code, 400)
-            self.client.force_authenticate(self.stranger)
-            self.assertEqual(self.send().status_code, 403)
-            queue.assert_not_called()
 
 
 class UploadTest(ChallengeCase):

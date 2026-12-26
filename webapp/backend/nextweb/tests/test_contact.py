@@ -1,4 +1,7 @@
+from unittest.mock import patch
+
 from django.core import mail
+from django.test import override_settings
 from web.models import Contact
 
 from .base import ChallengeCase
@@ -17,6 +20,25 @@ class ContactTest(ChallengeCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(Contact.objects.get().email, self.member.email)
         self.assertEqual(len(mail.outbox), 1)
+
+    @override_settings(NEXTWEB_LOCAL_EVALUATOR=False, DEBUG=False)
+    def test_on_a_server_the_team_also_sees_the_account_identity(self):
+        with patch("web.views.send_slack_notification") as notice:
+            response = self.client.post(
+                "/api/next/contact/",
+                {
+                    "name": "Other",
+                    "email": "stranger@example.com",
+                    "message": "Support question",
+                },
+            )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Contact.objects.get().email, self.member.email)
+        fields = notice.call_args.kwargs["message"]["fields"]
+        self.assertEqual(
+            [field["value"] for field in fields],
+            [self.member.username, self.member.email, "Support question"],
+        )
 
     def test_guest_validation_does_not_send_invalid_messages(self):
         self.client.force_authenticate(None)

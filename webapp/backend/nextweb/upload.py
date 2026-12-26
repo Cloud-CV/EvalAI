@@ -18,10 +18,9 @@ from jobs.views import (
     resume_submission,
 )
 from rest_framework.exceptions import PermissionDenied, ValidationError
-from rest_framework.parsers import JSONParser, MultiPartParser
+from rest_framework.parsers import MultiPartParser
 
 from .access import Conflict, challenge_for, require_team
-from .control import local, strict_keys
 from .entries import METADATA, PENDING, accessible_entry, confirm_replacement
 from .metadata import phase_answers, validate_links
 
@@ -78,48 +77,6 @@ class Upload(challenge_submission.cls):
         elif "submission_metadata" in data:
             del data["submission_metadata"]
         data["is_public"] = json.dumps(public)
-        return super().post(request, challenge_id=cid, challenge_phase_id=pid)
-
-
-LINK_FIELDS = METADATA - {"submission_metadata"}
-
-
-class UploadLink(challenge_submission.cls):
-    """Have EvalAI download a direct HTTP or HTTPS link after the request.
-
-    The original view checks the address again on every connection, so a link
-    cannot reach EvalAI's own network.
-    """
-
-    parser_classes = [JSONParser]
-    http_method_names = ["post"]
-
-    def post(self, request, cid, pid):
-        challenge = challenge_for(cid)
-        require_team(request.user, challenge)
-        phase = get_object_or_404(ChallengePhase, pk=pid, challenge=challenge)
-        if challenge.is_docker_based:
-            raise ValidationError("Submit this container with the EvalAI CLI.")
-        data = request.data
-        strict_keys(data, LINK_FIELDS | {"file_url"})
-        if not all(isinstance(value, str) for value in data.values()):
-            raise ValidationError("Use text in every field.")
-        validate_links(data)
-        # The download task has no place for these answers.
-        if any(
-            field.get("required")
-            for field in phase.submission_meta_attributes or []
-        ):
-            raise ValidationError(
-                "This phase asks for more details. Download the file and upload it here instead."
-            )
-        if local():
-            raise Conflict(
-                "This local copy cannot download from the internet. Use a GitHub raw or Google Cloud Storage link, or upload the file."
-            )
-        # The task reads every one of these fields.
-        for name in LINK_FIELDS:
-            data.setdefault(name, "")
         return super().post(request, challenge_id=cid, challenge_phase_id=pid)
 
 

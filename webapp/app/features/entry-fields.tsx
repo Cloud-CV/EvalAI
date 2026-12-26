@@ -82,8 +82,7 @@ export function usePhase(view: ChallengeView, screen: 'history' | 'submission') 
     // History uses "method" as a search term. Only carry over a submission type.
     const next = new URLSearchParams({ phase: id });
     const method = q.get('method');
-    if (screen === 'submission' && (method === 'url' || method === 'cli'))
-      next.set('method', method);
+    if (screen === 'submission' && method === 'cli') next.set('method', method);
     setQ(next, { preventScrollReset: true, flushSync: true });
   };
   const chooser = (

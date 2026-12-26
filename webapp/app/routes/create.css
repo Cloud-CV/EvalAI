@@ -1,20 +1,3 @@
-.starter {
-  background: #fbf6ef;
-  padding: 26px 28px;
-  border-radius: 19px;
-  margin: 27px auto 33px;
-}
-.starter > div:first-child {
-  flex: 1;
-  min-width: min(350px, 100%);
-}
-.starter h2 {
-  font-size: 22px;
-  margin-bottom: 7px;
-}
-.starter p {
-  max-width: 640px;
-}
 .setup section > ol {
   list-style: none;
   counter-reset: step;
@@ -73,12 +56,5 @@
 @media (max-width: 750px) {
   .setup aside {
     grid-row: 1;
-  }
-  .starter {
-    padding: 20px;
-  }
-  .starter .btn {
-    padding: 10px 13px;
-    font-size: 14px;
   }
 }

@@ -24,12 +24,16 @@ class InviteFlow(ChallengeCase):
 
     def test_host_invite_and_registration_once(self):
         email = "new_user@example.test"
+        self.challenge.title = "A <b>new</b> challenge"
+        self.challenge.save()
         invitation = self.send(email)
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn(
             settings.NEXTWEB_ORIGIN + "/accept-invitation/",
             mail.outbox[0].body,
         )
+        # A title that a host chose must not become markup in the email.
+        self.assertIn("&lt;b&gt;", mail.outbox[0].alternatives[0][0])
         self.client.force_authenticate(None)
         path = self.accept_url(invitation)
         preview = self.client.get(path)

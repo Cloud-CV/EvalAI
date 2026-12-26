@@ -30,7 +30,6 @@ const labels = {
   participate: 'Participate',
   evaluation: 'Evaluation',
   leaderboard: 'Leaderboard',
-  migration: 'Migration overview',
   models: 'Model fields',
   staff: 'Staff tools',
   templates: 'Original templates',
