@@ -2,6 +2,7 @@ from __future__ import unicode_literals
 
 import uuid
 
+from base.fields import PrivateFileField
 from base.models import TimeStampedModel, model_field_name
 from base.utils import RandomFileName, get_slug, is_model_field_changed
 from django.conf import settings
@@ -259,7 +260,7 @@ class Challenge(TimeStampedModel):
             "and the EKS nodegroup to zero."
         ),
     )
-    evaluation_script = models.FileField(
+    evaluation_script = PrivateFileField(
         default=False,
         upload_to=RandomFileName("evaluation_scripts"),
         help_text=(
@@ -1232,7 +1233,7 @@ class ChallengePhase(TimeStampedModel):
     is_public = models.BooleanField(default=False)
     is_submission_public = models.BooleanField(default=False)
     annotations_uploaded_using_cli = models.BooleanField(default=False)
-    test_annotation = models.FileField(
+    test_annotation = PrivateFileField(
         upload_to=RandomFileName("test_annotations"), null=True, blank=True
     )
     max_submissions_per_day = models.PositiveIntegerField(
@@ -1409,7 +1410,7 @@ class ChallengeTemplate(TimeStampedModel):
 
     title = models.CharField(max_length=500)
     # Stores the challenge config zip file
-    template_file = models.FileField(upload_to=RandomFileName("templates"))
+    template_file = PrivateFileField(upload_to=RandomFileName("templates"))
     is_active = models.BooleanField(default=False, db_index=True)
     image = models.ImageField(
         upload_to=RandomFileName("templates/preview-images/"),
@@ -1471,16 +1472,16 @@ class ChallengeConfiguration(TimeStampedModel):
     challenge = models.OneToOneField(
         Challenge, null=True, blank=True, on_delete=models.CASCADE
     )
-    zip_configuration = models.FileField(
+    zip_configuration = PrivateFileField(
         upload_to=RandomFileName("zip_configuration_files/challenge_zip")
     )
     is_created = models.BooleanField(default=False, db_index=True)
-    stdout_file = models.FileField(
+    stdout_file = PrivateFileField(
         upload_to=RandomFileName("zip_configuration_files/challenge_zip"),
         null=True,
         blank=True,
     )
-    stderr_file = models.FileField(
+    stderr_file = PrivateFileField(
         upload_to=RandomFileName("zip_configuration_files/challenge_zip"),
         null=True,
         blank=True,
@@ -1547,10 +1548,10 @@ class ChallengeEvaluationCluster(TimeStampedModel):
     name = models.CharField(max_length=200, unique=True, db_index=True)
     cluster_endpoint = models.URLField(max_length=200, blank=True, null=True)
     cluster_ssl = models.TextField(null=True, blank=True)
-    cluster_yaml = models.FileField(
+    cluster_yaml = PrivateFileField(
         upload_to=RandomFileName("cluster_yaml"), blank=True, null=True
     )
-    kube_config = models.FileField(
+    kube_config = PrivateFileField(
         upload_to=RandomFileName("kube_config"), blank=True, null=True
     )
     eks_arn_role = models.CharField(max_length=512, null=True, blank=True)
