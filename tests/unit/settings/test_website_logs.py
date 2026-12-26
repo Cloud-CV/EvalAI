@@ -259,9 +259,13 @@ class TestSendLogs(TestCase):
         self.write("one", "two")
         with self.assertRaisesRegex(RuntimeError, "clock"):
             self.send()
+        self.assertFalse((self.folder / "cursor").exists())
+        self.assertEqual(self.sent(), ["django one", "django two"])
+
         (self.folder / "tooNewLogEventStartIndex").unlink()
         self.send()
-        self.assertEqual(self.sent()[-2:], ["django one", "django two"])
+        self.assertEqual(self.sent(), ["django one", "django two"] * 2)
+        self.assertEqual((self.folder / "cursor").read_text(), "2")
 
     def test_no_batch_covers_too_much_time(self):
         hour = 3600 * 1000
