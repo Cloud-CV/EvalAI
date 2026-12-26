@@ -1,9 +1,9 @@
 #!/bin/bash
-# Let the containers reach only the private AWS endpoints that they use. They
-# share the server's role, which can read every secret, and only Django may have
-# the recovery token. Every other address in this network is closed, so Secrets
-# Manager is too, whatever address its endpoint gets. The role cannot read
-# secrets through an address outside this network.
+# Keep the containers away from Secrets Manager. They share the server's role,
+# which can read every secret, and only Django may have the recovery token. The
+# role can read secrets only through Secrets Manager's private endpoint, so every
+# address in this network is closed to them, whatever address that endpoint gets.
+# The services below stay open in case they have private endpoints here too.
 # The containers' traffic leaves the server as evalai-run.
 #
 # start-server.sh runs this before any website container starts, then every

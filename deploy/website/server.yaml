@@ -55,7 +55,13 @@ Parameters:
     Description: Existing group that may connect to the database.
   ServiceClientGroupId:
     Type: AWS::EC2::SecurityGroup::Id
-    Description: Existing group that may connect to the private AWS endpoints.
+    Description: Existing group that may connect to Secrets Manager's private endpoint, and to S3.
+  GatewayAddresses:
+    Type: CommaDelimitedList
+    AllowedPattern: ^[0-9.]+/32$
+    Description: >-
+      Public address of each NAT gateway the servers use, with /32. If one changes,
+      change it here too, or the servers lose their images, queues and email.
   ServerRoleName:
     Type: String
     Description: Existing role, with an instance profile of the same name.
@@ -142,8 +148,8 @@ Resources:
           ToPort: 8080
           SourceSecurityGroupId: !Ref LoadBalancerGroupId
           Description: The load balancer
-      # The two client groups allow the database and the AWS endpoints. This rule
-      # does nothing until the private subnets have a route to a NAT gateway.
+      # The two client groups allow the database, Secrets Manager's endpoint and
+      # S3. Everything else, AWS included, goes through a NAT gateway.
       SecurityGroupEgress:
         - IpProtocol: tcp
           FromPort: 443
@@ -179,14 +185,18 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          # Credentials taken from a server are useless outside this network.
+          # Credentials taken from a server are useless outside this network. A
+          # request through a private endpoint names the network. One through a
+          # NAT gateway has its address instead, and each check skips the other.
           - Sid: SignInToRegistry
             Effect: Allow
             Action: ecr:GetAuthorizationToken
             Resource: "*"
             Condition:
-              StringEquals:
+              StringEqualsIfExists:
                 aws:SourceVpc: !Ref VpcId
+              IpAddressIfExists:
+                aws:SourceIp: !Ref GatewayAddresses
           - Sid: PullImages
             Effect: Allow
             Action:
@@ -195,8 +205,13 @@ Resources:
               - ecr:GetDownloadUrlForLayer
             Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-*
             Condition:
-              StringEquals:
+              StringEqualsIfExists:
                 aws:SourceVpc: !Ref VpcId
+              IpAddressIfExists:
+                aws:SourceIp: !Ref GatewayAddresses
+          # Only through the private endpoint, which limit-containers.sh closes to
+          # the containers. Allowing the NAT gateway here would let every container
+          # read all the secrets, because they share this role.
           - Sid: ReadSecrets
             Effect: Allow
             Action: secretsmanager:GetSecretValue
@@ -212,8 +227,10 @@ Resources:
             Action: sqs:ListQueues
             Resource: "*"
             Condition:
-              StringEquals:
+              StringEqualsIfExists:
                 aws:SourceVpc: !Ref VpcId
+              IpAddressIfExists:
+                aws:SourceIp: !Ref GatewayAddresses
           # One queue for background tasks, and one that Django creates for each
           # challenge. get_queue_name puts the environment in their names.
           - Sid: UseQueues
@@ -231,8 +248,10 @@ Resources:
               - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${CeleryQueueName}
               - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:*-${Environment}-*
             Condition:
-              StringEquals:
+              StringEqualsIfExists:
                 aws:SourceVpc: !Ref VpcId
+              IpAddressIfExists:
+                aws:SourceIp: !Ref GatewayAddresses
           - Sid: SendEmail
             Effect: Allow
             Action: ses:SendRawEmail
@@ -241,16 +260,23 @@ Resources:
               - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/eval.ai
               - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/team@eval.ai
             Condition:
+              # DEFAULT_FROM_EMAIL. No other address at eval.ai.
               StringEquals:
+                ses:FromAddress: team@eval.ai
+              StringEqualsIfExists:
                 aws:SourceVpc: !Ref VpcId
+              IpAddressIfExists:
+                aws:SourceIp: !Ref GatewayAddresses
           # django-ses reads the sending limit before each email.
           - Sid: ReadEmailLimit
             Effect: Allow
             Action: ses:GetSendQuota
             Resource: "*"
             Condition:
-              StringEquals:
+              StringEqualsIfExists:
                 aws:SourceVpc: !Ref VpcId
+              IpAddressIfExists:
+                aws:SourceIp: !Ref GatewayAddresses
           # No network condition: visitors upload and download files with links
           # signed by this role, from their own networks.
           - Sid: SignMediaLinks

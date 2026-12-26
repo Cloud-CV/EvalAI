@@ -136,7 +136,8 @@ Resources:
                     aws:ResourceTag/aws:rds:primaryDBInstanceArn: !Sub arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${DatabaseIdentifier}
 
   # CloudFormation uses this to change the two stacks. It can start and delete
-  # staging's own parts. It cannot change roles, secrets or anything in production.
+  # staging's own parts. It cannot change secrets, anything in production, or any
+  # role but the staging server's.
   BuilderRole:
     Type: AWS::IAM::Role
     Properties:
@@ -296,6 +297,11 @@ Resources:
                 Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ServerRoleName}
                 Condition:
                   StringEquals: {iam:PassedToService: ec2.amazonaws.com}
+              # Its policy names the NAT gateway's address.
+              - Sid: ServerAccess
+                Effect: Allow
+                Action: [iam:GetRolePolicy, iam:PutRolePolicy]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ServerRoleName}
 
   SwitchRole:
     Type: AWS::IAM::Role
@@ -775,6 +781,30 @@ Resources:
                           - {ParameterKey: State, ParameterValue: running}
                           - ParameterKey: BackendImage
                             ParameterValue: "{% '${Registry}/evalai-staging-backend@' & $states.context.Execution.Input.backend %}"
+                    Next: FindGateway
+                  # The server's role works only from this address, and it is a
+                  # new one every time.
+                  FindGateway:
+                    Type: Task
+                    Resource: arn:aws:states:::aws-sdk:cloudformation:describeStacks
+                    Arguments:
+                      StackName: "${SiteStack}"
+                    Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 5}]
+                    Assign:
+                      gateway: "{% $states.result.Stacks[0].Outputs[OutputKey = 'GatewayAddress'].OutputValue & '/32' %}"
+                    Next: AllowGateway
+                  # Before the database job, so that IAM has time to spread the
+                  # change before a server needs it.
+                  AllowGateway:
+                    Type: Task
+                    Resource: arn:aws:states:::states:startExecution.sync:2
+                    Arguments:
+                      StateMachineArn: "${SetStackArn}"
+                      Input:
+                        stack: "${WebsiteStack}"
+                        values:
+                          - ParameterKey: GatewayAddresses
+                            ParameterValue: "{% $gateway %}"
                     Next: PrepareDatabase
                   PrepareDatabase:
                     Type: Task

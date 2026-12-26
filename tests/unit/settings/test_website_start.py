@@ -186,15 +186,44 @@ class TestServerTemplate(unittest.TestCase):
             ("tcp", 443, 443),
         )
 
-    def test_only_signed_links_work_outside_the_network(self):
+    def _permissions(self):
+        """Each permission's name, with the network condition it has."""
         policy = self.template["Resources"]["ServerPolicy"]["Properties"]
-        outside = [
-            statement["Action"]
+        return {
+            statement["Sid"]: statement.get("Condition")
             for statement in policy["PolicyDocument"]["Statement"]
-            if "aws:SourceVpc"
-            not in statement.get("Condition", {}).get("StringEquals", {})
-        ]
-        self.assertEqual(outside, [["s3:GetObject", "s3:PutObject"]])
+        }
+
+    def test_only_signed_links_work_outside_the_network(self):
+        private = {"StringEquals": {"aws:SourceVpc": "VpcId"}}
+        # A request has one of the two, so both checks are needed.
+        private_or_gateway = {
+            "StringEqualsIfExists": {"aws:SourceVpc": "VpcId"},
+            "IpAddressIfExists": {"aws:SourceIp": "GatewayAddresses"},
+        }
+        permissions = self._permissions()
+
+        self.assertIsNone(permissions.pop("SignMediaLinks"))
+        self.assertEqual(
+            permissions["SendEmail"].pop("StringEquals"),
+            {"ses:FromAddress": "team@eval.ai"},
+        )
+        for name, condition in permissions.items():
+            with self.subTest(name):
+                self.assertIn(condition, (private, private_or_gateway))
+
+    def test_secrets_cannot_be_read_through_the_nat_gateway(self):
+        # The containers share the server's role and can use the gateway.
+        self.assertEqual(
+            self._permissions()["ReadSecrets"],
+            {"StringEquals": {"aws:SourceVpc": "VpcId"}},
+        )
+
+    def test_the_gateway_rule_accepts_single_addresses_only(self):
+        parameter = self.template["Parameters"]["GatewayAddresses"]
+        self.assertRegex("192.0.2.1/32", parameter["AllowedPattern"])
+        self.assertNotRegex("0.0.0.0/0", parameter["AllowedPattern"])
+        self.assertNotIn("Default", parameter)
 
     def test_a_failed_release_keeps_the_old_server(self):
         servers = self.template["Resources"]["Servers"]

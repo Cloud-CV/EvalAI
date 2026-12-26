@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Everything EvalAI's staging site pays for by the hour, apart from its server:
-  the database, load balancer, NAT gateway and private endpoints. switch.yaml
+  the database, load balancer, NAT gateway and private endpoint. switch.yaml
   creates them after a push to the staging branch and deletes them again.
 Metadata:
   AWSToolsMetrics:
@@ -65,14 +65,10 @@ Parameters:
     Description: The one address that may open /api/admin. Empty closes it to everyone.
   MediaBucket:
     Type: String
-  CeleryQueueName:
-    Type: String
   SecretPrefix:
     Type: String
     Description: Folder of the db-web, django-signing, app and worker secrets.
   ServerRoleArn:
-    Type: String
-  WorkerRoleArn:
     Type: String
   WorkerExecutionRoleArn:
     Type: String
@@ -188,142 +184,10 @@ Resources:
       DestinationCidrBlock: 0.0.0.0/0
       NatGatewayId: !Ref Gateway
 
-  # The private endpoints that deploy/website and deploy/scoring ask for.
-  # Production has the same ones: change both together.
-  RegistryApi:
-    Type: AWS::EC2::VPCEndpoint
-    Condition: Running
-    Properties:
-      VpcEndpointType: Interface
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.api
-      VpcId: !Ref VpcId
-      SubnetIds: [!Ref PrivateSubnetId]
-      SecurityGroupIds: [!Ref EndpointGroupId]
-      PrivateDnsEnabled: true
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: SignIn
-            Effect: Allow
-            Principal: "*"
-            Action: ecr:GetAuthorizationToken
-            Resource: "*"
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: [!Ref ServerRoleArn, !Ref WorkerExecutionRoleArn, !Ref JobExecutionRoleArn]
-          - Sid: ServersPull
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - ecr:BatchCheckLayerAvailability
-              - ecr:BatchGetImage
-              - ecr:GetDownloadUrlForLayer
-            Resource:
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-backend
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-frontend
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-cache
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref ServerRoleArn
-          - Sid: DatabaseJobPulls
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - ecr:BatchCheckLayerAvailability
-              - ecr:BatchGetImage
-              - ecr:GetDownloadUrlForLayer
-            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-backend
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref JobExecutionRoleArn
-          - Sid: WorkersPull
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - ecr:BatchCheckLayerAvailability
-              - ecr:BatchGetImage
-              - ecr:GetDownloadUrlForLayer
-            Resource:
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-worker-py*
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-code-upload-worker
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref WorkerExecutionRoleArn
-          - Sid: WebsitePinsWorkerImages
-            Effect: Allow
-            Principal: "*"
-            Action: ecr:BatchGetImage
-            Resource:
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-worker-py*
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-code-upload-worker
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref ServerRoleArn
-          - Sid: HostsMakeUploadRepositories
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - ecr:CreateRepository
-              - ecr:DescribeRepositories
-            Resource: "*"
-            Condition:
-              StringNotEquals:
-                aws:PrincipalAccount: !Ref AWS::AccountId
-              "Null":
-                aws:PrincipalAccount: "false"
-
-  RegistryImages:
-    Type: AWS::EC2::VPCEndpoint
-    Condition: Running
-    Properties:
-      VpcEndpointType: Interface
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.ecr.dkr
-      VpcId: !Ref VpcId
-      SubnetIds: [!Ref PrivateSubnetId]
-      SecurityGroupIds: [!Ref EndpointGroupId]
-      PrivateDnsEnabled: true
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: ServersPull
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - ecr:BatchCheckLayerAvailability
-              - ecr:BatchGetImage
-              - ecr:GetDownloadUrlForLayer
-            Resource:
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-backend
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-frontend
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-cache
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref ServerRoleArn
-          - Sid: DatabaseJobPulls
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - ecr:BatchCheckLayerAvailability
-              - ecr:BatchGetImage
-              - ecr:GetDownloadUrlForLayer
-            Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-backend
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref JobExecutionRoleArn
-          - Sid: WorkersPull
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - ecr:BatchCheckLayerAvailability
-              - ecr:BatchGetImage
-              - ecr:GetDownloadUrlForLayer
-            Resource:
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-worker-py*
-              - !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-staging-code-upload-worker
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref WorkerExecutionRoleArn
-
+  # The one private endpoint that deploy/website asks for. It keeps the secrets
+  # away from the website's containers: see limit-containers.sh. Other AWS
+  # services go through the NAT gateway. Production has the same: change both
+  # together.
   Secrets:
     Type: AWS::EC2::VPCEndpoint
     Condition: Running
@@ -364,145 +228,6 @@ Resources:
             Condition:
               ArnEquals:
                 aws:PrincipalArn: !Ref JobExecutionRoleArn
-
-  Logs:
-    Type: AWS::EC2::VPCEndpoint
-    Condition: Running
-    Properties:
-      VpcEndpointType: Interface
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.logs
-      VpcId: !Ref VpcId
-      SubnetIds: [!Ref PrivateSubnetId]
-      SecurityGroupIds: [!Ref EndpointGroupId]
-      PrivateDnsEnabled: true
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: WorkersLog
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - logs:CreateLogGroup
-              - logs:CreateLogStream
-              - logs:PutLogEvents
-            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:challenge-pk-*-staging-workers*
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref WorkerExecutionRoleArn
-          - Sid: WebsiteManagesWorkerLogs
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - logs:CreateLogGroup
-              - logs:DeleteLogGroup
-              - logs:FilterLogEvents
-              - logs:PutRetentionPolicy
-            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:challenge-pk-*-staging-workers*
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref ServerRoleArn
-          - Sid: DatabaseJobLogs
-            Effect: Allow
-            Principal: "*"
-            Action:
-              - logs:CreateLogStream
-              - logs:PutLogEvents
-            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${JobLogGroup}:*
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref JobExecutionRoleArn
-
-  Identity:
-    Type: AWS::EC2::VPCEndpoint
-    Condition: Running
-    Properties:
-      VpcEndpointType: Interface
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.sts
-      VpcId: !Ref VpcId
-      SubnetIds: [!Ref PrivateSubnetId]
-      SecurityGroupIds: [!Ref EndpointGroupId]
-      PrivateDnsEnabled: true
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: HostsLetParticipantsUpload
-            Effect: Allow
-            Principal: "*"
-            Action: sts:GetFederationToken
-            Resource: "*"
-            Condition:
-              StringNotEquals:
-                aws:PrincipalAccount: !Ref AWS::AccountId
-              "Null":
-                aws:PrincipalAccount: "false"
-
-  Queues:
-    Type: AWS::EC2::VPCEndpoint
-    Condition: Running
-    Properties:
-      VpcEndpointType: Interface
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.sqs
-      VpcId: !Ref VpcId
-      SubnetIds: [!Ref PrivateSubnetId]
-      SecurityGroupIds: [!Ref EndpointGroupId]
-      PrivateDnsEnabled: true
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: WebsiteAndWorkersUseQueues
-            Effect: Allow
-            Principal: "*"
-            Action: sqs:*
-            Resource:
-              - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${CeleryQueueName}
-              - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:*-staging-*
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: [!Ref ServerRoleArn, !Ref WorkerRoleArn]
-          - Sid: WebsiteAndWorkersFindQueues
-            Effect: Allow
-            Principal: "*"
-            Action: sqs:ListQueues
-            Resource: "*"
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: [!Ref ServerRoleArn, !Ref WorkerRoleArn]
-
-  Email:
-    Type: AWS::EC2::VPCEndpoint
-    Condition: Running
-    Properties:
-      VpcEndpointType: Interface
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.email
-      VpcId: !Ref VpcId
-      SubnetIds: [!Ref PrivateSubnetId]
-      SecurityGroupIds: [!Ref EndpointGroupId]
-      PrivateDnsEnabled: true
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: WebsiteSendsEmail
-            Effect: Allow
-            Principal: "*"
-            Action: ses:SendRawEmail
-            Resource:
-              - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/eval.ai
-              - !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/team@eval.ai
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref ServerRoleArn
-              StringEquals:
-                ses:FromAddress: team@eval.ai
-              Bool:
-                aws:SecureTransport: "true"
-          - Sid: WebsiteReadsEmailLimit
-            Effect: Allow
-            Principal: "*"
-            Action: ses:GetSendQuota
-            Resource: "*"
-            Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Ref ServerRoleArn
 
   LoadBalancer:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
@@ -590,3 +315,9 @@ Resources:
         DNSName: !GetAtt LoadBalancer.DNSName
         HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
         EvaluateTargetHealth: false
+
+Outputs:
+  GatewayAddress:
+    Condition: Running
+    Description: switch.yaml gives this to the website stack, because every run has another one.
+    Value: !GetAtt GatewayAddress.PublicIp

@@ -211,17 +211,44 @@ class TestStagingSwitch(SimpleTestCase):
                     if allowed:
                         self.assertIn(value["ParameterValue"], allowed)
         self.assertEqual(
-            seen, {"State", "ServerCount", "BackendImage", "FrontendImage"}
+            seen,
+            {
+                "State",
+                "ServerCount",
+                "BackendImage",
+                "FrontendImage",
+                "GatewayAddresses",
+            },
         )
 
-    def test_what_builds_staging_cannot_change_access(self):
+    def test_the_server_may_use_the_new_gateway_before_it_starts(self):
+        (turn_on,) = self.switch["States"]["TurnOn"]["Branches"]
+        states = turn_on["States"]
+        order = [turn_on["StartAt"]]
+        while "Next" in states[order[-1]]:
+            order.append(states[order[-1]]["Next"])
+        steps = ["CreateSite", "FindGateway", "AllowGateway", "StartServer"]
+        self.assertEqual([name for name in order if name in steps], steps)
+
+        output = re.search(
+            r"OutputKey = '(\w+)'", states["FindGateway"]["Assign"]["gateway"]
+        )[1]
+        self.assertIn(output, load("staging/site.yaml")["Outputs"])
+
+    def test_what_builds_staging_can_change_only_the_servers_access(self):
         (policy,) = self.resources["BuilderRole"]["Properties"]["Policies"]
         actions = set()
         for statement in policy["PolicyDocument"]["Statement"]:
             action = statement["Action"]
-            actions.update([action] if isinstance(action, str) else action)
+            action = [action] if isinstance(action, str) else action
+            actions.update(action)
+            if "iam:PutRolePolicy" in action:
+                self.assertTrue(
+                    statement["Resource"].endswith(":role/${ServerRoleName}")
+                )
         self.assertEqual(
-            {a for a in actions if a.startswith("iam:")}, {"iam:PassRole"}
+            {a for a in actions if a.startswith("iam:")},
+            {"iam:PassRole", "iam:GetRolePolicy", "iam:PutRolePolicy"},
         )
         self.assertNotIn("secretsmanager:GetSecretValue", actions)
         self.assertFalse({a for a in actions if a.endswith(":*")})
