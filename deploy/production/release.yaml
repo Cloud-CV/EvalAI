@@ -699,7 +699,9 @@ Resources:
               - Condition: "{% $page != null %}"
                 Next: FindWorkers
             Default: LookAtWorkers
-          # Once for every ten workers, the most that one request can ask about.
+          # Once for every ten workers, the most that one request can ask about. A
+          # run may have 25,000 events, so about 100 workers can all stay busy for
+          # three days. With more, the run fails early and the alarm says so.
           LookAtWorkers:
             Type: Map
             Items: >-

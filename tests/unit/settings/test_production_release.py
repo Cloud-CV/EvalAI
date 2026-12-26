@@ -167,7 +167,15 @@ class TestProductionRelease(SimpleTestCase):
         path = DEPLOY.parent / ".github/workflows/ci-cd.yml"
         job = yaml.safe_load(path.read_text())["jobs"]["start_production"]
         allowed = self.definition("Release")["TimeoutSeconds"]
-        self.assertGreater(job["timeout-minutes"] * 60, allowed)
+        # Then it opens the site, and each page may need all its retries.
+        visit = job["steps"][-1]["run"]
+        pages = len(re.findall(r"for path in (.+); do", visit)[0].split())
+        longest, retries, pause = (
+            int(re.findall(r"--%s (\d+)" % option, visit)[0])
+            for option in ("max-time", "retry", "retry-delay")
+        )
+        visiting = pages * ((retries + 1) * longest + retries * pause)
+        self.assertGreater(job["timeout-minutes"] * 60, allowed + visiting)
         session = job["steps"][0]["with"]["role-duration-seconds"]
         self.assertGreater(session, allowed)
         role = self.resources["GitHubRole"]["Properties"]

@@ -375,8 +375,9 @@ jobs:
     needs: [images]
     if: success() && github.ref == 'refs/heads/production'
     runs-on: ubuntu-24.04
-    # A release may take two hours, with the wait for an older one.
-    timeout-minutes: 125
+    # A release may take two hours, with the wait for an older one. Opening the
+    # site afterwards may take 15 minutes, if every page needs all its retries.
+    timeout-minutes: 145
     permissions:
       contents: read
       id-token: write
