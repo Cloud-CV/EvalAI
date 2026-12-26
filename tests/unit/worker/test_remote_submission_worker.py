@@ -89,17 +89,25 @@ class TestDownloadAndExtractZipFile(unittest.TestCase):
         mock_get.side_effect = Exception("X-Amz-Signature=private-download")
 
         with self.assertLogs(logger, level="ERROR") as log:
-            download_and_extract_zip_file(
-                "http://example.com/test.zip?X-Amz-Signature=private-download",
-                "/path/to/download.zip",
-                "/path/to/extract/",
-            )
+            with self.assertRaises(RuntimeError):
+                download_and_extract_zip_file(
+                    "http://example.com/test.zip?X-Amz-Signature=private-download",
+                    "/path/to/download.zip",
+                    "/path/to/extract/",
+                )
             self.assertIn(
                 "Failed to fetch worker input (Exception)", log.output[0]
             )
             self.assertNotIn("private-download", log.output[0])
 
         mock_remove.assert_not_called()
+
+    @patch("requests.get")
+    def test_an_expired_link_stops_the_worker(self, mock_get):
+        mock_get.return_value.status_code = 403
+
+        with self.assertRaisesRegex(RuntimeError, "download failed"):
+            download_and_extract_zip_file("link", "a.zip", "a/")
 
     @patch("requests.get")
     @patch("builtins.open", new_callable=mock_open)
@@ -240,15 +248,27 @@ class TestLoadChallenge(unittest.TestCase):
             "id": 1,
             "evaluation_script": "http://example.com/evaluation_script.zip",
         }
-        mock_get_challenge.return_value = mock_challenge
+        # The first link may expire while the worker waits for the phases.
+        mock_get_challenge.side_effect = [
+            {**mock_challenge, "evaluation_script": "expired"},
+            mock_challenge,
+        ]
         mock_get_phases.return_value = [
             {"id": 1, "test_annotation": "http://example.com/annotation.txt"}
         ]
 
+        calls = Mock()
+        calls.attach_mock(mock_get_challenge, "challenge")
+        calls.attach_mock(mock_get_phases, "phases")
+        calls.attach_mock(mock_extract_data, "extract")
+
         load_challenge()
 
+        self.assertEqual(
+            [name for name, _, _ in calls.mock_calls],
+            ["challenge", "phases", "challenge", "extract"],
+        )
         mock_create_dir.assert_called_once_with(CHALLENGE_DATA_BASE_DIR)
-        mock_get_challenge.assert_called_once()
         mock_get_phases.assert_called_once_with(1)
         mock_extract_data.assert_called_once_with(
             mock_challenge, mock_get_phases.return_value
