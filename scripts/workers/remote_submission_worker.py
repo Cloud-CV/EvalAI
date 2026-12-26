@@ -109,32 +109,33 @@ def download_and_extract_zip_file(url, download_location, extract_location):
     * `download_location` should include name of file as well.
     """
     try:
-        response = requests.get(url)
+        response = requests.get(url, timeout=(10, 60))
     except Exception as exc:
         # Signed URLs and request exception details may contain credentials.
         logger.error("Failed to fetch worker input (%s)", type(exc).__name__)
         response = None
 
-    if response and response.status_code == 200:
-        with open(download_location, "wb") as f:
-            f.write(response.content)
-        # extract zip file
-        from apps.base.zip_utils import safe_extract_zip_file
+    if response is None or response.status_code != 200:
+        raise RuntimeError("Worker file download failed")
+    with open(download_location, "wb") as f:
+        f.write(response.content)
+    # extract zip file
+    from apps.base.zip_utils import safe_extract_zip_file
 
-        zip_ref = zipfile.ZipFile(download_location, "r")
-        try:
-            safe_extract_zip_file(zip_ref, extract_location)
-        finally:
-            zip_ref.close()
-        # delete zip file
-        try:
-            os.remove(download_location)
-        except Exception as e:
-            logger.error(
-                "Failed to remove zip file {}, error {}".format(
-                    download_location, e
-                )
+    zip_ref = zipfile.ZipFile(download_location, "r")
+    try:
+        safe_extract_zip_file(zip_ref, extract_location)
+    finally:
+        zip_ref.close()
+    # delete zip file
+    try:
+        os.remove(download_location)
+    except Exception as e:
+        logger.error(
+            "Failed to remove zip file {}, error {}".format(
+                download_location, e
             )
+        )
 
 
 def create_dir(directory):
@@ -176,6 +177,8 @@ def load_challenge():
         raise
     challenge_pk = challenge.get("id")
     phases = get_challenge_phases_by_challenge_pk(challenge_pk)
+    # Waiting for the phases can outlast the link to the evaluation script.
+    challenge = get_challenge_by_queue_name()
     extract_challenge_data(challenge, phases)
 
 

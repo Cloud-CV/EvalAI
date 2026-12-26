@@ -1,19 +1,5 @@
-from django.conf import settings
-from django.core.files.storage import get_storage_class
-from django.db import models
+from base.fields import PrivateFileField
 
 
-class SubmissionFileField(models.FileField):
-    """Keep submissions on private storage without changing public media."""
-
-    def __init__(self, *args, **kwargs):
-        backend = getattr(settings, "SUBMISSION_FILE_STORAGE", None)
-        if backend:
-            kwargs["storage"] = get_storage_class(backend)()
-        super().__init__(*args, **kwargs)
-
-    def deconstruct(self):
-        # The backend is selected by the environment, including when migrating.
-        name, path, args, kwargs = super().deconstruct()
-        kwargs.pop("storage", None)
-        return name, path, args, kwargs
+class SubmissionFileField(PrivateFileField):
+    """A private file whose API links also check who is asking."""

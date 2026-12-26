@@ -88,9 +88,10 @@ Set `MediaDomain` to the address of a CloudFront distribution whose origin is
 delivers the first 1 TB each month for free. When it is empty, browsers download
 them from the bucket, which charges for each GB after the first 100 a month.
 
-- The bucket policy must let anyone read `static/`, `media/logos/`,
-  `media/headshots/` and `media/bg-images/`, and nothing else. Submissions and
-  challenge files use signed links to the bucket instead.
+- The bucket policy must let anyone read `static/` and, under `media/`, `logos/`,
+  `headshots/`, `bg-images/` and `templates/preview-images/`, and nothing else.
+  Turn on the bucket's `IgnorePublicAcls` setting, so that only the policy decides.
+- Submissions and challenge files are private, and use signed links to the bucket.
 - With CloudFront's `CachingOptimized` policy, a copy lasts up to a day. Each
   uploaded logo gets a new name, so a changed logo shows at once. Files under
   `static/` keep their names, so the admin pages can look out of date for a day

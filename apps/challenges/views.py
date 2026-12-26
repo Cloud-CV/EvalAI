@@ -85,7 +85,7 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
-from jobs.annotations import worker_annotation_url, worker_file_url
+from jobs.annotations import worker_annotation_url
 from jobs.artifacts import ArtifactDownloads, supports_private_files
 from jobs.code_upload_pending import get_code_upload_pending_breakdown
 from jobs.filters import SubmissionFilter
@@ -1503,9 +1503,7 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
                 + challenge_template.template_file.url
             )
         else:
-            template_zip_s3_url = worker_file_url(
-                challenge_template.template_file
-            )
+            template_zip_s3_url = challenge_template.template_file.url
 
         unique_folder_name = get_unique_alpha_numeric_key(10)
         challenge_template_download_location = join(
@@ -1515,10 +1513,9 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
         try:
             response = requests.get(template_zip_s3_url, stream=True)
         except Exception as e:
+            # The error text can contain the signed link.
             logger.error(
-                "Failed to fetch file from {}, error {}".format(
-                    template_zip_s3_url, e
-                )
+                "Failed to fetch the challenge template (%s)", type(e).__name__
             )
             response_data = {
                 "error": "Sorry, there was an error in the server"
@@ -1560,9 +1557,7 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
 
     if serializer.is_valid():
         uploaded_zip_file = serializer.save()
-        uploaded_zip_file_path = request.build_absolute_uri(
-            worker_file_url(uploaded_zip_file.zip_configuration)
-        )
+        uploaded_zip_file_path = serializer.data["zip_configuration"]
     else:
         response_data = serializer.errors
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
@@ -1585,13 +1580,14 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
             logger.exception(message)
             return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-    except requests.exceptions.RequestException:
+    except requests.exceptions.RequestException as e:
         message = (
             "A server error occured while processing zip file. "
             "Please try again!"
         )
         response_data = {"error": message}
-        logger.exception(message)
+        # A traceback would contain the signed link.
+        logger.error("%s (%s)", message, type(e).__name__)
         return Response(response_data, status=status.HTTP_406_NOT_ACCEPTABLE)
 
     # Extract zip file
@@ -3658,11 +3654,6 @@ def get_challenge_by_queue_name(request, queue_name):
         challenge, context={"request": request}
     )
     response_data = dict(serializer.data)
-    # Workers that hosts run download the script from this link.
-    if challenge.evaluation_script:
-        response_data["evaluation_script"] = request.build_absolute_uri(
-            worker_file_url(challenge.evaluation_script)
-        )
     # The code-upload worker moves submissions to the On-Demand fallback
     # nodegroup only while on_demand_fallback is true, and keeps every other
     # Job off it while it exists.
