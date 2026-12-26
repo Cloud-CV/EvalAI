@@ -116,9 +116,9 @@ class ParticipantTeamDetailSerializer(serializers.ModelSerializer):
         fields = ("id", "team_name", "created_by", "members", "team_url")
 
     def get_members(self, obj):
-        # Use prefetched participants via related manager (works with or
-        # without prefetch)
-        participants = obj.participants.all()
+        # Oldest first, as for host teams. Sorted here and not in the database,
+        # so that prefetched participants are still used.
+        participants = sorted(obj.participants.all(), key=lambda p: p.pk)
         serializer = ParticipantSerializer(participants, many=True)
         return serializer.data
 

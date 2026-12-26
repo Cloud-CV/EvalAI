@@ -167,6 +167,21 @@ class TestParticipantTeamDetailSerializer(TestCase):
         self.assertIn("user1", member_names)
         self.assertIn("user2", member_names)
 
+    def test_members_are_listed_in_the_order_they_joined(self):
+        """The database may return the members in any order."""
+        newest_first = Prefetch(
+            "participants", queryset=Participant.objects.order_by("-pk")
+        )
+        team = ParticipantTeam.objects.prefetch_related(newest_first).get(
+            pk=self.team.pk
+        )
+
+        members = ParticipantTeamDetailSerializer(team).data["members"]
+
+        self.assertEqual(
+            [member["member_name"] for member in members], ["user1", "user2"]
+        )
+
     def test_get_members_with_prefetch_avoids_n_plus_one_queries(self):
         """
         Verify ParticipantTeamDetailSerializer with prefetched data uses
