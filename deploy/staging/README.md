@@ -6,7 +6,7 @@ deleted again.
 
 | File | What it does |
 |---|---|
-| `site.yaml` | CloudFormation: what costs money by the hour. Database, load balancer, NAT gateway, private endpoints and DNS name |
+| `site.yaml` | CloudFormation: what costs money by the hour. Database, load balancer, NAT gateway, private endpoint and DNS name |
 | `switch.yaml` | CloudFormation: the workflow that turns staging on and off, its timer, its alarms and GitHub's access. Costs nothing by the hour |
 
 The server comes from [`deploy/website`](../website) and scoring workers from
@@ -20,9 +20,11 @@ is off, the first has no servers and the second no workers.
    messages in the background queue.
 3. It creates everything in `site.yaml`. The database is a new copy of the one
    saved snapshot, so what testers changed last time is gone.
-4. A one-time job applies migrations, uploads static files and sets the logins'
+4. The server's permissions get the new NAT gateway's address, because they work
+   from no other. See [`deploy/website`](../website#internet-access).
+5. A one-time job applies migrations, uploads static files and sets the logins'
    access: `deploy/website/prepare_database.py`.
-5. One server starts. When it is healthy, the timer is set to 30 minutes, and the
+6. One server starts. When it is healthy, the timer is set to 30 minutes, and the
    run on GitHub shows when staging turns off.
 
 Files uploaded to staging's bucket stay. So do submission queues.
@@ -57,7 +59,8 @@ existed for four hours.
 
 ## Set up once
 
-Needs the stacks from `deploy/website` (`ServerCount` 0) and `deploy/scoring`, and
+Needs the stacks from `deploy/website` (`ServerCount` 0, and any address in
+`GatewayAddresses`, such as `192.0.2.1/32`) and `deploy/scoring`, and
 staging's network, secrets, certificate, image repositories and bucket.
 
 1. Save a snapshot of the staging database. Its name must start with

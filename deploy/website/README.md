@@ -22,7 +22,7 @@ Sentry records every request on staging and a tenth of them in production.
 |---|---|
 | `server.yaml` | CloudFormation: server settings, Auto Scaling group, target group, firewall rules and permissions |
 | `start-server.sh` | Runs on a new server: reads the secrets, checks the database, starts the website |
-| `limit-containers.sh` | Lets the containers reach only the private AWS endpoints they use |
+| `limit-containers.sh` | Keeps the containers away from Secrets Manager |
 | `compose.yml` | The four containers on a server |
 | `runtime_env.py` | Turns the secrets into settings for the containers |
 | `prepare_database.py` | Runs once per release: migrations, static files, and what each login may do |
@@ -50,12 +50,10 @@ Two cheaper settings exist, and neither site uses them:
 2. **Server image** with rootless containerd, nerdctl, slirp4netns, iptables, the
    AWS CLI, an `evalai-run` user, and the RDS certificates at
    `/etc/evalai/rds-ca.pem`.
-3. **Private endpoints**, with private DNS, for ECR (`ecr.api` and `ecr.dkr`),
-   Secrets Manager, SQS and email, and an S3 gateway. Their policies must allow
-   the three secrets, real messages, the media bucket, and the regional bucket
-   that holds ECR's image layers. For email, allow `ses:GetSendQuota` as well as
-   `ses:SendRawEmail`, and name both `identity/eval.ai` and the sender's own
-   identity. Otherwise every sign-up fails after its account is created.
+3. **Two private endpoints:** Secrets Manager, with private DNS, and a free S3
+   gateway. Their policies must allow the three secrets, the media bucket, and the
+   regional bucket that holds ECR's image layers. Everything else goes through the
+   [NAT gateway](#internet-access).
 4. **Secrets** under `SecretPrefix`: `db-web`, `django-signing`, and a new `app`
    with `LAMBDA_AUTH_TOKEN` and `WORKER_RECOVERY_AUTH_TOKEN`, which must differ.
    No value may contain a single quote or a backslash.
@@ -64,26 +62,39 @@ Two cheaper settings exist, and neither site uses them:
 
 ### Internet access
 
-The servers have no public address. To reach the internet they need a NAT gateway
-in a public subnet, and a route to it from their private ones. Without it the
-website runs, but these do not work:
+The servers have no public address. They need a NAT gateway in a public subnet, and
+a route to it from their private ones. It carries everything except the database,
+the secrets and S3:
 
-- Starting scoring workers, which needs ECS, Application Auto Scaling and
-  CloudWatch. Private endpoints for `ecs`, `application-autoscaling` and
-  `monitoring` also do.
+- AWS: images, the queues, email, and starting scoring workers. Without it a new
+  server does not start.
 - Slack, Sentry, emails whose template is in SendGrid, and submissions by link.
 
-Only HTTPS on port 443 can leave, so links that start with `http://` fail. The
-role's secrets stay closed to the containers, because it cannot read them through
-an address outside this network.
+Give the stack the gateway's public address in `GatewayAddresses`. The server's role
+can use the registry, queues and email only from there, so stolen credentials are
+useless elsewhere. If the address changes, update the stack too.
+Email can be sent only from `team@eval.ai`.
+
+A private endpoint for one of these services also works, without a change here. Each
+costs about $7 a month, and is cheaper than the gateway only above about 200 GB of
+traffic a month.
+
+Only HTTPS on port 443 can leave, so links that start with `http://` fail.
 
 ### Containers
 
-Containers share the server's role, which can read the secrets. So each server lets
-them reach only the private endpoints listed in `limit-containers.sh`, and Secrets
-Manager is not one of them. If you add a private endpoint for another service that
-the website uses, add it to that list. When an endpoint's address changes, the
-containers can use the new one within a minute.
+Containers share the server's role, which can read the secrets. Two things together
+keep the secrets from them, so do not remove either:
+
+- The role can read secrets only through Secrets Manager's private endpoint, not
+  through the NAT gateway. That is why this service keeps an endpoint that costs
+  money.
+- `limit-containers.sh` closes every address in this network to the containers,
+  except the private endpoints it lists. Secrets Manager is not one of them.
+
+If you add a private endpoint for another service that the website uses, add it to
+that list. When an endpoint's address changes, the containers can use the new one
+within a minute.
 
 ## The first start on restored data
 
