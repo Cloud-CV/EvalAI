@@ -88,11 +88,14 @@ Set `MediaDomain` to the address of a CloudFront distribution whose origin is
 delivers the first 1 TB each month for free. When it is empty, browsers download
 them from the bucket, which charges for each GB after the first 100 a month.
 
-- Submission files, and the files scoring workers read, keep their private links to
-  the bucket.
-- CloudFront keeps a copy for up to a day. Each uploaded logo gets a new name, so a
-  changed logo shows at once. Files under `static/` keep their names, so the admin
-  pages can look out of date for a day after a release.
+- Submission files, and the files our own scoring workers read, keep their private
+  links to the bucket. A worker that a host runs downloads its challenge's
+  evaluation script from the new address.
+- With CloudFront's `CachingOptimized` policy, a copy lasts up to a day. Each
+  uploaded logo gets a new name, so a changed logo shows at once. Files under
+  `static/` keep their names, so the admin pages can look out of date for a day
+  after a release. A policy with a longer time makes that longer.
+- A release does not check this address. Open a logo through it before setting it.
 
 To undo it, clear `MediaDomain`. Stored files do not change.
 
