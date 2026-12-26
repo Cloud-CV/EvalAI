@@ -68,6 +68,11 @@ class TestProductionRelease(SimpleTestCase):
             ]
             self.assertEqual(set(used), set(given), name)
 
+    def test_cloudformation_accepts_every_value(self):
+        # It refuses a template with an empty value, and cfn-lint does not say so.
+        self.assertNotIn("null,", json.dumps(self.resources) + ",")
+        self.assertNotIn("null}", json.dumps(self.resources))
+
     def test_the_images_are_the_ones_github_builds(self):
         path = DEPLOY.parent / ".github/workflows/ci-cd.yml"
         jobs = yaml.safe_load(path.read_text())["jobs"]
@@ -94,6 +99,7 @@ class TestProductionRelease(SimpleTestCase):
         self.assertEqual(
             order,
             [
+                "GiveUp",
                 "WaitForWebsite",
                 "Stuck",
                 "DescribeDatabaseJob",
@@ -108,6 +114,20 @@ class TestProductionRelease(SimpleTestCase):
             if state.get("Assign", {}).get("databaseReady") is True
         ]
         self.assertEqual(ready, ["UpdateDatabase"])
+
+    def test_it_gives_up_on_a_broken_server_once(self):
+        states = self.release
+        started = states["ReplaceServer"]["Assign"]
+        self.assertIs(started["mayGiveUp"], True)
+        self.assertIn("20 * 60000", started["serverDueAt"])
+        give_up = states["Decide"]["Choices"][0]
+        self.assertEqual(give_up["Next"], "GiveUp")
+        # Only an update can be cancelled. Going back to the old images cannot.
+        self.assertIn("$status = 'UPDATE_IN_PROGRESS'", give_up["Condition"])
+        (catch,) = states["GiveUp"]["Catch"]
+        for outcome in (states["GiveUp"], catch):
+            self.assertIs(outcome["Assign"]["mayGiveUp"], False)
+            self.assertEqual(outcome["Next"], "WaitForWebsite")
 
     def test_workers_move_only_after_the_site_did(self):
         before = [
@@ -125,18 +145,33 @@ class TestProductionRelease(SimpleTestCase):
         self.assertLess(named, set(load("website/server.yaml")["Parameters"]))
 
     def test_a_busy_worker_is_left_alone(self):
-        states = self.move["Move"]["ItemProcessor"]["States"]
-        choices = states["IsIdle"]["Choices"]
-        (update,) = [c for c in choices if c["Next"] == "UpdateWorker"]
-        self.assertEqual(update["Condition"], "{% $not($busy) %}")
+        look = self.move["LookAtWorkers"]
+        (ten,) = look["ItemProcessor"]["States"].values()
         for count in ("DesiredCount", "RunningCount", "PendingCount"):
-            self.assertIn(count, states["LookAtWorker"]["Assign"]["busy"])
-        self.assertEqual(states["IsIdle"]["Default"], "WaitForWorker")
-        self.assertEqual(states["WaitForWorker"]["Next"], "LookAtWorker")
-        change = states["UpdateWorker"]["Arguments"]
+            self.assertIn(count, ten["Output"])
+        self.assertIn("[$not(busy)]", look["Assign"]["idle"])
+        self.assertIn("[busy]", look["Assign"]["workers"])
+        update = self.move["UpdateIdleWorkers"]
+        self.assertEqual(update["Items"], "{% $idle %}")
+        change = update["ItemProcessor"]["States"]["UpdateWorker"]
         self.assertEqual(
-            set(change), {"Cluster", "Service", "ForceNewDeployment"}
+            set(change["Arguments"]),
+            {"Cluster", "Service", "ForceNewDeployment"},
         )
+        # The busy ones are looked at again, and named when that takes too long.
+        self.assertEqual(self.move["AllMoved"]["Default"], "WaitForWorkers")
+        self.assertEqual(self.move["WaitForWorkers"]["Next"], "LookAtWorkers")
+        self.assertIn("$workers", self.move["NotAllMoved"]["Cause"])
+
+    def test_github_can_watch_a_release_until_it_ends(self):
+        path = DEPLOY.parent / ".github/workflows/ci-cd.yml"
+        job = yaml.safe_load(path.read_text())["jobs"]["start_production"]
+        allowed = self.definition("Release")["TimeoutSeconds"]
+        self.assertGreater(job["timeout-minutes"] * 60, allowed)
+        session = job["steps"][0]["with"]["role-duration-seconds"]
+        self.assertGreater(session, allowed)
+        role = self.resources["GitHubRole"]["Properties"]
+        self.assertEqual(role["MaxSessionDuration"], session)
 
     def test_django_starts_with_the_settings_of_the_database_job(self):
         arguments = self.release["DescribeDatabaseJob"]["Arguments"]

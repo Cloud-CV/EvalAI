@@ -233,7 +233,10 @@ Resources:
                 Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/evalai-${Environment}-*
               - Sid: ChangeOneStack
                 Effect: Allow
-                Action: [cloudformation:DescribeStacks, cloudformation:UpdateStack]
+                Action:
+                  - cloudformation:CancelUpdateStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:UpdateStack
                 Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${WebsiteStack}/*
               - Sid: GiveBuilderItsRole
                 Effect: Allow
@@ -316,6 +319,8 @@ Resources:
                   release: "{% $states.input.release %}"
                   databaseReady: false
                   asked: false
+                  mayGiveUp: false
+                  serverDueAt: 0
                 Next: FindOlderReleases
             Default: BadInput
           BadInput:
@@ -391,6 +396,8 @@ Resources:
           Decide:
             Type: Choice
             Choices:
+              - Condition: "{% $status = 'UPDATE_IN_PROGRESS' and $mayGiveUp and $millis() > $serverDueAt %}"
+                Next: GiveUp
               - Condition: "{% $contains($status, 'IN_PROGRESS') %}"
                 Next: WaitForWebsite
               - Condition: "{% $contains($status, 'FAILED') %}"
@@ -501,6 +508,25 @@ Resources:
                   : {'ParameterKey': ParameterKey, 'UsePreviousValue': true})] %}
             Assign:
               asked: true
+              mayGiveUp: true
+              # Normally six minutes.
+              serverDueAt: "{% $millis() + 20 * 60000 %}"
+            Next: WaitForWebsite
+          # AWS itself would wait for a broken server for an hour or more, and the
+          # next release would wait behind it.
+          GiveUp:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:cloudformation:cancelUpdateStack
+            Arguments:
+              StackName: "${WebsiteStack}"
+            Assign:
+              mayGiveUp: false
+            # It may have finished at the last moment.
+            Catch:
+              - ErrorEquals: [States.ALL]
+                Assign:
+                  mayGiveUp: false
+                Next: WaitForWebsite
             Next: WaitForWebsite
 
           # Does not wait for them: a worker can be scoring for days.
@@ -524,7 +550,7 @@ Resources:
           NotServing:
             Type: Fail
             Error: NotServing
-            Cause: The new server did not become healthy, so the previous one keeps serving. Its console output says how far it got.
+            Cause: The new server did not become healthy in 20 minutes, so the site still runs its previous release. The console output of the new server says how far it got.
 
   MoveWorkersRole:
     Type: AWS::IAM::Role
@@ -592,7 +618,7 @@ Resources:
             Assign:
               release: "{% $states.input.release %}"
               giveUpAt: "{% $millis() + 3 * 24 * 3600000 %}"
-              page: null
+              page: "{% null %}"
               workers: []
             Output: >-
               {% [$states.result.Executions[
@@ -672,52 +698,49 @@ Resources:
             Choices:
               - Condition: "{% $page != null %}"
                 Next: FindWorkers
-            Default: Move
-          # ECS keeps a service on the image its first worker started from, even
-          # after latest has moved. Only a new deployment reads the name again.
-          Move:
+            Default: LookAtWorkers
+          # Once for every ten workers, the most that one request can ask about.
+          LookAtWorkers:
             Type: Map
-            Items: "{% $workers %}"
+            Items: >-
+              {% [$map([0..$ceil($count($workers) / 10) - 1], function($ten) {
+                {'names': [$filter($workers, function($name, $i) { $floor($i / 10) = $ten })]}
+              })] %}
             ItemProcessor:
-              StartAt: LookAtWorker
+              StartAt: LookAtTen
               States:
-                LookAtWorker:
+                LookAtTen:
                   Type: Task
                   Resource: arn:aws:states:::aws-sdk:ecs:describeServices
                   Arguments:
                     Cluster: "${Cluster}"
-                    Services: ["{% $states.input %}"]
+                    Services: "{% $states.input.names %}"
                   Retry: [{ErrorEquals: [States.ALL], IntervalSeconds: 5, MaxAttempts: 8, BackoffRate: 2, JitterStrategy: FULL}]
-                  Assign:
-                    worker: "{% $states.input %}"
-                    exists: "{% $states.result.Services[0].Status = 'ACTIVE' %}"
-                    busy: >-
-                      {% $sum([$states.result.Services[0].DesiredCount,
-                        $states.result.Services[0].RunningCount,
-                        $states.result.Services[0].PendingCount]) > 0 %}
-                  Next: IsIdle
-                IsIdle:
-                  Type: Choice
-                  Choices:
-                    # Someone deleted it meanwhile.
-                    - Condition: "{% $not($exists) %}"
-                      Next: Moved
-                    - Condition: "{% $not($busy) %}"
-                      Next: UpdateWorker
-                    - Condition: "{% $millis() > $giveUpAt %}"
-                      Next: StillBusy
-                  Default: WaitForWorker
-                WaitForWorker:
-                  Type: Wait
-                  Seconds: 900
-                  Output: "{% $worker %}"
-                  Next: LookAtWorker
+                  # Without the ones that someone deleted meanwhile.
+                  Output: >-
+                    {% [$states.result.Services[Status = 'ACTIVE'].{
+                      'name': ServiceName,
+                      'busy': $sum([DesiredCount, RunningCount, PendingCount]) > 0}] %}
+                  End: true
+            Assign:
+              idle: "{% [$reduce($states.result, $append, [])[$not(busy)].name] %}"
+              workers: "{% [$reduce($states.result, $append, [])[busy].name] %}"
+            Next: UpdateIdleWorkers
+          # ECS keeps a service on the image its first worker started from, even
+          # after latest has moved. Only a new deployment reads the name again.
+          UpdateIdleWorkers:
+            Type: Map
+            Items: "{% $idle %}"
+            MaxConcurrency: 10
+            ItemProcessor:
+              StartAt: UpdateWorker
+              States:
                 UpdateWorker:
                   Type: Task
                   Resource: arn:aws:states:::aws-sdk:ecs:updateService
                   Arguments:
                     Cluster: "${Cluster}"
-                    Service: "{% $worker %}"
+                    Service: "{% $states.input %}"
                     ForceNewDeployment: true
                   Retry:
                     - ErrorEquals: [Ecs.ServiceNotActiveException, Ecs.ServiceNotFoundException]
@@ -729,29 +752,30 @@ Resources:
                       JitterStrategy: FULL
                   Catch:
                     - ErrorEquals: [Ecs.ServiceNotActiveException, Ecs.ServiceNotFoundException]
-                      Next: Moved
-                  Next: Moved
-                Moved:
+                      Next: Updated
+                  Output: {}
+                  Next: Updated
+                Updated:
                   Type: Succeed
-                  Output: ""
-                StillBusy:
-                  Type: Succeed
-                  Output: "{% $worker %}"
-            Assign:
-              left: "{% [$states.result[$ != '']] %}"
             Next: AllMoved
           AllMoved:
             Type: Choice
             Choices:
-              - Condition: "{% $count($left) > 0 %}"
+              - Condition: "{% $count($workers) = 0 %}"
+                Next: Done
+              - Condition: "{% $millis() > $giveUpAt %}"
                 Next: NotAllMoved
-            Default: Done
+            Default: WaitForWorkers
+          WaitForWorkers:
+            Type: Wait
+            Seconds: 900
+            Next: LookAtWorkers
           Done:
             Type: Succeed
           NotAllMoved:
             Type: Fail
             Error: StillBusy
-            Cause: "{% 'These workers were busy for three days and still run an older release: ' & $join($left, ', ') %}"
+            Cause: "{% 'These workers were busy for three days and still run an older release: ' & $join($workers, ', ') %}"
 
   ReleaseFailed:
     Type: AWS::CloudWatch::Alarm
@@ -813,7 +837,8 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub evalai-${Environment}-github-push
-      MaxSessionDuration: 3600
+      # As long as a release may take, so that GitHub can report how it ended.
+      MaxSessionDuration: 7500
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:

@@ -17,7 +17,8 @@ the scoring workers from [`deploy/scoring`](../scoring).
 4. The website's stack gets the new images, which replaces the server.
 5. GitHub opens the site from outside.
 6. The scoring workers move to the new release. Idle ones move at once. A busy one
-   moves within 15 minutes of finishing, and nothing interrupts it before.
+   moves within 15 minutes of finishing. An entry that reaches a worker in the
+   seconds in which it moves may be scored a second time from the start.
 
 GitHub can only upload images and start a release. It cannot read passwords, or
 change servers, networks or permissions.
@@ -50,7 +51,7 @@ busy for three days. The run on GitHub shows the reason.
 |---|---|---|
 | Tests or images | Unchanged | Fix it and push again |
 | The database job | Previous release. The migrations before the one that failed stay | Read the `/evalai/production/release-database-job` log group, then push a fix |
-| The new server | Previous release, on the updated database | Read the new server's console output, which has `EVALAI_SERVER_...` lines |
+| The new server, after 20 minutes | Previous release, on the updated database | Read the new server's console output, which has `EVALAI_SERVER_...` lines |
 | Opening the site | New release | Open it yourself. The server passed its own checks |
 
 **To undo a release**, revert the commit on `production`. It goes through the same
@@ -83,6 +84,6 @@ role that may make it with `--role-arn`.
 
 ## Not covered
 
-- **Images made for one challenge**, such as the `worker-java11` repository. Build
-  them again by hand when the workers' code changes.
+- **Workers whose image is not called `latest`**, such as the one in the
+  `worker-java11` repository. Build it again by hand when the workers' code changes.
 - **Workers that hosts run themselves**, and workers on their own EC2 server.
