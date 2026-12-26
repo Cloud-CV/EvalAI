@@ -26,7 +26,6 @@ test('public pages arrive with their content, one preferred address and a descri
       new RegExp('rel="canonical" href="https?://[^/"]+' + canonical + '"'),
     );
     expect(html, path).toMatch(/name="description" content="[^"]{20,}"/);
-    expect(html, path).toMatch(/property="og:image" content="https?:/);
     titles.add(html.match(/<title>(.+?)<\/title>/)![1]);
   }
   expect(titles.size).toBe(8);
@@ -34,6 +33,33 @@ test('public pages arrive with their content, one preferred address and a descri
   expect(featured).toMatch(
     new RegExp('rel="canonical" href="https?://[^/"]+' + base + '/overview"'),
   );
+});
+test('a link preview shows EvalAI, or only the challenge that the link opens', async ({
+  request,
+}) => {
+  const preview = async (path: string) => {
+    const html = await (await request.get(path)).text();
+    const tags = html.matchAll(/<meta (?:property|name)="([^"]+)" content="([^"]*)"/g);
+    return Object.fromEntries([...tags].map((tag) => [tag[1], tag[2]]));
+  };
+  const home = await preview('/');
+  expect(home['og:image']).toMatch(/^https?:\/\/[^/]+\/link-preview\.jpg$/);
+  const picture = async (address: string) => {
+    const image = await request.get(new URL(address).pathname);
+    expect(image.headers()['content-type'], address).toMatch(/^image\/(jpeg|png|webp)$/);
+    return image.body();
+  };
+  const ours = await picture(home['og:image']);
+  // Tabs that need an account still say which challenge the link is about.
+  for (const tab of ['', '/overview', '/participate', '/submission', '/my-submission', '/manage']) {
+    const card = await preview(base + tab);
+    expect(card['og:title'], tab).toMatch(/^Urban Scene Parsing/);
+    expect(card['og:description'], tab).toBe(
+      'Label roads, vehicles and pedestrians in street photos.',
+    );
+    expect(card['og:image'], tab).toMatch(/\/covers\/4$/);
+  }
+  expect((await picture((await preview(base))['og:image'])).equals(ours)).toBe(false);
 });
 test('missing pages return 404, private pages stay out of search, and old addresses redirect', async ({
   request,

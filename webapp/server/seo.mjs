@@ -71,21 +71,25 @@ export function createSearchRoutes({ origin, read, target, client = () => ({}) }
   app.get('/covers/:id', async (req, res) => {
     if (!/^[1-9]\d{0,9}$/.test(req.params.id)) return res.sendStatus(404);
     try {
-      const image = await fetch(
-        new URL('/api/next/challenges/' + req.params.id + '/cover/', target),
-        { headers: client(req), redirect: 'manual', signal: AbortSignal.timeout(10_000) },
-      );
-      const type = image.headers.get('content-type');
-      if (!image.ok || !['image/jpeg', 'image/png', 'image/webp'].includes(type)) {
-        await image.body?.cancel();
-        return res.redirect(302, '/evalai-cover.png');
+      // Without a usable image of its own, a challenge gets a card with its title.
+      for (const kind of ['cover', 'card']) {
+        const image = await fetch(
+          new URL('/api/next/challenges/' + req.params.id + '/' + kind + '/', target),
+          { headers: client(req), redirect: 'manual', signal: AbortSignal.timeout(10_000) },
+        );
+        const type = image.headers.get('content-type');
+        if (!image.ok || !['image/jpeg', 'image/png', 'image/webp'].includes(type)) {
+          await image.body?.cancel();
+          continue;
+        }
+        res.set({
+          'Content-Type': type,
+          'Cache-Control': 'public, max-age=300',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+        });
+        return await pipeline(Readable.fromWeb(image.body), res);
       }
-      res.set({
-        'Content-Type': type,
-        'Cache-Control': 'public, max-age=300',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-      });
-      await pipeline(Readable.fromWeb(image.body), res);
+      res.sendStatus(404);
     } catch {
       if (!res.headersSent) res.sendStatus(502);
     }

@@ -15,12 +15,15 @@ export function Heading(props: HeadingProps) {
   );
 }
 
-/** Describe a public page to search engines and link previews. Give its one preferred path. */
+/**
+ * Describe a public page to search engines and link previews. Give its one preferred path.
+ * Chat apps show only the middle square of the image.
+ */
 export function PageMeta({
   title,
   description,
   path,
-  image = '/evalai-cover.png',
+  image = '/link-preview.jpg',
 }: {
   title: string;
   description: string;

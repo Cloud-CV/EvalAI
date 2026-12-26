@@ -250,6 +250,18 @@ function useTabPath({ challenge, role }: ChallengeView) {
   const search = !role.guest && !role.joined && team && /^\d+$/.test(team) ? '?team=' + team : '';
   return (tab: string) => challengePath(challenge.id, tab, role.featured) + search;
 }
+/** A shared link shows this challenge: its own image, or a card with its title. */
+function Preview(props: { challenge: ChallengeView['challenge']; title?: string; tab?: string }) {
+  const { challenge: c, title = c.title, tab = 'overview' } = props;
+  return (
+    <PageMeta
+      title={title}
+      description={summary(c.short_description) || summary(c.description) || c.title + ' on EvalAI'}
+      path={challengePath(c.id, tab)}
+      image={'/covers/' + c.id}
+    />
+  );
+}
 function Detail({ view, tab }: { view: ChallengeView; tab: Tab }) {
   const { role, challenge: c } = view;
   const { phaseSplitId } = useParams();
@@ -287,14 +299,7 @@ function Detail({ view, tab }: { view: ChallengeView; tab: Tab }) {
   return (
     <>
       {publicChallengeTabs.includes(tab) && (
-        <PageMeta
-          title={title}
-          description={
-            summary(c.short_description) || summary(c.description) || c.title + ' on EvalAI'
-          }
-          path={challengePath(c.id, preferredTab(view, tab, phaseSplitId))}
-          image={c.published && c.image ? '/covers/' + c.id : undefined}
-        />
+        <Preview challenge={c} title={title} tab={preferredTab(view, tab, phaseSplitId)} />
       )}
       <Link to={catalogPath} className="muted">
         <ArrowLeft size={16} />
@@ -423,10 +428,11 @@ export function loader({ context, params, request }: LoaderFunctionArgs) {
   const address = parseAddress(params, featured);
   if (!address) return data(null, { status: 404 });
   const { id, tab, phaseSplitId, metric } = address;
-  if (!publicChallengeTabs.includes(tab)) return null;
   return prefetch(context, async (read, cache) => {
     const view = await loadChallenge(id, { anonymous: true, featured }, read);
     cache.setQueryData(challengeKey(id, true, featured), view);
+    // The other tabs need an account. A shared link to one still previews the challenge.
+    if (!publicChallengeTabs.includes(tab)) return;
     if (!challengeTabs(view.role, view.challenge).includes(tab))
       throw new ApiError(404, 'Unavailable');
     if (tab === 'prizes' || tab === 'sponsors') {
@@ -475,7 +481,13 @@ function ChallengeScreen() {
   });
   if (!address) return <Missing />;
   // The server's page shows the public view until the session is known.
-  if (session.isPending && !(isPublic && view.data)) return <Loading />;
+  if (session.isPending && !(isPublic && view.data))
+    return (
+      <>
+        {view.data && <Preview challenge={view.data.challenge} />}
+        <Loading />
+      </>
+    );
   if (session.isError) return <Failure error={session.error} retry={session.refetch} />;
   if (!isPublic && !session.data)
     return (

@@ -90,6 +90,7 @@ Public pages arrive with their content, a title, a description and one preferred
 - `/robots.txt` and `/sitemap.xml` come from [the server](server/seo.mjs). The sitemap lists the overview of every public challenge.
 - Sign-in, account and filtered catalog pages send `X-Robots-Tag: noindex`. Unknown addresses and private challenges return 404.
 - A challenge has one preferred address under `/web/challenges/challenge-page/`. The `/featured-challenges/` address still works and points to it. Old `/challenge/` links redirect.
+- A shared link shows [the site's picture](public/link-preview.jpg). A challenge link shows the challenge's own image, or [a card with its title](backend/nextweb/preview/__init__.py) if it has none.
 - `WEB_ORIGIN` sets the host in the sitemap, canonical links and previews. In production, list former domains in `WEB_FORMER_HOSTS`, separated by commas, to redirect them. Their certificates and DNS belong to the load balancer.
 
 ## Error reports and visit counts

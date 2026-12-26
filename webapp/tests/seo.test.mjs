@@ -81,7 +81,7 @@ test('an unavailable backend never publishes a partial sitemap', async () => {
   expect(response.status).toBe(503);
   expect(response.headers.get('retry-after')).toBeTruthy();
 });
-test('old challenge links redirect, and previews without an image use the EvalAI cover', async () => {
+test('old challenge links redirect, and a challenge without an image gets a card', async () => {
   const target = new URL(
     await listen((req, res) => {
       if (req.url === '/api/next/challenges/4/cover/') {
@@ -91,6 +91,10 @@ test('old challenge links redirect, and previews without an image use the EvalAI
       if (req.url === '/api/next/challenges/5/cover/') {
         res.writeHead(200, { 'content-type': 'text/html' });
         return res.end('<script>');
+      }
+      if (req.url === '/api/next/challenges/5/card/') {
+        res.writeHead(200, { 'content-type': 'image/jpeg' });
+        return res.end('card');
       }
       json(res, {}, 404);
     }),
@@ -105,12 +109,10 @@ test('old challenge links redirect, and previews without an image use the EvalAI
   const cover = await get('/covers/4');
   expect(cover.headers.get('content-type')).toBe('image/png');
   expect(await cover.text()).toBe('image');
-  for (const id of [5, 6]) {
-    const missing = await get('/covers/' + id);
-    expect(missing.status).toBe(302);
-    expect(missing.headers.get('location')).toBe('/evalai-cover.png');
-  }
-  expect((await get('/covers/4x')).status).toBe(404);
+  const card = await get('/covers/5');
+  expect(card.headers.get('content-type')).toBe('image/jpeg');
+  expect(await card.text()).toBe('card');
+  for (const id of ['6', '4x']) expect((await get('/covers/' + id)).status).toBe(404);
 });
 test('server reads stay anonymous, share lists briefly and never cache a challenge or a failure', async () => {
   const seen = [];

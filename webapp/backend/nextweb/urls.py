@@ -38,6 +38,7 @@ challenge_urls = [
     path("activity/", control.worker_activity),
     path("files/", assets.change_file),
     path("cover/", assets.cover),
+    path("card/", assets.card),
     path("phases/<int:pid>/submit/", upload.Upload.as_view()),
     path("phases/<int:pid>/history/", history.history),
     path("entries/counts/", history.counts),

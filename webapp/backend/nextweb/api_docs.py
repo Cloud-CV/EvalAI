@@ -337,6 +337,8 @@ class BrowserSchema(AutoSchema):
             return BINARY
         if handler == "assets.cover":
             return {(200, "image/jpeg", "image/webp", "image/png"): FILE}
+        if handler == "assets.card":
+            return {(200, "image/jpeg"): FILE}
         if handler == "discussions.thread" and self.method == "PATCH":
             return {200: obj(pin={**INT, "nullable": True})}
         if (

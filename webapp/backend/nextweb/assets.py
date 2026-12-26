@@ -8,7 +8,7 @@ from zipfile import BadZipFile, ZipFile
 from botocore.exceptions import ClientError
 from challenges.models import ChallengePhase
 from django.db import transaction
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from PIL import Image, UnidentifiedImageError
@@ -23,6 +23,7 @@ from rest_framework.response import Response
 
 from .access import challenge_for, is_host, member_api, require_host
 from .control import local, record
+from .preview import draw_title
 from .scorers import MAX_BYTES, InvalidPredictions, kind_for, lines
 
 
@@ -183,3 +184,14 @@ def cover(request, cid):
         stream.close()
         raise Http404
     return FileResponse(stream, content_type=mime)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def card(request, cid):
+    """The image in a link preview of a challenge that has no cover."""
+    c = challenge_for(cid)
+    picture = c.published and c.approved_by_admin and draw_title(c.title)
+    if not picture:
+        raise Http404
+    return HttpResponse(picture, content_type="image/jpeg")
