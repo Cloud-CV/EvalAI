@@ -257,8 +257,17 @@ class TestLoadChallenge(unittest.TestCase):
             {"id": 1, "test_annotation": "http://example.com/annotation.txt"}
         ]
 
+        calls = Mock()
+        calls.attach_mock(mock_get_challenge, "challenge")
+        calls.attach_mock(mock_get_phases, "phases")
+        calls.attach_mock(mock_extract_data, "extract")
+
         load_challenge()
 
+        self.assertEqual(
+            [name for name, _, _ in calls.mock_calls],
+            ["challenge", "phases", "challenge", "extract"],
+        )
         mock_create_dir.assert_called_once_with(CHALLENGE_DATA_BASE_DIR)
         mock_get_phases.assert_called_once_with(1)
         mock_extract_data.assert_called_once_with(
