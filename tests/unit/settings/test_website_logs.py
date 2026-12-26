@@ -177,14 +177,28 @@ class TestSendLogs(TestCase):
             "GET /accounts/confirm-email/%s HTTP/1.1".replace("c", "%%63", 2),
             "GET /accept-invitation/%s HTTP/1.1".replace("-", "%%252D"),
             "GET /file?refresh_token=%s HTTP/1.1".replace("_", "%%5f"),
+            "Authorization: Bearer abcdefghijklmnop%%3D%s",
         ):
             with self.subTest(text):
                 hidden = self.module.without_secrets(text % code)
-                self.assertNotIn(code, hidden)
                 plain = text.replace("%%63", "c").replace("%%252D", "-")
-                self.assertEqual(
-                    hidden, plain.replace("%%5f", "_") % "[hidden]"
+                plain = plain.replace("%%5f", "_").replace(
+                    "abcdefghijklmnop%%3D", ""
                 )
+                self.assertEqual(hidden, plain % "[hidden]")
+        # A link inside a link, inside a link.
+        for depth in ("", "25", "2525", "252525"):
+            for text in (
+                "GET /go?to=confirm-email%{0}2F{1} HTTP/1.1",
+                "GET /go?to=x%{0}3Frefresh_token%{0}3D{1} HTTP/1.1",
+                "GET /go?to=reset%{0}2Fconfirm%{0}2FMQ%{0}2F{1} HTTP/1.1",
+            ):
+                with self.subTest(text, depth=depth):
+                    hidden = self.module.without_secrets(
+                        text.format(depth, code)
+                    )
+                    self.assertNotIn(code, hidden)
+                    self.assertTrue(hidden.endswith("[hidden] HTTP/1.1"))
         # The user's ID goes too: it is half of the link.
         self.assertEqual(
             self.module.without_secrets(
@@ -209,6 +223,8 @@ class TestSendLogs(TestCase):
             "Bearer ",
             "Token a",
             "%25",
+            "%2525",
+            "%25252F",
             "%63",
             "%",
         ):
@@ -354,6 +370,24 @@ class TestWebsiteLogs(TestCase):
             statement["Condition"],
             {"IpAddress": {"aws:SourceIp": "GatewayAddresses"}},
         )
+
+    def test_the_gateway_cannot_be_forgotten(self):
+        logs = yaml.load((FOLDER / "logs.yaml").read_text(), _Loader)
+        gateway = logs["Parameters"]["GatewayAddresses"]
+        self.assertNotIn("Default", gateway)
+        for address, accepted in (
+            ("192.0.2.1/32", True),
+            ("0.0.0.0/0", True),
+            ("192.0.2.0/24", False),
+        ):
+            with self.subTest(address):
+                match = re.match(gateway["AllowedPattern"], address)
+                self.assertEqual(bool(match), accepted)
+
+    def test_sending_can_be_stopped(self):
+        logs = yaml.load((FOLDER / "logs.yaml").read_text(), _Loader)
+        self.assertEqual(logs["Resources"]["SendLogs"]["Condition"], "Send")
+        self.assertNotIn("Condition", logs["Resources"]["Logs"])
 
     def test_logs_outlive_their_stack(self):
         logs = yaml.load((FOLDER / "logs.yaml").read_text(), _Loader)

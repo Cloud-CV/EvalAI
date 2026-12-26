@@ -122,8 +122,8 @@ within a minute.
 ### Logs
 
 Create one stack from `logs.yaml` for each site, once. Give it the server's role,
-and for production the same `GatewayAddresses`. Then release. Each server that
-starts from that release on sends its logs once a minute.
+and the same `GatewayAddresses` in production or `0.0.0.0/0` on staging. Then
+release. Each server that starts from that release on sends its logs once a minute.
 
 The logs are then in `/evalai/<environment>/website`, for 90 days in production and
 30 on staging, with one stream for each server. Each line starts with its source:
@@ -141,18 +141,21 @@ The logs are then in `/evalai/<environment>/website`, for 90 days in production 
   `[hidden]` before a line leaves the server. If a new kind of link holds a secret,
   add it to `send_logs.py`.
 - Lines do contain visitors' addresses, and some contain email addresses.
-- Servers can add lines, but not read, change or delete them.
+- Servers can add lines, but not read, change or delete them. Someone who takes over
+  a server can add false ones, also under another server's name.
 - The website does not depend on this. If CloudWatch does not answer, the server's
   journal keeps the lines and they are sent later. A line can then appear twice.
 - What a server has not sent is lost with it. That is about the last minute when it
   fails suddenly, and everything since the problem began when a release replaces it
   while CloudWatch does not answer.
-- If the lines stop, look in the server's console output for `Logs not sent`, or for
-  `EVALAI_SERVER_LOGS_NOT_SENT` when the sender never started.
-- To stop, delete the stack. The logs stay until their days are over. To start
-  again, the new stack must take over the log group: create it with
-  `aws cloudformation create-change-set --change-set-type CREATE
-  --import-existing-resources`.
+  Problems that last for days lose lines too: the journal drops its oldest ones when
+  it is full, and CloudWatch refuses those over two weeks old.
+- If lines are missing, look in the server's console output for `Logs not sent`,
+  `Logs too old for CloudWatch`, or `EVALAI_SERVER_LOGS_NOT_SENT` when the sender
+  never started.
+- To stop, update the stack with `Sending` set to `stopped`, and to `allowed` to start
+  again. Do not delete it: the logs would stay, and a new stack cannot be created
+  while they do.
 
 The first 5 GB each month are free, for all logs in the account together. After that
 CloudWatch charges about $0.50 for each GB.

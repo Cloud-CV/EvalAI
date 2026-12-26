@@ -12,10 +12,20 @@ Parameters:
     Description: As in the stack from server.yaml.
   GatewayAddresses:
     Type: CommaDelimitedList
-    Default: 0.0.0.0/0
+    AllowedPattern: '^([0-9.]+/32|0\.0\.0\.0/0)$'
     Description: >-
-      As in the stack from server.yaml. Staging leaves this open, because its
-      address changes with every push.
+      As in the stack from server.yaml. No default, so that production never gets
+      an open one by mistake. Staging uses 0.0.0.0/0, because its address changes
+      with every push.
+
+  Sending:
+    Type: String
+    AllowedValues: [allowed, stopped]
+    Default: allowed
+    Description: Stops new logs and keeps the old ones.
+
+Conditions:
+  Send: !Equals [!Ref Sending, allowed]
 
 Mappings:
   Keep:
@@ -39,6 +49,7 @@ Resources:
   # share this role, so someone who takes one over could add false lines.
   SendLogs:
     Type: AWS::IAM::RolePolicy
+    Condition: Send
     Properties:
       RoleName: !Ref ServerRoleName
       PolicyName: !Sub evalai-${Environment}-send-logs

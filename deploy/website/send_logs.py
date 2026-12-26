@@ -33,9 +33,9 @@ LONGEST_SPAN = 20 * 3600 * 1000
 # One-time codes in links, and passwords or tokens in addresses and messages. A
 # link can be encoded inside another one, so a slash can be %2F. Visitors choose
 # much of a line, so no pattern may get slow on a long one.
-PLAIN = re.compile(r"%(?:25)*([3-7][0-9A-F]|2D|2E)", re.IGNORECASE)
-SLASH = r"(?:/|%(?:25)?2F)"
-PART = r"(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\s\"'<>])+"
+ENCODED = re.compile(r"%(?:25)*([0-9A-F]{2})", re.IGNORECASE)
+SLASH = r"(?:/|%2F)"
+PART = r"(?:(?!%(?:2F|3F|23|26))[^/?#&\s\"'<>])+"
 SECRETS = [
     (re.compile(pattern, re.IGNORECASE), replacement)
     for pattern, replacement in (
@@ -45,25 +45,25 @@ SECRETS = [
         (rf"(accept-invitation{SLASH}){PART}", r"\1[hidden]"),
         (rf"(?<![\w.:-])[\w.:-]+({SLASH}accept-invitation)", r"[hidden]\1"),
         (
-            r"((?:[?&]|%(?:25)?(?:3F|26))[\w-]{0,40}"
+            r"((?:[?&]|%(?:3F|26))[\w-]{0,40}"
             r"(?:token|password|secret|signature|credential|accesskeyid)"
             r"[\w-]{0,40}"
-            r"(?:=|%(?:25)?3D))[^&#\s\"'<>]+",
+            r"(?:=|%3D))[^&#\s\"'<>]+",
             r"\1[hidden]",
         ),
-        (r"\b((?:Bearer|Token)\s+)[\w.:~+/=-]{16,}", r"\1[hidden]"),
+        (r"\b((?:Bearer|Token)\s+)[\w.:~+/=%-]{16,}", r"\1[hidden]"),
     )
 ]
 
 
-def plain_letter(match):
+def encoded_once(match):
+    """%63 and %2563 are both c. %252F is %2F."""
     letter = chr(int(match[1], 16))
-    return letter if re.match(r"[\w.-]", letter) else match[0]
+    return letter if re.match(r"[A-Za-z0-9_.~-]", letter) else "%" + match[1]
 
 
 def without_secrets(text):
-    # %63onfirm is another way to write confirm.
-    text = PLAIN.sub(plain_letter, text)
+    text = ENCODED.sub(encoded_once, text)
     for pattern, replacement in SECRETS:
         text = pattern.sub(replacement, text)
     return text
