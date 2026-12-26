@@ -81,6 +81,21 @@ traffic a month.
 
 Only HTTPS on port 443 can leave, so links that start with `http://` fail.
 
+### Public files
+
+Set `MediaDomain` to the address of a CloudFront distribution whose origin is
+`MediaBucket`. Links to logos and other public files then use it, and CloudFront
+delivers the first 1 TB each month for free. When it is empty, browsers download
+them from the bucket, which charges for each GB after the first 100 a month.
+
+- Submission files, and the files scoring workers read, keep their private links to
+  the bucket.
+- CloudFront keeps a copy for up to a day. Each uploaded logo gets a new name, so a
+  changed logo shows at once. Files under `static/` keep their names, so the admin
+  pages can look out of date for a day after a release.
+
+To undo it, clear `MediaDomain`. Stored files do not change.
+
 ### Containers
 
 Containers share the server's role, which can read the secrets. Two things together

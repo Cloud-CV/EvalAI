@@ -116,6 +116,35 @@ class TestServerTemplate(unittest.TestCase):
         self.assertTrue(needed)
         self.assertLessEqual(needed, provided)
 
+    def test_public_files_can_come_from_cloudfront(self):
+        compose = yaml.safe_load((FOLDER / "compose.yml").read_text())
+        for service in ("django", "celery"):
+            with self.subTest(service):
+                self.assertEqual(
+                    compose["services"][service]["environment"][
+                        "AWS_S3_CUSTOM_DOMAIN"
+                    ],
+                    # A template from before MediaDomain leaves this empty.
+                    "${MEDIA_DOMAIN-}",
+                )
+        self.assertRegex(
+            self.user_data, r"(?m)^MEDIA_DOMAIN=\$\{MediaDomain\}$"
+        )
+
+        domain = self.template["Parameters"]["MediaDomain"]
+        self.assertEqual(domain["Default"], "")
+        for value, allowed in {
+            "": True,
+            "media.example.org": True,
+            "https://media.example.org": False,
+            "media.example.org/": False,
+            "media": False,
+        }.items():
+            with self.subTest(value):
+                self.assertEqual(
+                    bool(re.search(domain["AllowedPattern"], value)), allowed
+                )
+
     def test_staging_and_production_differ_only_in_name(self):
         self.assertEqual(
             self.template["Mappings"]["Site"],

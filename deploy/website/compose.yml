@@ -23,6 +23,8 @@ x-app: &app
     AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:?}"
     AWS_SES_REGION_ENDPOINT: "email.${AWS_DEFAULT_REGION:?}.amazonaws.com"
     AWS_SES_REGION_NAME: "${AWS_DEFAULT_REGION:?}"
+    # Empty links public files to the bucket itself.
+    AWS_S3_CUSTOM_DOMAIN: "${MEDIA_DOMAIN-}"
     AWS_STORAGE_BUCKET_NAME: "${MEDIA_BUCKET:?}"
     CELERY_QUEUE_NAME: "${CELERY_QUEUE_NAME:?}"
     C_FORCE_ROOT: "true"

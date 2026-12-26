@@ -99,6 +99,13 @@ Parameters:
     AllowedPattern: ^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/evalai-(staging|production)-cache@sha256:[0-9a-f]{64}$
   MediaBucket:
     Type: String
+  MediaDomain:
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[a-z0-9-]+(\.[a-z0-9-]+)+$
+    Description: >-
+      CloudFront address that serves MediaBucket's public files, such as logos.
+      When empty, browsers download them from the bucket, which costs more.
   CeleryQueueName:
     Type: String
   SecretPrefix:
@@ -384,6 +391,7 @@ Resources:
               AWS_ACCOUNT_ID=${AWS::AccountId}
               AWS_DEFAULT_REGION=${AWS::Region}
               MEDIA_BUCKET=${MediaBucket}
+              MEDIA_DOMAIN=${MediaDomain}
               CELERY_QUEUE_NAME=${CeleryQueueName}
               MEMCACHED_LOCATION=${MemcachedLocation}
               BACKGROUND_TASKS=${BackgroundTasks}
