@@ -85,7 +85,7 @@ from hosts.utils import (
     is_user_a_host_of_challenge,
     is_user_a_staff_or_host,
 )
-from jobs.annotations import worker_annotation_url
+from jobs.annotations import worker_annotation_url, worker_file_url
 from jobs.artifacts import ArtifactDownloads, supports_private_files
 from jobs.code_upload_pending import get_code_upload_pending_breakdown
 from jobs.filters import SubmissionFilter
@@ -1503,7 +1503,9 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
                 + challenge_template.template_file.url
             )
         else:
-            template_zip_s3_url = challenge_template.template_file.url
+            template_zip_s3_url = worker_file_url(
+                challenge_template.template_file
+            )
 
         unique_folder_name = get_unique_alpha_numeric_key(10)
         challenge_template_download_location = join(
@@ -1558,7 +1560,9 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
 
     if serializer.is_valid():
         uploaded_zip_file = serializer.save()
-        uploaded_zip_file_path = serializer.data["zip_configuration"]
+        uploaded_zip_file_path = request.build_absolute_uri(
+            worker_file_url(uploaded_zip_file.zip_configuration)
+        )
     else:
         response_data = serializer.errors
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
@@ -3654,6 +3658,11 @@ def get_challenge_by_queue_name(request, queue_name):
         challenge, context={"request": request}
     )
     response_data = dict(serializer.data)
+    # Workers that hosts run download the script from this link.
+    if challenge.evaluation_script:
+        response_data["evaluation_script"] = request.build_absolute_uri(
+            worker_file_url(challenge.evaluation_script)
+        )
     # The code-upload worker moves submissions to the On-Demand fallback
     # nodegroup only while on_demand_fallback is true, and keeps every other
     # Job off it while it exists.
@@ -3671,7 +3680,9 @@ def get_challenge_by_queue_name(request, queue_name):
     response_data["spot_quota_exceeded"] = get_spot_quota_exceeded(
         challenge.pk
     )
-    return Response(response_data, status=status.HTTP_200_OK)
+    return Response(
+        response_data, headers={"Cache-Control": "private, no-store"}
+    )
 
 
 @api_view(["GET"])
