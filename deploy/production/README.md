@@ -54,7 +54,7 @@ busy for three days. The run on GitHub shows the reason.
 |---|---|---|
 | Tests or images | Unchanged | Fix it and push again |
 | The database job | Previous release. The migrations before the one that failed stay | Read the `/evalai/production/release-database-job` log group, then push a fix |
-| The new server, after 20 minutes | Previous release, on the updated database | Read the new server's console output, which has `EVALAI_SERVER_...` lines |
+| The new server, after 20 minutes | Previous release, on the updated database | Read its [logs](../website/README.md#logs), or its console output, which has `EVALAI_SERVER_...` lines |
 | Opening the site | New release, and workers are moving to it | Open it yourself. The server passed its own checks |
 
 **To undo a release**, revert the commit on `production`. It goes through the same

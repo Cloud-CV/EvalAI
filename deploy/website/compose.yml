@@ -1,6 +1,10 @@
 # The website on one server, for staging or production. start-server.sh runs
 # this file from the backend image of the release it describes. Every value below
 # that is not a secret comes from /etc/evalai/release.env.
+#
+# Containers print to the system journal, which limits its own size. send_logs.py
+# finds their lines by tag. Keep each tag plain text: nerdctl does not know
+# {{.Name}} there, and a container that cannot print may stop at once.
 name: evalai-website
 
 x-hardened: &hardened
@@ -8,12 +12,6 @@ x-hardened: &hardened
   restart: unless-stopped
   cap_drop: [ALL]
   security_opt: [no-new-privileges]
-  # Keep logs from filling the disk. They are lost with the server.
-  logging:
-    driver: json-file
-    options:
-      max-size: 50m
-      max-file: "3"
 
 x-app: &app
   <<: *hardened
@@ -34,6 +32,7 @@ x-app: &app
     ENVIRONMENT: "${ENVIRONMENT:?}"
     EVALAI_API_SERVER: "https://${SITE_HOST:?}"
     MEMCACHED_LOCATION: "${MEMCACHED_LOCATION:?}"
+    PRINT_MESSAGES: "true"
     RDS_SSL_ROOT_CERT: /run/evalai/rds-ca.pem
     TRUSTED_PROXY_COUNT: "${TRUSTED_PROXY_COUNT:?}"
     # server.yaml sets these to fit the server's memory. The values here are for
@@ -65,11 +64,13 @@ services:
     image: "${CACHE_IMAGE:?}"
     user: "11211:11211"
     command: ["memcached", "-m", "64", "-U", "0"]
+    logging: {driver: journald, options: {tag: evalai-website-memcached-1}}
 
   django:
     <<: *app
     # Only Django gets the recovery token, which is in its own file.
     env_file: [/run/evalai/app.env, /run/evalai/django.env]
+    logging: {driver: journald, options: {tag: evalai-website-django-1}}
     depends_on: [memcached]
 
   celery:
@@ -77,6 +78,7 @@ services:
     command: ["sh", "/code/docker/prod/celery/container-start.sh"]
     env_file: [/run/evalai/app.env]
     mem_limit: "${CELERY_MEMORY_LIMIT:-1200m}"
+    logging: {driver: journald, options: {tag: evalai-website-celery-1}}
     depends_on: [memcached]
 
   nodejs:
@@ -85,4 +87,5 @@ services:
     # nginx starts as root and gives its workers the nginx user.
     cap_add: [CHOWN, SETGID, SETUID]
     ports: ["8080:8080"]
+    logging: {driver: journald, options: {tag: evalai-website-nodejs-1}}
     depends_on: [django]

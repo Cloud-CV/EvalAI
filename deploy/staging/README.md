@@ -52,7 +52,8 @@ existed for four hours.
   `evalai-staging-switch` state machine shows the step.
 - **The database job:** its output is in the `/evalai/staging/database-job` log
   group.
-- **The server:** its console output has `EVALAI_SERVER_...` lines.
+- **The server:** read its [logs](../website/README.md#logs), which stay after staging
+  is off. Its console output has `EVALAI_SERVER_...` lines too.
 - **"Staging is off, but these still cost money":** something was added to
   staging's network by hand. Delete it. Do not run other things in that network or
   in the scoring cluster, because turning staging off removes them or fails.
