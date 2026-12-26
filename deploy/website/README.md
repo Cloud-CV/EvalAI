@@ -75,7 +75,8 @@ the secrets and S3:
 
 Give the stack the gateway's public address in `GatewayAddresses`. The server's role
 can use the registry, queues and email only from there, so stolen credentials are
-useless elsewhere. If the address changes, update the stack too.
+useless elsewhere. If the address changes, update this stack and the one for
+[logs](#logs) too.
 Email can be sent only from `team@eval.ai`.
 
 A private endpoint for one of these services also works, without a change here. Each
@@ -121,8 +122,8 @@ within a minute.
 ### Logs
 
 Create one stack from `logs.yaml` for each site, once. Give it the server's role,
-and for production the same `GatewayAddresses`. It needs no change to the servers:
-they start to send their logs within a minute.
+and for production the same `GatewayAddresses`. Then release. Each server that
+starts from that release on sends its logs once a minute.
 
 The logs are then in `/evalai/<environment>/website`, for 90 days in production and
 30 on staging, with one stream for each server. Each line starts with its source:
@@ -142,10 +143,16 @@ The logs are then in `/evalai/<environment>/website`, for 90 days in production 
 - Lines do contain visitors' addresses, and some contain email addresses.
 - Servers can add lines, but not read, change or delete them.
 - The website does not depend on this. If CloudWatch does not answer, the server's
-  journal keeps the lines and they are sent later. A line can then appear twice. A
-  server that fails suddenly loses its last minute.
-- If the lines stop, look for `Logs not sent` in the server's console output.
-- To stop, delete the stack. The logs stay until their days are over.
+  journal keeps the lines and they are sent later. A line can then appear twice.
+- What a server has not sent is lost with it. That is about the last minute when it
+  fails suddenly, and everything since the problem began when a release replaces it
+  while CloudWatch does not answer.
+- If the lines stop, look in the server's console output for `Logs not sent`, or for
+  `EVALAI_SERVER_LOGS_NOT_SENT` when the sender never started.
+- To stop, delete the stack. The logs stay until their days are over. To start
+  again, the new stack must take over the log group: create it with
+  `aws cloudformation create-change-set --change-set-type CREATE
+  --import-existing-resources`.
 
 The first 5 GB each month are free, for all logs in the account together. After that
 CloudWatch charges about $0.50 for each GB.

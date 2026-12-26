@@ -9,9 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, mock
 
 import yaml
 
@@ -41,6 +40,8 @@ if "--log-events" in sys.argv:
     request["lines"] = json.load(sys.stdin)
 with open(folder + "/requests", "a") as file:
     file.write(json.dumps(request) + "\\n")
+if os.path.exists(folder + "/some-are-too-old"):
+    print(json.dumps({"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 1}}, indent=4))
 if request["action"] == "create-log-stream" and os.path.exists(folder + "/stream-exists"):
     sys.exit("ResourceAlreadyExistsException")
 """
@@ -55,7 +56,7 @@ def _module():
     return module
 
 
-class TestSendLogs(unittest.TestCase):
+class TestSendLogs(TestCase):
     def setUp(self):
         self.module = _module()
         folder = tempfile.TemporaryDirectory()
@@ -71,7 +72,7 @@ class TestSendLogs(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def write(self, *messages, source="django-1", at=1_800_000_000_000):
+    def write(self, *messages, source="django-1", at=1_750_000_000_000):
         with open(self.folder / "journal", "a") as journal:
             for number, message in enumerate(messages):
                 entry = {
@@ -98,7 +99,7 @@ class TestSendLogs(unittest.TestCase):
 
     def test_each_line_is_sent_once(self):
         self.write("one\n", "two\n")
-        self.write("three", source="nodejs-1", at=1_800_000_000_500)
+        self.write("three", source="nodejs-1", at=1_750_000_000_500)
         self.write("something else on the server", source="other")
         self.send()
         self.send()
@@ -138,8 +139,8 @@ class TestSendLogs(unittest.TestCase):
     def test_every_request_is_one_that_cloudwatch_accepts(self):
         day = 24 * 3600 * 1000
         self.write(*["short"] * 12_000)
-        self.write(*["é" * 400_000] * 12, at=1_800_000_100_000)
-        self.write("next day", at=1_800_000_000_000 + day)
+        self.write(*["é" * 400_000] * 12, at=1_750_000_100_000)
+        self.write("next day", at=1_750_000_000_000 + day)
         self.send()
 
         batches = [r["lines"] for r in self.requests() if "lines" in r]
@@ -172,11 +173,17 @@ class TestSendLogs(unittest.TestCase):
             "GET /file?page=2&refresh_token=%s HTTP/1.1",
             "GET /go?to=https%%3A%%2F%%2Fa.b%%2F%%3Fpassword%%3D%s HTTP/1.1",
             "Authorization: Bearer %s",
+            # The same, with some letters written as codes.
+            "GET /accounts/confirm-email/%s HTTP/1.1".replace("c", "%%63", 2),
+            "GET /accept-invitation/%s HTTP/1.1".replace("-", "%%252D"),
+            "GET /file?refresh_token=%s HTTP/1.1".replace("_", "%%5f"),
         ):
             with self.subTest(text):
+                hidden = self.module.without_secrets(text % code)
+                self.assertNotIn(code, hidden)
+                plain = text.replace("%%63", "c").replace("%%252D", "-")
                 self.assertEqual(
-                    self.module.without_secrets(text % code),
-                    text % "[hidden]",
+                    hidden, plain.replace("%%5f", "_") % "[hidden]"
                 )
         # The user's ID goes too: it is half of the link.
         self.assertEqual(
@@ -201,12 +208,34 @@ class TestSendLogs(unittest.TestCase):
             "a/accept-invitation",
             "Bearer ",
             "Token a",
+            "%25",
+            "%63",
+            "%",
         ):
             with self.subTest(piece):
                 line = (piece * 30_000)[: self.module.LONGEST_LINE]
                 start = time.perf_counter()
                 self.module.without_secrets(line)
                 self.assertLess(time.perf_counter() - start, 1)
+
+    def test_lines_from_the_future_get_the_time_they_are_sent(self):
+        now = time.time() * 1000
+        self.write("before", at=int(now) - 5_000)
+        self.write("after", at=int(now) + 9 * 3600 * 1000)
+        self.send()
+        (before, after) = self.requests()[-1]["lines"]
+        self.assertEqual(before["timestamp"], int(now) - 5_000)
+        self.assertLess(abs(after["timestamp"] - now), 60_000)
+
+    def test_refused_lines_are_reported_and_not_sent_again(self):
+        (self.folder / "some-are-too-old").touch()
+        self.write("old", "new")
+        with mock.patch("builtins.print") as said:
+            self.send()
+            self.send()
+        (call,) = said.call_args_list
+        self.assertIn("too old", call.args[0])
+        self.assertEqual(self.sent(), ["django old", "django new"])
 
     def test_a_problem_is_reported_once(self):
         results = [
@@ -242,7 +271,7 @@ class TestSendLogs(unittest.TestCase):
                 self.assertEqual(self.module.without_secrets(text), text)
 
 
-class TestWebsiteLogs(unittest.TestCase):
+class TestWebsiteLogs(TestCase):
     def test_every_container_prints_to_the_journal(self):
         compose = yaml.safe_load((FOLDER / "compose.yml").read_text())
         for name, service in compose["services"].items():

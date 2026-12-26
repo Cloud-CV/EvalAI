@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 # Names in the journal: compose.yml gives each container its own, and
@@ -32,6 +33,7 @@ LONGEST_SPAN = 20 * 3600 * 1000
 # One-time codes in links, and passwords or tokens in addresses and messages. A
 # link can be encoded inside another one, so a slash can be %2F. Visitors choose
 # much of a line, so no pattern may get slow on a long one.
+PLAIN = re.compile(r"%(?:25)*([3-7][0-9A-F]|2D|2E)", re.IGNORECASE)
 SLASH = r"(?:/|%(?:25)?2F)"
 PART = r"(?:(?!%(?:25)?(?:2F|3F|23|26))[^/?#&\s\"'<>])+"
 SECRETS = [
@@ -54,18 +56,26 @@ SECRETS = [
 ]
 
 
+def plain_letter(match):
+    letter = chr(int(match[1], 16))
+    return letter if re.match(r"[\w.-]", letter) else match[0]
+
+
 def without_secrets(text):
+    # %63onfirm is another way to write confirm.
+    text = PLAIN.sub(plain_letter, text)
     for pattern, replacement in SECRETS:
         text = pattern.sub(replacement, text)
     return text
 
 
 def read_journal(cursor):
-    """Every line after the cursor, as (cursor, time, text)."""
+    """Every line after the cursor, as (cursor, milliseconds, text)."""
     command = ["journalctl", "--quiet", "--all", "--output=json"]
     command += ["--output-fields=MESSAGE,SYSLOG_IDENTIFIER"]
     command += [f"--identifier={PREFIX}{source}" for source in SOURCES]
     command += [f"--after-cursor={cursor}"] if cursor else ["--boot"]
+    now = int(time.time() * 1000)
     with subprocess.Popen(command, stdout=subprocess.PIPE) as journal:
         for row in journal.stdout:
             entry = json.loads(row)
@@ -77,8 +87,10 @@ def read_journal(cursor):
             # nerdctl leaves the line break on.
             text = without_secrets(text[:LONGEST_LINE].rstrip("\r\n"))
             text = f"{source.partition('-')[0]} {text}"
-            time = int(entry["__REALTIME_TIMESTAMP"]) // 1000
-            yield entry["__CURSOR"], time, text
+            # CloudWatch refuses lines from the future. The server's clock can have
+            # been wrong when this one was written.
+            at = min(int(entry["__REALTIME_TIMESTAMP"]) // 1000, now)
+            yield entry["__CURSOR"], at, text
     if journal.returncode:
         raise subprocess.CalledProcessError(journal.returncode, command)
 
@@ -86,16 +98,16 @@ def read_journal(cursor):
 def in_batches(lines):
     """Groups of lines that CloudWatch accepts, each with its last cursor."""
     batch, size, last = [], 0, None
-    for cursor, time, text in lines:
+    for cursor, at, text in lines:
         more = len(text.encode()) + 26
         if batch and (
             len(batch) == MOST_LINES
             or size + more > MOST_BYTES
-            or abs(time - batch[0]["timestamp"]) > LONGEST_SPAN
+            or abs(at - batch[0]["timestamp"]) > LONGEST_SPAN
         ):
             yield last, batch
             batch, size = [], 0
-        batch.append({"timestamp": time, "message": text})
+        batch.append({"timestamp": at, "message": text})
         size += more
         last = cursor
     if batch:
@@ -105,8 +117,7 @@ def in_batches(lines):
 def aws(*arguments, **options):
     return subprocess.run(
         ["aws", "logs", *arguments],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
         timeout=90,
         **options,
@@ -132,6 +143,11 @@ def send_new_lines(group, stream, place):
         )
         if sent.returncode:
             raise RuntimeError(sent.stderr.strip())
+        # CloudWatch takes the other lines of a batch that has some it refuses.
+        # Those are two weeks old, so trying again would not help.
+        if "rejectedLogEventsInfo" in sent.stdout:
+            refused = " ".join(sent.stdout.split())
+            print(f"Logs too old for CloudWatch: {refused}", flush=True)
         cursor = last
         new = place.with_suffix(".new")
         new.write_text(cursor)
