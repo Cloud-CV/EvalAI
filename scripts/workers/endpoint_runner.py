@@ -312,7 +312,12 @@ def _execute_prompt(
                     completion_tokens = int(
                         usage.get("completion_tokens") or 0
                     )
-                except (ValueError, TypeError, OverflowError) as exc:
+                except (
+                    ValueError,
+                    TypeError,
+                    OverflowError,
+                    RecursionError,
+                ) as exc:
                     last_error = redact(
                         "{}: {}".format(type(exc).__name__, str(exc))
                     )[:240]
@@ -377,6 +382,27 @@ def _execute_prompt(
     }
 
 
+def _resolve_target_with_deadline(endpoint_url, allowed_hosts, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("execution time limit exceeded")
+    executor = ThreadPoolExecutor(max_workers=1)
+    pending = set()
+    try:
+        future = executor.submit(
+            resolve_endpoint_target,
+            endpoint_url,
+            allowed_hosts=allowed_hosts,
+        )
+        done, pending = wait([future], timeout=remaining)
+        if not done:
+            future.cancel()
+            raise TimeoutError("execution time limit exceeded")
+        return future.result()
+    finally:
+        executor.shutdown(wait=not pending)
+
+
 def run_endpoint_rollout(
     endpoint_url,
     model,
@@ -392,9 +418,10 @@ def run_endpoint_rollout(
     """Run Stage-1 rollout against an OpenAI-compatible HTTPS endpoint."""
     started = time.monotonic()
     deadline = started + max(1.0, float(execution_time_limit))
-    target = resolve_endpoint_target(
+    target = _resolve_target_with_deadline(
         endpoint_url,
-        allowed_hosts=config.get("allowed_hosts"),
+        config.get("allowed_hosts"),
+        deadline,
     )
     prompts = load_prompt_manifest(manifest_path, config["max_prompts"])
     redact = redactor_for_api_key(api_key)

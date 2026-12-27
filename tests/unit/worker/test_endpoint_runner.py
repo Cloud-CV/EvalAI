@@ -9,6 +9,7 @@ from jobs.endpoint_safety import EndpointTarget
 
 from scripts.workers.endpoint_runner import (
     _MAX_RESPONSE_BYTES,
+    _read_bounded_response,
     load_prompt_manifest,
     run_endpoint_rollout,
 )
@@ -355,6 +356,7 @@ class EndpointRunnerTests(unittest.TestCase):
                 {"choices": [{"message": {"content": "ok"}}], "usage": "bad"}
             ).encode("utf-8"),
             b'{"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1e999}}',
+            b"[" * 2000 + b"]" * 2000,
         ):
             with self.subTest(body=bad_body):
                 pool.urlopen.reset_mock()
@@ -471,43 +473,39 @@ class EndpointRunnerTests(unittest.TestCase):
                 row = json.loads(raw)
                 self.assertFalse(row["ok"])
 
-    @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
-    @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
-    def test_read1_partial_read_enforces_deadline(
-        self, mock_resolve, mock_open_pool
-    ):
-        import time as _time
+    def test_read1_partial_read_enforces_deadline(self):
+        class FiniteRead1:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
 
-        mock_resolve.return_value = self.target
-        pool = MagicMock()
-        mock_open_pool.return_value.__enter__.return_value = pool
-        self._write_manifest([json.dumps({"id": "q1", "prompt": "hi"})])
-
-        class SlowRead1:
             def read1(self, n):
-                _time.sleep(1.5)
-                return b'{"choices":[]}'
+                return self._chunks.pop(0) if self._chunks else b""
 
         resp = MagicMock()
         resp.status = 200
         resp.headers = {"Content-Encoding": "identity"}
         resp.chunked = False
-        resp._fp = SlowRead1()
         resp._connection = MagicMock()
-        pool.urlopen.return_value = resp
 
-        run_endpoint_rollout(
-            "https://api.example.org/v1",
-            "gpt-test",
-            self.manifest,
-            self.output,
-            self.config,
-            execution_time_limit=1.0,
-        )
-        with open(self.output, "r", encoding="utf-8") as handle:
-            row = json.loads(handle.readline())
-        self.assertFalse(row["ok"])
-        self.assertIn("execution time limit", row["error"])
+        resp._fp = FiniteRead1([b'{"ok":', b"true}"])
+        with patch(
+            "scripts.workers.endpoint_runner.time.monotonic",
+            side_effect=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
+        ):
+            data = _read_bounded_response(
+                resp, deadline=10.0, request_timeout_s=5.0
+            )
+        self.assertEqual(data, b'{"ok":true}')
+
+        resp._fp = FiniteRead1([b'{"ok":', b"true}"])
+        with patch(
+            "scripts.workers.endpoint_runner.time.monotonic",
+            side_effect=[0.0, 0.5, 1.5],
+        ):
+            with self.assertRaisesRegex(TimeoutError, "execution time limit"):
+                _read_bounded_response(
+                    resp, deadline=1.0, request_timeout_s=5.0
+                )
 
     @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
     @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
