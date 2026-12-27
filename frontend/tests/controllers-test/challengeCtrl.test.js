@@ -5644,6 +5644,7 @@ describe('Unit tests for challenge controller', function () {
                 captured = params;
                 params.callback.onSuccess({});
             });
+            vm.subErrors.msg = 'stale error';
             vm.endpointUrl = 'https://api.example.org/v1';
             vm.endpointModel = 'gpt-test';
             vm.endpointApiKey = 'sk-ephemeral-123';
@@ -5653,6 +5654,7 @@ describe('Unit tests for challenge controller', function () {
             expect(captured.data.get('endpoint_url')).toEqual('https://api.example.org/v1');
             expect(captured.data.get('endpoint_model')).toEqual('gpt-test');
             expect(captured.data.get('api_key')).toEqual('sk-ephemeral-123');
+            expect(vm.subErrors.msg).toBeNull();
             expect(vm.endpointApiKey).toEqual('');
             expect(vm.endpointUrl).toEqual('');
             expect(vm.endpointModel).toEqual('');

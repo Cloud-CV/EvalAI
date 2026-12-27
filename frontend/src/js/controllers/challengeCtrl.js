@@ -707,6 +707,7 @@
                         vm.subErrors.msg = "Please provide input for meta attributes!";
                         return false;
                     }
+                    vm.subErrors.msg = null;
                     vm.isExistLoader = true;
                     vm.loaderTitle = '';
                     vm.loaderContainer = angular.element('.exist-team-card');
@@ -733,6 +734,7 @@
                     parameters.callback = {
                         onSuccess: function() {
                             vm.phaseId = null;
+                            vm.subErrors.msg = null;
                             vm.endpointUrl = "";
                             vm.endpointModel = "";
                             vm.endpointApiKey = "";
