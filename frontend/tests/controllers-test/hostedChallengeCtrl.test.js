@@ -270,20 +270,39 @@ describe('Unit tests for hosted challenge controller', function () {
             spyOn(utilities, 'showLoader').and.callThrough();
             spyOn(utilities, 'hideLoader').and.callThrough();
             spyOn(utilities, 'sendRequest').and.callFake(function (parameters) {
-                parameters.callback.onSuccess({ data: { results: [] } });
+                if (parameters.url === 'hosts/challenge_host_team/') {
+                    parameters.callback.onSuccess({ data: { results: [{ id: 10 }] } });
+                } else {
+                    parameters.callback.onSuccess({
+                        data: {
+                            results: [{
+                                id: 1,
+                                start_date: '2026-07-01T12:00:00Z',
+                                end_date: '2026-01-15T12:00:00Z',
+                                creator: { id: 101 }
+                            }]
+                        }
+                    });
+                }
             });
         });
-    
+
         it('should set sign to + and skip leading zero when minutes >= 10', function () {
             spyOn(moment.fn, 'utcOffset').and.returnValue(330);
             vm = createController();
             expect(utilities.showLoader).toHaveBeenCalled();
+            expect(vm.challengeList[0].gmt_zone).toEqual('GMT + 5:30');
+            expect(vm.challengeList[0].end_gmt_zone).toEqual('GMT + 5:30');
+            expect(vm.challengeList[0].time_zone).toEqual(utilities.getTimezoneAbbr('2026-07-01T12:00:00Z'));
+            expect(vm.challengeList[0].end_time_zone).toEqual(utilities.getTimezoneAbbr('2026-01-15T12:00:00Z'));
         });
-    
+
         it('should set sign to - and add leading zero when minutes < 10', function () {
             spyOn(moment.fn, 'utcOffset').and.returnValue(-65);
             vm = createController();
             expect(utilities.showLoader).toHaveBeenCalled();
+            expect(vm.challengeList[0].gmt_zone).toEqual('GMT - 1:05');
+            expect(vm.challengeList[0].end_gmt_zone).toEqual('GMT - 1:05');
         });
     }); 
 });

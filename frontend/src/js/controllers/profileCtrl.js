@@ -89,11 +89,7 @@
                 vm.token = response.data['token'];
                 vm.expiresAt = moment.utc(response.data['expires_at']).local().format("MMM D, YYYY h:mm:ss A");
                 vm.expiresAtTimezone = utilities.getTimezoneAbbr(response.data['expires_at']);
-                var gmtOffset = moment().utcOffset();
-                var gmtSign = gmtOffset >= 0 ? '+' : '-';
-                var gmtHours = Math.abs(Math.floor(gmtOffset / 60));
-                var gmtMinutes = Math.abs(gmtOffset % 60);
-                 vm.gmtZone = 'GMT ' + gmtSign + ' ' + gmtHours + ':' + (gmtMinutes < 10 ? '0' : '') + gmtMinutes;
+                vm.gmtZone = utilities.getGmtOffset(response.data['expires_at']);
             },
             onError: function(response) {
                 var details = response.data;

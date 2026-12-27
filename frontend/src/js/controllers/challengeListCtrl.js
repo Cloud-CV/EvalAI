@@ -6,15 +6,10 @@
         .module('evalai')
         .controller('ChallengeListCtrl', ChallengeListCtrl);
 
-    ChallengeListCtrl.$inject = ['utilities', '$window', 'moment'];
+    ChallengeListCtrl.$inject = ['utilities', '$window'];
 
-    function ChallengeListCtrl(utilities, $window, moment) {
+    function ChallengeListCtrl(utilities, $window) {
         var vm = this;
-        var gmtOffset = moment().utcOffset();
-        var gmtSign = gmtOffset >= 0 ? '+' : '-';
-        var gmtHours = Math.abs(Math.floor(gmtOffset / 60));
-        var gmtMinutes = Math.abs(gmtOffset % 60);
-        var gmtZone = 'GMT ' + gmtSign + ' ' + gmtHours + ':' + (gmtMinutes < 10 ? '0' : '') + gmtMinutes;
 
         utilities.showLoader();
         utilities.hideButton();
@@ -56,7 +51,9 @@
                         }
 
                         results[i].time_zone = utilities.getTimezoneAbbr(results[i].start_date);
-                        results[i].gmt_zone = gmtZone;
+                        results[i].gmt_zone = utilities.getGmtOffset(results[i].start_date);
+                        results[i].end_time_zone = utilities.getTimezoneAbbr(results[i].end_date);
+                        results[i].end_gmt_zone = utilities.getGmtOffset(results[i].end_date);
 
                         var id = results[i].id;
                         vm.challengeCreator[id] = results[i].creator.id;

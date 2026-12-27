@@ -117,6 +117,9 @@ describe('Unit tests for challenge list controller', function () {
                     expect(vm.currentList[i].isLarge).toEqual("");
                 }
                 expect(vm.currentList[i].time_zone).toEqual(utilities.getTimezoneAbbr(vm.currentList[i].start_date));
+                expect(vm.currentList[i].gmt_zone).toEqual(utilities.getGmtOffset(vm.currentList[i].start_date));
+                expect(vm.currentList[i].end_time_zone).toEqual(utilities.getTimezoneAbbr(vm.currentList[i].end_date));
+                expect(vm.currentList[i].end_gmt_zone).toEqual(utilities.getGmtOffset(vm.currentList[i].end_date));
 
                 expect(vm.challengeCreator[vm.currentList[i].id]).toEqual(vm.currentList[i].creator.id);
                 expect(utilities.storeData).toHaveBeenCalledWith("challengeCreator", vm.challengeCreator);
@@ -190,6 +193,9 @@ describe('Unit tests for challenge list controller', function () {
                     expect(vm.upcomingList[i].isLarge).toEqual("");
                 }
                 expect(vm.upcomingList[i].time_zone).toEqual(utilities.getTimezoneAbbr(vm.upcomingList[i].start_date));
+                expect(vm.upcomingList[i].gmt_zone).toEqual(utilities.getGmtOffset(vm.upcomingList[i].start_date));
+                expect(vm.upcomingList[i].end_time_zone).toEqual(utilities.getTimezoneAbbr(vm.upcomingList[i].end_date));
+                expect(vm.upcomingList[i].end_gmt_zone).toEqual(utilities.getGmtOffset(vm.upcomingList[i].end_date));
 
                 expect(vm.challengeCreator[vm.upcomingList[i].id]).toEqual(vm.upcomingList[i].creator.id);
                 expect(utilities.storeData).toHaveBeenCalledWith("challengeCreator", vm.challengeCreator);
@@ -266,6 +272,9 @@ describe('Unit tests for challenge list controller', function () {
                     expect(vm.pastList[i].isLarge).toEqual("");
                 }
                 expect(vm.pastList[i].time_zone).toEqual(utilities.getTimezoneAbbr(vm.pastList[i].start_date));
+                expect(vm.pastList[i].gmt_zone).toEqual(utilities.getGmtOffset(vm.pastList[i].start_date));
+                expect(vm.pastList[i].end_time_zone).toEqual(utilities.getTimezoneAbbr(vm.pastList[i].end_date));
+                expect(vm.pastList[i].end_gmt_zone).toEqual(utilities.getGmtOffset(vm.pastList[i].end_date));
 
                 expect(vm.challengeCreator[vm.pastList[i].id]).toEqual(vm.pastList[i].creator.id);
                 expect(utilities.storeData).toHaveBeenCalledWith("challengeCreator", vm.challengeCreator);

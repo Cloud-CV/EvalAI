@@ -148,3 +148,61 @@ describe('Unit tests for utilities.getTimezoneAbbr', function () {
         expect(moment.tz.guess).not.toHaveBeenCalled();
     });
 });
+
+describe('Unit tests for utilities.getGmtOffset', function () {
+    beforeEach(angular.mock.module('evalai', function ($urlRouterProvider) {
+        $urlRouterProvider.deferIntercept();
+    }));
+
+    var utilities;
+
+    beforeEach(inject(function (_utilities_) {
+        utilities = _utilities_;
+    }));
+
+    it('formats positive offsets without a leading zero when minutes >= 10', function () {
+        spyOn(moment.fn, 'utcOffset').and.returnValue(330);
+
+        expect(utilities.getGmtOffset('2026-07-01T12:00:00Z')).toEqual('GMT + 5:30');
+    });
+
+    it('formats negative offsets with a leading zero when minutes < 10', function () {
+        spyOn(moment.fn, 'utcOffset').and.returnValue(-65);
+
+        expect(utilities.getGmtOffset('2026-01-15T12:00:00Z')).toEqual('GMT - 1:05');
+    });
+
+    it('formats negative half-hour offsets without an off-by-one hour error', function () {
+        spyOn(moment.fn, 'utcOffset').and.returnValue(-210);
+
+        expect(utilities.getGmtOffset('2026-01-15T12:00:00Z')).toEqual('GMT - 3:30');
+    });
+
+    it('formats zero offset as GMT + 0:00', function () {
+        spyOn(moment.fn, 'utcOffset').and.returnValue(0);
+
+        expect(utilities.getGmtOffset('2026-01-15T12:00:00Z')).toEqual('GMT + 0:00');
+    });
+
+    it('falls back to Date.now for null, undefined, empty, or invalid date inputs', function () {
+        var fallbackMs = 1751371200000;
+        var seenTimestamps = [];
+        spyOn(Date, 'now').and.returnValue(fallbackMs);
+        spyOn(moment.fn, 'utcOffset').and.callFake(function () {
+            seenTimestamps.push(this.valueOf());
+            return 120;
+        });
+
+        expect(utilities.getGmtOffset(null)).toEqual('GMT + 2:00');
+        expect(seenTimestamps[seenTimestamps.length - 1]).toEqual(fallbackMs);
+
+        expect(utilities.getGmtOffset(undefined)).toEqual('GMT + 2:00');
+        expect(seenTimestamps[seenTimestamps.length - 1]).toEqual(fallbackMs);
+
+        expect(utilities.getGmtOffset('')).toEqual('GMT + 2:00');
+        expect(seenTimestamps[seenTimestamps.length - 1]).toEqual(fallbackMs);
+
+        expect(utilities.getGmtOffset('not-a-date')).toEqual('GMT + 2:00');
+        expect(seenTimestamps[seenTimestamps.length - 1]).toEqual(fallbackMs);
+    });
+});

@@ -214,13 +214,28 @@
             'Pacific/Kanton': 'Pacific/Enderbury'
         };
 
-        this.getTimezoneAbbr = function(dateValue) {
+        function parseTimestamp(dateValue) {
             var timestamp = (dateValue !== null && dateValue !== undefined && dateValue !== '')
                 ? new Date(dateValue).getTime()
                 : NaN;
             if (isNaN(timestamp)) {
                 timestamp = Date.now();
             }
+            return timestamp;
+        }
+
+        this.getGmtOffset = function(dateValue) {
+            var timestamp = parseTimestamp(dateValue);
+            var offset = moment(timestamp).utcOffset();
+            var sign = offset >= 0 ? '+' : '-';
+            var absOffset = Math.abs(offset);
+            var hours = Math.floor(absOffset / 60);
+            var minutes = absOffset % 60;
+            return 'GMT ' + sign + ' ' + hours + ':' + (minutes < 10 ? '0' : '') + minutes;
+        };
+
+        this.getTimezoneAbbr = function(dateValue) {
+            var timestamp = parseTimestamp(dateValue);
 
             var ianaTz = null;
             try {

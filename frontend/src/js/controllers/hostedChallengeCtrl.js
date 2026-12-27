@@ -13,11 +13,6 @@
         var userKey = utilities.getData('userKey');
 
         utilities.showLoader();
-        var gmtOffset = moment().utcOffset();
-        var gmtSign = gmtOffset >= 0 ? '+' : '-';
-        var gmtHours = Math.abs(Math.floor(gmtOffset / 60));
-        var gmtMinutes = Math.abs(gmtOffset % 60);
-        var gmtZone = 'GMT ' + gmtSign + ' ' + gmtHours + ':' + (gmtMinutes < 10 ? '0' : '') + gmtMinutes;
 
         vm.challengeList = [];
         vm.ongoingChallenges = [];
@@ -59,7 +54,9 @@
                                             vm.challengeCreator[id] = challenge.creator.id;
                                             utilities.storeData("challengeCreator", vm.challengeCreator);
                                             challenge.time_zone = utilities.getTimezoneAbbr(challenge.start_date);
-                                            challenge.gmt_zone = gmtZone;
+                                            challenge.gmt_zone = utilities.getGmtOffset(challenge.start_date);
+                                            challenge.end_time_zone = utilities.getTimezoneAbbr(challenge.end_date);
+                                            challenge.end_gmt_zone = utilities.getGmtOffset(challenge.end_date);
 
                                             var startDate = new Date(challenge.start_date);
                                             var endDate = new Date(challenge.end_date);
