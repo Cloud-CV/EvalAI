@@ -1099,6 +1099,10 @@ def run_submission(
                 challenge_phase.challenge.endpoint_eval_config,
                 is_endpoint_evaluation=True,
             )
+            if endpoint_config["require_api_key"] and not endpoint_api_key:
+                raise RuntimeError(
+                    "Required endpoint API key is missing or expired"
+                )
             predictions_path = join(temp_run_dir, "predictions.jsonl")
             endpoint_telemetry = run_endpoint_rollout(
                 submission.endpoint_url,
@@ -1111,12 +1115,21 @@ def run_submission(
                 verify_owner=require_owner,
             )
             user_annotation_file_path = predictions_path
-            existing_meta = submission.submission_metadata
+            existing_meta = (
+                Submission.objects.filter(pk=submission.pk)
+                .values_list("submission_metadata", flat=True)
+                .first()
+            )
             if isinstance(existing_meta, dict):
                 merged_meta = dict(existing_meta)
+                merged_meta["endpoint_eval"] = endpoint_telemetry
+            elif isinstance(existing_meta, list):
+                merged_meta = {
+                    "attributes": existing_meta,
+                    "endpoint_eval": endpoint_telemetry,
+                }
             else:
-                merged_meta = {}
-            merged_meta["endpoint_eval"] = endpoint_telemetry
+                merged_meta = {"endpoint_eval": endpoint_telemetry}
             submission.submission_metadata = merged_meta
             save_current("submission_metadata")
         submission_output = evaluate()

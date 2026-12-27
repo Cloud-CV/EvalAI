@@ -1,5 +1,6 @@
 """Two-stage OpenAI-compatible HTTPS endpoint rollout runner."""
 
+import contextvars
 import json
 import math
 import time
@@ -16,6 +17,9 @@ from jobs.endpoint_safety import (
 ALLOWED_MESSAGE_KEYS = frozenset(("role", "content", "name"))
 _RETRYABLE_STATUS_CODES = frozenset((429, 500, 502, 503, 504))
 _MAX_BACKOFF_SECONDS = 30.0
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+_REDACTED = "[REDACTED]"
 
 
 def _sanitize_messages(record, index):
@@ -113,6 +117,23 @@ def _percentile(sorted_values, pct):
     return round(sorted_values[min(idx, len(sorted_values) - 1)], 2)
 
 
+def _read_bounded_response(response, deadline):
+    chunks = bytearray()
+    for chunk in response.stream(_READ_CHUNK_BYTES, decode_content=True):
+        if time.monotonic() > deadline:
+            raise TimeoutError("execution time limit exceeded")
+        chunks.extend(chunk)
+        if len(chunks) > _MAX_RESPONSE_BYTES:
+            raise ValueError("Endpoint response exceeded size limit")
+    return bytes(chunks)
+
+
+def _strip_api_key(value, api_key):
+    if api_key and isinstance(value, str) and api_key in value:
+        return value.replace(api_key, _REDACTED)
+    return value
+
+
 def _execute_prompt(
     prompt,
     target,
@@ -122,6 +143,7 @@ def _execute_prompt(
     deadline,
     verify_owner,
     redact,
+    api_key,
     sleep_fn,
 ):
     body = json.dumps(
@@ -158,28 +180,66 @@ def _execute_prompt(
                     timeout=timeout,
                     retries=False,
                     redirect=False,
+                    preload_content=False,
                 )
-            with closing(response):
-                status = response.status
-                raw_data = response.data
+                with closing(response):
+                    status = response.status
+                    resp_headers = response.headers
+                    if 200 <= status < 300:
+                        raw_data = _read_bounded_response(response, deadline)
+                    else:
+                        raw_data = b""
             if 200 <= status < 300:
-                payload = json.loads(raw_data.decode("utf-8"))
-                choices = payload.get("choices") or []
-                if not choices or not isinstance(choices[0], dict):
-                    raise ValueError("Missing choices in endpoint response")
-                message = choices[0].get("message") or {}
-                content = message.get("content", "")
-                usage = payload.get("usage") or {}
+                try:
+                    payload = json.loads(raw_data.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError(
+                            "Endpoint response must be a JSON object"
+                        )
+                    choices = payload.get("choices")
+                    if (
+                        not isinstance(choices, list)
+                        or not choices
+                        or not isinstance(choices[0], dict)
+                    ):
+                        raise ValueError(
+                            "Missing choices in endpoint response"
+                        )
+                    message = choices[0].get("message")
+                    if message is None:
+                        message = {}
+                    if not isinstance(message, dict):
+                        raise ValueError(
+                            "Invalid message in endpoint response"
+                        )
+                    content = _strip_api_key(
+                        message.get("content", ""), api_key
+                    )
+                    finish_reason = _strip_api_key(
+                        choices[0].get("finish_reason"), api_key
+                    )
+                    usage = payload.get("usage")
+                    if usage is None:
+                        usage = {}
+                    if not isinstance(usage, dict):
+                        raise ValueError("Invalid usage in endpoint response")
+                    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                    completion_tokens = int(
+                        usage.get("completion_tokens") or 0
+                    )
+                except (ValueError, TypeError) as exc:
+                    last_error = redact(
+                        "{}: {}".format(type(exc).__name__, str(exc))
+                    )[:240]
+                    break
                 latency_ms = round((time.monotonic() - start) * 1000.0, 2)
                 return {
                     "id": prompt["id"],
                     "ok": True,
                     "output": content,
-                    "finish_reason": choices[0].get("finish_reason"),
-                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                    "completion_tokens": int(
-                        usage.get("completion_tokens") or 0
-                    ),
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
                     "latency_ms": latency_ms,
                     "error": None,
                 }
@@ -187,7 +247,7 @@ def _execute_prompt(
                 last_error = "HTTP {} from endpoint".format(status)
                 delay = min(
                     _parse_retry_after(
-                        response.headers, min(2**attempt, _MAX_BACKOFF_SECONDS)
+                        resp_headers, min(2**attempt, _MAX_BACKOFF_SECONDS)
                     ),
                     _MAX_BACKOFF_SECONDS,
                     max(0.0, deadline - time.monotonic()),
@@ -197,10 +257,17 @@ def _execute_prompt(
                 continue
             last_error = "HTTP {} from endpoint".format(status)
             break
+        except TimeoutError as exc:
+            last_error = redact("{}: {}".format(type(exc).__name__, str(exc)))[
+                :240
+            ]
+            break
         except (urllib3.exceptions.HTTPError, OSError, ValueError) as exc:
             last_error = redact("{}: {}".format(type(exc).__name__, str(exc)))[
                 :240
             ]
+            if isinstance(exc, ValueError):
+                break
             if attempt < max_retries:
                 delay = min(
                     float(2**attempt),
@@ -259,21 +326,25 @@ def run_endpoint_rollout(
     workers = max(1, min(int(config["concurrency"]), len(prompts)))
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {
-            executor.submit(
-                _execute_prompt,
-                prompt,
-                target,
-                model,
-                config,
-                headers,
-                deadline,
-                verify_owner,
-                redact,
-                sleep_fn,
-            ): idx
-            for idx, prompt in enumerate(prompts)
-        }
+        futures = {}
+        for idx, prompt in enumerate(prompts):
+            ctx = contextvars.copy_context()
+            futures[
+                executor.submit(
+                    ctx.run,
+                    _execute_prompt,
+                    prompt,
+                    target,
+                    model,
+                    config,
+                    headers,
+                    deadline,
+                    verify_owner,
+                    redact,
+                    api_key,
+                    sleep_fn,
+                )
+            ] = idx
         for future in as_completed(futures):
             idx = futures[future]
             results[idx] = future.result()

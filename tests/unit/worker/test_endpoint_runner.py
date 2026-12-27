@@ -1,3 +1,4 @@
+import contextvars
 import json
 import os
 import tempfile
@@ -7,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from jobs.endpoint_safety import EndpointTarget
 
 from scripts.workers.endpoint_runner import (
+    _MAX_RESPONSE_BYTES,
     load_prompt_manifest,
     run_endpoint_rollout,
 )
@@ -15,9 +17,9 @@ from scripts.workers.endpoint_runner import (
 def _mock_response(status, body, headers=None):
     response = MagicMock()
     response.status = status
-    response.data = (
-        json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
-    )
+    raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+    response.data = raw
+    response.stream.return_value = [raw] if raw else []
     response.headers = headers or {}
     return response
 
@@ -290,3 +292,116 @@ class EndpointRunnerTests(unittest.TestCase):
                 verify_owner=lost,
             )
         mock_open_pool.assert_not_called()
+
+    @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
+    @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
+    def test_contextvars_propagated_to_executor_thread(
+        self, mock_resolve, mock_open_pool
+    ):
+        owner_var = contextvars.ContextVar("owner", default=None)
+        mock_resolve.return_value = self.target
+        pool = MagicMock()
+        mock_open_pool.return_value.__enter__.return_value = pool
+        pool.urlopen.return_value = _mock_response(
+            200,
+            {"choices": [{"message": {"content": "ok"}}], "usage": {}},
+        )
+        self._write_manifest([json.dumps({"id": "q1", "prompt": "hi"})])
+        seen = []
+
+        token = owner_var.set("lease-123")
+        try:
+            run_endpoint_rollout(
+                "https://api.example.org/v1",
+                "gpt-test",
+                self.manifest,
+                self.output,
+                self.config,
+                verify_owner=lambda: seen.append(owner_var.get()),
+            )
+        finally:
+            owner_var.reset(token)
+
+        self.assertEqual(seen, ["lease-123"])
+
+    @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
+    @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
+    def test_oversized_response_and_malformed_json_fail_without_retry(
+        self, mock_resolve, mock_open_pool
+    ):
+        mock_resolve.return_value = self.target
+        pool = MagicMock()
+        mock_open_pool.return_value.__enter__.return_value = pool
+        self._write_manifest([json.dumps({"id": "q1", "prompt": "hi"})])
+
+        oversized = _mock_response(200, b"x" * (_MAX_RESPONSE_BYTES + 1))
+        pool.urlopen.side_effect = [oversized]
+        run_endpoint_rollout(
+            "https://api.example.org/v1",
+            "gpt-test",
+            self.manifest,
+            self.output,
+            self.config,
+        )
+        self.assertEqual(pool.urlopen.call_count, 1)
+        with open(self.output, "r", encoding="utf-8") as handle:
+            row = json.loads(handle.readline())
+        self.assertFalse(row["ok"])
+        self.assertIn("size limit", row["error"])
+
+        for bad_body in (
+            b"[1, 2]",
+            json.dumps(
+                {"choices": [{"message": {"content": "ok"}}], "usage": "bad"}
+            ).encode("utf-8"),
+        ):
+            with self.subTest(body=bad_body):
+                pool.urlopen.reset_mock()
+                pool.urlopen.side_effect = [_mock_response(200, bad_body)]
+                run_endpoint_rollout(
+                    "https://api.example.org/v1",
+                    "gpt-test",
+                    self.manifest,
+                    self.output,
+                    self.config,
+                )
+                self.assertEqual(pool.urlopen.call_count, 1)
+                with open(self.output, "r", encoding="utf-8") as handle:
+                    row = json.loads(handle.readline())
+                self.assertFalse(row["ok"])
+
+    @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
+    @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
+    def test_redacts_api_key_in_successful_response_content(
+        self, mock_resolve, mock_open_pool
+    ):
+        mock_resolve.return_value = self.target
+        pool = MagicMock()
+        mock_open_pool.return_value.__enter__.return_value = pool
+        self._write_manifest([json.dumps({"id": "q1", "prompt": "hi"})])
+        key = "sk-echoed-secret-999"
+        pool.urlopen.return_value = _mock_response(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {"content": "password reset and " + key},
+                        "finish_reason": key,
+                    }
+                ],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 4},
+            },
+        )
+        run_endpoint_rollout(
+            "https://api.example.org/v1",
+            "gpt-test",
+            self.manifest,
+            self.output,
+            self.config,
+            api_key=key,
+        )
+        with open(self.output, "r", encoding="utf-8") as handle:
+            row = json.loads(handle.readline())
+        self.assertTrue(row["ok"])
+        self.assertEqual(row["output"], "password reset and [REDACTED]")
+        self.assertEqual(row["finish_reason"], "[REDACTED]")
