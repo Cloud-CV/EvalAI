@@ -351,6 +351,7 @@ TERMINAL_SUBMISSION_STATUSES = (
     Submission.FAILED,
     Submission.CANCELLED,
     Submission.ARCHIVED,
+    Submission.PARTIALLY_EVALUATED,
 )
 
 
