@@ -22,9 +22,11 @@ from django.http import HttpRequest
 from django.utils import timezone
 from participants.models import ParticipantTeam
 from participants.utils import get_participant_team_id_of_user_for_a_challenge
+from rest_framework.exceptions import NotAcceptable
 
 from evalai.celery import app
 
+from .admission import lock_challenge_mode
 from .code_upload_pending import (
     PENDING_STATUSES,
     WAITING_FOR_WORKER_STATUSES,
@@ -100,24 +102,34 @@ def download_file_and_publish_submission_message(
             if not serializer.is_valid():
                 logger.warning("URL submission did not pass validation")
                 return
-            with transaction.atomic():
-                # The primary key is part of the storage path and tags.
-                # Allocate it before writing the file. An interrupted PUT
-                # must not leave an untagged object outside the transaction.
-                submission = serializer.save(input_file="")
-                submission.input_file = input_file
-                attach_artifact_retention_tags(
-                    submission, submission.input_file
+            try:
+                with transaction.atomic():
+                    lock_challenge_mode(challenge_phase, expect_endpoint=False)
+                    # The primary key is part of the storage path and tags.
+                    # Allocate it before writing the file. An interrupted PUT
+                    # must not leave an untagged object outside the transaction.
+                    submission = serializer.save(input_file="")
+                    submission.input_file = input_file
+                    attach_artifact_retention_tags(
+                        submission, submission.input_file
+                    )
+                    pending_since = timezone.now()
+                    submission.scoring_publish_pending_since = pending_since
+                    submission.save(
+                        update_fields=[
+                            "input_file",
+                            "scoring_publish_pending_since",
+                            "modified_at",
+                        ]
+                    )
+            except NotAcceptable:
+                logger.warning(
+                    "Skipping URL-based submission task: evaluation mode "
+                    "changed for challenge_pk=%s phase_pk=%s",
+                    challenge_phase.challenge_id,
+                    challenge_phase.pk,
                 )
-                pending_since = timezone.now()
-                submission.scoring_publish_pending_since = pending_since
-                submission.save(
-                    update_fields=[
-                        "input_file",
-                        "scoring_publish_pending_since",
-                        "modified_at",
-                    ]
-                )
+                return
 
         if queue_downloaded_submission(submission, pending_since):
             logger.info("Message published to submission worker successfully!")

@@ -77,6 +77,7 @@ from .admission import (
     accept_multipart,
     bind_multipart_parts,
     cancel_reservation,
+    lock_challenge_mode,
     record_signed_parts,
     release_invalid_parts,
     reserve_multipart,
@@ -605,19 +606,25 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     challenge_phase.is_restricted_to_select_one_submission
                     and serializer.validated_data.get("is_public") is True
                 )
-                if select_after_dispatch:
-                    upload_version = reserve_upload_selection(
-                        participant_team, challenge_phase
-                    )
-                    submission = serializer.save(is_public=False)
-                else:
-                    submission = save_submission_selection(
-                        serializer, participant_team, challenge_phase
-                    )
+                with transaction.atomic():
+                    lock_challenge_mode(challenge_phase, expect_endpoint=True)
+                    if select_after_dispatch:
+                        upload_version = reserve_upload_selection(
+                            participant_team, challenge_phase
+                        )
+                        submission = serializer.save(is_public=False)
+                    else:
+                        submission = save_submission_selection(
+                            serializer, participant_team, challenge_phase
+                        )
                 if api_key and api_key.strip():
                     try:
-                        store_endpoint_credential(submission, api_key.strip())
+                        stored = store_endpoint_credential(
+                            submission, api_key.strip()
+                        )
                     except Exception:
+                        stored = None
+                    if stored is None:
                         _cancel_failed_endpoint_submission(submission)
                         return Response(
                             {"error": "Could not store endpoint credential."},
@@ -754,17 +761,19 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     challenge_phase.is_restricted_to_select_one_submission
                     and serializer.validated_data.get("is_public") is True
                 )
-                if select_after_dispatch:
-                    # The worker needs a committed input, but a failed dispatch
-                    # must leave the team's previous result selected.
-                    upload_version = reserve_upload_selection(
-                        participant_team, challenge_phase
-                    )
-                    submission = serializer.save(is_public=False)
-                else:
-                    submission = save_submission_selection(
-                        serializer, participant_team, challenge_phase
-                    )
+                with transaction.atomic():
+                    lock_challenge_mode(challenge_phase, expect_endpoint=False)
+                    if select_after_dispatch:
+                        # The worker needs a committed input, but a failed dispatch
+                        # must leave the team's previous result selected.
+                        upload_version = reserve_upload_selection(
+                            participant_team, challenge_phase
+                        )
+                        submission = serializer.save(is_public=False)
+                    else:
+                        submission = save_submission_selection(
+                            serializer, participant_team, challenge_phase
+                        )
                 enqueue_submission_artifact_retention_tagging(
                     submission, [submission.input_file.name]
                 )

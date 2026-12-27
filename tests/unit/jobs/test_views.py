@@ -6038,3 +6038,93 @@ class PresignedURLSubmissionTest(BaseAPITestClass):
             {"error": "Submission does not belong to this challenge phase"},
         )
         mock_publish.assert_not_called()
+
+    @mock.patch("jobs.views.publish_submission_message")
+    @mock.patch("jobs.views.store_endpoint_credential", return_value=None)
+    @mock.patch("jobs.views.resolve_endpoint_target")
+    @mock.patch("jobs.views.prepare_submission_dispatch")
+    def test_endpoint_submission_cancels_when_credential_store_returns_none(
+        self,
+        mock_dispatch,
+        mock_resolve,
+        mock_store,
+        mock_publish,
+    ):
+        mock_dispatch.return_value = {}
+        self.challenge.approved_by_admin = True
+        self.challenge.published = True
+        self.challenge.is_endpoint_evaluation = True
+        self.challenge.endpoint_eval_config = {
+            "protocol": "openai_chat_completions",
+            "require_api_key": True,
+        }
+        self.challenge.save()
+        self.challenge.participant_teams.add(self.participant_team)
+
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": self.challenge_phase.pk,
+            },
+        )
+        self.client.force_authenticate(user=self.user1)
+        response = self.client.post(
+            url,
+            data={
+                "endpoint_url": "https://api.example.com/v1",
+                "endpoint_model": "gpt-4o-mini",
+                "api_key": "sk-secret-test",
+                "status": "submitted",
+            },
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        mock_store.assert_called_once()
+        mock_publish.assert_not_called()
+        sub = Submission.objects.filter(
+            challenge_phase=self.challenge_phase,
+            participant_team=self.participant_team,
+        ).latest("id")
+        self.assertEqual(sub.status, Submission.CANCELLED)
+
+    @mock.patch("jobs.views.publish_submission_message")
+    def test_legacy_upload_rejects_endpoint_fields_on_non_endpoint_challenge(
+        self, mock_publish
+    ):
+        self.challenge.approved_by_admin = True
+        self.challenge.published = True
+        self.challenge.is_endpoint_evaluation = False
+        self.challenge.save()
+        self.challenge.participant_teams.add(self.participant_team)
+
+        url = reverse_lazy(
+            "jobs:challenge_submission",
+            kwargs={
+                "challenge_id": self.challenge.pk,
+                "challenge_phase_id": self.challenge_phase.pk,
+            },
+        )
+        self.client.force_authenticate(user=self.user1)
+        response = self.client.post(
+            url,
+            data={
+                "input_file": SimpleUploadedFile(
+                    "pred.json", b"{}", content_type="application/json"
+                ),
+                "endpoint_url": "https://attacker.example.com/v1",
+                "endpoint_model": "spoofed-model",
+                "status": "submitted",
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
+        mock_publish.assert_not_called()
+        self.assertFalse(
+            Submission.objects.filter(
+                challenge_phase=self.challenge_phase,
+                participant_team=self.participant_team,
+                endpoint_url="https://attacker.example.com/v1",
+            ).exists()
+        )
