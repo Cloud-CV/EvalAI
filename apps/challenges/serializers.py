@@ -13,6 +13,10 @@ from rest_framework import serializers
 
 from evalai.worker_logs import WorkerLogRedactor
 
+from .endpoint_eval_config import (
+    validate_endpoint_eval_config,
+    validate_endpoint_evaluation_mode,
+)
 from .models import (
     Challenge,
     ChallengeConfiguration,
@@ -431,6 +435,47 @@ class ZipChallengeSerializer(ChallengeSerializer):
             if github_branch:
                 kwargs["data"]["github_branch"] = github_branch
 
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        instance = self.instance
+        is_endpoint = attrs.get(
+            "is_endpoint_evaluation",
+            getattr(instance, "is_endpoint_evaluation", False),
+        )
+        remote_eval = attrs.get(
+            "remote_evaluation",
+            getattr(instance, "remote_evaluation", False),
+        )
+        is_docker = attrs.get(
+            "is_docker_based",
+            getattr(instance, "is_docker_based", False),
+        )
+        is_static = attrs.get(
+            "is_static_dataset_code_upload",
+            getattr(instance, "is_static_dataset_code_upload", False),
+        )
+        try:
+            validate_endpoint_evaluation_mode(
+                is_endpoint,
+                remote_evaluation=remote_eval,
+                is_docker_based=is_docker,
+                is_static_dataset_code_upload=is_static,
+            )
+            has_config = "endpoint_eval_config" in attrs
+            config = attrs.get(
+                "endpoint_eval_config",
+                getattr(instance, "endpoint_eval_config", None),
+            )
+            normalized = validate_endpoint_eval_config(
+                config,
+                is_endpoint_evaluation=is_endpoint,
+            )
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from None
+        if is_endpoint or has_config:
+            attrs["endpoint_eval_config"] = normalized
+        return attrs
+
     class Meta:
         model = Challenge
         fields = (
@@ -467,6 +512,8 @@ class ZipChallengeSerializer(ChallengeSerializer):
             "allow_participants_resubmissions",
             "is_docker_based",
             "is_static_dataset_code_upload",
+            "is_endpoint_evaluation",
+            "endpoint_eval_config",
             "slug",
             "max_docker_image_size",
             "cli_version",
