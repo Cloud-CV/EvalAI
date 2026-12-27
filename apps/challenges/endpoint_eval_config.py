@@ -1,6 +1,7 @@
 """Validation and normalization helpers for API-endpoint evaluation configs."""
 
 import ipaddress
+import math
 import re
 
 SUPPORTED_ENDPOINT_PROTOCOLS = ("openai_chat_completions",)
@@ -134,7 +135,7 @@ def validate_endpoint_eval_config(config, *, is_endpoint_evaluation=True):
     if not isinstance(config, dict):
         raise ValueError("endpoint_eval_config must be a mapping")
 
-    unknown = sorted(set(config.keys()) - _ALLOWED_KEYS)
+    unknown = sorted(str(key) for key in set(config.keys()) - _ALLOWED_KEYS)
     if unknown:
         raise ValueError(
             "Unknown endpoint_eval_config keys: {}".format(", ".join(unknown))
@@ -171,14 +172,17 @@ def validate_endpoint_eval_config(config, *, is_endpoint_evaluation=True):
             raise ValueError(
                 "endpoint_eval_config.{} must be a number".format(key)
             )
-        value_f = float(value)
-        if not low <= value_f <= high:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(
+                "endpoint_eval_config.{} must be finite".format(key)
+            )
+        if not low <= value <= high:
             raise ValueError(
                 "endpoint_eval_config.{} must be between {} and {}".format(
                     key, low, high
                 )
             )
-        normalized[key] = value_f
+        normalized[key] = float(value)
 
     require_api_key = normalized["require_api_key"]
     if not isinstance(require_api_key, bool):

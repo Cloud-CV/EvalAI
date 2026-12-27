@@ -67,6 +67,30 @@ class EndpointEvalConfigTests(unittest.TestCase):
                         bad, is_endpoint_evaluation=True
                     )
 
+    def test_rejects_non_string_unknown_keys_with_value_error(self):
+        for bad in ({1: "bad"}, {1: "bad", "extra": True}):
+            with self.subTest(config=bad):
+                with self.assertRaisesRegex(
+                    ValueError, "Unknown endpoint_eval_config keys"
+                ):
+                    validate_endpoint_eval_config(
+                        bad, is_endpoint_evaluation=True
+                    )
+
+    def test_rejects_huge_integers_and_non_finite_floats(self):
+        for bad in (
+            {"temperature": 10**400},
+            {"temperature": -(10**400)},
+            {"temperature": float("nan")},
+            {"temperature": float("inf")},
+            {"temperature": float("-inf")},
+        ):
+            with self.subTest(config=bad):
+                with self.assertRaises(ValueError):
+                    validate_endpoint_eval_config(
+                        bad, is_endpoint_evaluation=True
+                    )
+
     def test_rejects_invalid_protocol(self):
         with self.assertRaises(ValueError):
             validate_endpoint_eval_config(

@@ -462,17 +462,27 @@ class ZipChallengeSerializer(ChallengeSerializer):
                 is_static_dataset_code_upload=is_static,
             )
             has_config = "endpoint_eval_config" in attrs
-            config = attrs.get(
-                "endpoint_eval_config",
-                getattr(instance, "endpoint_eval_config", None),
-            )
+            if not is_endpoint and not has_config:
+                config = None
+            else:
+                config = attrs.get(
+                    "endpoint_eval_config",
+                    getattr(instance, "endpoint_eval_config", None),
+                )
             normalized = validate_endpoint_eval_config(
                 config,
                 is_endpoint_evaluation=is_endpoint,
             )
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from None
-        if is_endpoint or has_config:
+        if (
+            is_endpoint
+            or has_config
+            or (
+                instance is not None
+                and getattr(instance, "endpoint_eval_config", None) is not None
+            )
+        ):
             attrs["endpoint_eval_config"] = normalized
         return attrs
 

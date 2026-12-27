@@ -171,7 +171,12 @@ def is_endpoint_url_valid(
 
 @contextmanager
 def open_pinned_https_pool(target):
-    """Open an HTTPSConnectionPool pinned to target.address with TLS checks."""
+    """Open an HTTPSConnectionPool pinned to target.address with TLS checks.
+
+    Because the pool connects directly to target.address, callers must pass
+    headers={"Host": target.host, ...} and retries=False, redirect=False on
+    pool.urlopen(...) (matching apps/jobs/downloads.py).
+    """
     pool = urllib3.HTTPSConnectionPool(
         target.address,
         port=target.port,
