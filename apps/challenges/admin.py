@@ -121,27 +121,29 @@ class ChallengeAdminForm(forms.ModelForm):
         else:
             if is_endpoint or has_config:
                 cleaned_data["endpoint_eval_config"] = normalized
-        if self.instance.pk is not None and bool(is_endpoint) != bool(
-            self.instance.is_endpoint_evaluation
-        ):
-            from jobs.models import Submission
-
-            active_statuses = (
-                Submission.SUBMITTED,
-                Submission.SUBMITTING,
-                Submission.RESUMING,
-                Submission.QUEUED,
-                Submission.RUNNING,
+        if self.instance.pk is not None:
+            locked = Challenge.objects.select_for_update().get(
+                pk=self.instance.pk
             )
-            if Submission.objects.filter(
-                challenge_phase__challenge_id=self.instance.pk,
-                status__in=active_statuses,
-            ).exists():
-                self.add_error(
-                    None,
-                    "Cannot change is_endpoint_evaluation while submissions "
-                    "are queued or running.",
+            if bool(is_endpoint) != bool(locked.is_endpoint_evaluation):
+                from jobs.models import Submission
+
+                active_statuses = (
+                    Submission.SUBMITTED,
+                    Submission.SUBMITTING,
+                    Submission.RESUMING,
+                    Submission.QUEUED,
+                    Submission.RUNNING,
                 )
+                if Submission.objects.filter(
+                    challenge_phase__challenge_id=locked.pk,
+                    status__in=active_statuses,
+                ).exists():
+                    self.add_error(
+                        None,
+                        "Cannot change is_endpoint_evaluation while submissions "
+                        "are queued or running.",
+                    )
         if not self._needs_quota_check(cleaned_data):
             return cleaned_data
         challenge = copy.copy(self.instance)

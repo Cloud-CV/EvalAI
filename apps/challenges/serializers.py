@@ -7,6 +7,7 @@ from challenges.constants import (
 )
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from hosts.serializers import ChallengeHostTeamSerializer
 from hosts.utils import get_challenge_host_teams_for_user
 from rest_framework import serializers
@@ -507,6 +508,34 @@ class ZipChallengeSerializer(ChallengeSerializer):
         ):
             attrs["endpoint_eval_config"] = normalized
         return attrs
+
+    def update(self, instance, validated_data):
+        if "is_endpoint_evaluation" in validated_data:
+            with transaction.atomic():
+                locked = Challenge.objects.select_for_update().get(
+                    pk=instance.pk
+                )
+                new_mode = bool(validated_data["is_endpoint_evaluation"])
+                if new_mode != bool(locked.is_endpoint_evaluation):
+                    from jobs.models import Submission
+
+                    active_statuses = (
+                        Submission.SUBMITTED,
+                        Submission.SUBMITTING,
+                        Submission.RESUMING,
+                        Submission.QUEUED,
+                        Submission.RUNNING,
+                    )
+                    if Submission.objects.filter(
+                        challenge_phase__challenge_id=locked.pk,
+                        status__in=active_statuses,
+                    ).exists():
+                        raise serializers.ValidationError(
+                            "Cannot change is_endpoint_evaluation while "
+                            "submissions are queued or running."
+                        )
+                return super().update(locked, validated_data)
+        return super().update(instance, validated_data)
 
     class Meta:
         model = Challenge
