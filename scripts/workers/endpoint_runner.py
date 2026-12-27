@@ -312,7 +312,7 @@ def _execute_prompt(
                     completion_tokens = int(
                         usage.get("completion_tokens") or 0
                     )
-                except (ValueError, TypeError) as exc:
+                except (ValueError, TypeError, OverflowError) as exc:
                     last_error = redact(
                         "{}: {}".format(type(exc).__name__, str(exc))
                     )[:240]

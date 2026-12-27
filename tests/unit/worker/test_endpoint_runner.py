@@ -354,6 +354,7 @@ class EndpointRunnerTests(unittest.TestCase):
             json.dumps(
                 {"choices": [{"message": {"content": "ok"}}], "usage": "bad"}
             ).encode("utf-8"),
+            b'{"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1e999}}',
         ):
             with self.subTest(body=bad_body):
                 pool.urlopen.reset_mock()
