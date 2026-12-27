@@ -1,6 +1,6 @@
 # API-Endpoint Evaluation
 
-API-endpoint evaluation lets EvalAI benchmark hosted LLM/VLM models exposed behind an OpenAI-compatible HTTPS endpoint without distributing hidden test prompts to participants or requiring Docker image uploads.
+API-endpoint evaluation lets EvalAI benchmark hosted LLM/VLM models exposed behind an OpenAI-compatible HTTPS endpoint without publishing hidden test prompts as a downloadable dataset or requiring Docker image uploads. Because prompts are sent to the submitted endpoint at inference time, the endpoint operator can read the prompts received during evaluation (while ground-truth `reference` fields stay inside EvalAI).
 
 ## How it works
 

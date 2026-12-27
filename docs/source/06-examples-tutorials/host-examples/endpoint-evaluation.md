@@ -4,6 +4,8 @@ This example shows a minimal OpenAI-compatible QA benchmark using EvalAI's two-s
 
 ## 1. `challenge_config.yaml`
 
+The snippet below shows only the endpoint-specific keys to merge into a complete `challenge_config.yaml` (alongside your normal `description`, `start_date`, `end_date`, `leaderboard`, `challenge_phases`, etc.).
+
 ```yaml
 title: Hosted Model QA Benchmark
 is_endpoint_evaluation: true
@@ -40,7 +42,8 @@ def evaluate(test_annotation_file, user_submission_file, phase_codename, **kwarg
         for line in handle:
             if line.strip():
                 row = json.loads(line)
-                refs[row["id"]] = row["reference"].strip().lower()
+                prompt_id = row.get("id", str(len(refs) + 1))
+                refs[prompt_id] = row["reference"].strip().lower()
 
     correct = 0
     total = len(refs)
@@ -49,7 +52,7 @@ def evaluate(test_annotation_file, user_submission_file, phase_codename, **kwarg
             if not line.strip():
                 continue
             pred = json.loads(line)
-            if pred["ok"] and refs.get(pred["id"]) in (pred["output"] or "").lower():
+            if pred["ok"] and (pred["output"] or "").strip().lower() == refs.get(pred["id"]):
                 correct += 1
 
     telemetry = (kwargs.get("submission_metadata") or {}).get("endpoint_eval") or {}

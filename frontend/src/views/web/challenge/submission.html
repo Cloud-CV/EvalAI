@@ -411,7 +411,7 @@
                                         <div class="col s12 m12">
                                             <div class="align-left">
                                                 <button class="waves-effect waves-dark btn ev-btn-dark w-300 fs-16"
-                                                    ng-disabled="challenge.disableSubmit || (!challenge.input_file && !challenge.fileUrl)"
+                                                    ng-disabled="challenge.disableSubmit || (challenge.page.is_endpoint_evaluation ? (!challenge.endpointUrl || !challenge.endpointModel) : (!challenge.input_file && !challenge.fileUrl))"
                                                     type="submit" value="Submit">Submit</button>
                                                 <br>
                                                 <br>
