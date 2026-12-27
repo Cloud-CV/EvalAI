@@ -23,7 +23,7 @@ endpoint_eval_config:
 
 ## 2. `test_annotation.jsonl`
 
-Each line must provide an optional `id` and either `messages` (filtered to `role`, `content`, `name`) or a string `prompt`. All other fields (such as `reference`) remain private and are never sent to participant endpoints.
+Each line must provide an optional unique `id` (do not collide with 1-based fallback IDs `"1"`, `"2"`, ...) and either `messages` (filtered to `role`, `content`, `name`) or a string `prompt`. All other fields (such as `reference`) remain private and are never sent to participant endpoints.
 
 ```json
 {"id": "q-001", "messages": [{"role": "user", "content": "Capital of Ukraine?"}], "reference": "Kyiv"}
@@ -43,6 +43,8 @@ def evaluate(test_annotation_file, user_submission_file, phase_codename, **kwarg
             if line.strip():
                 row = json.loads(line)
                 prompt_id = row.get("id", str(len(refs) + 1))
+                if prompt_id in refs:
+                    raise ValueError(f"Duplicate prompt id: {prompt_id}")
                 refs[prompt_id] = row["reference"].strip().lower()
 
     correct = 0
