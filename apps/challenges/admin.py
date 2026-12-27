@@ -18,6 +18,10 @@ from .aws_utils import (
     start_workers,
     stop_workers,
 )
+from .endpoint_eval_config import (
+    validate_endpoint_eval_config,
+    validate_endpoint_evaluation_mode,
+)
 from .models import (
     Challenge,
     ChallengeConfiguration,
@@ -75,6 +79,69 @@ class ChallengeAdminForm(forms.ModelForm):
 
     def clean(self):
         cleaned_data = super().clean()
+        is_endpoint = cleaned_data.get(
+            "is_endpoint_evaluation",
+            getattr(self.instance, "is_endpoint_evaluation", False),
+        )
+        remote_eval = cleaned_data.get(
+            "remote_evaluation",
+            getattr(self.instance, "remote_evaluation", False),
+        )
+        is_docker = cleaned_data.get(
+            "is_docker_based",
+            getattr(self.instance, "is_docker_based", False),
+        )
+        is_static = cleaned_data.get(
+            "is_static_dataset_code_upload",
+            getattr(self.instance, "is_static_dataset_code_upload", False),
+        )
+        has_config = "endpoint_eval_config" in cleaned_data
+        if not is_endpoint and not (
+            has_config and "endpoint_eval_config" in self.changed_data
+        ):
+            config = None
+        else:
+            config = cleaned_data.get(
+                "endpoint_eval_config",
+                getattr(self.instance, "endpoint_eval_config", None),
+            )
+        try:
+            validate_endpoint_evaluation_mode(
+                is_endpoint,
+                remote_evaluation=remote_eval,
+                is_docker_based=is_docker,
+                is_static_dataset_code_upload=is_static,
+            )
+            normalized = validate_endpoint_eval_config(
+                config,
+                is_endpoint_evaluation=is_endpoint,
+            )
+        except ValueError as exc:
+            self.add_error(None, str(exc))
+        else:
+            if is_endpoint or has_config:
+                cleaned_data["endpoint_eval_config"] = normalized
+        if self.instance.pk is not None and bool(is_endpoint) != bool(
+            self.instance.is_endpoint_evaluation
+        ):
+            from jobs.models import Submission
+
+            active_statuses = (
+                Submission.SUBMITTED,
+                Submission.SUBMITTING,
+                Submission.RESUMING,
+                Submission.QUEUED,
+                Submission.RUNNING,
+            )
+            if Submission.objects.filter(
+                challenge_phase__challenge_id=self.instance.pk,
+                status__in=active_statuses,
+            ).exists():
+                self.add_error(
+                    None,
+                    "Cannot change is_endpoint_evaluation while submissions "
+                    "are queued or running.",
+                )
         if not self._needs_quota_check(cleaned_data):
             return cleaned_data
         challenge = copy.copy(self.instance)

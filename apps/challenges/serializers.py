@@ -476,6 +476,28 @@ class ZipChallengeSerializer(ChallengeSerializer):
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from None
         if (
+            instance is not None
+            and instance.pk is not None
+            and bool(is_endpoint) != bool(instance.is_endpoint_evaluation)
+        ):
+            from jobs.models import Submission
+
+            active_statuses = (
+                Submission.SUBMITTED,
+                Submission.SUBMITTING,
+                Submission.RESUMING,
+                Submission.QUEUED,
+                Submission.RUNNING,
+            )
+            if Submission.objects.filter(
+                challenge_phase__challenge_id=instance.pk,
+                status__in=active_statuses,
+            ).exists():
+                raise serializers.ValidationError(
+                    "Cannot change is_endpoint_evaluation while submissions "
+                    "are queued or running."
+                )
+        if (
             is_endpoint
             or has_config
             or (
