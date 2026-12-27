@@ -540,10 +540,29 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     name="endpoint_submission.json",
                 ),
             }
-            if request.data.get("submission_meta_attributes"):
-                payload["submission_metadata"] = json.load(
-                    request.data.get("submission_meta_attributes")
-                )
+            raw_metadata = request.data.get("submission_metadata")
+            if raw_metadata is None:
+                raw_metadata = request.data.get("submission_meta_attributes")
+            if raw_metadata is not None:
+                if isinstance(raw_metadata, (dict, list)):
+                    payload["submission_metadata"] = raw_metadata
+                elif isinstance(raw_metadata, str):
+                    stripped = raw_metadata.strip()
+                    if stripped and stripped != "null":
+                        try:
+                            payload["submission_metadata"] = json.loads(
+                                stripped
+                            )
+                        except ValueError:
+                            return Response(
+                                {"error": "Invalid submission metadata JSON."},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                else:
+                    return Response(
+                        {"error": "Invalid submission metadata format."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
             serializer = SubmissionSerializer(
                 data=payload,
                 context={
@@ -562,6 +581,22 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 "is_static_dataset_code_upload_submission": False,
                 "is_endpoint_evaluation_submission": True,
             }
+
+            def _cancel_failed_endpoint_submission(
+                sub, pending_selection=None
+            ):
+                if pending_selection is not None:
+                    pending_selection.delete()
+                purge_endpoint_credential(sub.id)
+                now = timezone.now()
+                Submission.objects.filter(
+                    pk=sub.pk, status=Submission.SUBMITTED
+                ).update(
+                    status=Submission.CANCELLED,
+                    completed_at=now,
+                    modified_at=now,
+                )
+
             with submission_publication():
                 dispatch = prepare_submission_dispatch(challenge)
                 if dispatch is None:
@@ -580,7 +615,14 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                         serializer, participant_team, challenge_phase
                     )
                 if api_key and api_key.strip():
-                    store_endpoint_credential(submission, api_key.strip())
+                    try:
+                        store_endpoint_credential(submission, api_key.strip())
+                    except Exception:
+                        _cancel_failed_endpoint_submission(submission)
+                        return Response(
+                            {"error": "Could not store endpoint credential."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
                 enqueue_submission_artifact_retention_tagging(
                     submission, [submission.input_file.name]
                 )
@@ -589,11 +631,14 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     pending = remember_upload_selection(
                         submission, upload_version
                     )
-                    if not publish_submission_message(
-                        message, notify=False, **dispatch
-                    ):
-                        pending.delete()
-                        purge_endpoint_credential(submission.id)
+                    try:
+                        queued = publish_submission_message(
+                            message, notify=False, **dispatch
+                        )
+                    except Exception:
+                        queued = False
+                    if not queued:
+                        _cancel_failed_endpoint_submission(submission, pending)
                         return Response(
                             {"error": "Could not queue submission."},
                             status=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -602,7 +647,19 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     serializer.instance = submission
                     notify_submission(challenge, submission)
                 else:
-                    publish_submission_message(message, **dispatch)
+                    try:
+                        queued = publish_submission_message(
+                            message, notify=False, **dispatch
+                        )
+                    except Exception:
+                        queued = False
+                    if not queued:
+                        _cancel_failed_endpoint_submission(submission)
+                        return Response(
+                            {"error": "Could not queue submission."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                    notify_submission(challenge, submission)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
 
         if not request.FILES:

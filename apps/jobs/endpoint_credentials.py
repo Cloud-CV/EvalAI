@@ -162,9 +162,14 @@ def store_endpoint_credential(
     """Encrypt and store an ephemeral API key for a submission."""
     if not api_key:
         return None
+    from django.db import transaction
     from django.utils import timezone
 
-    from .models import SubmissionEndpointCredential
+    from .models import (
+        TERMINAL_SUBMISSION_STATUSES,
+        Submission,
+        SubmissionEndpointCredential,
+    )
 
     kms_key_id, master_key = _crypto_settings()
     ciphertext = encrypt_secret(
@@ -174,13 +179,24 @@ def store_endpoint_credential(
         kms_key_id=kms_key_id,
     )
     expires_at = timezone.now() + timedelta(seconds=ttl_seconds)
-    credential, _ = SubmissionEndpointCredential.objects.update_or_create(
-        submission=submission,
-        defaults={
-            "ciphertext": ciphertext,
-            "expires_at": expires_at,
-        },
-    )
+    with transaction.atomic():
+        current_status = (
+            Submission.objects.select_for_update()
+            .filter(pk=submission.pk)
+            .values_list("status", flat=True)
+            .first()
+        )
+        if current_status is None or current_status in (
+            TERMINAL_SUBMISSION_STATUSES
+        ):
+            return None
+        credential, _ = SubmissionEndpointCredential.objects.update_or_create(
+            submission=submission,
+            defaults={
+                "ciphertext": ciphertext,
+                "expires_at": expires_at,
+            },
+        )
     return credential
 
 

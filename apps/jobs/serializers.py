@@ -251,6 +251,8 @@ class ChallengeSubmissionManagementSerializer(ArtifactSerializer):
             "publication_url",
             "project_url",
             "is_verified_by_host",
+            "endpoint_url",
+            "endpoint_model",
         )
 
     def get_participant_team(self, obj):
