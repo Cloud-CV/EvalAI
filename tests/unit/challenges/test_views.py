@@ -168,6 +168,53 @@ class GetWorkerLogsTest(BaseAPITestClass):
         fetch.assert_not_called()
 
 
+class ScaleResourcesByChallengePkTest(BaseAPITestClass):
+    def setUp(self):
+        super().setUp()
+        self.challenge.workers = 1
+        self.challenge.save()
+        self.url = reverse_lazy(
+            "challenges:scale_resources_by_challenge_pk",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+    @mock.patch("challenges.views.scale_resources")
+    def test_non_integer_cpu_or_memory_returns_400(self, mock_scale):
+        payloads = [
+            {"worker_cpu_cores": "abc", "worker_memory": 512},
+            {"worker_cpu_cores": 256, "worker_memory": "xyz"},
+            {"worker_cpu_cores": "", "worker_memory": ""},
+            {"worker_cpu_cores": [], "worker_memory": 512},
+        ]
+        for payload in payloads:
+            response = self.client.put(self.url, payload, format="json")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(
+                response.data,
+                {
+                    "error": (
+                        "Please specify correct config for worker vCPU and "
+                        "memory."
+                    )
+                },
+            )
+        mock_scale.assert_not_called()
+
+    @mock.patch("challenges.views.scale_resources")
+    def test_valid_string_integers_scale_resources(self, mock_scale):
+        mock_scale.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        response = self.client.put(
+            self.url,
+            {"worker_cpu_cores": "256", "worker_memory": "512"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data, {"Success": "Worker scaled successfully!"}
+        )
+        mock_scale.assert_called_once_with(self.challenge, 256, 512)
+
+
 class GetChallengeTest(BaseAPITestClass):
     url = reverse_lazy("challenges:get_challenge_list")
 
