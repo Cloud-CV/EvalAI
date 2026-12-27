@@ -883,7 +883,7 @@ def run_submission(
     # A retry must not append to an earlier submission's diagnostics.
     stdout = open(stdout_file, "w", encoding="utf-8")
     stderr = open(stderr_file, "w", encoding="utf-8")
-    is_endpoint_eval = challenge_phase.challenge.is_endpoint_evaluation
+    is_endpoint_eval = bool(submission.endpoint_url)
     endpoint_api_key = None
     endpoint_telemetry = None
     if is_endpoint_eval:
