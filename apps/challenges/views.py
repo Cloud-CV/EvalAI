@@ -3953,8 +3953,16 @@ def scale_resources_by_challenge_pk(request, challenge_pk):
         response_data = {"error": "Scaling inactive workers not supported."}
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
-    worker_cpu_cores = int(request.data["worker_cpu_cores"])
-    worker_memory = int(request.data["worker_memory"])
+    try:
+        worker_cpu_cores = int(request.data["worker_cpu_cores"])
+        worker_memory = int(request.data["worker_memory"])
+    except (ValueError, TypeError):
+        response_data = {
+            "error": (
+                "Please specify correct config for worker vCPU and memory."
+            )
+        }
+        return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
 
     if (
         worker_cpu_cores == 256
