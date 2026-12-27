@@ -630,9 +630,15 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                             {"error": "Could not store endpoint credential."},
                             status=status.HTTP_503_SERVICE_UNAVAILABLE,
                         )
-                enqueue_submission_artifact_retention_tagging(
-                    submission, [submission.input_file.name]
-                )
+                try:
+                    enqueue_submission_artifact_retention_tagging(
+                        submission, [submission.input_file.name]
+                    )
+                except Exception:
+                    logger.exception(
+                        "Retention tagging failed for submission_id=%s",
+                        submission.pk,
+                    )
                 message["submission_pk"] = submission.id
                 if select_after_dispatch:
                     pending = remember_upload_selection(
