@@ -199,6 +199,8 @@ class ChallengeSerializer(HostOnlyFieldsMixin, serializers.ModelSerializer):
             "forum_url",
             "is_docker_based",
             "is_static_dataset_code_upload",
+            "is_endpoint_evaluation",
+            "endpoint_eval_config",
             "slug",
             "max_docker_image_size",
             "cli_version",

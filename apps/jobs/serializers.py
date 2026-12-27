@@ -105,6 +105,8 @@ class SubmissionSerializer(ArtifactSerializer):
             "job_name",
             "submission_metadata",
             "is_verified_by_host",
+            "endpoint_url",
+            "endpoint_model",
         )
 
     def to_representation(self, instance):

@@ -344,3 +344,35 @@ class PendingChallengeUpdate(models.Model):
 
     class Meta:
         unique_together = (("challenge", "operation"),)
+
+
+TERMINAL_SUBMISSION_STATUSES = (
+    Submission.FINISHED,
+    Submission.FAILED,
+    Submission.CANCELLED,
+    Submission.ARCHIVED,
+)
+
+
+class SubmissionEndpointCredential(TimeStampedModel):
+    """Ephemeral encrypted API credential for an endpoint-eval submission."""
+
+    submission = models.OneToOneField(
+        Submission,
+        related_name="endpoint_credential",
+        on_delete=models.CASCADE,
+    )
+    ciphertext = models.BinaryField()
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        app_label = "jobs"
+        db_table = "submission_endpoint_credential"
+
+
+@receiver(post_save, sender="jobs.Submission")
+def purge_endpoint_credential_on_terminal_status(sender, instance, **kwargs):
+    if instance.pk and instance.status in TERMINAL_SUBMISSION_STATUSES:
+        SubmissionEndpointCredential.objects.filter(
+            submission_id=instance.pk
+        ).delete()
