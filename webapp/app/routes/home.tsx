@@ -310,7 +310,7 @@ export function Footer() {
         </nav>
       ))}
       <div className="between">
-        <small>© {new Date().getFullYear()} EvalAI · CloudCV</small>
+        <small>© {new Date().getFullYear()} EvalAI</small>
         <Link to="/privacy-policy">Privacy & cookies</Link>
       </div>
     </footer>

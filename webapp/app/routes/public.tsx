@@ -87,9 +87,8 @@ function About() {
             script and the scoring rules once for every team.
           </p>
           <p>
-            The open source team at <Away href="https://cloudcv.org">CloudCV</Away> built EvalAI to
-            make AI research easier to reproduce. Participants can submit predictions or code and
-            compare results on a shared leaderboard.
+            An open source team built EvalAI to make AI research easier to reproduce. Participants
+            can submit predictions or code and compare results on a shared leaderboard.
           </p>
           <div className="actions">
             <Link className="btn primary" to={catalogPath}>

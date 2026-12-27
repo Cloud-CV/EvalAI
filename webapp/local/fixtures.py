@@ -101,7 +101,7 @@ def apply_samples():
                 rank=1,
             )
             ChallengeSponsor.objects.create(
-                challenge_id=pk, name="CloudCV", website="https://cloudcv.org/"
+                challenge_id=pk, name="EvalAI", website="https://eval.ai/"
             )
         phases = ChallengePhase.objects.filter(challenge_id=pk).order_by("pk")
         for phase, label in zip(phases, ["Development", "Final"]):

@@ -20,7 +20,7 @@ const { RouterContextProvider } = await import('react-router');
 const port = Number(process.env.PORT || 5173);
 const origin = process.env.WEB_ORIGIN || 'http://127.0.0.1:' + port;
 const backend = process.env.DJANGO_URL || 'http://127.0.0.1:8011';
-// Former domains, such as evalai.cloudcv.org, that should lead to the same page here.
+// Former domains that should lead to the same page here.
 const formerHosts = new Set((process.env.WEB_FORMER_HOSTS || '').split(',').filter(Boolean));
 const secure = origin.startsWith('https://');
 const target = backendURL(backend, container);
