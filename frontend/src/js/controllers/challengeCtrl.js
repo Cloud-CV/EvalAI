@@ -105,12 +105,6 @@
         vm.queueName = null;
 
         vm.workerLogs = [];
-        var timezone = moment.tz.guess();
-        var gmtOffset = moment().utcOffset();
-        var gmtSign = gmtOffset >= 0 ? '+' : '-';
-        var gmtHours = Math.abs(Math.floor(gmtOffset / 60));
-        var gmtMinutes = Math.abs(gmtOffset % 60);
-        var gmtZone = 'GMT ' + gmtSign + ' ' + gmtHours + ':' + (gmtMinutes < 10 ? '0' : '') + gmtMinutes;
 
         vm.isStaticCodeUploadChallenge = false;
         
@@ -375,9 +369,10 @@
             onSuccess: function(response) {
                 var details = response.data;
                 vm.page = details;
-                var offset = new Date(vm.page.start_date).getTimezoneOffset();
-                vm.page.time_zone = moment.tz.zone(timezone).abbr(offset);
-                vm.page.gmt_zone = gmtZone;
+                vm.page.time_zone = utilities.getTimezoneAbbr(vm.page.start_date);
+                vm.page.gmt_zone = utilities.getGmtOffset(vm.page.start_date);
+                vm.page.end_time_zone = utilities.getTimezoneAbbr(vm.page.end_date);
+                vm.page.end_gmt_zone = utilities.getGmtOffset(vm.page.end_date);
                 vm.isActive = details.is_active;
                 vm.isPublished = vm.page.published;
                 vm.isForumEnabled = details.enable_forum;
@@ -807,9 +802,10 @@
                     }
                 }
                 for (var j=0; j<vm.phases.results.length; j++){
-                    var offset = new Date(vm.phases.results[j].start_date).getTimezoneOffset();
-                    vm.phases.results[j].time_zone = moment.tz.zone(timezone).abbr(offset);
-                    vm.phases.results[j].gmt_zone = gmtZone;
+                    vm.phases.results[j].time_zone = utilities.getTimezoneAbbr(vm.phases.results[j].start_date);
+                    vm.phases.results[j].gmt_zone = utilities.getGmtOffset(vm.phases.results[j].start_date);
+                    vm.phases.results[j].end_time_zone = utilities.getTimezoneAbbr(vm.phases.results[j].end_date);
+                    vm.phases.results[j].end_gmt_zone = utilities.getGmtOffset(vm.phases.results[j].end_date);
                 }
 
                 for(var k=0; k<details.count; k++){
@@ -2916,6 +2912,14 @@
                     onSuccess: function(response) {
                         var details = response.data;
                         vm.phases = details;
+                        if (vm.phases && Array.isArray(vm.phases.results)) {
+                            for (var j = 0; j < vm.phases.results.length; j++) {
+                                vm.phases.results[j].time_zone = utilities.getTimezoneAbbr(vm.phases.results[j].start_date);
+                                vm.phases.results[j].gmt_zone = utilities.getGmtOffset(vm.phases.results[j].start_date);
+                                vm.phases.results[j].end_time_zone = utilities.getTimezoneAbbr(vm.phases.results[j].end_date);
+                                vm.phases.results[j].end_gmt_zone = utilities.getGmtOffset(vm.phases.results[j].end_date);
+                            }
+                        }
                         utilities.hideLoader();
                     },
                     onError: function(response) {
@@ -3007,8 +3011,14 @@
                             var status = response.status;
                             utilities.hideLoader();
                             if (status === 200) {
+                                var startTimestamp = vm.challengeStartDate.valueOf();
+                                var endTimestamp = vm.challengeEndDate.valueOf();
                                 vm.page.start_date = vm.challengeStartDate.format("MMM D, YYYY h:mm:ss A");
                                 vm.page.end_date = vm.challengeEndDate.format("MMM D, YYYY h:mm:ss A");
+                                vm.page.time_zone = utilities.getTimezoneAbbr(startTimestamp);
+                                vm.page.gmt_zone = utilities.getGmtOffset(startTimestamp);
+                                vm.page.end_time_zone = utilities.getTimezoneAbbr(endTimestamp);
+                                vm.page.end_gmt_zone = utilities.getGmtOffset(endTimestamp);
                                 $mdDialog.hide();
                                 $rootScope.notify("success", "The challenge start and end date is successfully updated!");
                             }

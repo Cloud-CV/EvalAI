@@ -204,6 +204,82 @@
             $state.go("web.permission-denied");
             return true;
         };
+
+        var IANA_TIMEZONE_ALIASES = {
+            'Europe/Kyiv': 'Europe/Kiev',
+            'America/Ciudad_Juarez': 'America/Ojinaga',
+            'America/Nuuk': 'America/Godthab',
+            'Asia/Qostanay': 'Asia/Almaty',
+            'Asia/Yangon': 'Asia/Rangoon',
+            'Pacific/Kanton': 'Pacific/Enderbury'
+        };
+
+        function parseTimestamp(dateValue) {
+            var timestamp = (dateValue !== null && dateValue !== undefined && dateValue !== '')
+                ? new Date(dateValue).getTime()
+                : NaN;
+            if (isNaN(timestamp)) {
+                timestamp = Date.now();
+            }
+            return timestamp;
+        }
+
+        this.getGmtOffset = function(dateValue) {
+            var timestamp = parseTimestamp(dateValue);
+            var offset = moment(timestamp).utcOffset();
+            var sign = offset >= 0 ? '+' : '-';
+            var absOffset = Math.abs(offset);
+            var hours = Math.floor(absOffset / 60);
+            var minutes = absOffset % 60;
+            return 'GMT ' + sign + ' ' + hours + ':' + (minutes < 10 ? '0' : '') + minutes;
+        };
+
+        this.getTimezoneAbbr = function(dateValue) {
+            var timestamp = parseTimestamp(dateValue);
+
+            var ianaTz = null;
+            try {
+                if (typeof Intl !== 'undefined' && Intl.DateTimeFormat) {
+                    ianaTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                }
+            } catch (e) {
+                ianaTz = null;
+            }
+
+            if (ianaTz) {
+                var zone = moment.tz.zone(ianaTz);
+                if (!zone && IANA_TIMEZONE_ALIASES[ianaTz]) {
+                    zone = moment.tz.zone(IANA_TIMEZONE_ALIASES[ianaTz]);
+                }
+                if (zone) {
+                    return zone.abbr(timestamp);
+                }
+
+                // Avoid falling back to moment.tz.guess(), which uses offset-only
+                // heuristics when Intl's IANA zone is missing from moment-timezone
+                // data (e.g. mapping UTC+3 to Europe/Moscow / MSK).
+                try {
+                    var formatter = new Intl.DateTimeFormat('en-US', {
+                        timeZone: ianaTz,
+                        timeZoneName: 'short'
+                    });
+                    if (formatter.formatToParts) {
+                        var parts = formatter.formatToParts(new Date(timestamp));
+                        for (var i = 0; i < parts.length; i++) {
+                            if (parts[i].type === 'timeZoneName' && parts[i].value) {
+                                return parts[i].value;
+                            }
+                        }
+                    }
+                } catch (e) {
+                    // Fall through to moment.tz.guess() below.
+                }
+            }
+
+            var guessedTz = moment.tz.guess();
+            var guessedZone = guessedTz ? moment.tz.zone(guessedTz) : null;
+            return guessedZone ? guessedZone.abbr(timestamp) : '';
+        };
     }
 
 })();

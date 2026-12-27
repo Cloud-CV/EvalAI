@@ -159,9 +159,15 @@ describe('Unit tests for challenge controller', function () {
                 forum_url: "http://example.com",
                 cli_version: "evalai-cli version",
                 image: 'logo.png',
+                start_date: "2026-07-01T12:00:00Z",
+                end_date: "2026-01-15T12:00:00Z"
             };
             vm = createController();
             expect(vm.page).toEqual(challengeSuccessResponse);
+            expect(vm.page.time_zone).toEqual(utilities.getTimezoneAbbr(challengeSuccessResponse.start_date));
+            expect(vm.page.gmt_zone).toEqual(utilities.getGmtOffset(challengeSuccessResponse.start_date));
+            expect(vm.page.end_time_zone).toEqual(utilities.getTimezoneAbbr(challengeSuccessResponse.end_date));
+            expect(vm.page.end_gmt_zone).toEqual(utilities.getGmtOffset(challengeSuccessResponse.end_date));
             expect(vm.isActive).toEqual(challengeSuccessResponse.is_active);
             expect(vm.isPublished).toEqual(challengeSuccessResponse.published);
             expect(vm.isForumEnabled).toEqual(challengeSuccessResponse.enable_forum);
@@ -525,15 +531,16 @@ describe('Unit tests for challenge controller', function () {
             spyOn(utilities, 'hideLoader');
             vm = createController();
             expect(vm.phases).toEqual(successResponse);
-            var timezone = moment.tz.guess();
             for (var i = 0; i < successResponse.count; i++) {
                 expect(successResponse.results[i].is_public).toBeFalsy();
                 expect(vm.phases.results[i].showPrivate).toBeTruthy();
             }
 
             for (var i = 0; i < successResponse.results.length; i++) {
-                var offset = new Date(successResponse.results[i].start_date).getTimezoneOffset();
-                expect(vm.phases.results[i].time_zone).toEqual(moment.tz.zone(timezone).abbr(offset));
+                expect(vm.phases.results[i].time_zone).toEqual(utilities.getTimezoneAbbr(successResponse.results[i].start_date));
+                expect(vm.phases.results[i].gmt_zone).toEqual(utilities.getGmtOffset(successResponse.results[i].start_date));
+                expect(vm.phases.results[i].end_time_zone).toEqual(utilities.getTimezoneAbbr(successResponse.results[i].end_date));
+                expect(vm.phases.results[i].end_gmt_zone).toEqual(utilities.getGmtOffset(successResponse.results[i].end_date));
             }
             expect(utilities.hideLoader).toHaveBeenCalled();
         });
@@ -3032,6 +3039,29 @@ describe('Unit tests for challenge controller', function () {
             expect($mdDialog.hide).toHaveBeenCalled();
         });
 
+        it('recomputes phase timezone fields when cancelling edit returns phase results', function () {
+            var phaseData = {
+                results: [
+                    {
+                        start_date: '2026-07-01T12:00:00Z',
+                        end_date: '2026-01-15T12:00:00Z'
+                    }
+                ]
+            };
+            utilities.sendRequest = function (parameters) {
+                parameters.callback.onSuccess({
+                    data: phaseData,
+                    status: 200
+                });
+            };
+
+            vm.editChallengePhase(false);
+            expect(vm.phases.results[0].time_zone).toEqual(utilities.getTimezoneAbbr('2026-07-01T12:00:00Z'));
+            expect(vm.phases.results[0].gmt_zone).toEqual(utilities.getGmtOffset('2026-07-01T12:00:00Z'));
+            expect(vm.phases.results[0].end_time_zone).toEqual(utilities.getTimezoneAbbr('2026-01-15T12:00:00Z'));
+            expect(vm.phases.results[0].end_gmt_zone).toEqual(utilities.getGmtOffset('2026-01-15T12:00:00Z'));
+        });
+
         it('invalid `edit challenge phase` form & backend error', function () {
             var editChallengePhaseForm = false;
             success = false;
@@ -4195,6 +4225,10 @@ describe('Unit tests for challenge controller', function () {
             expect($rootScope.notify).toHaveBeenCalledWith("success", "The challenge start and end date is successfully updated!");
             expect(vm.page.start_date).toBe("Jan 1, 2020 12:00:00 AM");
             expect(vm.page.end_date).toBe("Jan 2, 2020 12:00:00 AM");
+            expect(vm.page.time_zone).toEqual(utilities.getTimezoneAbbr(1000));
+            expect(vm.page.gmt_zone).toEqual(utilities.getGmtOffset(1000));
+            expect(vm.page.end_time_zone).toEqual(utilities.getTimezoneAbbr(2000));
+            expect(vm.page.end_gmt_zone).toEqual(utilities.getGmtOffset(2000));
         });
 
         it('should notify error if start date is not less than end date', function () {

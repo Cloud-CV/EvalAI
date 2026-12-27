@@ -90,11 +90,14 @@ describe('Unit tests for profile controller', function () {
         it('get auth token `accounts/user/get_auth_token`', function () {
             success = true;
             successResponse = {
-                token: 'abcdef01234'
+                token: 'abcdef01234',
+                expires_at: '2026-07-01T12:00:00Z'
             };
             vm = createController();
             expect(vm.jsonResponse).toEqual(successResponse);
             expect(vm.token).toEqual(successResponse.token);
+            expect(vm.expiresAtTimezone).toEqual(utilities.getTimezoneAbbr(successResponse.expires_at));
+            expect(vm.gmtZone).toEqual(utilities.getGmtOffset(successResponse.expires_at));
         });
 
         it('backend error on getting auth token `accounts/user/get_auth_token`', function () {

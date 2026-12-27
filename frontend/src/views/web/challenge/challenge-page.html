@@ -77,7 +77,7 @@
                     <br>
                     <span class="fs-16 w-300">
                         <strong class="text-light-black">Ends on:</strong>
-                        {{ challenge.page.end_date | date:'medium' }} {{ challenge.page.time_zone }} ({{ challenge.page.gmt_zone }})
+                        {{ challenge.page.end_date | date:'medium' }} {{ challenge.page.end_time_zone }} ({{ challenge.page.end_gmt_zone }})
                     </span>
                     &nbsp;
                     <span ng-if="challenge.isChallengeHost && !challenge.isFrozen">
