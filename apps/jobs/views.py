@@ -649,7 +649,17 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                             message, notify=False, **dispatch
                         )
                     except Exception:
-                        queued = False
+                        logger.exception(
+                            "Uncertain endpoint submission dispatch for "
+                            "submission_id=%s",
+                            submission.pk,
+                        )
+                        return Response(
+                            {
+                                "error": "Submission dispatch status is uncertain; check submission status before retrying."
+                            },
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
                     if not queued:
                         _cancel_failed_endpoint_submission(submission, pending)
                         return Response(
@@ -665,7 +675,17 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                             message, notify=False, **dispatch
                         )
                     except Exception:
-                        queued = False
+                        logger.exception(
+                            "Uncertain endpoint submission dispatch for "
+                            "submission_id=%s",
+                            submission.pk,
+                        )
+                        return Response(
+                            {
+                                "error": "Submission dispatch status is uncertain; check submission status before retrying."
+                            },
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
                     if not queued:
                         _cancel_failed_endpoint_submission(submission)
                         return Response(
@@ -2856,8 +2876,22 @@ def resume_submission(request, submission_pk):
         if dispatch is None:
             return workers_updating_response()
 
-        previous_submission_status = submission.status
-        message = handle_submission_resume(submission, Submission.RESUMING)
+        with transaction.atomic():
+            locked_challenge = Challenge.objects.select_for_update().get(
+                pk=challenge.pk
+            )
+            if (
+                locked_challenge.is_endpoint_evaluation
+                or not locked_challenge.remote_evaluation
+            ):
+                return Response(
+                    {
+                        "error": "Challenge evaluation mode has changed. Please retry."
+                    },
+                    status=status.HTTP_406_NOT_ACCEPTABLE,
+                )
+            previous_submission_status = submission.status
+            message = handle_submission_resume(submission, Submission.RESUMING)
         publish_submission_message(message, **dispatch)
     trigger_eks_node_autoscale(
         challenge.pk,

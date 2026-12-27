@@ -44,6 +44,26 @@ from .serializers import SubmissionSerializer
 logger = logging.getLogger(__name__)
 
 
+def _record_cancelled_url_submission(
+    participant_team, challenge_phase, user, request_data
+):
+    Submission.objects.create(
+        participant_team=participant_team,
+        challenge_phase=challenge_phase,
+        created_by=user,
+        status=Submission.CANCELLED,
+        completed_at=timezone.now(),
+        method_name=request_data.get("method_name", ""),
+        method_description=request_data.get("method_description", ""),
+        project_url=request_data.get("project_url", ""),
+        publication_url=request_data.get("publication_url", ""),
+        stderr_file=ContentFile(
+            b"URL submission cancelled: challenge uses API-endpoint evaluation mode.\n",
+            name="stderr.txt",
+        ),
+    )
+
+
 # The prefork worker can interrupt a blocked read even when bytes arrive
 # frequently enough to keep the socket timeout from firing.
 @app.task(soft_time_limit=DOWNLOAD_TIMEOUT, time_limit=DOWNLOAD_TIMEOUT + 60)
@@ -62,6 +82,17 @@ def download_file_and_publish_submission_message(
             challenge_phase.challenge.pk,
             challenge_phase.pk,
         )
+        participant_team_id = get_participant_team_id_of_user_for_a_challenge(
+            user, challenge_phase.challenge.pk
+        )
+        if participant_team_id is not None:
+            participant_team = ParticipantTeam.objects.filter(
+                pk=participant_team_id
+            ).first()
+            if participant_team is not None:
+                _record_cancelled_url_submission(
+                    participant_team, challenge_phase, user, request_data
+                )
         return
     if (
         challenge_phase.challenge.is_submission_paused
@@ -128,6 +159,9 @@ def download_file_and_publish_submission_message(
                     "changed for challenge_pk=%s phase_pk=%s",
                     challenge_phase.challenge_id,
                     challenge_phase.pk,
+                )
+                _record_cancelled_url_submission(
+                    participant_team, challenge_phase, user, request_data
                 )
                 return
 
