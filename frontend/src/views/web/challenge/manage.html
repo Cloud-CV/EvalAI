@@ -56,6 +56,27 @@
             <div ng-repeat="log in challenge.workerLogs track by $index" class="ev-logs">{{log}}</div>
         </div>
     </div>
+    <div class="ev-md-container ev-card-panel ev-z-depth-5 ev-challenge-view" ng-if="challenge.isEndpointEvaluation && challenge.endpointEvalConfig">
+        <div class="row margin-bottom-cancel">
+            <div class="col s12">
+                <h5 class="w-300">Endpoint Evaluation Configuration</h5>
+            </div>
+        </div>
+        <div class="row margin-bottom-cancel">
+            <div class="col s12 m12 l12">
+                <div class="w-300 fs-16">
+                    <strong>Protocol:</strong> {{challenge.endpointEvalConfig.protocol}}<br>
+                    <strong>Concurrency:</strong> {{challenge.endpointEvalConfig.concurrency}}<br>
+                    <strong>Request Timeout:</strong> {{challenge.endpointEvalConfig.request_timeout_s}}s<br>
+                    <strong>Max Retries:</strong> {{challenge.endpointEvalConfig.max_retries}}<br>
+                    <strong>Max Tokens:</strong> {{challenge.endpointEvalConfig.max_tokens}}<br>
+                    <strong>Max Prompts:</strong> {{challenge.endpointEvalConfig.max_prompts}}<br>
+                    <strong>API Key Required:</strong> {{challenge.endpointEvalConfig.require_api_key ? 'Yes' : 'No'}}<br>
+                    <strong>Allowed Hosts:</strong> {{(challenge.endpointEvalConfig.allowed_hosts && challenge.endpointEvalConfig.allowed_hosts.length) ? challenge.endpointEvalConfig.allowed_hosts.join(', ') : 'Any validated public HTTPS host'}}
+                </div>
+            </div>
+        </div>
+    </div>
     <div class="ev-md-container ev-card-panel ev-z-depth-5 ev-challenge-view" ng-if="challenge.isRemoteChallenge">
         <div class="row margin-bottom-cancel">
             <div class="col s12">

@@ -59,7 +59,9 @@
                             <th class="fs-18 w-300" data-field="publication-url" ng-if="challenge.currentPhaseMetaAttributesVisibility['publication_url'] != false">Publication URL </th>
                             <th class="fs-18 w-300" data-field="status">Status</th>
                             <th class="fs-18 w-300" data-field="status">Execution time (sec.)</th>
-                            <th class="fs-18 w-300" data-field="file">Submitted file</th>
+                            <th class="fs-18 w-300" data-field="file" ng-if="!challenge.isEndpointEvaluation">Submitted file</th>
+                            <th class="fs-18 w-300" data-field="endpoint" ng-if="challenge.isEndpointEvaluation">Model / Endpoint</th>
+                            <th class="fs-18 w-300" data-field="telemetry" ng-if="challenge.isEndpointEvaluation">Rollout Telemetry</th>
                             <th class="fs-18 w-300" data-field="file">Result file</th>
                             <th class="fs-18 w-300" data-field="file">Stdout file</th>
                             <th class="fs-18 w-300" data-field="file">Stderr file</th>
@@ -95,8 +97,19 @@
                                 <td class="align-center">
                                     {{key.execution_time > 0 ? key.execution_time : "None"}}</td>
 
-                                <td><span ng-if="!key.input_file">None</span><a ng-if="key.input_file" ui-sref="get-submission-related-files({submission: key.id, field: 'input_file'})" rel="noopener noreferrer" target="_blank" class="blue-text"><i
+                                <td ng-if="!challenge.isEndpointEvaluation"><span ng-if="!key.input_file">None</span><a ng-if="key.input_file" ui-sref="get-submission-related-files({submission: key.id, field: 'input_file'})" rel="noopener noreferrer" target="_blank" class="blue-text"><i
                                             class="fa fa-external-link"></i> Link</a></td>
+                                <td ng-if="challenge.isEndpointEvaluation">
+                                    <strong>{{key.endpoint_model || 'None'}}</strong><br>
+                                    <span class="fs-12 text-light-black">{{key.endpoint_url}}</span>
+                                </td>
+                                <td ng-if="challenge.isEndpointEvaluation">
+                                    <span ng-if="key.submission_metadata && key.submission_metadata.endpoint_eval">
+                                        {{key.submission_metadata.endpoint_eval.succeeded_requests}}/{{key.submission_metadata.endpoint_eval.total_requests}} ok<br>
+                                        <span class="fs-12 text-light-black">p50 {{key.submission_metadata.endpoint_eval.latency_ms_p50}}ms · {{key.submission_metadata.endpoint_eval.prompt_tokens + key.submission_metadata.endpoint_eval.completion_tokens}} tok</span>
+                                    </span>
+                                    <span ng-if="!key.submission_metadata || !key.submission_metadata.endpoint_eval">Pending</span>
+                                </td>
 
                                 <td ng-if="key.submission_result_file"><a ui-sref="get-submission-related-files({submission: key.id, field: 'submission_result_file'})" rel="noopener noreferrer" target="_blank" class="blue-text"><i class="fa fa-external-link"></i>
                                         Link</a>

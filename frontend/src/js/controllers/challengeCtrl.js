@@ -113,6 +113,11 @@
         var gmtZone = 'GMT ' + gmtSign + ' ' + gmtHours + ':' + (gmtMinutes < 10 ? '0' : '') + gmtMinutes;
 
         vm.isStaticCodeUploadChallenge = false;
+        vm.isEndpointEvaluation = false;
+        vm.endpointEvalConfig = null;
+        vm.endpointUrl = "";
+        vm.endpointModel = "";
+        vm.endpointApiKey = "";
         
         // get from backend
         vm.selectedWorkerResources = [512, 1024];
@@ -390,6 +395,8 @@
                 vm.isRemoteChallenge = details.remote_evaluation;
                 vm.isDockerBased = details.is_docker_based;
                 vm.isStaticCodeUploadChallenge = details.is_static_dataset_code_upload;
+                vm.isEndpointEvaluation = Boolean(details.is_endpoint_evaluation);
+                vm.endpointEvalConfig = details.endpoint_eval_config || null;
                 vm.allowResumingSubmissions = details.allow_resuming_submissions;
                 vm.allowHostCancelSubmissions = details.allow_host_cancel_submissions,
                 vm.allowCancelRunningSubmissions = details.allow_cancel_running_submissions;
@@ -671,6 +678,102 @@
         vm.makeSubmission = function() {
             if (vm.isParticipated && vm.eligible_to_submit) {
                 var fileVal = angular.element(".file-path").val();
+                if (vm.isEndpointEvaluation) {
+                    var trimmedUrl = (vm.endpointUrl || "").trim();
+                    var trimmedModel = (vm.endpointModel || "").trim();
+                    var trimmedKey = (vm.endpointApiKey || "").trim();
+                    var requireKey = Boolean(vm.endpointEvalConfig && vm.endpointEvalConfig.require_api_key);
+                    var parsedEndpoint;
+                    try {
+                        parsedEndpoint = new URL(trimmedUrl);
+                    } catch (err) {
+                        parsedEndpoint = null;
+                    }
+                    if (!parsedEndpoint || parsedEndpoint.protocol !== 'https:' ||
+                        parsedEndpoint.username || parsedEndpoint.password ||
+                        parsedEndpoint.search || parsedEndpoint.hash || /\s/.test(trimmedUrl)) {
+                        vm.subErrors.msg = "Enter a valid HTTPS endpoint URL without credentials, query, or fragment!";
+                        return false;
+                    }
+                    if (!trimmedModel) {
+                        vm.subErrors.msg = "Please enter the model name for your endpoint!";
+                        return false;
+                    }
+                    if (requireKey && !trimmedKey) {
+                        vm.subErrors.msg = "An API key is required for this challenge!";
+                        return false;
+                    }
+                    if (vm.isCurrentSubmissionMetaAttributeValid() !== true) {
+                        vm.subErrors.msg = "Please provide input for meta attributes!";
+                        return false;
+                    }
+                    vm.isExistLoader = true;
+                    vm.loaderTitle = '';
+                    vm.loaderContainer = angular.element('.exist-team-card');
+                    vm.startLoader("Making Submission");
+                    parameters.url = 'jobs/challenge/' + vm.challengeId + '/challenge_phase/' + vm.phaseId + '/submission/';
+                    parameters.method = 'POST';
+                    var endpointFormData = new FormData();
+                    endpointFormData.append("endpoint_url", trimmedUrl);
+                    endpointFormData.append("endpoint_model", trimmedModel);
+                    if (trimmedKey) {
+                        endpointFormData.append("api_key", trimmedKey);
+                    }
+                    endpointFormData.append("status", "submitting");
+                    endpointFormData.append("method_name", vm.methodName);
+                    endpointFormData.append("method_description", vm.methodDesc);
+                    endpointFormData.append("project_url", vm.projectUrl);
+                    endpointFormData.append("publication_url", vm.publicationUrl);
+                    endpointFormData.append("submission_metadata", JSON.stringify(vm.metaAttributesforCurrentSubmission));
+                    if (vm.isPublicSubmission !== null) {
+                        endpointFormData.append("is_public", vm.isPublicSubmission);
+                    }
+                    parameters.data = endpointFormData;
+                    parameters.token = userKey;
+                    parameters.callback = {
+                        onSuccess: function() {
+                            vm.phaseId = null;
+                            vm.endpointUrl = "";
+                            vm.endpointModel = "";
+                            vm.endpointApiKey = "";
+                            vm.methodName = "";
+                            vm.methodDesc = "";
+                            vm.projectUrl = "";
+                            vm.publicationUrl = "";
+                            vm.isPublicSubmission = null;
+                            $rootScope.notify("success", "Your endpoint submission has been queued for evaluation!");
+                            vm.disableSubmit = true;
+                            vm.showSubmissionNumbers = false;
+                            vm.metaAttributesforCurrentSubmission = null;
+                            vm.stopLoader();
+                        },
+                        onError: function(response) {
+                            var status = response.status;
+                            var error = response.data || {};
+                            vm.phaseId = null;
+                            vm.endpointUrl = "";
+                            vm.endpointModel = "";
+                            vm.endpointApiKey = "";
+                            vm.methodName = null;
+                            vm.methodDesc = null;
+                            vm.projectUrl = null;
+                            vm.publicationUrl = null;
+                            vm.isPublicSubmission = null;
+                            if (status == 404) {
+                                vm.subErrors.msg = "Please select phase!";
+                            } else if (error.error) {
+                                vm.subErrors.msg = error.error;
+                            } else if (error.endpoint_url && error.endpoint_url[0]) {
+                                vm.subErrors.msg = error.endpoint_url[0];
+                            } else {
+                                vm.subErrors.msg = "Could not submit endpoint. Please verify your inputs.";
+                            }
+                            vm.stopLoader();
+                        }
+                    };
+                    utilities.sendRequest(parameters, 'header', 'upload');
+                    return;
+                }
                 if ((fileVal === null || fileVal === "") && (vm.fileUrl === null || vm.fileUrl === "")) {
                     vm.subErrors.msg = "Please upload file or enter submission URL!";
                 } else {
@@ -781,8 +884,10 @@
                             } else {
                                 if (error.error){
                                     vm.subErrors.msg = error.error;
-                                } else {
+                                } else if (error.input_file && error.input_file[0]) {
                                     vm.subErrors.msg = error.input_file[0];
+                                } else {
+                                    vm.subErrors.msg = "Submission failed. Please check your inputs.";
                                 }
                             }
                             vm.stopLoader();
