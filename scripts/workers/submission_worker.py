@@ -38,6 +38,9 @@ django.setup()  # isort:skip noqa:E402
 
 from base.utils import get_or_create_sqs_queue  # noqa:E402
 from challenges.aws_utils import trigger_eks_node_autoscale  # noqa:E402
+from challenges.endpoint_eval_config import (  # noqa:E402
+    validate_endpoint_eval_config,
+)
 from challenges.models import (  # noqa:E402
     Challenge,
     ChallengePhaseSplit,
@@ -50,6 +53,11 @@ from jobs.annotations import (  # noqa:E402
     worker_annotation_url,
     worker_file_url,
 )
+from jobs.endpoint_credentials import (  # noqa:E402
+    load_endpoint_credential,
+    purge_endpoint_credential,
+    redactor_for_api_key,
+)
 from jobs.evaluation import (  # noqa:E402
     begin_remote_handoff,
     check_evaluation_owner,
@@ -57,13 +65,20 @@ from jobs.evaluation import (  # noqa:E402
     evaluation_lock,
     record_remote_handoff,
 )
-from jobs.models import Submission  # noqa:E402
+from jobs.models import (  # noqa:E402
+    TERMINAL_SUBMISSION_STATUSES,
+    Submission,
+)
 from jobs.s3_retention import (  # noqa:E402
     attach_artifact_retention_tags,
     enqueue_submission_artifact_retention_tagging,
     log_submission_artifact_upload_context,
 )
 from jobs.serializers import SubmissionSerializer  # noqa:E402
+
+from scripts.workers.endpoint_runner import (  # noqa:E402
+    run_endpoint_rollout,
+)
 
 # all challenge and submission will be stored in temp directory
 BASE_TEMP_DIR = tempfile.mkdtemp(prefix="tmp")
@@ -868,7 +883,14 @@ def run_submission(
     # A retry must not append to an earlier submission's diagnostics.
     stdout = open(stdout_file, "w", encoding="utf-8")
     stderr = open(stderr_file, "w", encoding="utf-8")
-    redact = WorkerLogRedactor()
+    is_endpoint_eval = challenge_phase.challenge.is_endpoint_evaluation
+    endpoint_api_key = None
+    endpoint_telemetry = None
+    if is_endpoint_eval:
+        endpoint_api_key = load_endpoint_credential(submission)
+        redact = redactor_for_api_key(endpoint_api_key)
+    else:
+        redact = WorkerLogRedactor()
 
     remote_evaluation = submission.challenge_phase.challenge.remote_evaluation
     log_submission_artifact_upload_context(
@@ -1014,6 +1036,8 @@ def run_submission(
         metadata = submission_serializer.data
         if remote_evaluation:
             metadata["evaluation_attempt"] = submission.evaluation_attempt
+        if endpoint_telemetry is not None:
+            metadata["endpoint_eval"] = endpoint_telemetry
         return EVALUATION_SCRIPTS[challenge_id].evaluate(
             annotation_file_path,
             user_annotation_file_path,
@@ -1070,6 +1094,31 @@ def run_submission(
 
     try:
         successful_submission_flag = True
+        if is_endpoint_eval:
+            endpoint_config = validate_endpoint_eval_config(
+                challenge_phase.challenge.endpoint_eval_config,
+                is_endpoint_evaluation=True,
+            )
+            predictions_path = join(temp_run_dir, "predictions.jsonl")
+            endpoint_telemetry = run_endpoint_rollout(
+                submission.endpoint_url,
+                submission.endpoint_model,
+                annotation_file_path,
+                predictions_path,
+                endpoint_config,
+                api_key=endpoint_api_key,
+                execution_time_limit=submission.execution_time_limit,
+                verify_owner=require_owner,
+            )
+            user_annotation_file_path = predictions_path
+            existing_meta = submission.submission_metadata
+            if isinstance(existing_meta, dict):
+                merged_meta = dict(existing_meta)
+            else:
+                merged_meta = {}
+            merged_meta["endpoint_eval"] = endpoint_telemetry
+            submission.submission_metadata = merged_meta
+            save_current("submission_metadata")
         submission_output = evaluate()
         require_owner()
         """
@@ -1247,6 +1296,8 @@ def run_submission(
             )
 
     publish()
+    if is_endpoint_eval and submission.status in TERMINAL_SUBMISSION_STATUSES:
+        purge_endpoint_credential(submission.id)
     # delete the complete temp run directory
     shutil.rmtree(temp_run_dir)
 
