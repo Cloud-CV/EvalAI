@@ -1115,23 +1115,35 @@ def run_submission(
                 verify_owner=require_owner,
             )
             user_annotation_file_path = predictions_path
-            existing_meta = (
-                Submission.objects.filter(pk=submission.pk)
-                .values_list("submission_metadata", flat=True)
-                .first()
-            )
-            if isinstance(existing_meta, dict):
-                merged_meta = dict(existing_meta)
-                merged_meta["endpoint_eval"] = endpoint_telemetry
-            elif isinstance(existing_meta, list):
-                merged_meta = {
-                    "attributes": existing_meta,
-                    "endpoint_eval": endpoint_telemetry,
-                }
-            else:
-                merged_meta = {"endpoint_eval": endpoint_telemetry}
-            submission.submission_metadata = merged_meta
-            save_current("submission_metadata")
+            with django.db.transaction.atomic():
+                current = (
+                    Submission.objects.select_for_update()
+                    .filter(
+                        pk=submission.pk,
+                        status=Submission.RUNNING,
+                        started_at=submission.started_at,
+                        rerun_resumed_at=submission.rerun_resumed_at,
+                    )
+                    .first()
+                )
+                if current is None:
+                    raise RuntimeError("Submission changed during evaluation")
+                require_owner()
+                existing_meta = current.submission_metadata
+                if isinstance(existing_meta, dict):
+                    merged_meta = dict(existing_meta)
+                    merged_meta["endpoint_eval"] = endpoint_telemetry
+                elif isinstance(existing_meta, list):
+                    merged_meta = {
+                        "attributes": existing_meta,
+                        "endpoint_eval": endpoint_telemetry,
+                    }
+                else:
+                    merged_meta = {"endpoint_eval": endpoint_telemetry}
+                submission.submission_metadata = merged_meta
+                submission.save(
+                    update_fields=["submission_metadata", "modified_at"]
+                )
         submission_output = evaluate()
         require_owner()
         """

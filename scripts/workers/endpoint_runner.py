@@ -4,7 +4,7 @@ import contextvars
 import json
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 
 import urllib3
@@ -18,7 +18,7 @@ ALLOWED_MESSAGE_KEYS = frozenset(("role", "content", "name"))
 _RETRYABLE_STATUS_CODES = frozenset((429, 500, 502, 503, 504))
 _MAX_BACKOFF_SECONDS = 30.0
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-_READ_CHUNK_BYTES = 64 * 1024
+_READ_CHUNK_BYTES = 8 * 1024
 _REDACTED = "[REDACTED]"
 
 
@@ -63,6 +63,7 @@ def load_prompt_manifest(manifest_path, max_prompts):
     if max_prompts < 1:
         raise ValueError("max_prompts must be at least 1")
     prompts = []
+    seen_ids = set()
     with open(manifest_path, "r", encoding="utf-8") as handle:
         for line_num, raw_line in enumerate(handle, start=1):
             line = raw_line.strip()
@@ -85,6 +86,19 @@ def load_prompt_manifest(manifest_path, max_prompts):
                     )
                 )
             prompt_id = record.get("id", str(len(prompts) + 1))
+            if isinstance(prompt_id, bool) or not isinstance(
+                prompt_id, (str, int)
+            ):
+                raise ValueError(
+                    "Manifest line {} has invalid prompt id".format(line_num)
+                )
+            if prompt_id in seen_ids:
+                raise ValueError(
+                    "Duplicate prompt id {!r} on manifest line {}".format(
+                        prompt_id, line_num
+                    )
+                )
+            seen_ids.add(prompt_id)
             messages = _sanitize_messages(record, line_num)
             prompts.append({"id": prompt_id, "messages": messages})
     if not prompts:
@@ -117,20 +131,79 @@ def _percentile(sorted_values, pct):
     return round(sorted_values[min(idx, len(sorted_values) - 1)], 2)
 
 
-def _read_bounded_response(response, deadline):
+def _set_response_socket_timeout(response, timeout_s):
+    conn = getattr(response, "_connection", None)
+    sock = getattr(conn, "sock", None)
+    if sock is not None and callable(getattr(sock, "settimeout", None)):
+        try:
+            sock.settimeout(max(0.001, float(timeout_s)))
+        except OSError:
+            pass
+
+
+def _read_bounded_response(response, deadline, request_timeout_s):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("execution time limit exceeded")
     chunks = bytearray()
+    fp = getattr(response, "_fp", None)
+    headers = getattr(response, "headers", None)
+    content_encoding = (
+        headers.get("Content-Encoding", "identity") if headers else "identity"
+    )
+    content_encoding = str(content_encoding).strip().lower()
+    use_read1 = (
+        fp is not None
+        and callable(getattr(fp, "read1", None))
+        and not getattr(response, "chunked", False)
+        and content_encoding == "identity"
+    )
+    if use_read1:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("execution time limit exceeded")
+            _set_response_socket_timeout(
+                response, min(float(request_timeout_s), remaining)
+            )
+            chunk = fp.read1(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("execution time limit exceeded")
+            chunks.extend(chunk)
+            if len(chunks) > _MAX_RESPONSE_BYTES:
+                raise ValueError("Endpoint response exceeded size limit")
+        return bytes(chunks)
+
+    _set_response_socket_timeout(
+        response, min(float(request_timeout_s), remaining)
+    )
     for chunk in response.stream(_READ_CHUNK_BYTES, decode_content=True):
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("execution time limit exceeded")
         chunks.extend(chunk)
         if len(chunks) > _MAX_RESPONSE_BYTES:
             raise ValueError("Endpoint response exceeded size limit")
+        _set_response_socket_timeout(
+            response, min(float(request_timeout_s), remaining)
+        )
     return bytes(chunks)
 
 
 def _strip_api_key(value, api_key):
-    if api_key and isinstance(value, str) and api_key in value:
-        return value.replace(api_key, _REDACTED)
+    if not api_key:
+        return value
+    if isinstance(value, str):
+        return value.replace(api_key, _REDACTED) if api_key in value else value
+    if isinstance(value, list):
+        return [_strip_api_key(item, api_key) for item in value]
+    if isinstance(value, dict):
+        return {
+            _strip_api_key(k, api_key): _strip_api_key(v, api_key)
+            for k, v in value.items()
+        }
     return value
 
 
@@ -186,7 +259,9 @@ def _execute_prompt(
                     status = response.status
                     resp_headers = response.headers
                     if 200 <= status < 300:
-                        raw_data = _read_bounded_response(response, deadline)
+                        raw_data = _read_bounded_response(
+                            response, deadline, request_timeout_s
+                        )
                     else:
                         raw_data = b""
             if 200 <= status < 300:
@@ -212,12 +287,22 @@ def _execute_prompt(
                         raise ValueError(
                             "Invalid message in endpoint response"
                         )
-                    content = _strip_api_key(
-                        message.get("content", ""), api_key
-                    )
-                    finish_reason = _strip_api_key(
-                        choices[0].get("finish_reason"), api_key
-                    )
+                    raw_content = message.get("content", "")
+                    if raw_content is None:
+                        raw_content = ""
+                    if not isinstance(raw_content, str):
+                        raise ValueError(
+                            "Endpoint message content must be a string"
+                        )
+                    content = _strip_api_key(raw_content, api_key)
+                    raw_finish = choices[0].get("finish_reason")
+                    if raw_finish is not None and not isinstance(
+                        raw_finish, str
+                    ):
+                        raise ValueError(
+                            "Endpoint finish_reason must be a string"
+                        )
+                    finish_reason = _strip_api_key(raw_finish, api_key)
                     usage = payload.get("usage")
                     if usage is None:
                         usage = {}
@@ -318,6 +403,7 @@ def run_endpoint_rollout(
         "Host": target.host,
         "Content-Type": "application/json",
         "Accept": "application/json",
+        "Accept-Encoding": "identity",
     }
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
@@ -325,7 +411,9 @@ def run_endpoint_rollout(
     results = [None] * len(prompts)
     workers = max(1, min(int(config["concurrency"]), len(prompts)))
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    executor = ThreadPoolExecutor(max_workers=workers)
+    pending = set()
+    try:
         futures = {}
         for idx, prompt in enumerate(prompts):
             ctx = contextvars.copy_context()
@@ -345,9 +433,27 @@ def run_endpoint_rollout(
                     sleep_fn,
                 )
             ] = idx
-        for future in as_completed(futures):
+        done, pending = wait(
+            futures.keys(), timeout=max(0.0, deadline - time.monotonic())
+        )
+        for future in done:
             idx = futures[future]
             results[idx] = future.result()
+        for future in pending:
+            future.cancel()
+            idx = futures[future]
+            results[idx] = {
+                "id": prompts[idx]["id"],
+                "ok": False,
+                "output": None,
+                "finish_reason": None,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "latency_ms": round((time.monotonic() - started) * 1000.0, 2),
+                "error": "execution time limit exceeded",
+            }
+    finally:
+        executor.shutdown(wait=not pending)
 
     with open(output_path, "w", encoding="utf-8") as handle:
         for row in results:

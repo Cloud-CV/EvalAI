@@ -793,10 +793,18 @@ def parse_submission_meta_attributes(submission):
         submission_meta_attributes {dict} -- a dict of submission meta attributes
     """
     submission_meta_attributes = {}
-    if submission["submission_metadata"] is None:
+    metadata = submission.get("submission_metadata")
+    if isinstance(metadata, dict):
+        metadata = metadata.get("attributes")
+    if not isinstance(metadata, list):
         return {}
-    for meta_attribute in submission["submission_metadata"]:
-        if meta_attribute["type"] == "checkbox":
+    for meta_attribute in metadata:
+        if (
+            not isinstance(meta_attribute, dict)
+            or "name" not in meta_attribute
+        ):
+            continue
+        if meta_attribute.get("type") == "checkbox":
             submission_meta_attributes[meta_attribute["name"]] = (
                 meta_attribute.get("values")
             )

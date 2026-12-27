@@ -165,3 +165,45 @@ class EndpointEvalConfigTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 with self.assertRaises(ValueError):
                     validate_endpoint_evaluation_mode(True, **{flag: True})
+
+    def test_parse_submission_meta_attributes_shapes(self):
+        from challenges.utils import parse_submission_meta_attributes
+
+        self.assertEqual(
+            parse_submission_meta_attributes({"submission_metadata": None}),
+            {},
+        )
+        self.assertEqual(
+            parse_submission_meta_attributes(
+                {
+                    "submission_metadata": [
+                        {"name": "lr", "type": "text", "value": "1e-4"},
+                        {
+                            "name": "tags",
+                            "type": "checkbox",
+                            "values": ["a", "b"],
+                        },
+                    ]
+                }
+            ),
+            {"lr": "1e-4", "tags": ["a", "b"]},
+        )
+        self.assertEqual(
+            parse_submission_meta_attributes(
+                {"submission_metadata": {"endpoint_eval": {"failed": 0}}}
+            ),
+            {},
+        )
+        self.assertEqual(
+            parse_submission_meta_attributes(
+                {
+                    "submission_metadata": {
+                        "attributes": [
+                            {"name": "lr", "type": "text", "value": "3e-4"},
+                        ],
+                        "endpoint_eval": {"failed": 0},
+                    }
+                }
+            ),
+            {"lr": "3e-4"},
+        )

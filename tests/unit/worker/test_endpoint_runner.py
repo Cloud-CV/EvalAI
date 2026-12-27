@@ -405,3 +405,143 @@ class EndpointRunnerTests(unittest.TestCase):
         self.assertTrue(row["ok"])
         self.assertEqual(row["output"], "password reset and [REDACTED]")
         self.assertEqual(row["finish_reason"], "[REDACTED]")
+
+    def test_load_prompt_manifest_rejects_duplicate_and_invalid_ids(self):
+        for rows in (
+            [
+                json.dumps({"id": "q1", "prompt": "a"}),
+                json.dumps({"id": "q1", "prompt": "b"}),
+            ],
+            [
+                json.dumps({"prompt": "a"}),
+                json.dumps({"id": "1", "prompt": "b"}),
+            ],
+            [json.dumps({"id": True, "prompt": "a"})],
+            [json.dumps({"id": ["q1"], "prompt": "a"})],
+        ):
+            with self.subTest(rows=rows):
+                self._write_manifest(rows)
+                with self.assertRaises(ValueError):
+                    load_prompt_manifest(self.manifest, max_prompts=10)
+
+    @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
+    @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
+    def test_rejects_structured_content_and_finish_reason_without_leaking_key(
+        self, mock_resolve, mock_open_pool
+    ):
+        mock_resolve.return_value = self.target
+        pool = MagicMock()
+        mock_open_pool.return_value.__enter__.return_value = pool
+        self._write_manifest([json.dumps({"id": "q1", "prompt": "hi"})])
+        key = "sk-structured-secret-123"
+        for payload in (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [{"type": "text", "text": key}]
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "message": {"content": "ok"},
+                        "finish_reason": {"detail": key},
+                    }
+                ]
+            },
+        ):
+            with self.subTest(payload=payload):
+                pool.urlopen.return_value = _mock_response(200, payload)
+                run_endpoint_rollout(
+                    "https://api.example.org/v1",
+                    "gpt-test",
+                    self.manifest,
+                    self.output,
+                    self.config,
+                    api_key=key,
+                )
+                with open(self.output, "r", encoding="utf-8") as handle:
+                    raw = handle.read()
+                self.assertNotIn(key, raw)
+                row = json.loads(raw)
+                self.assertFalse(row["ok"])
+
+    @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
+    @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
+    def test_read1_partial_read_enforces_deadline(
+        self, mock_resolve, mock_open_pool
+    ):
+        import time as _time
+
+        mock_resolve.return_value = self.target
+        pool = MagicMock()
+        mock_open_pool.return_value.__enter__.return_value = pool
+        self._write_manifest([json.dumps({"id": "q1", "prompt": "hi"})])
+
+        class SlowRead1:
+            def read1(self, n):
+                _time.sleep(1.5)
+                return b'{"choices":[]}'
+
+        resp = MagicMock()
+        resp.status = 200
+        resp.headers = {"Content-Encoding": "identity"}
+        resp.chunked = False
+        resp._fp = SlowRead1()
+        resp._connection = MagicMock()
+        pool.urlopen.return_value = resp
+
+        run_endpoint_rollout(
+            "https://api.example.org/v1",
+            "gpt-test",
+            self.manifest,
+            self.output,
+            self.config,
+            execution_time_limit=1.0,
+        )
+        with open(self.output, "r", encoding="utf-8") as handle:
+            row = json.loads(handle.readline())
+        self.assertFalse(row["ok"])
+        self.assertIn("execution time limit", row["error"])
+
+    @patch("scripts.workers.endpoint_runner.open_pinned_https_pool")
+    @patch("scripts.workers.endpoint_runner.resolve_endpoint_target")
+    def test_rollout_bounds_hung_future_to_execution_time_limit(
+        self, mock_resolve, mock_open_pool
+    ):
+        import threading as _threading
+
+        mock_resolve.return_value = self.target
+        pool = MagicMock()
+        mock_open_pool.return_value.__enter__.return_value = pool
+        self._write_manifest([json.dumps({"id": "q1", "prompt": "hi"})])
+        release = _threading.Event()
+
+        def hang(*args, **kwargs):
+            release.wait(timeout=5.0)
+            return _mock_response(
+                200, {"choices": [{"message": {"content": "late"}}]}
+            )
+
+        pool.urlopen.side_effect = hang
+        try:
+            telemetry = run_endpoint_rollout(
+                "https://api.example.org/v1",
+                "gpt-test",
+                self.manifest,
+                self.output,
+                self.config,
+                execution_time_limit=1.0,
+            )
+        finally:
+            release.set()
+        self.assertEqual(telemetry["failed_requests"], 1)
+        self.assertLess(telemetry["total_duration_s"], 3.0)
+        with open(self.output, "r", encoding="utf-8") as handle:
+            row = json.loads(handle.readline())
+        self.assertFalse(row["ok"])
+        self.assertIn("execution time limit", row["error"])
