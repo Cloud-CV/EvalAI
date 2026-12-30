@@ -7,12 +7,17 @@ from challenges.constants import (
 )
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from hosts.serializers import ChallengeHostTeamSerializer
 from hosts.utils import get_challenge_host_teams_for_user
 from rest_framework import serializers
 
 from evalai.worker_logs import WorkerLogRedactor
 
+from .endpoint_eval_config import (
+    validate_endpoint_eval_config,
+    validate_endpoint_evaluation_mode,
+)
 from .models import (
     Challenge,
     ChallengeConfiguration,
@@ -431,6 +436,107 @@ class ZipChallengeSerializer(ChallengeSerializer):
             if github_branch:
                 kwargs["data"]["github_branch"] = github_branch
 
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        instance = self.instance
+        is_endpoint = attrs.get(
+            "is_endpoint_evaluation",
+            getattr(instance, "is_endpoint_evaluation", False),
+        )
+        remote_eval = attrs.get(
+            "remote_evaluation",
+            getattr(instance, "remote_evaluation", False),
+        )
+        is_docker = attrs.get(
+            "is_docker_based",
+            getattr(instance, "is_docker_based", False),
+        )
+        is_static = attrs.get(
+            "is_static_dataset_code_upload",
+            getattr(instance, "is_static_dataset_code_upload", False),
+        )
+        try:
+            validate_endpoint_evaluation_mode(
+                is_endpoint,
+                remote_evaluation=remote_eval,
+                is_docker_based=is_docker,
+                is_static_dataset_code_upload=is_static,
+            )
+            has_config = "endpoint_eval_config" in attrs
+            if not is_endpoint and not has_config:
+                config = None
+            else:
+                config = attrs.get(
+                    "endpoint_eval_config",
+                    getattr(instance, "endpoint_eval_config", None),
+                )
+            normalized = validate_endpoint_eval_config(
+                config,
+                is_endpoint_evaluation=is_endpoint,
+            )
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from None
+        if (
+            instance is not None
+            and instance.pk is not None
+            and bool(is_endpoint) != bool(instance.is_endpoint_evaluation)
+        ):
+            from jobs.models import Submission
+
+            active_statuses = (
+                Submission.SUBMITTED,
+                Submission.SUBMITTING,
+                Submission.RESUMING,
+                Submission.QUEUED,
+                Submission.RUNNING,
+            )
+            if Submission.objects.filter(
+                challenge_phase__challenge_id=instance.pk,
+                status__in=active_statuses,
+            ).exists():
+                raise serializers.ValidationError(
+                    "Cannot change is_endpoint_evaluation while submissions "
+                    "are queued or running."
+                )
+        if (
+            is_endpoint
+            or has_config
+            or (
+                instance is not None
+                and getattr(instance, "endpoint_eval_config", None) is not None
+            )
+        ):
+            attrs["endpoint_eval_config"] = normalized
+        return attrs
+
+    def update(self, instance, validated_data):
+        if "is_endpoint_evaluation" in validated_data:
+            with transaction.atomic():
+                locked = Challenge.objects.select_for_update().get(
+                    pk=instance.pk
+                )
+                new_mode = bool(validated_data["is_endpoint_evaluation"])
+                if new_mode != bool(locked.is_endpoint_evaluation):
+                    from jobs.models import Submission
+
+                    active_statuses = (
+                        Submission.SUBMITTED,
+                        Submission.SUBMITTING,
+                        Submission.RESUMING,
+                        Submission.QUEUED,
+                        Submission.RUNNING,
+                    )
+                    if Submission.objects.filter(
+                        challenge_phase__challenge_id=locked.pk,
+                        status__in=active_statuses,
+                    ).exists():
+                        raise serializers.ValidationError(
+                            "Cannot change is_endpoint_evaluation while "
+                            "submissions are queued or running."
+                        )
+                return super().update(locked, validated_data)
+        return super().update(instance, validated_data)
+
     class Meta:
         model = Challenge
         fields = (
@@ -467,6 +573,8 @@ class ZipChallengeSerializer(ChallengeSerializer):
             "allow_participants_resubmissions",
             "is_docker_based",
             "is_static_dataset_code_upload",
+            "is_endpoint_evaluation",
+            "endpoint_eval_config",
             "slug",
             "max_docker_image_size",
             "cli_version",

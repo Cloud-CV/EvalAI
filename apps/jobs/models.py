@@ -116,6 +116,8 @@ class Submission(TimeStampedModel):
     # Model to store large submission file (> 400 MB's) URLs submitted by the
     # user
     input_file_url = models.URLField(max_length=1000, null=True, blank=True)
+    endpoint_url = models.URLField(max_length=1000, null=True, blank=True)
+    endpoint_model = models.CharField(max_length=255, blank=True, default="")
     stdout_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
