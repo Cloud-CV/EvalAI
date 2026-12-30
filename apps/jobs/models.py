@@ -116,6 +116,8 @@ class Submission(TimeStampedModel):
     # Model to store large submission file (> 400 MB's) URLs submitted by the
     # user
     input_file_url = models.URLField(max_length=1000, null=True, blank=True)
+    endpoint_url = models.URLField(max_length=1000, null=True, blank=True)
+    endpoint_model = models.CharField(max_length=255, blank=True, default="")
     stdout_file = SubmissionFileField(
         upload_to=SubmissionArtifactFileName(),
         null=True,
@@ -342,3 +344,36 @@ class PendingChallengeUpdate(models.Model):
 
     class Meta:
         unique_together = (("challenge", "operation"),)
+
+
+TERMINAL_SUBMISSION_STATUSES = (
+    Submission.FINISHED,
+    Submission.FAILED,
+    Submission.CANCELLED,
+    Submission.ARCHIVED,
+    Submission.PARTIALLY_EVALUATED,
+)
+
+
+class SubmissionEndpointCredential(TimeStampedModel):
+    """Ephemeral encrypted API credential for an endpoint-eval submission."""
+
+    submission = models.OneToOneField(
+        Submission,
+        related_name="endpoint_credential",
+        on_delete=models.CASCADE,
+    )
+    ciphertext = models.BinaryField()
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        app_label = "jobs"
+        db_table = "submission_endpoint_credential"
+
+
+@receiver(post_save, sender="jobs.Submission")
+def purge_endpoint_credential_on_terminal_status(sender, instance, **kwargs):
+    if instance.pk and instance.status in TERMINAL_SUBMISSION_STATUSES:
+        SubmissionEndpointCredential.objects.filter(
+            submission_id=instance.pk
+        ).delete()

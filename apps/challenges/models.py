@@ -389,6 +389,24 @@ class Challenge(TimeStampedModel):
             "evaluation runs on the worker."
         ),
     )
+    is_endpoint_evaluation = models.BooleanField(
+        default=False,
+        verbose_name="Is Endpoint Evaluation",
+        db_index=True,
+        help_text=(
+            "EvalAI queries a participant-provided OpenAI-compatible HTTPS "
+            "endpoint against hidden prompts before scoring."
+        ),
+    )
+    endpoint_eval_config = JSONField(
+        blank=True,
+        null=True,
+        help_text=(
+            "Configuration for API-endpoint evaluation (protocol, "
+            "concurrency, timeouts, token limits, and optional host "
+            "allowlist)."
+        ),
+    )
     slug = models.SlugField(
         max_length=200,
         null=True,

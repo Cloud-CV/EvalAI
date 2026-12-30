@@ -105,7 +105,23 @@ class SubmissionSerializer(ArtifactSerializer):
             "job_name",
             "submission_metadata",
             "is_verified_by_host",
+            "endpoint_url",
+            "endpoint_model",
         )
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        challenge_phase = self.context.get("challenge_phase")
+        if (
+            challenge_phase is not None
+            and not challenge_phase.challenge.is_endpoint_evaluation
+            and (attrs.get("endpoint_url") or attrs.get("endpoint_model"))
+        ):
+            raise serializers.ValidationError(
+                "Endpoint fields are only allowed for API-endpoint "
+                "evaluation challenges."
+            )
+        return attrs
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
@@ -249,6 +265,8 @@ class ChallengeSubmissionManagementSerializer(ArtifactSerializer):
             "publication_url",
             "project_url",
             "is_verified_by_host",
+            "endpoint_url",
+            "endpoint_model",
         )
 
     def get_participant_team(self, obj):

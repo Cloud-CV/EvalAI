@@ -301,6 +301,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.alert_on_failed_spot_launches",
         "schedule": datetime.timedelta(minutes=5),
     },
+    # Purge expired or terminal-submission endpoint API credentials.
+    "purge-expired-endpoint-credentials": {
+        "task": "jobs.tasks.purge_expired_endpoint_credentials_task",
+        "schedule": datetime.timedelta(minutes=30),
+    },
 }
 
 # CORS Settings
