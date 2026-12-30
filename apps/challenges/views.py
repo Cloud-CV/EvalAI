@@ -949,9 +949,12 @@ def pause_challenge_submissions(request, challenge_pk):
         partial=True,
     )
     if serializer.is_valid():
-        serializer.save()
+        challenge.is_submission_paused = serializer.validated_data[
+            "is_submission_paused"
+        ]
+        challenge.save(update_fields=["is_submission_paused", "modified_at"])
         return Response(
-            {"is_submission_paused": serializer.instance.is_submission_paused},
+            {"is_submission_paused": challenge.is_submission_paused},
             status=status.HTTP_200_OK,
         )
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)

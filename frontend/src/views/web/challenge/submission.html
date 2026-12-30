@@ -221,6 +221,33 @@
                                 <div class="clearfix"></div>
                             </li>
 
+                            <div ng-if="challenge.page.is_endpoint_evaluation">
+                                <p class="fs-18 w-400">API endpoint details:</p>
+                                <div class="row">
+                                    <div class="input-field align-left col s10">
+                                        <input type="text" id="endpointUrl" name="endpointUrl" ng-model="challenge.endpointUrl" placeholder="https://api.example.org/v1">
+                                        <label for="endpointUrl" class="active">OpenAI-compatible HTTPS Endpoint URL</label>
+                                        <p class="fs-12 text-light-black" ng-if="challenge.endpointEvalConfig && challenge.endpointEvalConfig.allowed_hosts && challenge.endpointEvalConfig.allowed_hosts.length">
+                                            Allowed hosts: {{challenge.endpointEvalConfig.allowed_hosts.join(', ')}}
+                                        </p>
+                                    </div>
+                                </div>
+                                <div class="row">
+                                    <div class="input-field align-left col s10">
+                                        <input type="text" id="endpointModel" name="endpointModel" ng-model="challenge.endpointModel" placeholder="e.g. gpt-4o-mini">
+                                        <label for="endpointModel" class="active">Model Name</label>
+                                    </div>
+                                </div>
+                                <div class="row">
+                                    <div class="input-field align-left col s10">
+                                        <input type="password" id="endpointApiKey" name="endpointApiKey" ng-model="challenge.endpointApiKey" autocomplete="off">
+                                        <label for="endpointApiKey" class="active">API Key <span ng-if="challenge.endpointEvalConfig && challenge.endpointEvalConfig.require_api_key">(Required)</span><span ng-if="!challenge.endpointEvalConfig || !challenge.endpointEvalConfig.require_api_key">(Optional)</span></label>
+                                        <p class="fs-12 text-light-black">Encrypted at rest and automatically deleted once evaluation finishes.</p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div ng-if="!challenge.page.is_endpoint_evaluation">
                             <p class="fs-18 w-400">Select submission type:</p>
                             <li>
                                 <input type="radio" name="submissionOptions" class="with-gap selectPhase" id="cliSubmission"
@@ -259,11 +286,12 @@
                                     <span class="form-icon"><i class="fa fa-text"></i></span>	
                                     <label for="fileUrl">Submission file URL</label>	
                                 </div>	
-                            </div>	
+                            </div>
+                            </div>
                             
                             <!-- Submission using file upload or URL -->
                             <div
-                                ng-show="challenge.isSubmissionUsingUrl || challenge.isSubmissionUsingFile">
+                                ng-show="challenge.isSubmissionUsingUrl || challenge.isSubmissionUsingFile || challenge.page.is_endpoint_evaluation">
                                 
                                 <p class="fs-14 w-400" ng-if="challenge.isSubmissionUsingUrl && challenge.isCurrentPhaseRestrictedToSelectOneSubmission">
                                     URL submissions start private.
@@ -383,7 +411,7 @@
                                         <div class="col s12 m12">
                                             <div class="align-left">
                                                 <button class="waves-effect waves-dark btn ev-btn-dark w-300 fs-16"
-                                                    ng-disabled="challenge.disableSubmit || (!challenge.input_file && !challenge.fileUrl)"
+                                                    ng-disabled="challenge.disableSubmit || (challenge.page.is_endpoint_evaluation ? (!challenge.endpointUrl || !challenge.endpointModel) : (!challenge.input_file && !challenge.fileUrl))"
                                                     type="submit" value="Submit">Submit</button>
                                                 <br>
                                                 <br>

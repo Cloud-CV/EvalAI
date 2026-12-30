@@ -244,6 +244,8 @@ class GetChallengeTest(BaseAPITestClass):
                 "forum_url": self.challenge.forum_url,
                 "is_docker_based": self.challenge.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge.endpoint_eval_config,
                 "slug": self.challenge.slug,
                 "max_docker_image_size": self.challenge.max_docker_image_size,
                 "cli_version": self.challenge.cli_version,
@@ -699,6 +701,8 @@ class GetParticularChallenge(BaseAPITestClass):
             "forum_url": self.challenge.forum_url,
             "is_docker_based": self.challenge.is_docker_based,
             "is_static_dataset_code_upload": self.challenge.is_static_dataset_code_upload,  # noqa: C0301
+            "is_endpoint_evaluation": self.challenge.is_endpoint_evaluation,
+            "endpoint_eval_config": self.challenge.endpoint_eval_config,
             "slug": self.challenge.slug,
             "max_docker_image_size": self.challenge.max_docker_image_size,
             "cli_version": self.challenge.cli_version,
@@ -813,6 +817,8 @@ class GetParticularChallenge(BaseAPITestClass):
             "forum_url": self.challenge.forum_url,
             "is_docker_based": self.challenge.is_docker_based,
             "is_static_dataset_code_upload": self.challenge.is_static_dataset_code_upload,  # noqa: C0301
+            "is_endpoint_evaluation": self.challenge.is_endpoint_evaluation,
+            "endpoint_eval_config": self.challenge.endpoint_eval_config,
             "slug": f"{new_title.replace(' ', '-').lower()}-{self.challenge.pk}"[
                 :199
             ],
@@ -976,6 +982,8 @@ class UpdateParticularChallenge(BaseAPITestClass):
             "forum_url": self.challenge.forum_url,
             "is_docker_based": self.challenge.is_docker_based,
             "is_static_dataset_code_upload": self.challenge.is_static_dataset_code_upload,  # noqa: C0301
+            "is_endpoint_evaluation": self.challenge.is_endpoint_evaluation,
+            "endpoint_eval_config": self.challenge.endpoint_eval_config,
             "slug": (
                 f"{self.partial_update_challenge_title.replace(' ', '-').lower()}-"
                 f"{self.challenge.pk}"
@@ -1064,6 +1072,8 @@ class UpdateParticularChallenge(BaseAPITestClass):
             "forum_url": self.challenge.forum_url,
             "is_docker_based": self.challenge.is_docker_based,
             "is_static_dataset_code_upload": self.challenge.is_static_dataset_code_upload,  # noqa: C0301
+            "is_endpoint_evaluation": self.challenge.is_endpoint_evaluation,
+            "endpoint_eval_config": self.challenge.endpoint_eval_config,
             "slug": (
                 f"{self.update_challenge_title.replace(' ', '-').lower()}-"
                 f"{self.challenge.pk}"
@@ -2309,6 +2319,8 @@ class GetAllChallengesTest(BaseAPITestClass):
                 "forum_url": self.challenge3.forum_url,
                 "is_docker_based": self.challenge3.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge3.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge3.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge3.endpoint_eval_config,
                 "slug": self.challenge3.slug,
                 "max_docker_image_size": self.challenge3.max_docker_image_size,
                 "cli_version": self.challenge3.cli_version,
@@ -2405,6 +2417,8 @@ class GetAllChallengesTest(BaseAPITestClass):
                 "forum_url": self.challenge2.forum_url,
                 "is_docker_based": self.challenge2.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge2.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge2.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge2.endpoint_eval_config,
                 "slug": self.challenge2.slug,
                 "max_docker_image_size": self.challenge2.max_docker_image_size,
                 "cli_version": self.challenge2.cli_version,
@@ -2501,6 +2515,8 @@ class GetAllChallengesTest(BaseAPITestClass):
                 "forum_url": self.challenge4.forum_url,
                 "is_docker_based": self.challenge4.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge4.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge4.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge4.endpoint_eval_config,
                 "slug": self.challenge4.slug,
                 "max_docker_image_size": self.challenge4.max_docker_image_size,
                 "cli_version": self.challenge4.cli_version,
@@ -2597,6 +2613,8 @@ class GetAllChallengesTest(BaseAPITestClass):
                 "forum_url": self.challenge4.forum_url,
                 "is_docker_based": self.challenge4.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge4.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge4.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge4.endpoint_eval_config,
                 "slug": self.challenge4.slug,
                 "max_docker_image_size": self.challenge4.max_docker_image_size,
                 "cli_version": self.challenge4.cli_version,
@@ -2674,6 +2692,8 @@ class GetAllChallengesTest(BaseAPITestClass):
                 "forum_url": self.challenge3.forum_url,
                 "is_docker_based": self.challenge3.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge3.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge3.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge3.endpoint_eval_config,
                 "slug": self.challenge3.slug,
                 "max_docker_image_size": self.challenge3.max_docker_image_size,
                 "cli_version": self.challenge3.cli_version,
@@ -2751,6 +2771,8 @@ class GetAllChallengesTest(BaseAPITestClass):
                 "forum_url": self.challenge2.forum_url,
                 "is_docker_based": self.challenge2.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge2.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge2.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge2.endpoint_eval_config,
                 "slug": self.challenge2.slug,
                 "max_docker_image_size": self.challenge2.max_docker_image_size,
                 "cli_version": self.challenge2.cli_version,
@@ -3023,6 +3045,8 @@ class GetFeaturedChallengesTest(BaseAPITestClass):
                 "forum_url": self.challenge3.forum_url,
                 "is_docker_based": self.challenge3.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge3.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge3.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge3.endpoint_eval_config,
                 "slug": self.challenge3.slug,
                 "max_docker_image_size": self.challenge3.max_docker_image_size,
                 "cli_version": self.challenge3.cli_version,
@@ -3278,6 +3302,8 @@ class GetChallengeByPk(BaseAPITestClass):
             "forum_url": self.challenge3.forum_url,
             "is_docker_based": self.challenge3.is_docker_based,
             "is_static_dataset_code_upload": self.challenge3.is_static_dataset_code_upload,  # noqa: C0301
+            "is_endpoint_evaluation": self.challenge3.is_endpoint_evaluation,
+            "endpoint_eval_config": self.challenge3.endpoint_eval_config,
             "slug": self.challenge3.slug,
             "max_docker_image_size": self.challenge3.max_docker_image_size,
             "cli_version": self.challenge3.cli_version,
@@ -3384,6 +3410,8 @@ class GetChallengeByPk(BaseAPITestClass):
             "forum_url": self.challenge4.forum_url,
             "is_docker_based": self.challenge4.is_docker_based,
             "is_static_dataset_code_upload": self.challenge4.is_static_dataset_code_upload,  # noqa: C0301
+            "is_endpoint_evaluation": self.challenge4.is_endpoint_evaluation,
+            "endpoint_eval_config": self.challenge4.endpoint_eval_config,
             "slug": self.challenge4.slug,
             "max_docker_image_size": self.challenge4.max_docker_image_size,
             "cli_version": self.challenge4.cli_version,
@@ -3555,6 +3583,8 @@ class GetChallengeBasedOnTeams(BaseAPITestClass):
                 "forum_url": self.challenge2.forum_url,
                 "is_docker_based": self.challenge2.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge2.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge2.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge2.endpoint_eval_config,
                 "slug": self.challenge2.slug,
                 "max_docker_image_size": self.challenge2.max_docker_image_size,
                 "cli_version": self.challenge2.cli_version,
@@ -3649,6 +3679,8 @@ class GetChallengeBasedOnTeams(BaseAPITestClass):
                 "forum_url": self.challenge2.forum_url,
                 "is_docker_based": self.challenge2.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge2.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge2.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge2.endpoint_eval_config,
                 "slug": self.challenge2.slug,
                 "max_docker_image_size": self.challenge2.max_docker_image_size,
                 "cli_version": self.challenge2.cli_version,
@@ -3743,6 +3775,8 @@ class GetChallengeBasedOnTeams(BaseAPITestClass):
                 "forum_url": self.challenge2.forum_url,
                 "is_docker_based": self.challenge2.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge2.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge2.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge2.endpoint_eval_config,
                 "slug": self.challenge2.slug,
                 "max_docker_image_size": self.challenge2.max_docker_image_size,
                 "cli_version": self.challenge2.cli_version,
@@ -3835,6 +3869,8 @@ class GetChallengeBasedOnTeams(BaseAPITestClass):
                 "forum_url": self.challenge.forum_url,
                 "is_docker_based": self.challenge.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge.endpoint_eval_config,
                 "slug": self.challenge.slug,
                 "max_docker_image_size": self.challenge.max_docker_image_size,
                 "cli_version": self.challenge.cli_version,
@@ -3912,6 +3948,8 @@ class GetChallengeBasedOnTeams(BaseAPITestClass):
                 "forum_url": self.challenge2.forum_url,
                 "is_docker_based": self.challenge2.is_docker_based,
                 "is_static_dataset_code_upload": self.challenge2.is_static_dataset_code_upload,  # noqa: C0301
+                "is_endpoint_evaluation": self.challenge2.is_endpoint_evaluation,
+                "endpoint_eval_config": self.challenge2.endpoint_eval_config,
                 "slug": self.challenge2.slug,
                 "max_docker_image_size": self.challenge2.max_docker_image_size,
                 "cli_version": self.challenge2.cli_version,
@@ -6097,6 +6135,8 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
                     "publication_url": submission.publication_url,
                     "project_url": submission.project_url,
                     "is_verified_by_host": False,
+                    "endpoint_url": None,
+                    "endpoint_model": "",
                 }
             )
         response_phase1 = self.client.get(self.url_phase1, {})
@@ -6186,6 +6226,8 @@ class GetAllSubmissionsTest(BaseAPITestClass):  # pylint: disable=too-many-insta
                 "job_name": self.submission1.job_name,
                 "submission_metadata": None,
                 "is_verified_by_host": False,
+                "endpoint_url": None,
+                "endpoint_model": "",
             }
         ]
         self.challenge5.participant_teams.add(self.participant_team6)

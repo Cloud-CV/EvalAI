@@ -43,10 +43,12 @@ GRANT UPDATE (evaluation_module_error, modified_at)
     ON challenge TO evalai_worker;
 GRANT UPDATE (
     status, started_at, completed_at, output, stdout_file, stderr_file,
-    submission_result_file, submission_metadata_file, modified_at
+    submission_result_file, submission_metadata_file, submission_metadata,
+    modified_at
 ) ON submission TO evalai_worker;
 GRANT INSERT, UPDATE ON leaderboard_data TO evalai_worker;
 GRANT USAGE ON SEQUENCE leaderboard_data_id_seq TO evalai_worker;
 GRANT INSERT, UPDATE, DELETE ON jobs_evaluationlease TO evalai_worker;
+GRANT SELECT, DELETE ON submission_endpoint_credential TO evalai_worker;
 
 COMMIT;

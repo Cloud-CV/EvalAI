@@ -22,9 +22,11 @@ from django.http import HttpRequest
 from django.utils import timezone
 from participants.models import ParticipantTeam
 from participants.utils import get_participant_team_id_of_user_for_a_challenge
+from rest_framework.exceptions import NotAcceptable
 
 from evalai.celery import app
 
+from .admission import lock_challenge_mode
 from .code_upload_pending import (
     PENDING_STATUSES,
     WAITING_FOR_WORKER_STATUSES,
@@ -33,12 +35,33 @@ from .code_upload_pending import (
     has_live_worker,
 )
 from .downloads import DOWNLOAD_TIMEOUT, get_file_from_url
+from .endpoint_credentials import purge_expired_endpoint_credentials
 from .models import Submission
 from .s3_retention import attach_artifact_retention_tags
 from .scoring_outbox import queue_downloaded_submission, queue_pending_scoring
 from .serializers import SubmissionSerializer
 
 logger = logging.getLogger(__name__)
+
+
+def _record_cancelled_url_submission(
+    participant_team, challenge_phase, user, request_data
+):
+    Submission.objects.create(
+        participant_team=participant_team,
+        challenge_phase=challenge_phase,
+        created_by=user,
+        status=Submission.CANCELLED,
+        completed_at=timezone.now(),
+        method_name=request_data.get("method_name", ""),
+        method_description=request_data.get("method_description", ""),
+        project_url=request_data.get("project_url", ""),
+        publication_url=request_data.get("publication_url", ""),
+        stderr_file=ContentFile(
+            b"URL submission cancelled: challenge uses API-endpoint evaluation mode.\n",
+            name="stderr.txt",
+        ),
+    )
 
 
 # The prefork worker can interrupt a blocked read even when bytes arrive
@@ -52,6 +75,25 @@ def download_file_and_publish_submission_message(
     """
     user = User.objects.get(pk=user_pk)
     challenge_phase = ChallengePhase.objects.get(pk=challenge_phase_id)
+    if challenge_phase.challenge.is_endpoint_evaluation:
+        logger.warning(
+            "Skipping URL-based submission task: endpoint evaluation enabled "
+            "for challenge_pk=%s phase_pk=%s",
+            challenge_phase.challenge.pk,
+            challenge_phase.pk,
+        )
+        participant_team_id = get_participant_team_id_of_user_for_a_challenge(
+            user, challenge_phase.challenge.pk
+        )
+        if participant_team_id is not None:
+            participant_team = ParticipantTeam.objects.filter(
+                pk=participant_team_id
+            ).first()
+            if participant_team is not None:
+                _record_cancelled_url_submission(
+                    participant_team, challenge_phase, user, request_data
+                )
+        return
     if (
         challenge_phase.challenge.is_submission_paused
         or challenge_phase.is_submission_paused
@@ -91,24 +133,37 @@ def download_file_and_publish_submission_message(
             if not serializer.is_valid():
                 logger.warning("URL submission did not pass validation")
                 return
-            with transaction.atomic():
-                # The primary key is part of the storage path and tags.
-                # Allocate it before writing the file. An interrupted PUT
-                # must not leave an untagged object outside the transaction.
-                submission = serializer.save(input_file="")
-                submission.input_file = input_file
-                attach_artifact_retention_tags(
-                    submission, submission.input_file
+            try:
+                with transaction.atomic():
+                    lock_challenge_mode(challenge_phase, expect_endpoint=False)
+                    # The primary key is part of the storage path and tags.
+                    # Allocate it before writing the file. An interrupted PUT
+                    # must not leave an untagged object outside the transaction.
+                    submission = serializer.save(input_file="")
+                    submission.input_file = input_file
+                    attach_artifact_retention_tags(
+                        submission, submission.input_file
+                    )
+                    pending_since = timezone.now()
+                    submission.scoring_publish_pending_since = pending_since
+                    submission.save(
+                        update_fields=[
+                            "input_file",
+                            "scoring_publish_pending_since",
+                            "modified_at",
+                        ]
+                    )
+            except NotAcceptable:
+                logger.warning(
+                    "Skipping URL-based submission task: evaluation mode "
+                    "changed for challenge_pk=%s phase_pk=%s",
+                    challenge_phase.challenge_id,
+                    challenge_phase.pk,
                 )
-                pending_since = timezone.now()
-                submission.scoring_publish_pending_since = pending_since
-                submission.save(
-                    update_fields=[
-                        "input_file",
-                        "scoring_publish_pending_since",
-                        "modified_at",
-                    ]
+                _record_cancelled_url_submission(
+                    participant_team, challenge_phase, user, request_data
                 )
+                return
 
         if queue_downloaded_submission(submission, pending_since):
             logger.info("Message published to submission worker successfully!")
@@ -595,3 +650,9 @@ def alert_on_failed_spot_launches():
                 challenge.pk,
             )
     return sent
+
+
+@app.task
+def purge_expired_endpoint_credentials_task():
+    """Periodically purge expired or terminal-submission API credentials."""
+    return purge_expired_endpoint_credentials()

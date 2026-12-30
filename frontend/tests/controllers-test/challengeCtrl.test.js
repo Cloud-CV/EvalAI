@@ -5625,4 +5625,86 @@ describe('Unit tests for challenge controller', function () {
             expect(vm.stopLoader).toHaveBeenCalled();
         });
     });
+
+    describe('Unit tests for API-endpoint evaluation submissions', function () {
+        beforeEach(function () {
+            vm.isParticipated = true;
+            vm.eligible_to_submit = true;
+            vm.isEndpointEvaluation = true;
+            vm.challengeId = 42;
+            vm.phaseId = 7;
+            vm.endpointEvalConfig = {
+                protocol: 'openai_chat_completions',
+                require_api_key: true,
+                allowed_hosts: ['api.example.org']
+            };
+            vm.subErrors = {};
+            spyOn(vm, 'isCurrentSubmissionMetaAttributeValid').and.returnValue(true);
+            spyOn(vm, 'startLoader');
+            spyOn(vm, 'stopLoader');
+        });
+
+        it('rejects non-HTTPS endpoint URL without calling sendRequest', function () {
+            spyOn(utilities, 'sendRequest');
+            vm.endpointUrl = 'http://api.example.org/v1';
+            vm.endpointModel = 'gpt-test';
+            vm.endpointApiKey = 'sk-test';
+
+            var result = vm.makeSubmission();
+            expect(result).toBe(false);
+            expect(utilities.sendRequest).not.toHaveBeenCalled();
+            expect(vm.subErrors.msg).toContain('HTTPS');
+        });
+
+        it('rejects missing model name or required API key', function () {
+            spyOn(utilities, 'sendRequest');
+            vm.endpointUrl = 'https://api.example.org/v1';
+            vm.endpointModel = '';
+            vm.endpointApiKey = 'sk-test';
+
+            expect(vm.makeSubmission()).toBe(false);
+            expect(utilities.sendRequest).not.toHaveBeenCalled();
+
+            vm.endpointModel = 'gpt-test';
+            vm.endpointApiKey = '';
+            expect(vm.makeSubmission()).toBe(false);
+            expect(utilities.sendRequest).not.toHaveBeenCalled();
+            expect(vm.subErrors.msg).toContain('API key');
+        });
+
+        it('submits valid endpoint details and clears API key on success', function () {
+            var captured = null;
+            spyOn(utilities, 'sendRequest').and.callFake(function (params) {
+                captured = params;
+                params.callback.onSuccess({});
+            });
+            vm.subErrors.msg = 'stale error';
+            vm.endpointUrl = 'https://api.example.org/v1';
+            vm.endpointModel = 'gpt-test';
+            vm.endpointApiKey = 'sk-ephemeral-123';
+
+            vm.makeSubmission();
+            expect(utilities.sendRequest).toHaveBeenCalled();
+            expect(captured.data.get('endpoint_url')).toEqual('https://api.example.org/v1');
+            expect(captured.data.get('endpoint_model')).toEqual('gpt-test');
+            expect(captured.data.get('api_key')).toEqual('sk-ephemeral-123');
+            expect(vm.subErrors.msg).toBeNull();
+            expect(vm.endpointApiKey).toEqual('');
+            expect(vm.endpointUrl).toEqual('');
+            expect(vm.endpointModel).toEqual('');
+        });
+
+        it('clears API key on submission error response', function () {
+            spyOn(utilities, 'sendRequest').and.callFake(function (params) {
+                params.callback.onError({ status: 400, data: { error: 'Bad host' } });
+            });
+            vm.endpointUrl = 'https://api.example.org/v1';
+            vm.endpointModel = 'gpt-test';
+            vm.endpointApiKey = 'sk-ephemeral-456';
+
+            vm.makeSubmission();
+            expect(vm.subErrors.msg).toEqual('Bad host');
+            expect(vm.endpointApiKey).toEqual('');
+        });
+    });
 });
