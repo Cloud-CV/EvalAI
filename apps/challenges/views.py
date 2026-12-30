@@ -1599,7 +1599,7 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
             )
         finally:
             zip_ref.close()
-    except zipfile.BadZipfile:
+    except (zipfile.BadZipfile, PathTraversalError, RuntimeError):
         message = (
             "The zip file contents cannot be extracted. "
             "Please check the format!"
@@ -4541,8 +4541,15 @@ def _process_github_upload(
     if membership_error:
         return membership_error
 
+    github_repository = request.data.get("GITHUB_REPOSITORY")
+    if not github_repository:
+        return Response(
+            {"error": "GITHUB_REPOSITORY is required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     challenge = Challenge.objects.filter(
-        github_repository=request.data["GITHUB_REPOSITORY"], is_disabled=False
+        github_repository=github_repository, is_disabled=False
     ).first()
     if challenge and challenge.creator_id != challenge_host_team.pk:
         return Response(
@@ -4648,7 +4655,7 @@ def _apply_github_upload(
             "r",
             join(base_location, unique_folder_name),
         )
-    except zipfile.BadZipfile:
+    except (zipfile.BadZipfile, PathTraversalError, RuntimeError):
         message = "The zip file contents cannot be extracted. Please check the format!"
         response_data["error"] = message
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)

@@ -267,6 +267,8 @@ error_message_dict = {
     "no_yaml_file": "There is no YAML file in the zip file you uploaded!",
     "multiple_yaml_files": "There are {} challenge config YAML files instead of 1 in the zip file!",
     "yaml_file_read_error": "\n{} in line {}, column {}\n",
+    "empty_yaml_file": "ERROR: challenge_config.yaml is empty. Please add your challenge configuration (title, description, evaluation_script, challenge_phases, leaderboard, dataset_splits, challenge_phase_splits) and try again.",
+    "invalid_yaml_structure": "ERROR: challenge_config.yaml must be a YAML mapping of key-value pairs (e.g. title: My Challenge). Please check its structure and try again.",
     "missing_challenge_title": "Please add the challenge title",
     "missing_challenge_description": "Please add the challenge description",
     "missing_evaluation_details": "Please add the evaluation details",
@@ -428,6 +430,16 @@ class ValidateChallengeConfigUtil:
                 self.yaml_file,
             )
             self.yaml_file_data = read_yaml_file(self.yaml_file_path, "r")
+            if self.yaml_file_data is None:
+                message = self.error_messages_dict.get("empty_yaml_file")
+                self.error_messages.append(message)
+                return False
+            if not isinstance(self.yaml_file_data, dict):
+                message = self.error_messages_dict.get(
+                    "invalid_yaml_structure"
+                )
+                self.error_messages.append(message)
+                return False
             return True
         except (yaml.YAMLError, ScannerError) as exc:
             (
@@ -442,6 +454,10 @@ class ValidateChallengeConfigUtil:
             return False
         except PathTraversalError:
             message = "Challenge configuration contains unsafe file paths."
+            self.error_messages.append(message)
+            return False
+        except UnicodeDecodeError:
+            message = "challenge_config.yaml must be UTF-8 encoded."
             self.error_messages.append(message)
             return False
 
@@ -726,9 +742,9 @@ class ValidateChallengeConfigUtil:
                     "challenge_host_team": self.challenge_host_team,
                     "image": self.challenge_image_file,
                     "evaluation_script": self.challenge_evaluation_script_file,
-                    "github_repository": self.request.data[
+                    "github_repository": self.request.data.get(
                         "GITHUB_REPOSITORY"
-                    ],
+                    ),
                 },
             )
             if not serializer.is_valid():

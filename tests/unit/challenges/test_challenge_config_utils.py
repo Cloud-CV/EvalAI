@@ -23,6 +23,7 @@ from challenges.challenge_config_utils import (
     is_challenge_phase_config_yaml_html_field_valid,
     is_challenge_phase_split_mapping_valid,
     read_yaml_file,
+    safe_extract_zip_file,
     validate_challenge_config_util,
 )
 from challenges.models import (
@@ -2126,3 +2127,155 @@ class TestValidateChallengeConfigUtilOrchestratorBranch(TestCase):
         self.assertEqual(captured["phase_ids"], [1])
         self.assertEqual(captured["dataset_ids"], [1])
         self.assertEqual(captured["split_ids"], [(1, 1, 1)])
+
+
+class TestValidateChallengeConfig400Handling(TestCase):
+    """Ensure invalid inputs to validate_challenge_config return 400, not 500."""
+
+    def setUp(self):
+        suffix = uuid.uuid4().hex[:12]
+        self.user = User.objects.create_user(
+            username="val_{}".format(suffix),
+            email="val_{}@example.com".format(suffix),
+            password="secret",
+        )
+        from allauth.account.models import EmailAddress
+
+        EmailAddress.objects.create(
+            user=self.user,
+            email=self.user.email,
+            primary=True,
+            verified=True,
+        )
+        self.team = ChallengeHostTeam.objects.create(
+            team_name="Val Host {}".format(suffix),
+            created_by=self.user,
+        )
+        from hosts.models import ChallengeHost
+
+        ChallengeHost.objects.create(
+            user=self.user,
+            team_name=self.team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+
+    def test_empty_yaml_returns_error_message_instead_of_attribute_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = join(tmpdir, "empty.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("challenge_config.yaml", "")
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                unique = "u1"
+                safe_extract_zip_file(zf, join(tmpdir, unique))
+                errors, _data, _files = validate_challenge_config_util(
+                    Mock(), self.team, tmpdir, unique, zf, None
+                )
+        self.assertEqual(errors, [error_message_dict["empty_yaml_file"]])
+
+    def test_non_dict_yaml_returns_error_message(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = join(tmpdir, "list.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("challenge_config.yaml", "- item1\n- item2\n")
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                unique = "u2"
+                safe_extract_zip_file(zf, join(tmpdir, unique))
+                errors, _data, _files = validate_challenge_config_util(
+                    Mock(), self.team, tmpdir, unique, zf, None
+                )
+        self.assertEqual(
+            errors, [error_message_dict["invalid_yaml_structure"]]
+        )
+
+    def test_validate_challenge_config_missing_github_repo_returns_400(self):
+        from django.urls import reverse
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        url = reverse(
+            "challenges:validate_challenge_config",
+            kwargs={"challenge_host_team_pk": self.team.pk},
+        )
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("challenge_config.yaml", "title: Test\n")
+        zip_buf.seek(0)
+        uploaded = SimpleUploadedFile(
+            "config.zip", zip_buf.read(), content_type="application/zip"
+        )
+        response = client.post(
+            url, {"zip_configuration": uploaded}, format="multipart"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.data["error"], "GITHUB_REPOSITORY is required."
+        )
+
+    def test_non_utf8_yaml_returns_400_message(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = join(tmpdir, "latin1.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("challenge_config.yaml", b"title: caf\xe9\n")
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                unique = "u3"
+                safe_extract_zip_file(zf, join(tmpdir, unique))
+                errors, _data, _files = validate_challenge_config_util(
+                    Mock(), self.team, tmpdir, unique, zf, None
+                )
+        self.assertEqual(
+            errors, ["challenge_config.yaml must be UTF-8 encoded."]
+        )
+
+    def test_validate_challenge_config_bad_zip_returns_400(self):
+        from django.urls import reverse
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        url = reverse(
+            "challenges:validate_challenge_config",
+            kwargs={"challenge_host_team_pk": self.team.pk},
+        )
+        uploaded = SimpleUploadedFile(
+            "bad.zip", b"not-a-zip", content_type="application/zip"
+        )
+        response = client.post(
+            url,
+            {"GITHUB_REPOSITORY": "a/b", "zip_configuration": uploaded},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("cannot be extracted", response.data["error"])
+
+    @mockpatch(
+        "challenges.views.extract_zip_file",
+        side_effect=RuntimeError("File is encrypted, password required"),
+    )
+    def test_validate_challenge_config_encrypted_zip_returns_400(
+        self, _mock_extract
+    ):
+        from django.urls import reverse
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        url = reverse(
+            "challenges:validate_challenge_config",
+            kwargs={"challenge_host_team_pk": self.team.pk},
+        )
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("challenge_config.yaml", "title: Test\n")
+        zip_buf.seek(0)
+        uploaded = SimpleUploadedFile(
+            "encrypted.zip", zip_buf.read(), content_type="application/zip"
+        )
+        response = client.post(
+            url,
+            {"GITHUB_REPOSITORY": "a/b", "zip_configuration": uploaded},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("cannot be extracted", response.data["error"])
