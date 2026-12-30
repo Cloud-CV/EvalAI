@@ -456,6 +456,10 @@ class ValidateChallengeConfigUtil:
             message = "Challenge configuration contains unsafe file paths."
             self.error_messages.append(message)
             return False
+        except UnicodeDecodeError:
+            message = "challenge_config.yaml must be UTF-8 encoded."
+            self.error_messages.append(message)
+            return False
 
     def _approved_config_locked(self):
         return (

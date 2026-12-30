@@ -1599,7 +1599,7 @@ def create_challenge_using_zip_file(request, challenge_host_team_pk):
             )
         finally:
             zip_ref.close()
-    except (zipfile.BadZipfile, PathTraversalError, OSError):
+    except (zipfile.BadZipfile, PathTraversalError, RuntimeError):
         message = (
             "The zip file contents cannot be extracted. "
             "Please check the format!"
@@ -4655,7 +4655,7 @@ def _apply_github_upload(
             "r",
             join(base_location, unique_folder_name),
         )
-    except (zipfile.BadZipfile, PathTraversalError, OSError):
+    except (zipfile.BadZipfile, PathTraversalError, RuntimeError):
         message = "The zip file contents cannot be extracted. Please check the format!"
         response_data["error"] = message
         return Response(response_data, status=status.HTTP_400_BAD_REQUEST)
