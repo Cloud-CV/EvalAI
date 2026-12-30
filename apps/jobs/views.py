@@ -18,6 +18,7 @@ from challenges.aws_utils import (
     get_on_demand_fallback_nodegroup,
     trigger_eks_node_autoscale,
 )
+from challenges.endpoint_eval_config import validate_endpoint_eval_config
 from challenges.models import (
     Challenge,
     ChallengeEvaluationCluster,
@@ -76,6 +77,7 @@ from .admission import (
     accept_multipart,
     bind_multipart_parts,
     cancel_reservation,
+    lock_challenge_mode,
     record_signed_parts,
     release_invalid_parts,
     reserve_multipart,
@@ -99,6 +101,11 @@ from .code_upload_pending import (
 )
 from .constants import submission_status_to_exclude
 from .downloads import is_url_valid
+from .endpoint_credentials import (
+    purge_endpoint_credential,
+    store_endpoint_credential,
+)
+from .endpoint_safety import resolve_endpoint_target
 from .filters import SubmissionFilter
 from .models import Submission
 from .publication import submission_publication
@@ -441,6 +448,253 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                 response_data, status=status.HTTP_406_NOT_ACCEPTABLE
             )
 
+        if challenge.is_endpoint_evaluation:
+            if request.FILES or request.data.get("file_url") is not None:
+                return Response(
+                    {
+                        "error": (
+                            "Endpoint evaluation challenges accept "
+                            "endpoint_url and endpoint_model instead of a "
+                            "file or file_url."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            endpoint_url = request.data.get("endpoint_url")
+            endpoint_model = request.data.get("endpoint_model")
+            api_key = request.data.get("api_key")
+            if not isinstance(endpoint_url, str) or not endpoint_url.strip():
+                return Response(
+                    {"error": "endpoint_url is required."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if (
+                not isinstance(endpoint_model, str)
+                or not endpoint_model.strip()
+                or len(endpoint_model.strip()) > 255
+            ):
+                return Response(
+                    {
+                        "error": (
+                            "endpoint_model is required and must be at most "
+                            "255 characters."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if api_key is not None and not isinstance(api_key, str):
+                return Response(
+                    {"error": "api_key must be a string."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                endpoint_config = validate_endpoint_eval_config(
+                    challenge.endpoint_eval_config,
+                    is_endpoint_evaluation=True,
+                )
+                endpoint_url = endpoint_url.strip()
+                endpoint_model = endpoint_model.strip()
+                resolve_endpoint_target(
+                    endpoint_url,
+                    allowed_hosts=endpoint_config["allowed_hosts"],
+                )
+            except (ValueError, OSError) as exc:
+                return Response(
+                    {"error": str(exc)},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if endpoint_config["require_api_key"] and not (
+                api_key and api_key.strip()
+            ):
+                return Response(
+                    {"error": "api_key is required for this challenge."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if (
+                request.data.get("is_public") is None
+                or not challenge_phase.leaderboard_public
+            ):
+                is_public = (
+                    challenge_phase.is_submission_public
+                    and not challenge_phase.is_restricted_to_select_one_submission
+                )
+            else:
+                is_public = request.data.get("is_public")
+            payload = {
+                "endpoint_url": endpoint_url,
+                "endpoint_model": endpoint_model,
+                "status": Submission.SUBMITTED,
+                "is_public": is_public,
+                "method_name": request.data.get("method_name", ""),
+                "method_description": request.data.get(
+                    "method_description", ""
+                ),
+                "project_url": request.data.get("project_url", ""),
+                "publication_url": request.data.get("publication_url", ""),
+                "input_file": ContentFile(
+                    json.dumps(
+                        {
+                            "endpoint_url": endpoint_url,
+                            "endpoint_model": endpoint_model,
+                        }
+                    ).encode("utf-8"),
+                    name="endpoint_submission.json",
+                ),
+            }
+            raw_metadata = request.data.get("submission_metadata")
+            if raw_metadata is None:
+                raw_metadata = request.data.get("submission_meta_attributes")
+            if raw_metadata is not None:
+                if isinstance(raw_metadata, (dict, list)):
+                    payload["submission_metadata"] = raw_metadata
+                elif isinstance(raw_metadata, str):
+                    stripped = raw_metadata.strip()
+                    if stripped and stripped != "null":
+                        try:
+                            payload["submission_metadata"] = json.loads(
+                                stripped
+                            )
+                        except ValueError:
+                            return Response(
+                                {"error": "Invalid submission metadata JSON."},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                else:
+                    return Response(
+                        {"error": "Invalid submission metadata format."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            serializer = SubmissionSerializer(
+                data=payload,
+                context={
+                    "participant_team": participant_team,
+                    "challenge_phase": challenge_phase,
+                    "request": request,
+                },
+            )
+            if not serializer.is_valid():
+                return Response(
+                    serializer.errors, status=status.HTTP_406_NOT_ACCEPTABLE
+                )
+            message = {
+                "challenge_pk": challenge.pk,
+                "phase_pk": challenge_phase_id,
+                "is_static_dataset_code_upload_submission": False,
+                "is_endpoint_evaluation_submission": True,
+            }
+
+            def _cancel_failed_endpoint_submission(
+                sub, pending_selection=None
+            ):
+                if pending_selection is not None:
+                    pending_selection.delete()
+                purge_endpoint_credential(sub.id)
+                now = timezone.now()
+                Submission.objects.filter(
+                    pk=sub.pk, status=Submission.SUBMITTED
+                ).update(
+                    status=Submission.CANCELLED,
+                    completed_at=now,
+                    modified_at=now,
+                )
+
+            with submission_publication():
+                dispatch = prepare_submission_dispatch(challenge)
+                if dispatch is None:
+                    return workers_updating_response()
+                select_after_dispatch = (
+                    challenge_phase.is_restricted_to_select_one_submission
+                    and serializer.validated_data.get("is_public") is True
+                )
+                with transaction.atomic():
+                    lock_challenge_mode(challenge_phase, expect_endpoint=True)
+                    if select_after_dispatch:
+                        upload_version = reserve_upload_selection(
+                            participant_team, challenge_phase
+                        )
+                        submission = serializer.save(is_public=False)
+                    else:
+                        submission = save_submission_selection(
+                            serializer, participant_team, challenge_phase
+                        )
+                if api_key and api_key.strip():
+                    try:
+                        stored = store_endpoint_credential(
+                            submission, api_key.strip()
+                        )
+                    except Exception:
+                        stored = None
+                    if stored is None:
+                        _cancel_failed_endpoint_submission(submission)
+                        return Response(
+                            {"error": "Could not store endpoint credential."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                try:
+                    enqueue_submission_artifact_retention_tagging(
+                        submission, [submission.input_file.name]
+                    )
+                except Exception:
+                    logger.exception(
+                        "Retention tagging failed for submission_id=%s",
+                        submission.pk,
+                    )
+                message["submission_pk"] = submission.id
+                if select_after_dispatch:
+                    pending = remember_upload_selection(
+                        submission, upload_version
+                    )
+                    try:
+                        queued = publish_submission_message(
+                            message, notify=False, **dispatch
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Uncertain endpoint submission dispatch for "
+                            "submission_id=%s",
+                            submission.pk,
+                        )
+                        return Response(
+                            {
+                                "error": "Submission dispatch status is uncertain; check submission status before retrying."
+                            },
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                    if not queued:
+                        _cancel_failed_endpoint_submission(submission, pending)
+                        return Response(
+                            {"error": "Could not queue submission."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                    submission = confirm_upload_selection(pending)
+                    serializer.instance = submission
+                    notify_submission(challenge, submission)
+                else:
+                    try:
+                        queued = publish_submission_message(
+                            message, notify=False, **dispatch
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Uncertain endpoint submission dispatch for "
+                            "submission_id=%s",
+                            submission.pk,
+                        )
+                        return Response(
+                            {
+                                "error": "Submission dispatch status is uncertain; check submission status before retrying."
+                            },
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                    if not queued:
+                        _cancel_failed_endpoint_submission(submission)
+                        return Response(
+                            {"error": "Could not queue submission."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                    notify_submission(challenge, submission)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+
         if not request.FILES:
             if request.data.get("file_url") is None:
                 response_data = {"error": "The file URL is missing!"}
@@ -533,17 +787,19 @@ def challenge_submission(request, challenge_id, challenge_phase_id):
                     challenge_phase.is_restricted_to_select_one_submission
                     and serializer.validated_data.get("is_public") is True
                 )
-                if select_after_dispatch:
-                    # The worker needs a committed input, but a failed dispatch
-                    # must leave the team's previous result selected.
-                    upload_version = reserve_upload_selection(
-                        participant_team, challenge_phase
-                    )
-                    submission = serializer.save(is_public=False)
-                else:
-                    submission = save_submission_selection(
-                        serializer, participant_team, challenge_phase
-                    )
+                with transaction.atomic():
+                    lock_challenge_mode(challenge_phase, expect_endpoint=False)
+                    if select_after_dispatch:
+                        # The worker needs a committed input, but a failed dispatch
+                        # must leave the team's previous result selected.
+                        upload_version = reserve_upload_selection(
+                            participant_team, challenge_phase
+                        )
+                        submission = serializer.save(is_public=False)
+                    else:
+                        submission = save_submission_selection(
+                            serializer, participant_team, challenge_phase
+                        )
                 enqueue_submission_artifact_retention_tagging(
                     submission, [submission.input_file.name]
                 )
@@ -2620,8 +2876,22 @@ def resume_submission(request, submission_pk):
         if dispatch is None:
             return workers_updating_response()
 
-        previous_submission_status = submission.status
-        message = handle_submission_resume(submission, Submission.RESUMING)
+        with transaction.atomic():
+            locked_challenge = Challenge.objects.select_for_update().get(
+                pk=challenge.pk
+            )
+            if (
+                locked_challenge.is_endpoint_evaluation
+                or not locked_challenge.remote_evaluation
+            ):
+                return Response(
+                    {
+                        "error": "Challenge evaluation mode has changed. Please retry."
+                    },
+                    status=status.HTTP_406_NOT_ACCEPTABLE,
+                )
+            previous_submission_status = submission.status
+            message = handle_submission_resume(submission, Submission.RESUMING)
         publish_submission_message(message, **dispatch)
     trigger_eks_node_autoscale(
         challenge.pk,
@@ -3258,6 +3528,17 @@ def get_submission_file_presigned_url(request, challenge_phase_pk):
 
     challenge = challenge_phase.challenge
 
+    if challenge.is_endpoint_evaluation:
+        return Response(
+            {
+                "error": (
+                    "Multipart file uploads are not supported for "
+                    "endpoint evaluation challenges."
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     participant_team_id = get_participant_team_id_of_user_for_a_challenge(
         request.user, challenge.pk
     )
@@ -3467,6 +3748,17 @@ def finish_submission_file_upload(request, challenge_phase_pk, submission_pk):
     challenge_phase = get_challenge_phase_model(challenge_phase_pk)
 
     challenge = challenge_phase.challenge
+
+    if challenge.is_endpoint_evaluation:
+        return Response(
+            {
+                "error": (
+                    "Multipart file uploads are not supported for "
+                    "endpoint evaluation challenges."
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     participant_team_id = get_participant_team_id_of_user_for_a_challenge(
         request.user, challenge.pk

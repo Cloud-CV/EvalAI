@@ -18,6 +18,12 @@ def check_open(phase):
     challenge = Challenge.objects.select_for_update().get(
         pk=phase.challenge_id
     )
+    if challenge.is_endpoint_evaluation:
+        raise NotAcceptable(
+            {
+                "error": "Multipart file uploads are disabled for API-endpoint evaluation challenges."
+            }
+        )
     current = ChallengePhase.objects.select_for_update().get(
         pk=phase.pk, challenge=challenge
     )
@@ -33,6 +39,18 @@ def check_open(phase):
             raise NotAcceptable(
                 {"error": "The challenge is no longer accepting submissions."}
             )
+
+
+def lock_challenge_mode(phase, *, expect_endpoint):
+    """Lock the challenge row and verify its evaluation mode matches."""
+    challenge = Challenge.objects.select_for_update().get(
+        pk=phase.challenge_id
+    )
+    if bool(challenge.is_endpoint_evaluation) != bool(expect_endpoint):
+        raise NotAcceptable(
+            {"error": "Challenge evaluation mode has changed. Please retry."}
+        )
+    return challenge
 
 
 @transaction.atomic
